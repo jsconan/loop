@@ -183,6 +183,44 @@ def test_markdown_export_renders_timeline_and_omits_private_payloads(tmp_path):
     assert transcript.index("### Tool result") < transcript.index("Run completed")
 
 
+def test_export_compacts_blank_lines_in_prose_and_preserves_literal_content(tmp_path):
+    """Repeated prose spacing collapses while Markdown and raw tool code remain literal."""
+    session = Session(
+        messages=[
+            Message(role="user", content=" \r\n\r\nOne\r\n\t\r\n\r\nTwo  \r\n\r\n"),
+            Reasoning(content="", summary="\n\nThought\n\n\n\nMore\n\n"),
+            Message(
+                role="assistant",
+                content=(
+                    "\n\nAnswer\n\n\n```text\nx\n\n\ny\n```\n\n\n"
+                    "    i\n\n\n    j\n\n\n<pre>\np\n\n\nq\n</pre>\n\n\nEnd\n\n"
+                ),
+            ),
+            ToolResult(call_id="raw", output="a\n\n\nb\n"),
+            ToolResult(call_id="empty", output=""),
+            Message(role="assistant", content="\n\t\n"),
+            Message(role="user", content="Next"),
+        ]
+    )
+    target = tmp_path / "transcript.md"
+
+    export_session(session, MemorySessionStore(), target)
+
+    transcript = target.read_text()
+    assert "## User\n\nOne\n\nTwo  \n\n### Reasoning summary\n\nThought\n\nMore\n\n" in transcript
+    assert "## Assistant\n\nAnswer\n\n```text\nx\n\n\ny\n```\n\n    i" in transcript
+    assert "</pre>\n\nEnd\n\n### Tool result" in transcript
+    assert (
+        "### Tool result: `empty`\n\n```text\n```\n\n## Assistant\n\n## User\n\nNext\n"
+        in transcript
+    )
+    literal_types = {"fence", "code_block", "html_block"}
+    blocks = [
+        token.content for token in MarkdownIt().parse(transcript) if token.type in literal_types
+    ]
+    assert blocks == ["x\n\n\ny\n", "i\n\n\nj\n", "<pre>\np\n\n\nq\n</pre>\n", "a\n\n\nb\n", ""]
+
+
 @pytest.mark.parametrize(
     ("identifier", "rendered"),
     [

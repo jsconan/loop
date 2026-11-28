@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Literal
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+from markdown_it import MarkdownIt
+
 from ..models import Message, Reasoning, ToolCall, ToolResult
 from ..utils import content_digest, utc_now
 from .models import (
@@ -26,6 +28,7 @@ from .session import Session
 from .store import SessionStore
 
 SessionExportFormat = Literal["markdown", "archive"]
+_MARKDOWN = MarkdownIt("commonmark")
 
 
 def export_session(
@@ -163,7 +166,7 @@ def _render_markdown(session: Session) -> str:
         if index not in recorded_items:
             _append_item(lines, item, pending=True)
 
-    return "\n".join(lines).rstrip() + "\n"
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 def _append_item(
@@ -175,9 +178,11 @@ def _append_item(
     """Append one conversation item to a Markdown transcript."""
     if isinstance(item, Message):
         role = "User" if item.role == "user" else "Assistant"
-        lines.extend((f"## {role}", "", item.content, ""))
+        lines.extend((f"## {role}", ""))
+        if text := _compact_markdown(item.content):
+            lines.extend((text, ""))
     elif isinstance(item, Reasoning):
-        text = item.summary or item.content
+        text = _compact_markdown(item.summary or item.content)
         if text:
             heading = "Reasoning summary" if item.summary else "Reasoning"
             lines.extend((f"### {heading}", "", text, ""))
@@ -218,6 +223,28 @@ def _append_item(
         )
 
 
+def _compact_markdown(text: str) -> str:
+    """Keep single prose separators and preserve literal Markdown blocks."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    literal_lines = {
+        line
+        for token in _MARKDOWN.parse(text)
+        if token.type in {"fence", "code_block", "html_block"} and token.map is not None
+        for line in range(*token.map)
+    }
+    lines = []
+    pending_blank = False
+    for index, line in enumerate(text.split("\n")):
+        if line.strip(" \t") or index in literal_lines:
+            if pending_blank and lines:
+                lines.append("")
+            lines.append(line)
+            pending_blank = False
+        else:
+            pending_blank = True
+    return "\n".join(lines)
+
+
 def _inline_code(value: str) -> str:
     """Render an identifier faithfully, using labelled JSON for nonprintable characters."""
     encoded = not value or any(not character.isprintable() for character in value)
@@ -240,7 +267,8 @@ def _code_block(value: str, language: str = "text") -> str:
     fence = "```"
     while fence in value:
         fence += "`"
-    return f"{fence}{language}\n{value}\n{fence}"
+    separator = "" if not value or value.endswith(("\n", "\r")) else "\n"
+    return f"{fence}{language}\n{value}{separator}{fence}"
 
 
 def _write_archive(path: Path, session: Session, store: SessionStore) -> None:
