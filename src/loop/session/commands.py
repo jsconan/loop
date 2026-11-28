@@ -118,7 +118,7 @@ class SessionCommands:
                     ),
                     children={
                         "new": CommandCompletion(),
-                        "resume": CommandCompletion(provider="sessions"),
+                        "resume": CommandCompletion(provider="resumable_sessions"),
                         "rename": CommandCompletion(
                             provider="sessions",
                             next=CommandCompletion(),
@@ -133,7 +133,7 @@ class SessionCommands:
             CommandRegistration(
                 self.resume,
                 name="resume",
-                completion=CommandCompletion(provider="sessions"),
+                completion=CommandCompletion(provider="resumable_sessions"),
             ),
         )
 
@@ -148,6 +148,10 @@ class SessionCommands:
         """
         return (
             CompletionProviderRegistration("sessions", self._session_values),
+            CompletionProviderRegistration(
+                "resumable_sessions",
+                lambda: self._session_values(exclude_id=self._session_manager.session.id),
+            ),
             SchemaCompletionProviderRegistration(
                 "session_export_arguments",
                 self._session_export_arguments,
@@ -168,8 +172,8 @@ class SessionCommands:
         """Return the persisted-session export schema after its action is selected."""
         return PersistedSessionExportArguments if tokens == ("export",) else None
 
-    def _session_values(self) -> tuple[CompletionValue, ...]:
-        """Return persisted sessions in store order."""
+    def _session_values(self, *, exclude_id: str | None = None) -> tuple[CompletionValue, ...]:
+        """Return persisted sessions in store order, optionally omitting one identifier."""
         return tuple(
             CompletionValue(
                 session.id,
@@ -178,6 +182,7 @@ class SessionCommands:
                 sort_order=index,
             )
             for index, session in enumerate(self._session_manager.store.list())
+            if session.id != exclude_id
         )
 
     def new(self, context: CommandContext) -> None:

@@ -65,7 +65,38 @@ def test_session_commands_list_resume_rename_and_reset_sessions():
     assert sessions.session.model is None
     assert sessions.session.messages == []
     assert sessions.session.tokens == 0
-    assert manager.commands[-1].completion.provider == "sessions"
+
+
+@pytest.mark.parametrize("command", ["/resume ", "/sessions resume "])
+def test_resume_completion_excludes_the_active_session(command):
+    """Resume offers saved conversations other than the one currently open."""
+    interaction = Mock(spec=ConsoleInteraction)
+    store = MemorySessionStore()
+    first = Session(id="first", messages=[Message(role="user", content="First topic")])
+    second = Session(id="second", messages=[Message(role="user", content="Second topic")])
+    store.save(first)
+    store.save(second)
+    sessions = SessionManager(session_store=store)
+    provider = SessionCommands(sessions, Mock())
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(provider)
+    completer = CompletionManager(
+        (CommandCompletionAdapter(lambda: manager.commands, providers=(provider,)),)
+    )
+
+    manager.call("rename", '"A draft name"')
+    assert {item.text for item in completer.get_completions(Document(command), Mock())} == {
+        first.id,
+        second.id,
+    }
+
+    manager.call("resume", first.id)
+    assert [item.text for item in completer.get_completions(Document(command), Mock())] == [
+        second.id,
+    ]
+    assert first.id in {
+        item.text for item in completer.get_completions(Document("/export "), Mock())
+    }
 
 
 def test_sessions_namespace_matches_shortcuts_and_renames_stored_sessions():
