@@ -98,7 +98,9 @@ For sandbox behavior and approval requirements, see [Built-in tools and command 
 
 Each session records an ordered history of messages, generation requests, tool calls, compactions, permission decisions, and run summaries. Loop saves each completed generation request with its response, including requests that produce tool calls. The run summary includes completed requests and settled tools saved before a durable stop and carried through recovery. `/resume` displays the conversation, the prompts shown at the time, and the aggregate run statistics. Past permission decisions are shown for reference and never become current grants.
 
-Masked prompts use history-free input.
+Use Up and Down at the `You:` prompt to browse and edit the current conversation's input history. The arrows move within a multiline draft until the cursor reaches the first or last line. `/new` starts with empty input history. `/resume` rebuilds input history from the selected conversation's saved user messages.
+
+Loop keeps commands only in the active conversation's in-memory editor history. A caller-supplied input history can record messages according to its own policy. Recalled commands still run as commands, including when you select one while editing a pending message. Text sent to the agent, such as `/help` entered through `/queue`, remains message text when recalled if its first word stays the same. Masked prompts use history-free input.
 
 Token counters use the provider's reported values. Cached tokens are included in input tokens, and reasoning tokens are included in output tokens. A run total for a token field requires that every completed generation request report that field. Context occupancy uses the latest completed generation request's reported total. Request time uses a monotonic clock from dispatch to receipt of the terminal response and includes any live pause while the request is still open. Streaming time to first output is available when Loop receives answer text, reasoning text, or a tool call. Throughput uses the full measured model time. Active time sums recorded model durations and the time spent executing tools and normalizing their results after initial authorization.
 
@@ -262,7 +264,7 @@ async with aclosing(backend.get_response_async(input="Explain the result.", stre
 
 ### Responsive conversation execution
 
-`SessionController` runs a synchronous conversation on one execution thread while its asyncio loop owns UI input and presentation. Build the conversation with the controller's `interaction` and `control`, and use the supplied mailbox reader for ordinary conversation input:
+`SessionController` runs a synchronous conversation on one execution thread while its asyncio loop owns UI input and presentation. Build the conversation with the controller's `interaction` and `control`, and use the supplied mailbox reader for ordinary conversation input. `Loop` restores the selected session's saved user messages through the interaction before reading input. The controller applies its command recognizer on the UI owner. Bind the same session manager to the controller for durable input. A standalone controller initializes history before its first ordinary prompt using its bound session's messages, or empty history when unbound.
 
 ```python
 from loop import ConsoleInteraction, Loop, SessionController, SessionManager

@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import termios
+from functools import partial
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
@@ -19,6 +20,7 @@ from rich.prompt import Confirm
 from rich.text import Text
 
 from loop import (
+    CommandManager,
     ModelCallMetrics,
     Problem,
     RunMetrics,
@@ -27,12 +29,182 @@ from loop import (
     constants,
 )
 from loop.interaction import AsyncInteractionInput, ConsoleInteraction
-from loop.models import Usage
+from loop.interaction import console as console_module
+from loop.models import SteeringMessage, Usage
 
 
 def test_console_interaction_does_not_claim_worker_calls_are_routed():
     """A directly used console interaction remains owner-affine by default."""
     assert ConsoleInteraction().worker_calls_routed is False
+
+
+def test_replacing_input_history_updates_only_the_primary_prompt_session():
+    """The primary buffer receives the replacement and choice history stays independent."""
+    session, choices = Mock(), Mock()
+    choice_history = choices.history = choices.default_buffer.history = object()
+    interaction = ConsoleInteraction(session=session, choices_session=choices)
+
+    interaction.replace_input_history(("Older prompt", "Newer prompt"))
+
+    assert session.default_buffer.history is session.history
+    assert list(session.history.load_history_strings()) == ["Newer prompt", "Older prompt"]
+    assert choices.history is choices.default_buffer.history is choice_history
+
+
+async def submit_history_entry(interaction, session, text=None, *, previous=0, **kwargs):
+    """Expose the native prompt's selected entry and accepted text to the console adapter."""
+    buffer = session.default_buffer
+
+    async def submit(*_args, **_kwargs):
+        """Emulate history loading and a validated submission at the native boundary."""
+        entries = [entry async for entry in buffer.history.load()]
+        buffer.working_index = len(entries) - previous
+        buffer.text = entries[previous - 1] if text is None else text
+        if buffer.history.get_strings()[-1:] != [buffer.text]:
+            buffer.history.append_string(buffer.text)
+        return buffer.text
+
+    session.prompt_async = AsyncMock(side_effect=submit)
+    return await interaction.prompt_async(**kwargs)
+
+
+def test_restored_history_distinguishes_literal_messages_from_identical_commands(monkeypatch):
+    """A command and a literal copy retain their separate behavior in the history."""
+    session = Mock()
+    session.history = session.default_buffer.history = InMemoryHistory()
+    monkeypatch.setattr(console_module, "PromptSession", Mock(side_effect=[session, Mock()]))
+    interaction = ConsoleInteraction()
+    interaction.replace_input_history(("/help",), is_user_command=CommandManager().is_user_command)
+    submit = partial(submit_history_entry, interaction, session)
+
+    async def scenario():
+        """Edit a literal command and then enter identical text in a fresh draft."""
+        message = await submit("/help details", previous=1)
+        assert type(message) is SteeringMessage
+        assert message == "/help details"
+        assert type(interaction.current_input()) is SteeringMessage
+
+        assert type(await submit("/help details")) is str
+        assert type(await submit(previous=1)) is str
+        assert type(await submit(previous=2)) is SteeringMessage
+        assert type(await submit("/quit", previous=1)) is str
+
+    asyncio.run(scenario())
+
+
+def test_managed_history_preserves_a_literal_quit_word_when_resuming_its_draft(monkeypatch):
+    """A suspended literal draft can reopen without enabling its exit shortcut."""
+    session = Mock()
+    session.history = session.default_buffer.history = InMemoryHistory()
+    monkeypatch.setattr(console_module, "PromptSession", Mock(side_effect=[session, Mock()]))
+    interaction = ConsoleInteraction()
+    interaction.replace_input_history(("q",))
+
+    async def scenario():
+        """Carry a literal draft through a new editor and still accept a typed exit."""
+        literal = await submit_history_entry(interaction, session, previous=1)
+        assert type(literal) is SteeringMessage
+        assert literal == "q"
+        reopened = await submit_history_entry(interaction, session, "Q", initial=literal)
+        assert type(reopened) is SteeringMessage
+        assert reopened == "Q"
+        assert await submit_history_entry(interaction, session, "q") is False
+
+    asyncio.run(scenario())
+
+
+def test_restored_history_keeps_commands_local_and_forwards_messages():
+    """The supplied history records new messages and live commands stay in the editor."""
+    session = Mock()
+    history = InMemoryHistory(["Old entry", "/help"])
+    session.history = session.default_buffer.history = history
+    interaction = ConsoleInteraction(session=session)
+    interaction.replace_input_history((), is_user_command=CommandManager().is_user_command)
+    submit = partial(submit_history_entry, interaction, session)
+
+    async def scenario():
+        """Open an editor and verify that commands survive only within its conversation."""
+        assert await submit("/help") == "/help"
+        assert [entry async for entry in session.history.load()] == ["/help"]
+        interaction.replace_input_history(("Saved entry",))
+        assert [entry async for entry in session.history.load()] == ["Saved entry"]
+        assert await submit("New message") == "New message"
+        assert await submit("  /help") == "/help"
+        assert await submit(previous=1) == "/help"
+
+        interaction.replace_input_history(())
+        assert [entry async for entry in session.history.load()] == []
+        assert await submit("/help") == "/help"
+
+    asyncio.run(scenario())
+
+    assert list(history.load_history_strings()) == ["New message", "/help", "Old entry"]
+
+
+@pytest.mark.parametrize(
+    ("text", "options", "result", "recorded"),
+    [
+        ("  CANCEL  ", {"exit_commands": ("Cancel",)}, False, []),
+        ("q", {"exit_commands": None}, "q", ["q"]),
+        ("/tmp/report.md", {"message": "Export path"}, "/tmp/report.md", ["/tmp/report.md"]),
+    ],
+)
+def test_restored_history_respects_the_current_prompts_command_syntax(
+    text, options, result, recorded
+):
+    """Record responses according to the current prompt's exit terms and purpose."""
+    history = InMemoryHistory()
+    session = Mock()
+    session.history = session.default_buffer.history = history
+    interaction = ConsoleInteraction(session=session)
+    interaction.replace_input_history((), is_user_command=CommandManager().is_user_command)
+
+    assert asyncio.run(submit_history_entry(interaction, session, text, **options)) == result
+    assert list(history.load_history_strings()) == recorded
+
+
+@pytest.mark.parametrize("entries", [[], ["Existing input"], ["Filtered input"]])
+def test_restored_history_does_not_keep_entries_declined_by_the_backend(entries):
+    """A caller's filter controls whether typed input can be recalled after restoration."""
+    session = Mock()
+    history = InMemoryHistory(entries)
+    history.append_string = Mock()
+    session.history = session.default_buffer.history = history
+    interaction = ConsoleInteraction(session=session)
+    interaction.replace_input_history(("Saved text",))
+
+    async def scenario():
+        """Accept a draft while the caller's history backend declines to store it."""
+        assert [entry async for entry in history.load()] == entries[::-1]
+        assert (
+            await submit_history_entry(interaction, session, "Filtered input") == "Filtered input"
+        )
+        assert await submit_history_entry(interaction, session, previous=1) == "Saved text"
+
+    asyncio.run(scenario())
+
+    history.append_string.assert_called_once_with("Filtered input")
+    assert history.get_strings() == entries
+
+
+def test_restoring_history_respects_a_supplied_history_opt_out():
+    """History can stay disabled while a literal pending draft is edited."""
+    session = Mock()
+    history = DummyHistory()
+    session.history = session.default_buffer.history = history
+    interaction = ConsoleInteraction(session=session)
+
+    interaction.replace_input_history(("Saved text",))
+
+    async def scenario():
+        """Keep literal input distinct from exit terms even with no recall entries."""
+        assert [entry async for entry in session.history.load()] == []
+        value = await submit_history_entry(interaction, session, "q", initial=SteeringMessage("q"))
+        assert isinstance(value, SteeringMessage)
+        assert session.history.get_strings() == []
+
+    asyncio.run(scenario())
+    assert history.get_strings() == []
 
 
 @pytest.mark.parametrize("is_terminal", [False, True])

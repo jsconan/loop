@@ -181,8 +181,18 @@ class SessionCommands:
         )
 
     def new(self, context: CommandContext) -> None:
-        """Start a fresh unpersisted session."""
+        """Start a fresh unpersisted session.
+
+        Args:
+            context (CommandContext): Command context for updating the message editor and UI.
+
+        Raises:
+            SessionExecutionConflictError: If the active session is executing.
+            ValueError: If its working storage is invalid or unsafe.
+            OSError: If working storage cannot be created or inspected.
+        """
         self._session_manager.new_session()
+        context.interaction.replace_input_history(())
         context.interaction.info("Started a new session.")
 
     def rename(
@@ -208,12 +218,23 @@ class SessionCommands:
         context: CommandContext,
         session_id: Annotated[str, Field(description="Exact persisted session ID.")],
     ) -> None:
-        """Resume a persisted session."""
+        """Resume a persisted session and restore its transcript and input history.
+
+        Args:
+            context (CommandContext): Command context for updating the message editor and UI.
+            session_id (str): Persisted session identifier.
+
+        Raises:
+            CommandArgumentError: If the session cannot be loaded because its ID or data is invalid.
+            SessionExecutionConflictError: If session execution prevents selection.
+            OSError: If working storage cannot be created or inspected.
+        """
         try:
             self._session_manager.load_session(session_id)
         except ValueError as error:
             raise CommandArgumentError(str(error)) from error
         session = self._session_manager.session
+        context.interaction.replace_input_history(session.user_message_texts)
         context.interaction.info(f"Restoring session history for '{session.name}'...")
         self._session_manager.replay(interaction=context.interaction)
         context.interaction.info(f"Resumed session '{session.name}'.")

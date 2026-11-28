@@ -128,6 +128,19 @@ class Session:
     revision: int = field(default=0, compare=False, repr=False)
 
     @property
+    def user_message_texts(self) -> tuple[str, ...]:
+        """Return the text of nonblank submitted user messages.
+
+        Returns:
+            tuple[str, ...]: User message text in conversation order.
+        """
+        return tuple(
+            item.content
+            for item in self.messages
+            if isinstance(item, Message) and item.role == "user" and item.content.strip()
+        )
+
+    @property
     def assignment(self) -> ModelAssignment | None:
         """Return the durable model assignment for this session.
 

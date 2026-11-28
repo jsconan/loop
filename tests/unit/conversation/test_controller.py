@@ -303,6 +303,9 @@ def test_controller_exposes_setup_interaction_and_a_single_execution_lifecycle(u
     assert controller.control.stopped is False
     controller.interaction.info("setup")
     ui.info.assert_called_once_with("setup")
+    recognize = Mock(return_value=False)
+    controller.interaction.replace_input_history(("Draft",), is_user_command=recognize)
+    ui.replace_input_history.assert_called_once_with(("Draft",), is_user_command=recognize)
 
     controller.run(lambda _receive: None)
 
@@ -312,6 +315,49 @@ def test_controller_exposes_setup_interaction_and_a_single_execution_lifecycle(u
         controller.bind_command_manager(CommandManager())
     with pytest.raises(RuntimeError, match="only run once"):
         controller.run(lambda _receive: None)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("bind_sessions", [False, True])
+def test_standalone_controller_sets_up_history_before_ordinary_input(
+    ui, asynchronous, bind_sessions
+):
+    """A standalone run prepares its own history and reports its end after direct setup."""
+    controller = SessionController(ui)
+    controller.interaction.replace_input_history(("Setup history",))
+    controller.interaction.conversation_ended()
+    ui.replace_input_history.reset_mock()
+    ui.conversation_ended.reset_mock()
+    commands = CommandManager(interaction=controller.interaction)
+    controller.bind_command_manager(commands)
+    if bind_sessions:
+        sessions = SessionManager(session_store=MemorySessionStore())
+        sessions.add_user_message("Saved question")
+        controller.bind_session_manager(sessions)
+
+    async def prompt(**_kwargs):
+        """Check the editor at its first ordinary prompt and signal exit."""
+        ui.replace_input_history.assert_called_once_with(
+            ("Saved question",) if bind_sessions else (), is_user_command=commands.is_user_command
+        )
+        return False
+
+    def conversation(receive):
+        """Read directly from the synchronous mailbox."""
+        assert receive(DummyCompleter()) is False
+
+    async def conversation_async(receive):
+        """Read directly from the asynchronous mailbox."""
+        assert await receive(DummyCompleter()) is False
+
+    ui.prompt_async.side_effect = prompt
+    if asynchronous:
+        asyncio.run(controller.run_async(conversation_async))
+    else:
+        controller.run(conversation)
+
+    ui.prompt_async.assert_awaited_once()
+    ui.conversation_ended.assert_called_once_with()
 
 
 def test_sync_controller_run_routes_callback_prompts_through_the_async_ui(ui):
@@ -695,17 +741,14 @@ def test_controller_accepts_durable_input_when_mailbox_has_capacity(ui):
 
 
 @pytest.mark.parametrize(
-    ("recalled", "submitted", "dispatch"),
+    ("submitted", "dispatch"),
     [
-        (None, "/export", True),
-        ("wrong message", "/export", True),
-        ("/queue old", "/export", True),
-        ("/export original", "/export edited", False),
-        ("/export original", "ordinary message", False),
+        ("/export", True),
+        (SteeringMessage("/export from history"), False),
     ],
 )
-def test_recalled_input_routes_new_commands(ui, monkeypatch, recalled, submitted, dispatch):
-    """A new slash command is dispatched while an edited literal command remains text."""
+def test_recalled_input_routes_new_commands(ui, monkeypatch, submitted, dispatch):
+    """A new slash command is dispatched and recalled literal messages stay text."""
     sessions = SessionManager(session_store=MemorySessionStore())
     controller = SessionController(ui)
     controller.bind_session_manager(sessions)
@@ -718,7 +761,7 @@ def test_recalled_input_routes_new_commands(ui, monkeypatch, recalled, submitted
         """Submit the replacement through the same admission boundary as the editor."""
         future = asyncio.get_running_loop().create_future()
         future.set_result(submitted)
-        await controller._accept_async(future, route_idle_commands=False, recalled_command=recalled)
+        await controller._accept_async(future, route_idle_commands=False)
         if controller._command_task is not None:
             await controller._command_task
 
@@ -1283,7 +1326,7 @@ def test_withdrawn_deferred_steering_preserves_the_active_run(ui, action, earlie
 
         async def prompt(*_args, **kwargs):
             """Keep recalled text in the editor while the operation finishes."""
-            if "initial" in kwargs:
+            if kwargs.get("initial") is not None:
                 await release.wait()
             return await inputs.get()
 
@@ -1551,10 +1594,12 @@ def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_comm
 
         async def prompt(*_args, **kwargs):
             """Return submitted commands and expose recalled text as an editor default."""
-            if "initial" in kwargs:
-                assert kwargs["initial"] == "/exit"
+            initial = kwargs.get("initial")
+            if initial is not None:
+                assert isinstance(initial, SteeringMessage)
+                assert initial == "/exit"
                 draft_ready.set()
-                return False if cancel_edit else "/exit edited"
+                return False if cancel_edit else SteeringMessage(f"{initial} edited")
             return await inputs.get()
 
         def report(message=""):

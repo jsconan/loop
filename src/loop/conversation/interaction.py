@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -32,17 +32,27 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
 
     Args:
         source (Interaction): Actual UI surface, owned by the controller's event loop.
+
+    Attributes:
+        input_history_recognizer (Callable[[str], bool] | None): Command recognizer supplied by
+            the controller before dispatch begins. Defaults to using each history update's
+            recognizer.
     """
+
+    input_history_recognizer: Callable[[str], bool] | None
 
     _source: Interaction
     _dispatch: Callable[[InteractionCall], Any] | None
     _dispatch_async: Callable[[InteractionCall], Awaitable[Any]] | None
+    _input_history_ready: bool
     _conversation_end_reported: bool
 
     def __init__(self, source: Interaction) -> None:
         self._source = source
+        self.input_history_recognizer = None
         self._dispatch = None
         self._dispatch_async = None
+        self._input_history_ready = False
         self._conversation_end_reported = False
 
     def bind(
@@ -59,9 +69,47 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
                 dispatcher for input requests. Defaults to direct source input when unbound.
         """
         if dispatch is not None:
+            self._input_history_ready = False
             self._conversation_end_reported = False
         self._dispatch = dispatch
         self._dispatch_async = dispatch_async
+
+    def replace_input_history(
+        self,
+        entries: Sequence[str],
+        *,
+        is_user_command: Callable[[str], bool] | None = None,
+    ) -> None:
+        """Replace the source's conversation input history on the UI owner.
+
+        Args:
+            entries (Sequence[str]): Input history ordered from oldest to newest.
+            is_user_command (Callable[[str], bool] | None): Command recognizer for stripped
+                conversation input. The active controller supplies its recognizer. Outside that
+                lifecycle, omission retains the source's current recognizer.
+        """
+        if self._dispatch is not None and self.input_history_recognizer is not None:
+            is_user_command = self.input_history_recognizer
+        self._call(self._replace_input_history, entries, is_user_command=is_user_command)
+
+    def _replace_input_history(
+        self,
+        entries: Sequence[str],
+        *,
+        is_user_command: Callable[[str], bool] | None,
+    ) -> None:
+        """Install history and record successful setup on the UI owner."""
+        self._source.replace_input_history(entries, is_user_command=is_user_command)
+        self._input_history_ready = True
+
+    @property
+    def input_history_ready(self) -> bool:
+        """Report whether the editor has received history.
+
+        Returns:
+            bool: Whether history was installed since creation or the latest dispatcher binding.
+        """
+        return self._input_history_ready
 
     @property
     def conversation_end_reported(self) -> bool:

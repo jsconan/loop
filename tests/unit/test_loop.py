@@ -5,6 +5,7 @@ import json
 import platform
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import partial
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch
@@ -25,6 +26,7 @@ from loop import (
     BackendConnectionError,
     BackendNotFoundError,
     BackendServerError,
+    CommandManager,
     CompactionResult,
     ConsoleInteraction,
     ContextReference,
@@ -73,6 +75,7 @@ from loop.configuration import (
     ContextSettings,
 )
 from loop.conversation import ConversationCommands, ConversationRecoveryCommands
+from loop.conversation.interaction import MailboxInteraction
 from loop.conversation.models import (
     AdmittedConversationInput,
     PendingInputPriorityOutcome,
@@ -942,6 +945,120 @@ def test_loop_uses_an_initial_session_model_over_the_application_default(tmp_pat
     )
 
     assert loop.model == "session-model"
+
+
+def test_run_restores_initial_prompt_history_before_opening_the_editor(tmp_path):
+    """Synchronous startup seeds the editor used by the loop from the selected session."""
+    session = Session(messages=[Message(role="user", content="Saved question")])
+    interaction = MagicMock(spec=Interaction)
+    interaction.confirm.return_value = False
+
+    def read_message(**_kwargs):
+        """Observe history at the first ordinary prompt and leave the loop."""
+        interaction.replace_input_history.assert_called_once_with(
+            ("Saved question",), is_user_command=loop.command_manager.is_user_command
+        )
+        return False
+
+    interaction.prompt.side_effect = read_message
+    loop = Loop.create_default(
+        backend=loop_backend(),
+        interaction=interaction,
+        session=session,
+        working_directory=tmp_path,
+    )
+
+    loop.run()
+
+    interaction.prompt.assert_called_once()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_run_restores_initial_prompt_history_before_reading_from_a_callable(tmp_path, asynchronous):
+    """Ordinary input readers receive the selected session's history without a controller."""
+    interaction = MagicMock(spec=ConsoleInteraction)
+    interaction.confirm.return_value = False
+    interaction.confirm_async.return_value = False
+    loop = Loop.create_default(
+        backend=loop_backend(),
+        interaction=interaction,
+        session=Session(messages=[Message(role="user", content="Saved question")]),
+        working_directory=tmp_path,
+    )
+
+    def read(_completer):
+        """Check the editor's history at the first callback and stop reading."""
+        interaction.replace_input_history.assert_called_once_with(
+            ("Saved question",), is_user_command=loop.command_manager.is_user_command
+        )
+        return False
+
+    if asynchronous:
+        asyncio.run(loop.run_async(input_source=AsyncMock(side_effect=read)))
+    else:
+        loop.run(input_source=read)
+
+    interaction.prompt.assert_not_called()
+    interaction.prompt_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("bind_sessions", [False, True])
+def test_controller_restores_history_once_with_wrapped_interaction(
+    tmp_path, asynchronous, bind_sessions
+):
+    """Wrapped input and editor calls restore history once with the controller's recognizer."""
+
+    class WrappedInteraction(MailboxInteraction):
+        """Forward editor setup through a wrapper that can be recreated on lookup."""
+
+        @property
+        def replace_input_history(self):
+            """Return a fresh callable for each lookup of the history operation."""
+            return partial(super().replace_input_history)
+
+    interaction = MagicMock(spec=ConsoleInteraction)
+    interaction.confirm_async.return_value = False
+    controller = SessionController(WrappedInteraction(interaction))
+    sessions = SessionManager(
+        interaction=controller.interaction, session_store=MemorySessionStore()
+    )
+    loop = Loop.create_default(
+        backend=loop_backend(),
+        interaction=controller.interaction,
+        session=Session(messages=[Message(role="user", content="Saved question")]),
+        session_manager=sessions,
+        working_directory=tmp_path,
+    )
+    commands = CommandManager(interaction=controller.interaction)
+    controller.bind_command_manager(commands)
+    commands.is_user_command = Mock(side_effect=lambda text: text.startswith(":"))
+    if bind_sessions:
+        controller.bind_session_manager(sessions)
+
+    async def prompt(*_args, **_kwargs):
+        """Check the installed history before the first ordinary prompt reads input."""
+        interaction.replace_input_history.assert_called_once_with(
+            ("Saved question",), is_user_command=commands.is_user_command
+        )
+        return False
+
+    def run(receive):
+        """Adapt the synchronous reader with an ordinary callable."""
+        loop.run(input_source=lambda completer: receive(completer))
+
+    async def run_async(receive):
+        """Adapt the asynchronous reader with an ordinary callable."""
+        await loop.run_async(input_source=lambda completer: receive(completer))
+
+    interaction.prompt_async.side_effect = prompt
+    with patch("loop.conversation.controller.patch_stdout", lambda **_kwargs: nullcontext()):
+        if asynchronous:
+            asyncio.run(controller.run_async(run_async))
+        else:
+            controller.run(run)
+
+    interaction.prompt_async.assert_awaited_once()
 
 
 def test_resume_command_offers_and_completes_an_interrupted_agent_run(tmp_path):

@@ -4,7 +4,7 @@ import asyncio
 import json
 import shlex
 from threading import Event, get_ident
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 from zipfile import ZipFile
 
 import pytest
@@ -29,7 +29,7 @@ from loop.session.store import SQLiteSessionStore
 
 
 def test_session_commands_list_resume_rename_and_reset_sessions():
-    """Session commands preserve lifecycle behavior and restoration output order."""
+    """Session commands restore the selected prompts and clear them for a fresh session."""
     interaction = Mock(spec=ConsoleInteraction)
     store = MemorySessionStore()
     first = Session(name="First topic", name_source="user", model="served-model", tokens=1234)
@@ -54,6 +54,7 @@ def test_session_commands_list_resume_rename_and_reset_sessions():
     )
     assert [session.name for session in listed] == ["First topic", "Second topic"]
     interaction.user.assert_called_once_with("Prior question")
+    assert interaction.replace_input_history.call_args_list == [call(("Prior question",)), call(())]
     assert store.load(first_id).name == "Renamed topic"
     assert sessions.session.model is None
     assert sessions.session.messages == []
@@ -347,7 +348,7 @@ def test_session_rename_alias_matches_explicit_and_generated_rename_commands():
 
 
 def test_resume_reports_unknown_session_ids():
-    """Resume requires an ID and translates unknown persisted IDs into argument warnings."""
+    """Invalid resumes report argument warnings and leave the editor's history alone."""
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(interaction=interaction)
     manager.register_provider(SessionCommands(SessionManager(), Mock()))
@@ -357,6 +358,7 @@ def test_resume_reports_unknown_session_ids():
     manager.call("resume", "missing-id")
 
     assert "Session 'missing-id' was not found" in interaction.report.call_args.args[0].detail
+    interaction.replace_input_history.assert_not_called()
 
 
 def test_export_command_writes_a_markdown_transcript_for_the_active_session(tmp_path):

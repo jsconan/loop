@@ -79,6 +79,23 @@ def test_session_generates_a_stable_uuid_identifier():
     assert uuid.UUID(session.id).version == (7 if hasattr(uuid, "uuid7") else 4)
 
 
+def test_session_exposes_exact_nonblank_user_text_in_conversation_order():
+    """Prompt history preserves repeated and multiline submissions amid other items."""
+    first = "Review this:\n  café.py"
+    session = Session(
+        messages=[
+            Message(role="user", content=first),
+            Message(role="assistant", content="Here are my findings."),
+            function_call(),
+            Message(role="user", content=" \n "),
+            Message(role="user", content="Thanks."),
+            Message(role="user", content="Thanks."),
+        ]
+    )
+
+    assert session.user_message_texts == (first, "Thanks.", "Thanks.")
+
+
 def test_session_deserialization_rejects_an_empty_identifier():
     """Current snapshots require a non-empty session identifier."""
     payload = json.loads(Session().serialize())

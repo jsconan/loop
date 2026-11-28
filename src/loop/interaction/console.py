@@ -6,7 +6,7 @@ import json
 import os
 import sys
 import termios
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
@@ -15,8 +15,9 @@ from typing import Any, Literal
 
 from markdown_it import MarkdownIt
 from prompt_toolkit import PromptSession
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import Completer, WordCompleter
-from prompt_toolkit.history import DummyHistory
+from prompt_toolkit.history import DummyHistory, History, InMemoryHistory
 from rich.columns import Columns
 from rich.console import Console
 from rich.constrain import Constrain
@@ -34,6 +35,7 @@ from ..errors import Problem
 from ..models import (
     RAW_TOOL_RESULT_PRESENTATION,
     RunMetrics,
+    SteeringMessage,
     ToolResultPresentation,
     ToolResultPresentationSpec,
 )
@@ -98,6 +100,122 @@ class ConsolePrompt:
     completer: Completer | None
     choices: tuple[ChoiceItem, ...] | None
     exit_commands: tuple[str, ...]
+    is_user_command: Callable[[str], bool] | None
+
+    def is_command(self, text: str) -> bool:
+        """Match a submission against editor exits and conversation command syntax.
+
+        Args:
+            text (str): Stripped terminal input.
+
+        Returns:
+            bool: Whether the prompt recognizes the input as a command.
+        """
+        return text.casefold() in self.exit_commands or (
+            self.is_user_command is not None and self.is_user_command(text)
+        )
+
+
+class _ConversationHistory(InMemoryHistory):
+    """Recall saved messages and live input for one conversation."""
+
+    _buffer: Buffer
+    _backing: History | None
+    _visible: list[str]
+    _initial: str | None
+    _is_command: Callable[[str], bool]
+
+    def __init__(self, buffer: Buffer, entries: Sequence[str], backing: History | None) -> None:
+        saved = () if isinstance(backing, DummyHistory) else entries
+        super().__init__(history_strings=[SteeringMessage(entry) for entry in saved])
+        self._buffer = buffer
+        self._backing = backing
+        self._visible = []
+        self._initial = None
+        self._is_command = lambda _text: False
+
+    def start_prompt(self, initial: str | None, is_command: Callable[[str], bool]) -> None:
+        """Set the draft origin and command syntax before the editor reads input.
+
+        Args:
+            initial (str | None): Draft text, including its literal message marker if present.
+            is_command (Callable[[str], bool]): Command recognition for the current prompt.
+        """
+        self._initial = initial
+        self._is_command = is_command
+        self._visible.clear()
+
+    async def _load_async(self) -> AsyncGenerator[str, None]:
+        """Load the conversation's entries and track their positions in the editor.
+
+        Yields:
+            str: One editor entry, from newest to oldest.
+        """
+        self._visible.clear()
+        async for entry in super().load():
+            self._visible.append(entry)
+            yield entry
+
+    load = _load_async  # prompt-toolkit's History protocol names its async iterator load().
+
+    def input_value(self, text: str) -> str:
+        """Carry the origin of the selected or initial literal message through submission.
+
+        Args:
+            text (str): Current editor text.
+
+        Returns:
+            str: Editor text, marked with its origin where command dispatch depends on it.
+        """
+        # The buffer numbers loaded entries from oldest to newest, then the current draft.
+        offset = len(self._visible) - self._buffer.working_index - 1
+        original = self._visible[offset] if offset >= 0 else self._initial
+        if isinstance(original, SteeringMessage) and (
+            original.casefold().split(maxsplit=1)[:1] == text.casefold().split(maxsplit=1)[:1]
+        ):
+            return SteeringMessage(text)
+        # A cached prompt-toolkit Document can still carry a marker from identical recalled text.
+        return str(text)
+
+    def append_string(self, string: str) -> None:
+        """Keep commands local and record messages under the configured history policy.
+
+        Args:
+            string (str): Text accepted by the editor.
+        """
+        if isinstance(self._backing, DummyHistory):
+            return
+        value = self.input_value(string)
+        if self._backing is not None and (
+            isinstance(value, SteeringMessage) or not self._is_command(value.strip())
+        ):
+            previous = self._backing.get_strings().copy()
+            self._backing.append_string(value)
+            entries = self._backing.get_strings()
+            # A declined submission can match the backend's previous last entry.
+            if entries[-1:] != [value] or entries == previous:
+                return
+        super().append_string(value)
+
+    def accepted_value(self, text: str) -> str:
+        """Distinguish a literal submission from an identical command in history.
+
+        Args:
+            text (str): Text accepted by prompt-toolkit.
+
+        Returns:
+            str: The accepted text with its conversation message marker when applicable.
+        """
+        value = self.input_value(text)
+        entries = self.get_strings()
+        if (
+            entries
+            and entries[-1] == text
+            and (isinstance(entries[-1], SteeringMessage) != isinstance(value, SteeringMessage))
+        ):
+            # Native history coalesces identical text even when the submission has a different role.
+            self.append_string(text)
+        return value
 
 
 class ConsoleInteraction(Interaction, AsyncInteractionInput):
@@ -106,7 +224,9 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
     Args:
         console (Console | None): Rich console used for terminal output. Defaults to a new console.
         session (PromptSession[str] | None): Prompt session used for editable user input. Defaults
-            to a new session.
+            to a new session with in-memory input history. When a conversation sets its editor
+            history, an injected backend records new messages according to its policy. Commands
+            stay in the active conversation's editor history.
         choices_session (PromptSession[str] | None): Prompt session used for editable user input
             with selectable choices. Defaults to a new session.
         markdown (bool): Whether to render model output as Markdown.
@@ -115,6 +235,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
 
     _console: Console
     _session: PromptSession[str]
+    _supplied_history: History | None
+    _is_user_command: Callable[[str], bool] | None
     _choices_session: PromptSession[str]
     _markdown: bool
     _stream_kind: Literal["reasoning", "answer"] | None
@@ -131,11 +253,34 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
     ) -> None:
         self._console = console or Console()
         self._session = session or PromptSession()
+        self._supplied_history = session.default_buffer.history if session is not None else None
+        self._is_user_command = None
         self._choices_session = choices_session or PromptSession()
         self._markdown = markdown
         self._stream_kind = None
         self._stream = None
         self._plain_stream_has_output = False
+
+    def replace_input_history(
+        self,
+        entries: Sequence[str],
+        *,
+        is_user_command: Callable[[str], bool] | None = None,
+    ) -> None:
+        """Start a conversation's input history with its saved user messages.
+
+        Args:
+            entries (Sequence[str]): Input history ordered from oldest to newest.
+            is_user_command (Callable[[str], bool] | None): Command recognizer for stripped
+                conversation input. Defaults to retaining the current recognizer.
+        """
+        buffer = self._session.default_buffer
+        history = _ConversationHistory(buffer, entries, self._supplied_history)
+        if is_user_command is not None:
+            self._is_user_command = is_user_command
+        # PromptSession retains the history separately from its editing buffer.
+        self._session.history = history
+        buffer.history = history
 
     @property
     def supports_fresh_host_approval(self) -> bool:
@@ -155,7 +300,10 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         Returns:
             str: Unsubmitted text currently held by the primary prompt buffer.
         """
-        return self._session.default_buffer.text
+        buffer = self._session.default_buffer
+        history = buffer.history
+        text = buffer.text
+        return history.input_value(text) if isinstance(history, _ConversationHistory) else text
 
     def set_current_input(self, value: str) -> None:
         """Replace the text currently held in the normal message editor.
@@ -316,8 +464,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
             secret (bool): Whether to mask input and disable history. Defaults to ``False``.
-            initial (str | None): Text to place in the editor without treating it as an answer.
-                Defaults to ``None``.
+            initial (str | None): Initial editor text. A ``SteeringMessage`` stays literal while
+                its leading word stays the same. Defaults to ``None``.
 
         Returns:
             object | False: The selected value or entered message, or ``False`` when the user
@@ -335,7 +483,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             approved = await self.confirm_async(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
         while True:
-            with self._prompt_history(prompt, secret=secret):
+            with self._prompt_history(prompt, secret=secret, initial=initial):
                 try:
                     text = await prompt.session.prompt_async(
                         prompt.message,
@@ -388,6 +536,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                     sentence=True,
                     match_middle=True,
                 )
+        conversation_prompt = message is None and normalized_choices is None
         if message is None:
             message = "\nYou:"
         message = str(message).rstrip()
@@ -397,6 +546,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             completer=completer,
             choices=normalized_choices,
             exit_commands=exits,
+            is_user_command=self._is_user_command if conversation_prompt else None,
         )
 
     def _prompt_value(
@@ -413,7 +563,16 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             self.warning("Please enter a message!")
             return False, None
         normalized_input = user_input.casefold()
-        if normalized_input in prompt.exit_commands:
+        exit_requested = normalized_input in prompt.exit_commands
+        if prompt.choices is None:
+            history = prompt.session.default_buffer.history
+            if (
+                isinstance(history, _ConversationHistory)
+                and prompt.is_command(user_input)
+                and isinstance(history.accepted_value(text), SteeringMessage)
+            ):
+                user_input = SteeringMessage(user_input)
+        if exit_requested and not isinstance(user_input, SteeringMessage):
             return True, False
         if prompt.choices is not None:
             for choice in prompt.choices:
@@ -425,15 +584,22 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
 
     @staticmethod
     @contextmanager
-    def _prompt_history(prompt: ConsolePrompt, *, secret: bool) -> Generator[None, None, None]:
-        """Temporarily isolate a masked prompt from its native history."""
-        if not secret:
-            yield
-            return
-
+    def _prompt_history(
+        prompt: ConsolePrompt,
+        *,
+        secret: bool,
+        initial: str | None = None,
+    ) -> Generator[None, None, None]:
+        """Prepare unmasked history or temporarily isolate a masked prompt from it."""
         session = prompt.session
         buffer = session.default_buffer
         history = buffer.history
+        if not secret:
+            if isinstance(history, _ConversationHistory):
+                history.start_prompt(initial, prompt.is_command)
+            yield
+            return
+
         session_history = session.history
         session.history = buffer.history = DummyHistory()
         try:

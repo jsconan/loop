@@ -5,17 +5,20 @@ import json
 import os
 from io import StringIO
 from threading import Event, get_ident
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import CompleteEvent, DummyCompleter
 from prompt_toolkit.document import Document
+from prompt_toolkit.history import FileHistory
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from loop import (
+    AgentRunStopReason,
     AnswerCompleted,
     CommandContext,
     CommandManager,
@@ -26,9 +29,11 @@ from loop import (
     PermissionManager,
     Response,
     ResponseCompleted,
+    RunMetrics,
     Session,
     SessionController,
     SessionManager,
+    SQLiteSessionStore,
     ToolCall,
     ToolRegistry,
     ToolResult,
@@ -41,6 +46,24 @@ from loop.session import LocalSessionNameGenerator
 from tests.backend_doubles import model_backend
 
 pytestmark = pytest.mark.integration
+
+
+def save_completed_turn(sessions, prompt, answer, *, input_id=None):
+    """Persist a settled user turn and its assistant reply in the session under test."""
+    sessions.add_user_message(prompt, input_id=input_id)
+    run = sessions.begin_run()
+    sessions.add_messages([Message(role="assistant", content=answer)])
+    sessions.record_run(
+        AgentRunStopReason.COMPLETED,
+        run.started_at,
+        RunMetrics(
+            active_duration_seconds=0,
+            model_duration_seconds=0,
+            tool_duration_seconds=0,
+            item_count=len(sessions.messages),
+            message_count=len(sessions.messages),
+        ),
+    )
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFO support")
@@ -161,6 +184,255 @@ def test_async_loop_commands_can_reserve_the_native_terminal(tmp_path):
 
     assert "terminal reserved" in output.getvalue()
     assert "terminal released" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("open_at_startup", "bind_sessions"), [(False, True), (True, True), (True, False)]
+)
+@pytest.mark.parametrize(("use_file_history", "prefix"), [(False, "/"), (True, "/"), (True, ":")])
+def test_async_loop_scopes_prompt_history_to_the_active_conversation(
+    tmp_path, open_at_startup, bind_sessions, use_file_history, prefix
+):
+    """Commands are recallable only while the conversation that accepted them is active."""
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="fixture-workspace")
+    oldest = "Review the first change.\n  Include café fixtures."
+    follow_up = "Check the follow-up."
+    rendered = StringIO()
+
+    def save_conversation(*prompts):
+        """Persist a completed conversation with an assistant reply after each prompt."""
+        saved = SessionManager(session_store=store)
+        saved.rename_session(prompts[0].splitlines()[0])
+        for text in prompts:
+            save_completed_turn(saved, text, "Done.")
+        return saved.session.id
+
+    first = save_conversation(oldest, follow_up)
+    second = save_conversation("A separate conversation.")
+    saved_payloads = {
+        session_id: store.load(session_id).serialize() for session_id in (first, second)
+    }
+    history = FileHistory(tmp_path / "prompt-history") if use_file_history else None
+    if history is not None:
+        history.append_string(f"{prefix}help")
+
+    with create_pipe_input() as pipe:
+        opened, drafts = asyncio.Queue(), asyncio.Queue()
+        bindings = KeyBindings()
+
+        @bindings.add("f2")
+        def capture_draft(event):
+            """Observe the draft after native key handling without submitting it."""
+            drafts.put_nowait(event.current_buffer.text)
+
+        def observe_prompt(_app):
+            """Signal that the native editor is opening a fresh prompt."""
+            opened.put_nowait(None)
+
+        prompt = PromptSession(
+            input=pipe, output=DummyOutput(), key_bindings=bindings, history=history
+        )
+        prompt.app.on_reset += observe_prompt
+        choices = PromptSession(input=pipe, output=DummyOutput())
+        terminal = Console(file=rendered)
+        if history is None:
+            with patch("loop.interaction.console.PromptSession", side_effect=[prompt, choices]):
+                source = ConsoleInteraction(console=terminal)
+        else:
+            source = ConsoleInteraction(console=terminal, session=prompt, choices_session=choices)
+        history_updates = Mock(wraps=source.replace_input_history)
+        source.replace_input_history = history_updates
+        controller = SessionController(source)
+        sessions = SessionManager(interaction=controller.interaction, session_store=store)
+        registry = ToolRegistry()
+        backend = model_backend()
+        loop = Loop.create_default(
+            backend,
+            interaction=controller.interaction,
+            session=first if open_at_startup else None,
+            session_manager=sessions,
+            tool_registry=registry,
+            run_control=controller.control,
+            working_directory=tmp_path,
+        )
+        if prefix != "/":
+            dispatch = loop.command_manager.handle_user_command_async
+
+            async def dispatch_alternate_command(text, interaction=None):
+                """Dispatch the fixture's alternate syntax through the actual command registry."""
+                return await dispatch("/" + text.removeprefix(prefix), interaction=interaction)
+
+            loop.command_manager.is_user_command = lambda text: text.startswith(prefix)
+            loop.command_manager.handle_user_command_async = dispatch_alternate_command
+        if bind_sessions:
+            controller.bind_session_manager(sessions)
+        controller.bind_command_manager(loop.command_manager)
+
+        async def scenario():
+            """Open, reload, and replace conversations while navigating the real editor."""
+
+            async def command(text):
+                """Submit a command and wait for its next editor to open."""
+                pipe.send_text(f"{prefix + text if text else ''}\n")
+                await opened.get()
+
+            async def recall(keys, expected):
+                """Send terminal navigation keys followed by a draft observation."""
+                pipe.send_text(keys + "\x1bOQ")
+                assert await drafts.get() == expected
+
+            task = asyncio.create_task(
+                controller.run_async(
+                    lambda receive: loop.run_async(input_source=receive), route_idle_commands=True
+                )
+            )
+            up, down = "\x1b[A", "\x1b[B"
+            try:
+                async with asyncio.timeout(5):
+                    await opened.get()
+                    history_updates.assert_called_once_with(
+                        (oldest, follow_up) if open_at_startup else (),
+                        is_user_command=loop.command_manager.is_user_command,
+                    )
+                    if not open_at_startup:
+                        await recall(up, "")
+                        await command(f"resume {first}")
+                    await recall(up, follow_up)
+                    await recall(up, oldest)
+                    await recall(down, follow_up)
+                    await recall(down, "")
+
+                    await command("help")
+                    await recall(up, f"{prefix}help")
+                    await command("")
+
+                    await command(f"resume {first}")
+                    await recall(up * 4, oldest)
+                    await recall(down * 3, "")
+
+                    await command("help")
+                    await command(f"sessions resume {second}")
+                    await recall(up * 3, "A separate conversation.")
+                    await recall(down, "")
+
+                    await command("help")
+                    await command("new")
+                    await recall(up, "")
+                    await command("help")
+                    await recall(up, f"{prefix}help")
+                    await recall(down, "")
+                    pipe.send_text(f"{prefix}exit\n")
+                    await asyncio.shield(task)
+            finally:
+                controller.stop()
+                await asyncio.gather(task, return_exceptions=True)
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            registry.close()
+
+    backend.get_response_async.assert_not_called()
+    assert rendered.getvalue().count("Available commands:") == 5
+    assert {item.id: store.load(item.id).serialize() for item in store.list()} == saved_payloads
+    assert loop.session.messages == []
+    if history is not None:
+        assert list(history.load_history_strings()) == [f"{prefix}help"]
+
+
+@pytest.mark.parametrize(("saved", "edit"), [("/help", ""), ("/help", " with details"), ("q", "")])
+def test_native_history_submits_saved_literal_messages_without_dispatch(tmp_path, saved, edit):
+    """Recalled literal messages reach both the model and the supplied history."""
+    rendered = StringIO()
+    history = FileHistory(tmp_path / "prompt-history")
+    with create_pipe_input() as pipe:
+        opened = asyncio.Queue()
+        completed = asyncio.Event()
+        prompt = PromptSession(input=pipe, output=DummyOutput(), history=history)
+
+        def observe_prompt(_app):
+            """Signal that the native editor is opening a new input request."""
+            opened.put_nowait(None)
+
+        prompt.app.on_reset += observe_prompt
+        source = ConsoleInteraction(
+            session=prompt,
+            choices_session=PromptSession(input=pipe, output=DummyOutput()),
+            console=Console(file=rendered),
+        )
+        original_metrics = source.run_metrics
+
+        def observe_response(metrics):
+            """Signal model completion after the recalled input reaches the conversation."""
+            original_metrics(metrics)
+            if metrics.message_count == 4:
+                completed.set()
+
+        source.run_metrics = observe_response
+        controller = SessionController(source)
+        sessions = SessionManager(interaction=controller.interaction)
+        queued = sessions.queue_input(saved, priority=1, bypass_commands=True)
+        sessions.mark_input_delivered(queued.input_id)
+        sessions.rename_session("Literal input")
+        save_completed_turn(sessions, saved, "Prior reply", input_id=queued.input_id)
+        session_id = sessions.session.id
+        sessions.new_session()
+
+        async def respond(**_kwargs):
+            """Provide one local response without a network or tool call."""
+            reply = Message(role="assistant", content="New reply")
+            yield ResponseCompleted(answer=reply.content, items=(reply,))
+
+        registry = ToolRegistry()
+        loop = Loop.create_default(
+            model_backend(get_response_async=respond),
+            interaction=controller.interaction,
+            session_manager=sessions,
+            tool_registry=registry,
+            run_control=controller.control,
+            working_directory=tmp_path,
+        )
+        controller.bind_session_manager(sessions)
+        controller.bind_command_manager(loop.command_manager)
+
+        async def scenario():
+            """Submit history navigation and manually typed commands through real input."""
+            task = asyncio.create_task(
+                controller.run_async(
+                    lambda receive: loop.run_async(input_source=receive), route_idle_commands=True
+                )
+            )
+            try:
+                async with asyncio.timeout(5):
+                    await opened.get()
+                    pipe.send_text(f"/resume {session_id}\n")
+                    await opened.get()
+                    pipe.send_text("/help\n")
+                    await opened.get()
+                    pipe.send_text(f"\x1b[A\x1b[A{edit}\n")
+                    await completed.wait()
+                    await opened.get()
+                    pipe.send_text("/help\n")
+                    await opened.get()
+                    pipe.send_text("q\n")
+                    await asyncio.shield(task)
+            finally:
+                controller.stop()
+                await asyncio.gather(task, return_exceptions=True)
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            registry.close()
+
+    assert [item.content for item in loop.messages if isinstance(item, Message)] == [
+        saved,
+        "Prior reply",
+        saved + edit,
+        "New reply",
+    ]
+    assert rendered.getvalue().count("Available commands:") == 2
+    assert list(history.load_history_strings()) == [saved + edit]
 
 
 def test_async_loop_dispatches_model_commands_without_blocking_the_ui(tmp_path):
@@ -445,8 +717,9 @@ def test_native_input_queues_and_controls_active_model_execution(tmp_path, mode)
     assert controller.running is False
 
 
-def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path):
-    """Replacing a recalled draft with /export runs the command after the active run."""
+@pytest.mark.parametrize("from_history", [False, True])
+def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, from_history):
+    """A new or explicitly selected export command still dispatches from a recalled draft."""
     output = StringIO()
     release = Event()
     requests = []
@@ -516,15 +789,21 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path):
                 controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive))
             )
             try:
+                if from_history:
+                    earlier = tmp_path / "earlier-export.md"
+                    pipe.send_text(f"/export destination={earlier}\n")
+                    await asyncio.wait_for(exported.wait(), timeout=5)
+                    exported.clear()
                 pipe.send_text("first\n")
                 await asyncio.wait_for(working.wait(), timeout=5)
-                pipe.send_text("wrong message\n")
+                pipe.send_text("/queue /export literal\n" if from_history else "wrong message\n")
                 await asyncio.wait_for(queued.wait(), timeout=5)
                 pipe.send_text("/recall\n")
                 await asyncio.wait_for(recalled.wait(), timeout=5)
                 release.set()
                 await asyncio.wait_for(completed.wait(), timeout=5)
-                pipe.send_text(f"\x01\x0b/export destination={destination}\n")
+                navigation = "\x1b[A" * 4 if from_history else ""
+                pipe.send_text(f"{navigation}\x01\x0b/export destination={destination}\n")
                 try:
                     await asyncio.wait_for(exported.wait(), timeout=5)
                 except TimeoutError:
@@ -548,10 +827,12 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path):
 def test_idle_config_command_opens_its_choice_prompt_immediately(tmp_path):
     """The config scope picker opens immediately and applies its selected scope."""
     output = StringIO()
+    history = FileHistory(tmp_path / "prompt-history")
+    history.append_string("Earlier message")
     configuration = ConfigurationManager(tmp_path / "config.toml")
     configuration.load()
     with create_pipe_input() as pipe:
-        session = PromptSession(input=pipe, output=DummyOutput())
+        session = PromptSession(input=pipe, output=DummyOutput(), history=history)
         choices_session = PromptSession(input=pipe, output=DummyOutput())
         source = ConsoleInteraction(
             session=session,
@@ -613,6 +894,7 @@ def test_idle_config_command_opens_its_choice_prompt_immediately(tmp_path):
     assert "Input requested:" not in output.getvalue()
     assert "Save for current user" in output.getvalue()
     assert "This session only" in output.getvalue()
+    assert list(history.load_history_strings()) == ["Earlier message"]
 
 
 def test_active_config_command_opens_its_choice_prompt_immediately(tmp_path):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any, cast
 
@@ -19,6 +19,20 @@ from .models import ListMarker
 
 class InteractionInput(ABC):
     """Read user messages and explicit confirmations independently of presentation."""
+
+    def replace_input_history(
+        self,
+        entries: Sequence[str],
+        *,
+        is_user_command: Callable[[str], bool] | None = None,
+    ) -> None:
+        """Replace the conversation's editor history when supported.
+
+        Args:
+            entries (Sequence[str]): Input history ordered from oldest to newest.
+            is_user_command (Callable[[str], bool] | None): Command recognizer for stripped
+                conversation input. Defaults to retaining the current recognizer.
+        """
 
     @property
     def supports_fresh_host_approval(self) -> bool:
@@ -88,7 +102,8 @@ class AsyncInteractionInput(ABC):
         """Return text currently being edited when the UI can inspect it.
 
         Returns:
-            str | None: Unsubmitted editor text, or ``None`` when unavailable.
+            str | None: Unsubmitted editor text with any literal message marker preserved, or
+                ``None`` when unavailable.
         """
         return None
 
@@ -129,8 +144,8 @@ class AsyncInteractionInput(ABC):
                 non-empty input. Defaults to ``None``.
             secret (bool): Whether entered text must be masked by the interaction. Defaults to
                 ``False``.
-            initial (str | None): Text to place in the editor without treating it as an answer.
-                Defaults to ``None``.
+            initial (str | None): Initial editor text. A ``SteeringMessage`` stays literal while
+                its leading word stays the same. Defaults to ``None``.
 
         Returns:
             object | False: The selected value or stripped text entered by the user, or ``False``

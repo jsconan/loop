@@ -62,16 +62,6 @@ _STATUS_COMPONENT = "session_controller"
 _OUTPUT_EVENTS = frozenset({EVENT_OUTPUT, EVENT_TERMINAL_EXIT})
 
 
-def _same_recalled_command(original: str | None, value: object) -> bool:
-    """Keep explicitly queued slash text literal only while editing the same command word."""
-    return (
-        original is not None
-        and original.startswith("/")
-        and isinstance(value, str)
-        and value.split(maxsplit=1)[:1] == original.split(maxsplit=1)[:1]
-    )
-
-
 class GuardedCompleter(Completer):
     """Read live completion sources only while their execution owner is idle.
 
@@ -166,7 +156,6 @@ class SessionController:
     _discarded: int
     _idle_command_pending: bool
     _draft: str | None
-    _draft_bypass_commands: bool
     _input_signal: asyncio.Event
     _async_owner: bool
     _session_manager: SessionManager | None
@@ -210,7 +199,6 @@ class SessionController:
         self._discarded = 0
         self._idle_command_pending = False
         self._draft = None
-        self._draft_bypass_commands = False
         self._input_signal = asyncio.Event()
         self._async_owner = False
         self._session_manager = None
@@ -243,7 +231,7 @@ class SessionController:
         self._input_mode = mode
 
     def bind_command_manager(self, command_manager: CommandManager) -> None:
-        """Bind the loop-owned command registry for contextual dispatch and completion.
+        """Bind the command registry for contextual dispatch and completion.
 
         Args:
             command_manager (CommandManager): Manager containing this controller's registrations.
@@ -258,7 +246,7 @@ class SessionController:
         self._command_completer = CompletionManager((command_manager.completion_adapter,))
 
     def bind_session_manager(self, session_manager: SessionManager) -> None:
-        """Bind durable session lifecycle records before starting the controller.
+        """Bind the active session for editor history and durable input before startup.
 
         Args:
             session_manager (SessionManager): Session persistence owner for this conversation.
@@ -770,6 +758,7 @@ class SessionController:
                 return PendingInputRecallOutcome.NO_PENDING_INPUT
             target = max(eligible, key=lambda item: item.sequence)
             message = cast(str, target.message)
+            draft = SteeringMessage(message) if target.bypass_commands else message
             if target.input_id is not None and session_manager is not None:
                 try:
                     await session_manager.recall_input_async(target.input_id)
@@ -780,12 +769,10 @@ class SessionController:
                     )
                     if recalled:
                         self._remove_recalled_input(target)
-                        self._draft = message
-                        self._draft_bypass_commands = target.bypass_commands
+                        self._draft = draft
                     raise
             self._remove_recalled_input(target)
-            self._draft = message
-            self._draft_bypass_commands = target.bypass_commands
+            self._draft = draft
         finally:
             self._release_mailbox_lock()
         return PendingInputRecallOutcome.RECALLED
@@ -898,6 +885,24 @@ class SessionController:
                 )
             )
 
+    def _prepare_run(self) -> None:
+        """Bind command and mailbox ownership before starting the worker."""
+        if self._used:
+            raise RuntimeError("Session controller can only run once.")
+        command_manager = self._command_manager
+        if command_manager is None:
+            command_manager = CommandManager(
+                providers=(ConversationCommands(self),),
+                interaction=self._source,
+            )
+            self.bind_command_manager(command_manager)
+        self._used = True
+        self._loop = asyncio.get_running_loop()
+        self._ui_thread = get_ident()
+        self._events = asyncio.Queue(maxsize=1)
+        self._interaction.input_history_recognizer = command_manager.is_user_command
+        self._interaction.bind(self._send, self._send_async)
+
     async def _run_sync_callback_async(
         self,
         conversation: Callable[[Callable[[Completer], object]], None],
@@ -905,20 +910,7 @@ class SessionController:
         route_idle_commands: bool = False,
     ) -> None:
         """Host a synchronous callback on a worker while this loop owns UI delivery."""
-        if self._command_manager is None:
-            self.bind_command_manager(
-                CommandManager(
-                    providers=(ConversationCommands(self),),
-                    interaction=self._source,
-                )
-            )
-        if self._used:
-            raise RuntimeError("Session controller can only run once.")
-        self._used = True
-        self._loop = asyncio.get_running_loop()
-        self._ui_thread = get_ident()
-        self._events = asyncio.Queue(maxsize=1)
-        self._interaction.bind(self._send, self._send_async)
+        self._prepare_run()
         await self._restore_pending_inputs_async()
         telemetry_activity("conversation.started", component=_STATUS_COMPONENT)
         primary = None
@@ -1001,22 +993,9 @@ class SessionController:
         Returns:
             None: After the conversation and its owned operations have settled.
         """
-        if self._command_manager is None:
-            self.bind_command_manager(
-                CommandManager(
-                    providers=(ConversationCommands(self),),
-                    interaction=self._source,
-                )
-            )
-        if self._used:
-            raise RuntimeError("Session controller can only run once.")
-        self._used = True
-        self._loop = asyncio.get_running_loop()
-        self._ui_thread = get_ident()
-        self._events = asyncio.Queue(maxsize=1)
+        self._prepare_run()
         self._input_signal = asyncio.Event()
         self._async_owner = True
-        self._interaction.bind(self._send, self._send_async)
         await self._restore_pending_inputs_async()
         telemetry_activity("conversation.started", component=_STATUS_COMPONENT)
         primary = None
@@ -1101,10 +1080,20 @@ class SessionController:
         await events.put(event)
         return await asyncio.wrap_future(event.result)
 
+    def _ensure_input_history(self) -> None:
+        """Supply initial history when the conversation has yet to set up its editor."""
+        if self._interaction.input_history_ready:
+            return
+        session_manager = self._session_manager
+        self._interaction.replace_input_history(
+            session_manager.session.user_message_texts if session_manager is not None else (),
+        )
+
     def _receive(self, completer: Completer) -> object:
         """Release domain ownership while waiting for the next admitted input."""
         if self._control.stopped:
             return False
+        self._ensure_input_history()
         self._gate.release()
         try:
             self._send(RunStateChanged(completer))
@@ -1152,6 +1141,7 @@ class SessionController:
         """Await the next admitted input without blocking the UI event loop."""
         if self._control.stopped:
             return False
+        self._ensure_input_history()
         await self._send_async(RunStateChanged(completer))
         admission = await self._get_input_async()
         if admission.kind is InputAdmissionKind.STOP:
@@ -1183,7 +1173,6 @@ class SessionController:
         incoming = asyncio.create_task(events.get())
         typing = None
         active_waiter = None
-        typing_recalled = None
         worker_done = False
         try:
             while True:
@@ -1203,22 +1192,14 @@ class SessionController:
                     and not self._idle_command_pending
                     and self._command_task is None
                 ):
-                    if self._draft is not None:
-                        typing_recalled = self._draft if self._draft_bypass_commands else None
-                        typing = asyncio.create_task(
-                            self._input.prompt_async(
-                                completer=self._completer,
-                                default="",
-                                initial=self._draft,
-                            )
+                    typing = asyncio.create_task(
+                        self._input.prompt_async(
+                            completer=self._completer,
+                            default="",
+                            initial=self._draft,
                         )
-                        self._draft = None
-                        self._draft_bypass_commands = False
-                    else:
-                        typing_recalled = None
-                        typing = asyncio.create_task(
-                            self._input.prompt_async(completer=self._completer, default="")
-                        )
+                    )
+                    self._draft = None
                     self._message_input = typing
                 watched = {incoming}
                 if not worker_done:
@@ -1254,15 +1235,11 @@ class SessionController:
                                 await self._accept_async(
                                     submitted,
                                     route_idle_commands=route_idle_commands,
-                                    recalled_command=typing_recalled,
                                 )
                         else:
                             draft = self._input.current_input()
                             if isinstance(draft, str):
                                 self._draft = draft
-                                self._draft_bypass_commands = _same_recalled_command(
-                                    typing_recalled, draft
-                                )
                             self._input.set_current_input("")
                             typing.cancel()
                             await asyncio.gather(typing, return_exceptions=True)
@@ -1277,7 +1254,6 @@ class SessionController:
                         await self._accept_async(
                             submitted,
                             route_idle_commands=route_idle_commands,
-                            recalled_command=typing_recalled,
                         )
                 if worker in done:
                     completion = ConversationCompletion(
@@ -1394,7 +1370,6 @@ class SessionController:
         submitted: asyncio.Task,
         *,
         route_idle_commands: bool,
-        recalled_command: str | None = None,
     ) -> None:
         """Resolve input without hiding errors, then apply controls or admit ordinary text."""
         if self._stopping:
@@ -1402,16 +1377,13 @@ class SessionController:
                 submitted.result()
             return
         value = submitted.result()
-        bypass_commands = _same_recalled_command(recalled_command, value)
         if value is False:
             self._stop()
             self._source.info("Stopping after the active operation settles...")
             return
         command_manager = cast(CommandManager, self._command_manager)
-        if (
-            not bypass_commands
-            and route_idle_commands
-            and (
+        if not isinstance(value, SteeringMessage) and command_manager.is_user_command(value):
+            if route_idle_commands and (
                 self._idle
                 or (
                     self._session_manager is not None
@@ -1419,15 +1391,12 @@ class SessionController:
                     and not self._control.active
                     and self._pending is None
                 )
-            )
-            and command_manager.is_user_command(value)
-        ):
-            self._idle_command_pending = await self._enqueue_async(value, command=True)
-            return
-        if not bypass_commands and command_manager.is_user_command(value):
-            self._command_task = asyncio.create_task(
-                self._run_command_async(command_manager, value)
-            )
+            ):
+                self._idle_command_pending = await self._enqueue_async(value, command=True)
+            else:
+                self._command_task = asyncio.create_task(
+                    self._run_command_async(command_manager, value)
+                )
             return
         if value == "":
             self._source.warning("Please enter a message!")

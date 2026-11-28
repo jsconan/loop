@@ -779,10 +779,12 @@ class Loop:
     def run(self, *, input_source: Callable[[CompletionManager], object] | None = None) -> None:
         """Run the conversation until the user requests to exit.
 
+        Restore the active session's user messages before reading input.
+
         Args:
-            input_source (Callable[[CompletionManager], object] | None): Optional mailbox reader
-                for ordinary conversation input. It receives the live completion manager and
-                returns text or ``False`` to exit. Nested prompts still use the interaction.
+            input_source (Callable[[CompletionManager], object] | None): Optional reader for
+                ordinary conversation input. It receives the live completion manager and returns
+                text or ``False`` to exit. Editor setup and nested prompts use the interaction.
                 ``SteeringMessage`` values use normal message preparation without command
                 dispatch. Defaults to synchronous interaction prompts.
 
@@ -803,6 +805,7 @@ class Loop:
             )
 
         with self._session_manager.execution():
+            self._restore_input_history()
             self._recover_session()
         while not self._command_manager.exit_requested:
             with self._session_manager.execution(allow_session_selection=True):
@@ -938,11 +941,13 @@ class Loop:
     ) -> None:
         """Run conversation orchestration and own title tasks through async input and execution.
 
+        Restore the active session's user messages before reading input.
+
         Args:
             input_source (Callable[[CompletionManager], Awaitable[object]] | None): Optional
-                awaitable mailbox reader for ordinary conversation input. It receives the live
-                completion manager and returns text or ``False`` to exit. Without it, the
-                interaction must provide native asynchronous input.
+                awaitable reader for ordinary conversation input. It receives the live completion
+                manager and returns text or ``False`` to exit. The interaction handles editor
+                setup. Without a reader, it must also provide native asynchronous input.
 
         Raises:
             KeyboardInterrupt: If the configured stop signal interrupts agent execution.
@@ -961,6 +966,7 @@ class Loop:
     ) -> None:
         """Run conversation orchestration through asynchronous input and agent operations."""
         with self._session_manager.execution():
+            self._restore_input_history()
             await self._recover_session_async()
         while not self._command_manager.exit_requested:
             with self._session_manager.execution(allow_session_selection=True):
@@ -1142,6 +1148,13 @@ class Loop:
         """Remove a completed title task without dropping a newer task for that session."""
         if self._session_name_tasks.get(session_id) is task:
             del self._session_name_tasks[session_id]
+
+    def _restore_input_history(self) -> None:
+        """Make the active session's saved messages available to the editor at startup."""
+        self._interaction.replace_input_history(
+            self.session.user_message_texts,
+            is_user_command=self._command_manager.is_user_command,
+        )
 
     def _restore_context(self) -> str | None:
         """Restore the selected session's effective tools, skills, and model selection."""

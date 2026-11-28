@@ -4,9 +4,11 @@ import asyncio
 import os
 from contextlib import aclosing
 from io import StringIO
+from unittest.mock import Mock
 
 import pytest
 from prompt_toolkit import PromptSession
+from prompt_toolkit.history import DummyHistory, FileHistory
 from prompt_toolkit.input import create_input, create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
@@ -22,6 +24,108 @@ from loop import (
 from loop.execution.sandbox import SandboxRequest
 
 pytestmark = pytest.mark.integration
+
+
+async def submit_prompt(prompt, pipe, interaction, keys, **kwargs):
+    """Send native keystrokes after the input session has started."""
+    started = asyncio.Event()
+    prompt.app.pre_run_callables.append(started.set)
+    pending = asyncio.create_task(interaction.prompt_async(**kwargs))
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            pipe.send_text(keys)
+            return await pending
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+def test_masked_native_prompt_cannot_read_or_write_chat_history(tmp_path):
+    """Arrow keys leave the masked input empty and accepted secrets stay out of history."""
+    history_path = tmp_path / "prompts"
+    history = FileHistory(history_path)
+    history.append_string("Existing command")
+    with create_pipe_input() as pipe:
+        prompt = PromptSession(input=pipe, output=DummyOutput(), history=history)
+        choices = PromptSession(input=pipe, output=DummyOutput())
+        interaction = ConsoleInteraction(session=prompt, choices_session=choices)
+        recognize = Mock(return_value=False)
+        interaction.replace_input_history(("Saved chat text",), is_user_command=recognize)
+
+        async def scenario():
+            """Use the same native prompt session for masked and ordinary input."""
+            assert (
+                await submit_prompt(
+                    prompt, pipe, interaction, "\x1b[Afixture-secret\n", secret=True
+                )
+                == "fixture-secret"
+            )
+            recognize.assert_not_called()
+            assert interaction.current_input() == ""
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[A\n") == "Saved chat text"
+
+        asyncio.run(scenario())
+
+    assert list(history.load_history_strings()) == ["Existing command"]
+
+
+def test_native_restoration_scopes_recall_with_a_supplied_file_history(tmp_path):
+    """The active editor clears older entries while the caller's history file keeps recording."""
+    history = FileHistory(tmp_path / "prompts")
+    history.append_string("Older command")
+    history.append_string("Shared prompt")
+    with create_pipe_input() as pipe:
+        prompt = PromptSession(input=pipe, output=DummyOutput(), history=history)
+        choices = PromptSession(input=pipe, output=DummyOutput())
+        interaction = ConsoleInteraction(session=prompt, choices_session=choices)
+
+        async def scenario():
+            """Reset to conversation history and record only the subsequent submissions."""
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[A\n") == "Shared prompt"
+            interaction.replace_input_history((), is_user_command=lambda text: text.startswith(":"))
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[A\n", default="") == ""
+            assert await submit_prompt(prompt, pipe, interaction, ":help\n") == ":help"
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[A\n") == ":help"
+            assert (
+                await submit_prompt(prompt, pipe, interaction, ":answer\n", message="Output name")
+                == ":answer"
+            )
+
+            interaction.replace_input_history(("Latest saved prompt",))
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[A" * 4 + "\n") == (
+                "Latest saved prompt"
+            )
+            assert await submit_prompt(prompt, pipe, interaction, "New input\n") == "New input"
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[A\n") == "New input"
+
+            interaction.replace_input_history(())
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[A\n", default="") == ""
+
+        asyncio.run(scenario())
+
+    assert list(history.load_history_strings()) == [
+        "New input",
+        ":answer",
+        "Shared prompt",
+        "Older command",
+    ]
+
+
+def test_native_restoration_respects_disabled_history():
+    """A caller that disables history retains its opt-out when opening a saved conversation."""
+    with create_pipe_input() as pipe:
+        prompt = PromptSession(input=pipe, output=DummyOutput(), history=DummyHistory())
+        choices = PromptSession(input=pipe, output=DummyOutput())
+        interaction = ConsoleInteraction(session=prompt, choices_session=choices)
+        interaction.replace_input_history(("Saved chat text",))
+
+        async def scenario():
+            """Submit new text and check that neither entry can be recalled."""
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[Anew text\n") == "new text"
+            assert await submit_prompt(prompt, pipe, interaction, "\x1b[A\n", default="") == ""
+
+        asyncio.run(scenario())
 
 
 def test_sandbox_prompt_displays_details_only_when_requested(tmp_path):

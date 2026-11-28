@@ -76,6 +76,41 @@ def test_approval_adapter_forwards_information_prompt_options(tmp_path):
     permissions.close()
 
 
+@pytest.mark.parametrize("controller_owned", [False, True])
+def test_input_history_setup_reaches_the_editor(tmp_path, controller_owned):
+    """Output dispatch receives history with the recognizer selected for that editor."""
+    source = MagicMock(spec=ConsoleInteraction)
+    controller_recognizer = Mock(return_value=True)
+    mailbox = MailboxInteraction(source)
+    if controller_owned:
+        mailbox.input_history_recognizer = controller_recognizer
+    dispatcher = Mock(side_effect=lambda event: event.function(*event.args, **event.kwargs))
+    mailbox.bind(dispatcher)
+    interaction = ApprovalInteraction(mailbox, PermissionManager(tmp_path))
+    recognize = Mock(return_value=False)
+
+    interaction.replace_input_history(("Saved message",), is_user_command=recognize)
+
+    dispatcher.assert_called_once()
+    request = dispatcher.call_args.args[0]
+    assert request.kind == EVENT_OUTPUT
+    expected_recognizer = controller_recognizer if controller_owned else recognize
+    assert request.kwargs == {"is_user_command": expected_recognizer}
+    assert mailbox.input_history_ready
+    source.replace_input_history.assert_called_once_with(
+        ("Saved message",), is_user_command=expected_recognizer
+    )
+
+    mailbox.bind(None)
+    interaction.replace_input_history(("Direct input",), is_user_command=recognize)
+
+    dispatcher.assert_called_once()
+    assert source.replace_input_history.call_count == 2
+    source.replace_input_history.assert_called_with(("Direct input",), is_user_command=recognize)
+    source.prompt.assert_not_called()
+    source.prompt_async.assert_not_awaited()
+
+
 def test_approval_interaction_preserves_owner_routed_worker_state(tmp_path):
     """A nested approval adapter reports only active worker relay from either layer."""
     source = MailboxInteraction(MagicMock(spec=Interaction))
