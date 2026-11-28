@@ -6,22 +6,31 @@ import json
 import os
 import re
 import tempfile
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Literal
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from markdown_it import MarkdownIt
 
-from ..models import Message, Reasoning, ToolCall, ToolResult
+from ..interaction import format_model_call_metrics, format_run_metrics
+from ..models import Message, ModelCallMetrics, Reasoning, ResponseMetadata, ToolCall, ToolResult
 from ..utils import content_digest, utc_now
 from .models import (
     CompactionEvent,
     ConversationItemEvent,
     InteractionRequestedEvent,
     InteractionSettledEvent,
+    ModelRequestCompletedEvent,
     PermissionEvent,
     ReferenceArtifact,
     RunCompletedEvent,
+    RunStartedEvent,
+    ToolExecutionCompletedEvent,
     UnsupportedConversationItemError,
 )
 from .session import Session
@@ -29,6 +38,14 @@ from .store import SessionStore
 
 SessionExportFormat = Literal["markdown", "archive"]
 _MARKDOWN = MarkdownIt("commonmark")
+
+
+@dataclass(frozen=True, slots=True)
+class _ResponseBoundary:
+    """Identify where a model response ended in the durable transcript."""
+
+    slot: int
+    metadata: ResponseMetadata | None
 
 
 def export_session(
@@ -39,7 +56,7 @@ def export_session(
     format: SessionExportFormat = "markdown",
     overwrite: bool = False,
 ) -> None:
-    """Write a Markdown transcript with safe decisions or a self-contained archive.
+    """Write a Markdown transcript with request statistics or a self-contained archive.
 
     Args:
         session (Session): Session to export.
@@ -102,11 +119,27 @@ def _render_markdown(session: Session) -> str:
         f"- Exported at: {utc_now().isoformat()}",
         "",
     ]
-    recorded_items = set()
+    item_events = {
+        event.item_index: index
+        for index, event in enumerate(session.events)
+        if isinstance(event, ConversationItemEvent)
+    }
+    item_slots, resolved_calls = _unplaced_item_slots(session, item_events)
+    placed_requests, unplaced_requests = _legacy_requests(session, item_events, item_slots)
+    unpresented = defaultdict(list)
+    for item_index, slot in sorted(item_slots.items()):
+        unpresented[slot].append(item_index)
     requested_kinds = {}
-    for event in session.events:
+    for index, event in enumerate(chain(session.events, (None,))):
+        for metrics in placed_requests.get(index, ()):
+            _append_model_request(lines, metrics)
+        for item_index in unpresented.get(index, ()):
+            _append_item(
+                lines,
+                session.messages[item_index],
+                pending=item_index not in resolved_calls,
+            )
         if isinstance(event, ConversationItemEvent):
-            recorded_items.add(event.item_index)
             _append_item(lines, session.messages[event.item_index])
         elif isinstance(event, CompactionEvent):
             lines.extend(("## Context compacted", "", "The active context was compacted.", ""))
@@ -159,14 +192,204 @@ def _render_markdown(session: Session) -> str:
                 elif event.outcome == "answered":
                     lines.append("Selection: not recorded")
                 lines.append("")
+        elif isinstance(event, ModelRequestCompletedEvent):
+            _append_model_request(lines, event.metrics)
+        elif isinstance(event, ToolExecutionCompletedEvent):
+            outcome = "succeeded" if event.succeeded else "failed"
+            lines.append(
+                f"- Tool execution {_inline_code(event.call_id)}: "
+                f"{event.duration_seconds:.3f}s · {outcome}"
+            )
+            lines.append("")
         elif isinstance(event, RunCompletedEvent):
-            lines.extend(("### Run completed", "", f"Stop reason: {event.stop_reason}", ""))
-
-    for index, item in enumerate(session.messages):
-        if index not in recorded_items:
-            _append_item(lines, item, pending=True)
+            lines.extend(("### Run completed", "", f"- Stop reason: {event.stop_reason}"))
+            lines.extend(
+                f"- {line}"
+                for line in format_run_metrics(
+                    event.metrics,
+                    model_label=_inline_code(event.metrics.model) if event.metrics.model else "?",
+                )
+            )
+            lines.append("")
+            for metrics in unplaced_requests.get(index, ()):
+                _append_model_request(
+                    lines, metrics, heading="#### Model request (position unavailable)"
+                )
 
     return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _unplaced_item_slots(
+    session: Session,
+    item_events: dict[int, int],
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Place unpresented calls before their results or the next known history boundary."""
+    if len(item_events) == len(session.messages):
+        return {}, {}
+    results = session.tool_result_indices()
+    summaries = {}
+    for index, event in enumerate(session.events):
+        if isinstance(event, RunCompletedEvent):
+            summaries.setdefault(event.metrics.item_count, index)
+    slots = {}
+    following = len(session.events)
+    for item_index in range(len(session.messages) - 1, -1, -1):
+        following = min(following, summaries.get(item_index + 1, following))
+        if item_index in item_events:
+            following = item_events[item_index]
+        else:
+            slots[item_index] = item_events.get(results.get(item_index), following)
+    return slots, results
+
+
+def _legacy_requests(
+    session: Session,
+    item_events: dict[int, int],
+    item_slots: dict[int, int],
+) -> tuple[dict[int, list[ModelCallMetrics]], dict[int, list[ModelCallMetrics]]]:
+    """Project saved summary measurements into the response boundaries of their own run."""
+    placed = defaultdict(list)
+    unplaced = defaultdict(list)
+    boundaries = None
+    run_start = 0
+    recorded = Counter()
+    for index, event in enumerate(session.events):
+        if isinstance(event, RunStartedEvent):
+            run_start = index + 1
+            recorded.clear()
+        elif isinstance(event, ModelRequestCompletedEvent):
+            recorded[event.metrics.model_dump_json()] += 1
+        elif isinstance(event, RunCompletedEvent):
+            legacy = []
+            for metrics in event.metrics.model_calls:
+                identity = metrics.model_dump_json()
+                if recorded[identity]:
+                    recorded[identity] -= 1
+                else:
+                    legacy.append(metrics)
+            if legacy:
+                if boundaries is None:
+                    boundaries = _response_boundaries(session, item_events, item_slots)
+                start = bisect_left(boundaries, run_start, key=lambda boundary: boundary.slot)
+                end = bisect_right(boundaries, index, key=lambda boundary: boundary.slot)
+                matches = _match_legacy_requests(legacy, boundaries[start:end])
+                for ordinal, metrics in enumerate(legacy):
+                    boundary = matches.get(ordinal)
+                    if boundary is None:
+                        unplaced[index].append(metrics)
+                    else:
+                        placed[boundary.slot].append(metrics)
+            run_start = index + 1
+            recorded.clear()
+    return placed, unplaced
+
+
+def _response_boundaries(
+    session: Session,
+    item_events: dict[int, int],
+    item_slots: dict[int, int],
+) -> list[_ResponseBoundary]:
+    """Anchor responses after their text or at the first tool event for tool-only output."""
+    boundaries = []
+    positions = item_events | item_slots
+    for group in _response_item_groups(session):
+        text_events = [
+            item_events[index]
+            for index in group
+            if index in item_events and not isinstance(session.messages[index], ToolCall)
+        ]
+        if text_events:
+            slot = max(text_events) + 1
+        else:
+            # A later canonical item can precede dispatch or settlement of the tools.
+            following = positions.get(group[-1] + 1, len(session.events))
+            slot = min(following, *(positions[index] for index in group))
+        metadata = next(
+            (
+                session.messages[index].metadata
+                for index in group
+                if session.messages[index].metadata
+            ),
+            None,
+        )
+        boundaries.append(_ResponseBoundary(slot, metadata))
+    return sorted(boundaries, key=lambda boundary: boundary.slot)
+
+
+def _response_item_groups(session: Session) -> Iterator[list[int]]:
+    """Recover canonical response groups using dispatch positions and provider response IDs."""
+    starts = {dispatch.position for dispatch in session.dispatches}
+    starts.update(
+        event.metrics.item_count for event in session.events if isinstance(event, RunCompletedEvent)
+    )
+    group = []
+    response_id = None
+    for index, item in enumerate(session.messages):
+        generated = isinstance(item, (Reasoning, ToolCall)) or (
+            isinstance(item, Message) and item.role == "assistant"
+        )
+        item_id = item.metadata.response_id if generated and item.metadata is not None else None
+        if group and (
+            not generated
+            or index in starts
+            or (response_id is not None and item_id is not None and item_id != response_id)
+        ):
+            yield group
+            group = []
+            response_id = None
+        if generated:
+            group.append(index)
+            if item_id is not None:
+                response_id = item_id
+    if group:
+        yield group
+
+
+def _match_legacy_requests(
+    calls: list[ModelCallMetrics],
+    boundaries: list[_ResponseBoundary],
+) -> dict[int, _ResponseBoundary]:
+    """Use ordered response boundaries, falling back to unique reported usage on ambiguity."""
+    reported = [call.usage.model_dump_json() for call in calls]
+    observed = [
+        boundary.metadata.usage.model_dump_json()
+        if boundary.metadata is not None and boundary.metadata.usage is not None
+        else "{}"
+        for boundary in boundaries
+    ]
+    if len(calls) == len(boundaries) and all(
+        expected == actual or "{}" in (expected, actual)
+        for expected, actual in zip(reported, observed, strict=True)
+    ):
+        return dict(enumerate(boundaries))
+
+    reported_counts = Counter(reported)
+    observed_counts = Counter(observed)
+    unique = {
+        usage: boundary
+        for usage, boundary in zip(observed, boundaries, strict=True)
+        if usage != "{}" and observed_counts[usage] == 1
+    }
+    matches = {
+        index: unique[usage]
+        for index, usage in enumerate(reported)
+        if reported_counts[usage] == 1 and usage in unique
+    }
+    slots = [boundary.slot for boundary in matches.values()]
+    return matches if slots == sorted(slots) else {}
+
+
+def _append_model_request(
+    lines: list[str],
+    metrics: ModelCallMetrics,
+    *,
+    heading: str = "### Model request",
+) -> None:
+    """Append statistics for one generation request."""
+    label = _inline_code(metrics.model) if metrics.model else "?"
+    lines.extend((heading, ""))
+    lines.extend(f"- {line}" for line in format_model_call_metrics(metrics, model_label=label))
+    lines.append("")
 
 
 def _append_item(

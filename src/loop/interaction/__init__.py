@@ -8,6 +8,8 @@ __all__ = [
     "InteractionOutput",
     "ListMarker",
     "ResponsePresenter",
+    "format_model_call_metrics",
+    "format_run_metrics",
     "prompt_recovery",
     "prompt_recovery_async",
     "require_async_interaction",
@@ -24,4 +26,4 @@ from .interaction import (
     require_async_interaction,
 )
 from .models import ListMarker
-from .response import ResponsePresenter
+from .response import ResponsePresenter, format_model_call_metrics, format_run_metrics

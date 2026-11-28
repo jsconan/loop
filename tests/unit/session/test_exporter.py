@@ -11,31 +11,46 @@ from markdown_it import MarkdownIt
 
 from loop import (
     Action,
+    Agent,
     ApprovalChoice,
     CompactionEvent,
     ContextReference,
     ConversationItemEvent,
     Decision,
     FileTarget,
+    InstructionsManager,
     InteractionRequestedEvent,
     InteractionSettledEvent,
     MemorySessionStore,
     Message,
+    ModelCallMetrics,
+    ModelRequestCompletedEvent,
     Operation,
     PermissionEvent,
     PolicyDecision,
     Reasoning,
+    Response,
+    ResponseMetadata,
+    ResponseMetrics,
     RunCompletedEvent,
     RunMetrics,
+    RunStartedEvent,
     Session,
     ToolCall,
     ToolExecutionCompletedEvent,
     ToolExecutionStartedEvent,
     ToolResult,
+    Usage,
     export_session,
 )
 from loop.permissions import AuthorizationResult
-from loop.session import SessionStore, UnsupportedConversationItemError
+from loop.session import (
+    ModelDispatch,
+    ModelWindow,
+    SessionStore,
+    UnsupportedConversationItemError,
+    WindowSettings,
+)
 from loop.session import exporter as exporter_module
 from loop.session.models import SessionPersistenceSnapshot
 from loop.utils import content_digest, content_identity, encode_content_cursor
@@ -152,6 +167,7 @@ def test_markdown_export_renders_timeline_and_omits_private_payloads(tmp_path):
                 active_duration_seconds=1,
                 model_duration_seconds=1,
                 tool_duration_seconds=0,
+                model_calls=(ModelCallMetrics(model="legacy-model", duration_seconds=1),),
                 message_count=2,
                 item_count=5,
             ),
@@ -174,6 +190,10 @@ def test_markdown_export_renders_timeline_and_omits_private_payloads(tmp_path):
     assert "Outcome: allow\n" in transcript
     assert "Context compacted" in transcript
     assert "Stop reason: completed" in transcript
+    assert "- Model: `legacy-model`" in transcript
+    assert "- Time: 1.000s total" in transcript
+    assert "- Run: 1 model calls · 2 messages · 5 items · 1.00s active" in transcript
+    assert "- Tool execution `call-1`: 0.100s · succeeded" in transcript
     assert '````json\n{"q":"```"}\n````' in transcript
     assert "````text\nresult ``` with details\n````" in transcript
     assert transcript.index("## User") < transcript.index("Context compacted")
@@ -181,6 +201,309 @@ def test_markdown_export_renders_timeline_and_omits_private_payloads(tmp_path):
     assert transcript.index("Visible summary") < transcript.index("Outcome: allow (session)")
     assert transcript.index("Outcome: allow (session)") < transcript.index("## Assistant")
     assert transcript.index("### Tool result") < transcript.index("Run completed")
+
+
+@pytest.mark.parametrize("provider_metadata", [False, True])
+def test_export_interleaves_legacy_request_metrics_with_assistant_and_tool_events(
+    tmp_path, provider_metadata
+):
+    """Run-summary metrics follow their response and precede tools from the same request."""
+    when = datetime(2026, 8, 20, tzinfo=UTC)
+    session = Session(messages=[Message(role="user", content="Run the three tools.")])
+    session.events.append(
+        RunStartedEvent(id="start", created_at=when, run_id="run", started_at=when)
+    )
+    metrics = tuple(
+        ModelCallMetrics(duration_seconds=seconds, usage=Usage(total_tokens=count))
+        for seconds, count in [(1, 100), (2, 200), (3, 300)]
+    )
+
+    def record_response(index, *items):
+        """Preserve only the response content and metadata available in older sessions."""
+        usage = metrics[index].usage
+        metadata = ResponseMetadata(response_id=f"response-{index}", usage=usage)
+        if provider_metadata:
+            items = tuple(item.model_copy(update={"metadata": metadata}) for item in items)
+        session.add_message(Response(answer="", reasoning="", items=items, usage=usage))
+
+    def record_tool(call_id, *, permission=None):
+        """Place a tool and its outcome at their actual execution positions."""
+        session.add_tool_call_event(call_id)
+        if permission is not None:
+            session.events.append(permission)
+        session.add_message(ToolResult(call_id=call_id, output=f"Result from {call_id}"))
+
+    record_response(
+        0,
+        Reasoning(content="First reasoning."),
+        ToolCall(call_id="first", name="tool_a", arguments="{}"),
+        ToolCall(call_id="second", name="tool_b", arguments="{}"),
+        Message(role="assistant", content="First assistant text."),
+    )
+    record_tool("first", permission=_permission_event(ApprovalChoice.ONCE))
+    record_tool("second")
+    record_response(1, ToolCall(call_id="third", name="tool_c", arguments="{}"))
+    record_tool("third", permission=_permission_event(ApprovalChoice.SESSION))
+    record_response(2, Message(role="assistant", content="Final answer."))
+    session.events.append(
+        RunCompletedEvent(
+            id="end",
+            created_at=when,
+            run_id="run",
+            stop_reason="completed",
+            started_at=when,
+            metrics=RunMetrics(
+                active_duration_seconds=6,
+                model_duration_seconds=6,
+                tool_duration_seconds=0,
+                model_calls=metrics,
+                message_count=3,
+                item_count=len(session.messages),
+            ),
+        )
+    )
+    stored = json.loads(session.serialize())
+    stored["version"] = 18
+    target = tmp_path / "legacy.md"
+
+    export_session(Session.deserialize(json.dumps(stored)), MemorySessionStore(), target)
+
+    transcript = target.read_text()
+    markers = (
+        "First reasoning.",
+        "First assistant text.",
+        "- Tokens: 100 total",
+        "### Tool call: `tool_a`",
+        "Outcome: allow (once)",
+        "Result from first",
+        "### Tool call: `tool_b`",
+        "Result from second",
+        "- Tokens: 200 total",
+        "### Tool call: `tool_c`",
+        "Outcome: allow (session)",
+        "Result from third",
+        "Final answer.",
+        "- Tokens: 300 total",
+        "### Run completed",
+    )
+    positions = [transcript.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+    assert transcript.count("### Model request\n") == 3
+
+
+def test_export_keeps_consecutive_legacy_run_statistics_with_their_runs(tmp_path):
+    """Run summaries bound legacy responses even without intervening user messages or IDs."""
+    when = datetime(2026, 8, 20, tzinfo=UTC)
+    session = Session(messages=[Message(role="user", content="Question")])
+    for number in (1, 2):
+        session.add_message(Message(role="assistant", content=f"Answer {number}."))
+        session.events.append(
+            RunCompletedEvent(
+                id=f"summary-{number}",
+                created_at=when,
+                stop_reason="completed",
+                started_at=when,
+                metrics=RunMetrics(
+                    active_duration_seconds=number,
+                    model_duration_seconds=number,
+                    tool_duration_seconds=0,
+                    model_calls=(ModelCallMetrics(duration_seconds=number),),
+                    message_count=len(session.messages),
+                    item_count=len(session.messages),
+                ),
+            )
+        )
+    target = tmp_path / "transcript.md"
+
+    export_session(Session.deserialize(session.serialize()), MemorySessionStore(), target)
+
+    transcript = target.read_text()
+    for number in (1, 2):
+        assert (
+            f"Answer {number}.\n\n### Model request\n\n- Model: ?\n- Tokens: unavailable\n"
+            f"- Time: {number}.000s total\n\n### Run completed\n"
+        ) in transcript
+
+
+@pytest.mark.parametrize("boundary", ["provider", "dispatch", "conflicting"])
+def test_export_places_only_attributable_legacy_measurements(tmp_path, boundary):
+    """A saved boundary can anchor adjacent responses, with ambiguous timing marked in the run."""
+    when = datetime(2026, 8, 20, tzinfo=UTC)
+    first = Usage(total_tokens=100)
+    second = Usage(total_tokens=300)
+    session = Session(messages=[Message(role="user", content="Question")])
+    if boundary == "dispatch":
+        session.windows.append(
+            ModelWindow(
+                id="window",
+                route="route",
+                model="model",
+                layout="inline",
+                settings=WindowSettings(agent_name="Loop"),
+                baseline=InstructionsManager().prepare(Agent("Loop")),
+                tools=(),
+            )
+        )
+    for position, (text, usage) in enumerate(
+        [("First answer.", first), ("Second answer.", second)], 1
+    ):
+        if boundary == "dispatch":
+            session.dispatches.append(
+                ModelDispatch(id=f"request-{position}", window_id="window", position=position)
+            )
+        session.add_message(
+            Message(
+                role="assistant",
+                content=text,
+                metadata=ResponseMetadata(
+                    response_id=None if boundary == "dispatch" else f"response-{position}",
+                    usage=usage,
+                ),
+            )
+        )
+    reported = (
+        (second, Usage(total_tokens=200), first)
+        if boundary == "conflicting"
+        else (first, Usage(total_tokens=200), second)
+    )
+    session.events.append(
+        RunCompletedEvent(
+            id="legacy-end",
+            created_at=when,
+            stop_reason="completed",
+            started_at=when,
+            metrics=RunMetrics(
+                active_duration_seconds=6,
+                model_duration_seconds=6,
+                tool_duration_seconds=0,
+                model_calls=tuple(
+                    ModelCallMetrics(duration_seconds=index, usage=usage)
+                    for index, usage in enumerate(reported, 1)
+                ),
+                message_count=3,
+                item_count=len(session.messages),
+            ),
+        )
+    )
+    target = tmp_path / "legacy.md"
+
+    export_session(Session.deserialize(session.serialize()), MemorySessionStore(), target)
+
+    timeline, summary = target.read_text().split("### Run completed\n")
+    assert "- Tokens: 200 total" not in timeline
+    assert "#### Model request (position unavailable)" in summary
+    assert "- Tokens: 200 total" in summary
+    if boundary == "conflicting":
+        assert "### Model request\n" not in timeline
+        assert summary.count("#### Model request (position unavailable)") == 3
+    else:
+        assert "First answer.\n\n### Model request\n\n- Model: ?\n- Tokens: 100 total" in timeline
+        assert "Second answer.\n\n### Model request\n\n- Model: ?\n- Tokens: 300 total" in timeline
+        assert summary.count("#### Model request (position unavailable)") == 1
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finished):
+    """Request measurements survive independently of run completion and export exactly once."""
+    when = datetime(2026, 8, 20, tzinfo=UTC)
+    run = RunStartedEvent(id="start", created_at=when, run_id="run-1", started_at=when)
+    session = Session(events=[run])
+    session.add_message(Message(role="user", content="Read the result."))
+    call = ToolCall(call_id="call", name="inspect", arguments="{}")
+    first_usage = Usage(
+        input_tokens=1000,
+        output_tokens=20,
+        total_tokens=1020,
+        cached_tokens=400,
+        reasoning_tokens=5,
+    )
+    session.add_message(
+        Response(
+            answer="",
+            reasoning="Looking it up.",
+            items=(Reasoning(content="", summary="Looking it up."), call),
+            model="first-model",
+            usage=first_usage,
+            metrics=ResponseMetrics(duration_seconds=2, time_to_first_chunk_seconds=0.25),
+        )
+    )
+    session.add_tool_call_event("call")
+    session.add_message(ToolResult(call_id="call", output="failure"))
+    session.events.append(
+        ToolExecutionCompletedEvent(
+            id="tool-end", created_at=when, call_id="call", succeeded=False, duration_seconds=0.5
+        )
+    )
+    answer = Message(role="assistant", content="Done.")
+    session.add_message(
+        Response(
+            answer=answer.content,
+            reasoning="",
+            items=(answer,),
+            usage=Usage(input_tokens=1200, cached_tokens=0),
+            metrics=ResponseMetrics(duration_seconds=1),
+        )
+    )
+    calls = session.active_run_model_metrics()
+    if finished:
+        session.events.append(
+            RunCompletedEvent(
+                id="end",
+                created_at=when,
+                run_id=run.run_id,
+                stop_reason="completed",
+                started_at=when,
+                metrics=RunMetrics(
+                    active_duration_seconds=3.5,
+                    model_duration_seconds=3,
+                    tool_duration_seconds=0.5,
+                    model_calls=calls,
+                    message_count=2,
+                    item_count=5,
+                    usage=Usage(input_tokens=2200, cached_tokens=400),
+                    model="first-model",
+                    context_window=8192,
+                ),
+            )
+        )
+    archive = tmp_path / "session.zip"
+    markdown = tmp_path / "session.md"
+    store = MemorySessionStore()
+    export_session(session, store, archive, format="archive")
+    with ZipFile(archive) as content:
+        exported = Session.deserialize(content.read("session.json").decode())
+    assert (
+        tuple(
+            event.metrics
+            for event in exported.events
+            if isinstance(event, ModelRequestCompletedEvent)
+        )
+        == calls
+    )
+
+    export_session(exported, store, markdown)
+
+    transcript = markdown.read_text()
+    assert transcript.count("### Model request\n") == 2
+    assert (
+        "- Tokens: 1,000 input · 20 output · 400 cached · 5 reasoning · 1,020 total" in transcript
+    )
+    assert (
+        "- Time: 2.000s total · 0.250s to first output · 10.0 output tokens/s end to end"
+        in transcript
+    )
+    assert "- Tokens: 1,200 input · 0 cached\n- Time: 1.000s total\n" in transcript
+    first = transcript.index("### Model request")
+    second = transcript.index("### Model request", first + 1)
+    assert transcript.index("Looking it up.") < first < transcript.index("### Tool call")
+    assert transcript.index("- Tool execution `call`: 0.500s · failed") < transcript.index("Done.")
+    assert transcript.index("Done.") < second
+    assert ("### Run completed" in transcript) is finished
+    if finished:
+        summary = transcript.split("### Run completed", 1)[1]
+        assert "Context: ? / 8,192 tokens" in summary
+        assert "- Tokens: 2,200 input · 400 cached\n" in summary
+        assert "- Performance: 3.00s model · 0.50s tools\n" in summary
 
 
 def test_export_compacts_blank_lines_in_prose_and_preserves_literal_content(tmp_path):
@@ -436,6 +759,55 @@ def test_markdown_export_omits_empty_reasoning_and_marks_unplaced_calls(tmp_path
     transcript = target.read_text(encoding="utf-8")
     assert "private" not in transcript
     assert "Pending tool call: `inspect`" in transcript
+
+
+def test_export_places_unpresented_calls_before_their_saved_outcomes(tmp_path):
+    """Tool-only request metrics and calls appear before their matching cancellation results."""
+    when = datetime(2026, 8, 20, tzinfo=UTC)
+    session = Session(messages=[Message(role="user", content="Start")])
+    first = ToolCall(call_id="reused", name="first", arguments="{}")
+    cancelled = ToolCall(call_id="reused", name="second", arguments="{}")
+    session.add_messages((first, ToolResult(call_id="reused", output="First result.")))
+    usage = Usage(total_tokens=123)
+    session.add_message(Response(answer="", reasoning="", items=(cancelled,), usage=usage))
+    session.add_message(Message(role="user", content="Steer to a new task."))
+    session.add_message(ToolResult(call_id="reused", output="Second outcome."))
+    session.events.append(
+        RunCompletedEvent(
+            id="end",
+            created_at=when,
+            stop_reason="cancelled",
+            started_at=when,
+            metrics=RunMetrics(
+                active_duration_seconds=1,
+                model_duration_seconds=1,
+                tool_duration_seconds=0,
+                model_calls=(
+                    ModelCallMetrics(duration_seconds=0, usage=Usage()),
+                    ModelCallMetrics(duration_seconds=1, usage=usage),
+                ),
+                message_count=2,
+                item_count=len(session.messages),
+            ),
+        )
+    )
+    target = tmp_path / "cancelled.md"
+
+    export_session(Session.deserialize(session.serialize()), MemorySessionStore(), target)
+
+    transcript = target.read_text()
+    markers = [
+        "### Tool call: `first`",
+        "First result.",
+        "- Tokens: 123 total",
+        "Steer to a new task.",
+        "### Tool call: `second`",
+        "Second outcome.",
+        "### Run completed",
+    ]
+    positions = [transcript.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+    assert transcript.count("### Model request\n") == 2
 
 
 @pytest.mark.parametrize("recorded", [True, False])

@@ -9,13 +9,16 @@ from loop import (
     AnswerCompleted,
     AnswerDelta,
     InteractionOutput,
+    ModelCallMetrics,
     ReasoningCompleted,
     ReasoningDelta,
     ResponseCompleted,
     ResponsePresenter,
     ToolCall,
     ToolCallCompleted,
+    Usage,
 )
+from loop.interaction import format_model_call_metrics
 
 
 @pytest.mark.parametrize("channel", ["answer", "reasoning"])
@@ -85,3 +88,18 @@ def test_presenters_do_not_share_stream_state():
     second.present(AnswerCompleted(text="second"))
 
     assert output.method_calls == [call.answer_delta("first"), call.answer("second")]
+
+
+def test_model_request_stats_preserve_zero_usage_and_avoid_division_by_zero():
+    """An explicitly measured zero remains visible even when throughput cannot be calculated."""
+    metrics = ModelCallMetrics(
+        duration_seconds=0,
+        time_to_first_chunk_seconds=0,
+        usage=Usage(input_tokens=0, output_tokens=0, total_tokens=0),
+    )
+
+    assert format_model_call_metrics(metrics, model_label="model") == [
+        "Model: model",
+        "Tokens: 0 input · 0 output · 0 total",
+        "Time: 0.000s total · 0.000s to first output",
+    ]

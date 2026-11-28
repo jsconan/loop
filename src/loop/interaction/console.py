@@ -39,6 +39,7 @@ from ..models import (
 from ..utils import ChoiceItem, choice_items, format_tool_call_arguments, render_terminal_text
 from .interaction import AsyncInteractionInput, Interaction
 from .models import ListMarker
+from .response import format_run_metrics
 
 
 class MarkdownStream:
@@ -809,53 +810,13 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         Args:
             metrics (RunMetrics): Complete run statistics and current context occupancy.
         """
-        current_model = metrics.model or "?"
-        used = f"{metrics.context_tokens:,}" if metrics.context_tokens is not None else "?"
-        capacity = f"{metrics.context_window:,}" if metrics.context_window is not None else "?"
-        self._console.print(
-            f"Model: {current_model} · Context: {used} / {capacity} tokens",
-            style="dim cyan",
-            markup=False,
-            soft_wrap=True,
-        )
-        self._console.print(
-            f"Run: {len(metrics.model_calls)} model calls · {metrics.message_count} messages · "
-            f"{metrics.item_count} items · {metrics.active_duration_seconds:.2f}s active",
-            style="dim cyan",
-            markup=False,
-            soft_wrap=True,
-        )
-        usage = metrics.usage
-        tokens = []
-        for label, value in (
-            ("input", usage.input_tokens),
-            ("output", usage.output_tokens),
-            ("cached", usage.cached_tokens),
-            ("reasoning", usage.reasoning_tokens),
-        ):
-            if value is not None:
-                tokens.append(f"{value:,} {label}")
-        if tokens:
+        for line in format_run_metrics(metrics, model_label=metrics.model or "?"):
             self._console.print(
-                f"Tokens: {' · '.join(tokens)}",
+                line,
                 style="dim cyan",
                 markup=False,
                 soft_wrap=True,
             )
-        performance = (
-            f"Performance: {metrics.model_duration_seconds:.2f}s model · "
-            f"{metrics.tool_duration_seconds:.2f}s tools"
-        )
-        if usage.output_tokens is not None and metrics.model_duration_seconds > 0:
-            performance += (
-                f" · {usage.output_tokens / metrics.model_duration_seconds:.1f} output tokens/s"
-            )
-        self._console.print(
-            performance,
-            style="dim cyan",
-            markup=False,
-            soft_wrap=True,
-        )
 
     def permission(self, prompt: str, decision: str) -> None:
         """Write one originally prompted permission decision.

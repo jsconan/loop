@@ -294,6 +294,25 @@ class Session:
             None,
         )
 
+    def tool_result_indices(self, start: int = 0) -> dict[int, int]:
+        """Pair tool call occurrences with their saved results, allowing reused provider IDs.
+
+        Args:
+            start (int): First canonical index to consider. Defaults to the full history.
+
+        Returns:
+            dict[int, int]: Canonical call indices mapped to their canonical result indices.
+        """
+        matches = {}
+        results = defaultdict(list)
+        for index in range(len(self.messages) - 1, start - 1, -1):
+            item = self.messages[index]
+            if isinstance(item, ToolResult):
+                results[item.call_id].append(index)
+            elif isinstance(item, ToolCall) and results[item.call_id]:
+                matches[index] = results[item.call_id].pop()
+        return matches
+
     def add_tool_call_event(self, call_id: str) -> None:
         """Place one persisted model tool call in the replay timeline.
 
@@ -543,7 +562,7 @@ class Session:
         )
         superseded = last_user > last_generation >= 0
         calls = [item for item in suffix if isinstance(item, ToolCall)]
-        results = self._resolved_call_indices(suffix)
+        results = self.tool_result_indices(completed_items)
         if not calls:
             if not superseded and any(
                 isinstance(item, Message) and item.role == "assistant" for item in suffix
@@ -561,7 +580,7 @@ class Session:
                 continue
             call = item
             index = completed_items + offset
-            if offset in results:
+            if index in results:
                 status = "result_available"
             elif call.call_id in started or index in presented_indices:
                 status = "outcome_unknown"
@@ -908,20 +927,6 @@ class Session:
                 selection=selection,
             )
         )
-
-    @staticmethod
-    def _resolved_call_indices(items: list[ConversationItem]) -> set[int]:
-        """Match each result to its preceding call occurrence, allowing reused provider IDs."""
-        results = set()
-        unmatched_results = {}
-        for offset in range(len(items) - 1, -1, -1):
-            item = items[offset]
-            if isinstance(item, ToolResult):
-                unmatched_results[item.call_id] = unmatched_results.get(item.call_id, 0) + 1
-            elif isinstance(item, ToolCall) and unmatched_results.get(item.call_id, 0):
-                results.add(offset)
-                unmatched_results[item.call_id] -= 1
-        return results
 
     def _unresolved_execution_ids(self) -> set[str]:
         """Keep execution markers only until their tool or run is durably resolved."""
