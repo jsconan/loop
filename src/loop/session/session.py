@@ -128,6 +128,15 @@ class Session:
     revision: int = field(default=0, compare=False, repr=False)
 
     @property
+    def has_history(self) -> bool:
+        """Return whether the session contains conversation or recorded work.
+
+        Returns:
+            bool: Whether conversation items, timeline events, or model checkpoints exist.
+        """
+        return bool(self.messages or self.events or self.compactions or self.windows)
+
+    @property
     def user_message_texts(self) -> tuple[str, ...]:
         """Return the text of nonblank submitted user messages.
 

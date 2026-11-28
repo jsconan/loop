@@ -75,12 +75,12 @@ class SessionStore(Protocol):
     ) -> str:
         """Persist a session under its stable identifier.
 
-        Unchanged snapshots retain their date.
+        Fresh sessions without history stay in memory. Unchanged snapshots retain their date.
 
         Args:
             session (Session): Session to persist.
-            validate (Callable[[], None] | None): Guard invoked immediately before committing.
-                An exception from the guard aborts the save.
+            validate (Callable[[], None] | None): Guard invoked before completing the save.
+                An exception from the guard aborts the operation.
             preserve_updated_at (bool): Keep the previously recorded update time for bookkeeping.
 
         Returns:
@@ -108,7 +108,7 @@ class SessionStore(Protocol):
         """
 
     def list(self) -> list[SessionInfo]:
-        """List persisted sessions from most to least recently updated.
+        """List persisted session history from most to least recently updated.
 
         Returns:
             list[SessionInfo]: Lightweight persisted-session descriptions.

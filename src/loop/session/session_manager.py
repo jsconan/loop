@@ -1712,7 +1712,9 @@ class SessionManager:
             self._select_session(Session(workspace_id=self._workspace_id))
 
     def rename_session(self, name: str) -> None:
-        """Assign and persist a user-controlled name to the active session.
+        """Assign a user-controlled name to the active session.
+
+        A fresh session retains the name in memory until it has history to save.
 
         Args:
             name (str): New non-empty session name.
@@ -2386,7 +2388,9 @@ class SessionManager:
         working_directory: str,
         active_skills: Iterable[tuple[str, str]],
     ) -> None:
-        """Persist explicit skill changes before the next model request.
+        """Record explicit skill changes for the next model request.
+
+        A fresh session retains the selection in memory until it has history to save.
 
         Args:
             working_directory (str): Effective instruction directory.

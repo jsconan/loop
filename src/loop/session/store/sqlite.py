@@ -2,7 +2,7 @@
 
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -186,12 +186,12 @@ class SQLiteSessionStore:
     ) -> str:
         """Persist a session snapshot atomically.
 
-        Unchanged snapshots retain their date.
+        Fresh sessions without history stay in memory. Unchanged snapshots retain their date.
 
         Args:
             session (Session): Session to persist.
-            validate (Callable[[], None] | None): Guard invoked within the transaction just
-                before commit. An exception from the guard rolls back the transaction.
+            validate (Callable[[], None] | None): Guard invoked before completing the save,
+                inside the transaction when writing. An exception aborts the operation.
             preserve_updated_at (bool): Keep the previously recorded update time for bookkeeping.
 
         Returns:
@@ -205,6 +205,10 @@ class SQLiteSessionStore:
         if session.workspace_id is None:
             session.workspace_id = self._workspace_id
         self._validate_workspace(session)
+        if session.revision == 0 and not session.has_history:
+            if validate is not None:
+                validate()
+            return session.id
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._path.parent.chmod(0o700)
         if session.name is None:
@@ -479,7 +483,9 @@ class SQLiteSessionStore:
             )
 
     def list(self) -> list[SessionInfo]:
-        """List persisted sessions from most to least recently updated.
+        """List persisted session history from most to least recently updated.
+
+        Legacy rows with only session metadata are skipped.
 
         Returns:
             list[SessionInfo]: Lightweight persisted-session descriptions.
@@ -492,22 +498,25 @@ class SQLiteSessionStore:
             with closing(
                 connection.execute(
                     """
-                    SELECT id, name, updated_at, message_count
+                    SELECT id, name, updated_at, message_count,
+                           CASE WHEN message_count = 0 THEN session END
                     FROM sessions
                     ORDER BY updated_at DESC, id DESC
                     """
                 )
             ) as cursor:
                 rows = cursor.fetchall()
-        return [
-            SessionInfo(
-                id=row[0],
-                name=row[1],
-                updated_at=datetime.fromisoformat(row[2]),
-                message_count=row[3],
+        sessions = []
+        for session_id, name, updated_at, message_count, payload in rows:
+            if payload is not None:
+                # Keep invalid snapshots discoverable so loading can report the error.
+                with suppress(ValueError):
+                    if not Session.deserialize(payload).has_history:
+                        continue
+            sessions.append(
+                SessionInfo(session_id, name, datetime.fromisoformat(updated_at), message_count)
             )
-            for row in rows
-        ]
+        return sessions
 
     def _enforce_private_modes(self) -> None:
         """Repair the database directory and every SQLite sidecar to owner-only access."""

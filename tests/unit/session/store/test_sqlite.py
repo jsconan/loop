@@ -15,6 +15,7 @@ from loop import (
     RunCompletedEvent,
     RunMetrics,
     Session,
+    SessionManager,
     SessionNotFoundError,
     SessionRevisionConflictError,
     SessionWorkspaceMismatchError,
@@ -26,13 +27,36 @@ from loop.session.store import WorkingDirectoryBinding
 from loop.utils import PathHolder, content_identity
 
 
+def test_sqlite_store_leaves_an_empty_snapshot_unsaved(tmp_path):
+    """Staged session metadata stays in memory until there is history to save."""
+    path = tmp_path / "sessions" / "sessions.db"
+    store = SQLiteSessionStore(path, workspace_id="workspace")
+    session = Session(name="Draft", name_source="user", model="model-a")
+
+    def reject():
+        """Refuse storage for this snapshot."""
+        raise ValueError("Rejected before save")
+
+    assert store.save(session) == session.id
+    with pytest.raises(ValueError, match="Rejected before save"):
+        store.save(session, validate=reject)
+    assert session.revision == 0
+    assert not path.parent.exists()
+
+    session.add_message(Message(role="user", content="First prompt"))
+    store.save(session)
+
+    assert store.load(session.id) == session
+    assert store.list()[0].name == "Draft"
+
+
 def test_sqlite_store_repairs_private_database_permissions(tmp_path):
     """Session storage and its containing directory remain accessible only to the owner."""
     parent = tmp_path / "sessions"
     parent.mkdir(mode=0o755)
     path = parent / "sessions.db"
     store = SQLiteSessionStore(path, workspace_id="workspace")
-    store.save(Session())
+    store.save(Session(messages=[Message(role="user", content="Saved prompt")]))
     path.chmod(0o644)
 
     assert store.list()
@@ -45,7 +69,7 @@ def test_store_snapshots_its_database_path(tmp_path):
     path = PathHolder(tmp_path / "first.db")
     store = SQLiteSessionStore(path, workspace_id="workspace")
     path.set(tmp_path / "second.db")
-    session = Session(workspace_id="workspace")
+    session = Session(workspace_id="workspace", messages=[Message(role="user", content="Saved")])
 
     store.save(session)
 
@@ -146,7 +170,7 @@ def test_store_rejects_a_capability_reused_for_different_content(tmp_path):
 def test_store_rolls_back_artifacts_and_collects_released_content(tmp_path):
     """Artifact ownership shares session atomicity and supports explicit mark-and-sweep."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
-    session = Session(workspace_id="workspace")
+    session = Session(workspace_id="workspace", messages=[Message(role="user", content="Start")])
     store.save(session)
     stale = store.load(session.id)
     winner = store.load(session.id)
@@ -212,7 +236,7 @@ def test_store_rejects_invalid_and_unavailable_reference_artifacts(tmp_path):
             )
         )
 
-    store.save(Session(workspace_id="workspace"))
+    store.save(Session(messages=[Message(role="user", content="Saved prompt")]))
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             "INSERT INTO reference_artifacts VALUES (?, ?, ?, ?)",
@@ -382,11 +406,11 @@ def test_store_advances_snapshot_and_revision_in_one_transaction(tmp_path):
 def test_store_rejects_duplicate_new_and_deleted_loaded_snapshots(tmp_path):
     """Revision conflicts distinguish duplicate identities and vanished persisted bases."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
-    session = Session()
+    session = Session(messages=[Message(role="user", content="Saved prompt")])
     store.save(session)
 
     with pytest.raises(SessionRevisionConflictError) as duplicate:
-        store.save(Session(id=session.id))
+        store.save(Session(id=session.id, messages=session.messages))
     assert duplicate.value.current_revision == 1
 
     loaded = store.load(session.id)
@@ -405,7 +429,7 @@ def test_store_preserves_session_ownership_after_the_workspace_moves(tmp_path):
     """A relocated workspace reopens sessions through durable identity rather than its path."""
     original = tmp_path / "original"
     store = SQLiteSessionStore(original / ".loop" / "sessions.db", workspace_id="workspace")
-    session_id = store.save(Session())
+    session_id = store.save(Session(messages=[Message(role="user", content="Saved prompt")]))
     moved = tmp_path / "moved"
     original.rename(moved)
 
@@ -442,6 +466,24 @@ def test_store_lists_most_recent_sessions_first(tmp_path, monkeypatch):
     assert store.list()[0].updated_at == now
     with pytest.raises(SessionNotFoundError, match="unknown"):
         store.load("unknown")
+
+
+def test_store_skips_legacy_empty_sessions_but_lists_durable_queued_input(tmp_path):
+    """Old metadata-only rows stay accessible by ID and queued prompts stay discoverable."""
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
+    manager = SessionManager(session_store=store, workspace_id="workspace")
+    queued = manager.queue_input("Already accepted", priority=1)
+    legacy = Session(id="legacy-empty", name="Draft", name_source="user", workspace_id="workspace")
+    date = "2026-01-01T00:00:00+00:00"
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (legacy.id, legacy.name, "user", date, date, 0, legacy.serialize(), 1),
+        )
+
+    assert [item.id for item in store.list()] == [queued.session_id]
+    assert store.load(legacy.id) == legacy
+    assert store.load(queued.session_id).pending_inputs == (queued,)
 
 
 def test_store_migrates_and_names_existing_sessions(tmp_path):
@@ -789,12 +831,12 @@ def test_store_rejects_a_concurrent_write_during_workspace_upgrade(tmp_path, mon
     """Legacy adoption uses revision CAS and cannot overwrite a concurrent writer."""
     path = tmp_path / "sessions.db"
     store = SQLiteSessionStore(path, workspace_id="workspace")
-    session = Session()
+    session = Session(messages=[Message(role="user", content="Saved prompt")])
     store.save(session)
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(
             "UPDATE sessions SET session = ? WHERE id = ?",
-            (Session(id=session.id).serialize(), session.id),
+            (Session(id=session.id, messages=session.messages).serialize(), session.id),
         )
 
     connect = sqlite3.connect
@@ -971,12 +1013,13 @@ def test_store_preserves_version_eight_completion_events_on_load(tmp_path):
     ],
 )
 def test_store_rejects_invalid_or_unsupported_persisted_data(tmp_path, payload):
-    """Loading rejects corrupt, unknown, and incorrectly typed snapshot data."""
+    """Invalid snapshots stay discoverable and report errors when loaded."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
-    session_id = store.save(Session())
+    session_id = store.save(Session(messages=[Message(role="user", content="Saved prompt")]))
     with closing(sqlite3.connect(store.path)) as connection, connection:
-        connection.execute("UPDATE sessions SET session = ?", (payload,))
+        connection.execute("UPDATE sessions SET message_count = 0, session = ?", (payload,))
 
+    assert [item.id for item in store.list()] == [session_id]
     with pytest.raises(ValueError):
         store.load(session_id)
 
@@ -1002,8 +1045,10 @@ def test_store_binds_unowned_sessions_and_rejects_other_workspaces(tmp_path):
 def test_store_rejects_loaded_sessions_from_another_workspace(tmp_path):
     """Loading detects a snapshot whose durable owner does not match its database."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
-    session_id = store.save(Session())
-    payload = Session(workspace_id="another").serialize()
+    session = Session(messages=[Message(role="user", content="Saved prompt")])
+    session_id = store.save(session)
+    session.workspace_id = "another"
+    payload = session.serialize()
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("UPDATE sessions SET session = ? WHERE id = ?", (payload, session_id))
 

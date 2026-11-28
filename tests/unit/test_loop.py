@@ -793,8 +793,12 @@ def test_run_supplies_registered_dynamic_completion_capabilities(tmp_path):
         working_directory=tmp_path,
     )
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
-    store.save(Session(id="older-session", name="Alpha session", name_source="user"))
-    store.save(Session(id="newer-session", name="Zebra session", name_source="user"))
+    older = Session(id="older-session", name="Alpha session", name_source="user")
+    older.add_message(Message(role="user", content="First question"))
+    store.save(older)
+    newer = Session(id="newer-session", name="Zebra session", name_source="user")
+    newer.add_message(Message(role="user", content="Second question"))
+    store.save(newer)
     session_manager = SessionManager(interaction=interaction, session_store=store)
     registry = ToolRegistry()
 
@@ -864,7 +868,13 @@ def test_resume_command_restores_its_linked_model_over_the_application_default(t
     interaction = MagicMock(spec=Interaction)
     interaction.prompt.side_effect = ["/resume internal-id", False]
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
-    store.save(Session(id="internal-id", name="Alpha session", name_source="user", model="old"))
+    store.save(
+        Session(
+            id="internal-id",
+            model="old",
+            messages=[Message(role="user", content="Saved question")],
+        )
+    )
     selection_writer = Mock()
     sessions = SessionManager(interaction=interaction, session_store=store)
     loop = Loop.create_default(
@@ -1263,7 +1273,18 @@ def test_resumed_missing_model_uses_existing_query_fallback(tmp_path):
     interaction = output_interaction()
     interaction.prompt.side_effect = ["/resume internal-id", "hello", "replacement", False]
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
-    store.save(Session(id="internal-id", model="missing"))
+    store.save(
+        Session(
+            id="internal-id",
+            name="Saved work",
+            name_source="user",
+            model="missing",
+            messages=[
+                Message(role="user", content="Saved question"),
+                Message(role="assistant", content="Saved answer"),
+            ],
+        )
+    )
     sessions = SessionManager(interaction=interaction, session_store=store)
     backend = model_backend(default_model="default-model", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
@@ -4063,20 +4084,23 @@ def test_loop_rejects_a_missing_explicit_working_directory(tmp_path):
 
 
 def test_slash_skill_edits_commit_to_the_store_and_roll_back_failed_writes(tmp_path, monkeypatch):
-    """Explicit skill edits survive reopen, and a failed edit preserves prior authority."""
+    """Skill edits join saved history, and a failed edit preserves prior authority."""
     source = tmp_path / ".agents/skills/demo/SKILL.md"
     source.parent.mkdir(parents=True)
     source.write_text("---\nname: demo\ndescription: Demo.\n---\nUse demo.\n", encoding="utf-8")
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
+    sessions = SessionManager(session_store=store)
     interaction = output_interaction()
     loop = Loop.create_default(
         backend=loop_backend(),
-        session_manager=SessionManager(session_store=store),
+        session_manager=sessions,
         working_directory=tmp_path,
         interaction=interaction,
     )
     skills = [("demo", str(source))]
     assert loop.command_manager.handle_user_command("/use demo")
+    assert store.list() == []
+    sessions.add_user_message("First prompt")
     assert store.load(loop.session.id).active_skills == skills
     assert not loop.session.dispatches
     assert loop.command_manager.handle_user_command("/use demo")

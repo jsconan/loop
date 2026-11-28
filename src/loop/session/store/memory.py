@@ -141,12 +141,12 @@ class MemorySessionStore:
     ) -> str:
         """Persist a session snapshot in memory.
 
-        Unchanged snapshots retain their date.
+        Fresh sessions without history stay unpersisted. Unchanged snapshots retain their date.
 
         Args:
             session (Session): Session to persist.
-            validate (Callable[[], None] | None): Guard invoked immediately before committing.
-                An exception from the guard aborts the save.
+            validate (Callable[[], None] | None): Guard invoked before completing the save.
+                An exception from the guard aborts the operation.
             preserve_updated_at (bool): Keep the previously recorded update time for bookkeeping.
 
         Returns:
@@ -156,6 +156,10 @@ class MemorySessionStore:
             SessionRevisionConflictError: If the snapshot is based on a stale revision.
             ValueError: If an artifact is invalid or the session references missing content.
         """
+        if session.revision == 0 and not session.has_history:
+            if validate is not None:
+                validate()
+            return session.id
         if session.name is None:
             session.name = initial_session_name()
             session.name_source = SESSION_NAME_SOURCE_INITIAL
@@ -244,7 +248,7 @@ class MemorySessionStore:
         return session
 
     def list(self) -> list[SessionInfo]:
-        """List in-memory sessions from most to least recently updated.
+        """List in-memory session history from most to least recently updated.
 
         Returns:
             list[SessionInfo]: Lightweight persisted-session descriptions.

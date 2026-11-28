@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from filelock import Timeout
 
-from loop import Session, SQLiteSessionStore
+from loop import Message, Session, SQLiteSessionStore
 from loop.workspace import Workspace, WorkspaceRepository
 
 
@@ -218,7 +218,10 @@ def test_repository_attach_forget_rekey_and_conflicts(tmp_path: Path) -> None:
     attached = store.attach(first_path, first.id)
     assert attached.id == first.id
     data = tmp_path / "app" / "workspaces" / first.id
-    session = Session(workspace_id=first.id)
+    session = Session(
+        workspace_id=first.id,
+        messages=[Message(role="user", content="Save workspace history")],
+    )
     SQLiteSessionStore(data / "sessions.db", workspace_id=first.id).save(session)
     (data / "permissions.yaml").write_text("version: 2\n", encoding="utf-8")
     rekeyed = store.rekey(first_path)

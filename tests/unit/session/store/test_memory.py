@@ -30,6 +30,19 @@ def test_store_starts_empty_and_reports_missing_sessions():
         store.load("missing")
 
 
+def test_store_does_not_save_a_session_with_only_metadata():
+    """An empty session keeps its staged metadata and has no saved revision."""
+    store = MemorySessionStore()
+    session = Session(name="Draft", name_source="user", model="model-a")
+    validate = Mock()
+
+    assert store.save(session, validate=validate) == session.id
+    validate.assert_called_once_with()
+    assert store.list() == []
+    assert session.revision == 0
+    assert session.name == "Draft"
+
+
 def test_store_deduplicates_immutable_reference_content():
     """Equal reference bytes share one stable digest-backed artifact."""
     store = MemorySessionStore()
@@ -288,7 +301,7 @@ def test_store_load_externalizes_session_owned_legacy_artifacts():
 def test_store_rejects_stale_in_memory_snapshots():
     """The adapter contract rejects divergent snapshots consistently in memory."""
     store = MemorySessionStore()
-    session = Session()
+    session = Session(messages=[Message(role="user", content="Start")])
     store.save(session)
     first = store.load(session.id)
     stale = store.load(session.id)

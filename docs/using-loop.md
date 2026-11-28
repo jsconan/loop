@@ -106,6 +106,8 @@ Token counters use the provider's reported values. Cached tokens are included in
 
 If Loop finds history from an incomplete run at startup or during `/resume`, it offers to recover. If you decline, sending a message resumes with those new instructions; `/continue` starts recovery without adding a message. Either command also resumes a run paused with `/pause`, interrupted, settled with `/stop`, or waiting after the turn-limit prompt was declined. Both commands continue from the last saved boundary and do not silently repeat a tool call whose external outcome is unknown; those calls require per-tool confirmation.
 
+Loop saves a fresh session when it accepts queued input or records a conversation item, run event, tool action, or interactive decision. Names and skill selections made before that point carry into the first save. Legacy records that contain only session settings are hidden from history listings and can still be opened by ID.
+
 Common session commands:
 
 - `/sessions` lists persisted session names, IDs, update times, and message counts; `/sessions export <id> [path]` exports that session without resuming it.

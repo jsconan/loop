@@ -2825,6 +2825,8 @@ def test_manager_renames_persisted_sessions_without_switching_the_active_session
     store = MemorySessionStore()
     active = Session(name="Active", name_source="user")
     stored = Session(name="Stored", name_source="user")
+    active.add_message(Message(role="user", content="Current question"))
+    stored.add_message(Message(role="user", content="Prior question"))
     store.save(active)
     stored_id = store.save(stored)
     manager = SessionManager(session=active, session_store=store)
@@ -3658,18 +3660,24 @@ def test_manager_ignores_unregistered_handles_in_tool_output():
     assert manager.messages[0].artifacts == ()
 
 
-def test_manager_persists_explicit_instruction_state_without_a_generation():
-    """Explicit skill changes are saved independently of the generation lifecycle."""
-    store = Mock(spec=SessionStore)
+@pytest.mark.parametrize("with_history", [False, True])
+def test_manager_retains_explicit_instruction_state_until_the_next_request(with_history):
+    """Skill changes join existing history immediately or the first snapshot of a fresh session."""
+    store = MemorySessionStore()
     session = Session()
     manager = SessionManager(session=session, session_store=store)
     active_skills = iter([("review", "/skills/review/SKILL.md")])
+    if with_history:
+        manager.add_user_message("First question")
 
     manager.update_instruction_state("/project", active_skills)
 
     assert session.instruction_working_directory == "/project"
     assert session.active_skills == [("review", "/skills/review/SKILL.md")]
-    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
+    if not with_history:
+        assert store.list() == []
+        manager.add_user_message("First question")
+    assert store.load(session.id).active_skills == session.active_skills
 
 
 def test_manager_adds_a_response_without_reconciling_model_assignment():
@@ -3907,7 +3915,7 @@ def test_failed_working_directory_selection_keeps_the_active_session(tmp_path):
     manager = SessionManager(session_store=store)
     original_session = manager.session
     original_directory = manager.temporary_directory.get()
-    saved = Session(workspace_id="owner")
+    saved = Session(workspace_id="owner", messages=[Message(role="user", content="Saved")])
     store.save(saved)
     outside = tmp_path / "outside"
     outside.mkdir(mode=0o700)
@@ -3930,7 +3938,7 @@ def test_session_selection_cannot_retarget_an_active_execution(operation):
     original = manager.session
     reference = manager.temporary_directory
     directory = reference.get()
-    replacement = Session()
+    replacement = Session(messages=[Message(role="user", content="Replacement prompt")])
     store.save(replacement)
 
     with manager.execution(), manager.execution():

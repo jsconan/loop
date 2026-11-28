@@ -35,7 +35,13 @@ def test_session_commands_list_resume_rename_and_reset_sessions():
     first = Session(name="First topic", name_source="user", model="served-model", tokens=1234)
     first.add_message(Message(role="user", content="Prior question"))
     first_id = store.save(first)
-    store.save(Session(name="Second topic", name_source="user"))
+    store.save(
+        Session(
+            name="Second topic",
+            name_source="user",
+            messages=[Message(role="user", content="Second question")],
+        )
+    )
     sessions = SessionManager(session_store=store)
     manager = CommandManager(interaction=interaction)
     manager.register_provider(SessionCommands(sessions, Mock()))
@@ -68,6 +74,8 @@ def test_sessions_namespace_matches_shortcuts_and_renames_stored_sessions():
     store = MemorySessionStore()
     active = Session(name="Active", name_source="user", model="served-model")
     stored = Session(name="Stored", name_source="user", model="resumed-model")
+    active.add_message(Message(role="user", content="Current question"))
+    stored.add_message(Message(role="user", content="Prior question"))
     active_id = store.save(active)
     stored_id = store.save(stored)
     sessions = SessionManager(session=active, session_store=store)
@@ -99,8 +107,10 @@ def test_active_run_rejects_commands_that_replace_or_rename_its_session():
     interaction = Mock(spec=ConsoleInteraction)
     store = MemorySessionStore()
     active = Session(id="active-session", name="Active", name_source="user")
+    active.add_message(Message(role="user", content="Current question"))
     store.save(active)
     other = Session(id="other-session", name="Other", name_source="user")
+    other.add_message(Message(role="user", content="Prior question"))
     other_id = store.save(other)
     sessions = SessionManager(session=active, session_store=store)
     manager = CommandManager(interaction=interaction)
@@ -128,7 +138,7 @@ def test_sessions_export_completes_persisted_ids_after_the_export_action():
     """Session completion defers export arguments until an export action is selected."""
     interaction = Mock(spec=ConsoleInteraction)
     store = MemorySessionStore()
-    store.save(Session(id="saved-session", name="Saved", name_source="user"))
+    store.save(Session(id="saved-session", messages=[Message(role="user", content="Saved")]))
     provider = SessionCommands(SessionManager(session_store=store), Mock())
     manager = CommandManager(interaction=interaction)
     manager.register_provider(provider)
