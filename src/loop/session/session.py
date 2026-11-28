@@ -15,10 +15,12 @@ from ..models import (
     ConversationItem,
     Message,
     ModelAssignment,
+    ModelCallMetrics,
     ModelContextItem,
     Reasoning,
     Response,
     ToolCall,
+    ToolExecutionMetrics,
     ToolResult,
 )
 from ..utils import (
@@ -44,6 +46,7 @@ from .models import (
     InputRejectedEvent,
     InteractionRequestedEvent,
     InteractionSettledEvent,
+    ModelRequestCompletedEvent,
     PendingToolCall,
     ReferenceArtifact,
     RunCompletedEvent,
@@ -63,7 +66,7 @@ from .models import (
 from .naming import initial_session_name, normalize_session_name, validate_session_source
 from .window import ModelDispatch, ModelWindow
 
-_SCHEMA_VERSION = 18
+_SCHEMA_VERSION = 19
 _EVENT_ADAPTER = TypeAdapter(SessionEvent)
 _ITEM_TYPES = {
     "message": Message,
@@ -238,6 +241,23 @@ class Session:
                 self.usage_boundary = len(self.messages)
             if message.assignment is not None:
                 self.assignment = message.assignment
+            if message.metrics is not None:
+                self.events.append(
+                    ModelRequestCompletedEvent(
+                        id=str(new_uuid()),
+                        created_at=utc_now(),
+                        run_id=self.active_run_id,
+                        metrics=ModelCallMetrics(
+                            model=message.model
+                            or (
+                                message.assignment.model if message.assignment is not None else None
+                            ),
+                            duration_seconds=message.metrics.duration_seconds,
+                            time_to_first_chunk_seconds=message.metrics.time_to_first_chunk_seconds,
+                            usage=message.usage,
+                        ),
+                    )
+                )
         else:
             self.add_messages((message,))
 
@@ -640,6 +660,51 @@ class Session:
         active_run = self.active_run
         return active_run.run_id if active_run is not None else None
 
+    def active_run_model_metrics(self) -> tuple[ModelCallMetrics, ...]:
+        """Return stored request measurements for the current run in timeline order.
+
+        Returns:
+            tuple[ModelCallMetrics, ...]: Completed generation requests in the active run.
+        """
+        return tuple(
+            event.metrics
+            for event in self._active_run_events()
+            if isinstance(event, ModelRequestCompletedEvent)
+        )
+
+    def active_run_tool_metrics(self) -> list[ToolExecutionMetrics]:
+        """Return settled tool measurements already recorded for the current run.
+
+        Returns:
+            list[ToolExecutionMetrics]: Local tool results with a preceding call in the active run.
+        """
+        names = {}
+        tools = []
+        for event in self._active_run_events():
+            if isinstance(event, ConversationItemEvent):
+                item = self.messages[event.item_index]
+                if isinstance(item, ToolCall):
+                    names[item.call_id] = item.name
+            elif isinstance(event, ToolExecutionCompletedEvent) and event.call_id in names:
+                tools.append(
+                    ToolExecutionMetrics(
+                        name=names[event.call_id],
+                        duration_seconds=event.duration_seconds,
+                        succeeded=event.succeeded,
+                    )
+                )
+        return tools
+
+    def _active_run_events(self) -> Iterable[SessionEvent]:
+        """Return the suffix after the active run's start, in durable order."""
+        for index in range(len(self.events) - 1, -1, -1):
+            event = self.events[index]
+            if isinstance(event, RunStartedEvent):
+                return self.events[index + 1 :]
+            if isinstance(event, RunCompletedEvent):
+                break
+        return ()
+
     @property
     def pending_inputs(self) -> tuple[InputQueuedEvent, ...]:
         """Return accepted inputs that have not reached a durable terminal state.
@@ -990,7 +1055,7 @@ class Session:
         version = payload.get("version")
         if version == _SCHEMA_VERSION:
             return False
-        if version in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17}:
+        if version in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18}:
             return True
         raise ValueError(f"Unsupported session version {version}.")
 
@@ -1148,6 +1213,9 @@ class Session:
                 if event.run_id != active_run_id or failed_run_id != event.run_id:
                     raise TypeError("Invalid serialized run retry.")
                 failed_run_id = None
+            elif isinstance(event, ModelRequestCompletedEvent):
+                if event.run_id != active_run_id or failed_run_id is not None:
+                    raise TypeError("Invalid serialized model request completion.")
             elif isinstance(event, RunCompletedEvent):
                 if (
                     event.run_id is not None and event.run_id != active_run_id
@@ -1197,7 +1265,7 @@ class Session:
             )
 
         version = payload.get("version")
-        legacy_compactions = version != _SCHEMA_VERSION
+        legacy_compactions = version not in {18, _SCHEMA_VERSION}
         legacy_reasoning = version in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
         if version in {4, 5, 6, 7, 8, 9, 10, 11}:
             try:
@@ -1207,7 +1275,7 @@ class Session:
         if version == 11:
             payload["version"] = _SCHEMA_VERSION
             version = _SCHEMA_VERSION
-        elif version in {12, 13, 14, 16, 17}:
+        elif version in {12, 13, 14, 16, 17, 18}:
             payload = dict(payload)
             payload["version"] = _SCHEMA_VERSION
             version = _SCHEMA_VERSION

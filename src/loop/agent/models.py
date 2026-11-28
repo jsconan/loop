@@ -13,7 +13,7 @@ class AgentRunResult(BaseModel):
     Args:
         final_response (Response | None): Last completed model response, or ``None`` when no
             response completed.
-        turns (int): Number of completed model turns in the run.
+        turns (int): Number of model turns completed by this invocation, including on recovery.
         stop_reason (AgentRunStopReason): Reason control returned to the caller.
         metrics (RunMetrics | None): Statistics collected before control returned.
     """

@@ -371,8 +371,8 @@ class Usage(BaseModel):
         input_tokens (int | None): Input tokens consumed when reported.
         output_tokens (int | None): Output tokens generated when reported.
         total_tokens (int | None): Total tokens consumed when reported.
-        cached_tokens (int | None): Cached input tokens consumed when reported.
-        reasoning_tokens (int | None): Reasoning output tokens generated when reported.
+        cached_tokens (int | None): Subset of input tokens read from cache when reported.
+        reasoning_tokens (int | None): Subset of output tokens used for reasoning when reported.
     """
 
     input_tokens: int | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -386,8 +386,8 @@ class ResponseMetrics(BaseModel):
     """Describe client-observed timing for one completed response.
 
     Args:
-        duration_seconds (float): End-to-end response duration in seconds.
-        time_to_first_chunk_seconds (float | None): Time to the first streamed event, when known.
+        duration_seconds (float): Time from dispatch to receipt of the terminal response event.
+        time_to_first_chunk_seconds (float | None): Time to the first streamed output, when known.
     """
 
     duration_seconds: float = Field(default=0, ge=0, allow_inf_nan=False)
@@ -400,8 +400,8 @@ class ModelCallMetrics(BaseModel):
     Args:
         model (str | None): Model reported for the operation, when known.
         duration_seconds (float): Client-observed operation duration in seconds.
-        time_to_first_chunk_seconds (float | None): Time from request issuance to the first
-            streamed chunk, when known.
+        time_to_first_chunk_seconds (float | None): Time from dispatch to the first streamed
+            output observed by Loop, when known.
         usage (Usage): Provider-reported token usage.
     """
 
@@ -430,7 +430,7 @@ class RunMetrics(BaseModel):
     """Describe durable statistics for one completed agent run.
 
     Args:
-        active_duration_seconds (float): Sum of measured machine-controlled checkpoints.
+        active_duration_seconds (float): Sum of measured model and tool durations.
         elapsed_duration_seconds (float | None): Historical end-to-end wall duration when a
             legacy record supplied it; this may include human wait time.
         model_duration_seconds (float): Sum of completed model-operation durations.
@@ -439,9 +439,9 @@ class RunMetrics(BaseModel):
         tools (tuple[ToolExecutionMetrics, ...]): Dispatched tool operations.
         message_count (int): Total user and assistant messages after the run.
         item_count (int): Total canonical conversation items after the run.
-        usage (Usage): Exact aggregate provider usage for completed calls.
+        usage (Usage): Aggregate provider counts for fields reported by every completed call.
         model (str | None): Current response model after the run.
-        context_tokens (int | None): Current occupied context size.
+        context_tokens (int | None): Token occupancy reported by the latest completed request.
         context_window (int | None): Current model context capacity.
     """
 
@@ -838,7 +838,7 @@ class Response(BaseModel):
         model (str | None): Model identifier reported for the response.
         assignment (ModelAssignment | None): Resolved model and capacity of the admitted request.
         structured_output (Any | None): Validated structured answer, when requested.
-        metrics (ResponseMetrics): Client-observed operation timing.
+        metrics (ResponseMetrics | None): Client-observed operation timing, when measured.
     """
 
     answer: str
@@ -849,7 +849,7 @@ class Response(BaseModel):
     model: str | None = None
     assignment: ModelAssignment | None = Field(default=None, exclude=True)
     structured_output: Any | None = Field(default=None, exclude_if=lambda value: value is None)
-    metrics: ResponseMetrics = Field(default_factory=ResponseMetrics)
+    metrics: ResponseMetrics | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ToolResultPresentation(StrEnum):

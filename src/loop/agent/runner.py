@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import ExitStack, aclosing, nullcontext
 from datetime import datetime
 from functools import partial
@@ -29,13 +29,14 @@ from ..models import (
     AgentRunStopReason,
     Message,
     ModelAssignment,
-    ModelCallMetrics,
     ModelContextItem,
     Response,
+    ResponseCompleted,
     ResponseEvent,
     ResponseMetrics,
     RunMetrics,
     ToolCall,
+    ToolCallCompleted,
     ToolExecutionMetrics,
     Usage,
 )
@@ -80,6 +81,55 @@ _UNSTARTED_RETRY_WARNING = (
     "The retry could not start. The earlier tool outcome is still unknown; "
     "inspect it before requesting another action."
 )
+
+
+class _ResponseTiming:
+    """Measure response events before checkpoints and presentation work."""
+
+    _started_at: float
+    _streaming: bool
+    _first_output_at: float | None
+    _completed_at: float | None
+
+    def __init__(self, streaming: bool) -> None:
+        self._started_at = perf_counter()
+        self._streaming = streaming
+        self._first_output_at = None
+        self._completed_at = None
+
+    def observe(self, event: ResponseEvent) -> None:
+        """Record the terminal event and first event carrying output."""
+        if isinstance(event, ResponseCompleted):
+            self._completed_at = perf_counter()
+            if (
+                self._streaming
+                and self._first_output_at is None
+                and (
+                    event.answer
+                    or event.reasoning
+                    or any(isinstance(item, ToolCall) for item in event.items)
+                )
+            ):
+                self._first_output_at = self._completed_at
+        elif (
+            self._streaming
+            and self._first_output_at is None
+            and (isinstance(event, ToolCallCompleted) or event.text)
+        ):
+            self._first_output_at = perf_counter()
+
+    def finish(self) -> ResponseMetrics | None:
+        """Return timing for a complete response."""
+        if self._completed_at is None:
+            return None
+        return ResponseMetrics(
+            duration_seconds=self._completed_at - self._started_at,
+            time_to_first_chunk_seconds=(
+                self._first_output_at - self._started_at
+                if self._first_output_at is not None
+                else None
+            ),
+        )
 
 
 class AgentRunner:
@@ -517,8 +567,7 @@ class AgentRunner:
                 turns=0,
                 stop_reason=AgentRunStopReason.COMPLETED,
                 started_at=utc_now(),
-                calls=[],
-                tools=[],
+                tools=self._session_manager.session.active_run_tool_metrics(),
             )
 
         return self._run_from_boundary(recovery=state)
@@ -531,8 +580,7 @@ class AgentRunner:
                 turns=0,
                 stop_reason=AgentRunStopReason.COMPLETED,
                 started_at=utc_now(),
-                calls=[],
-                tools=[],
+                tools=self._session_manager.session.active_run_tool_metrics(),
             )
 
         return await self._run_from_boundary_async(recovery=state)
@@ -661,8 +709,7 @@ class AgentRunner:
         total_turns = 0
         turns_since_confirmation = 0
         response = None
-        calls = []
-        tools = []
+        tools = self._session_manager.session.active_run_tool_metrics()
         started_at = started_at or utc_now()
         with self._run_control.execution() if self._run_control is not None else nullcontext():
             self._interrupted_tools = tools
@@ -677,21 +724,10 @@ class AgentRunner:
                             turns=total_turns,
                             stop_reason=self._interruption_stop_reason(),
                             started_at=started_at,
-                            calls=calls,
                             tools=tools,
                         )
                     total_turns += 1
                     turns_since_confirmation += 1
-                    calls.append(
-                        ModelCallMetrics(
-                            model=response.model,
-                            duration_seconds=response.metrics.duration_seconds,
-                            time_to_first_chunk_seconds=(
-                                response.metrics.time_to_first_chunk_seconds
-                            ),
-                            usage=response.usage,
-                        )
-                    )
                     self._persist_response(response)
                     if self._steering_pending():
                         self._cancel_pending_tools()
@@ -700,7 +736,6 @@ class AgentRunner:
                             turns=total_turns,
                             stop_reason=AgentRunStopReason.STEERED,
                             started_at=started_at,
-                            calls=calls,
                             tools=tools,
                         )
                     executions = self.handle_tool_calls(response)
@@ -713,7 +748,6 @@ class AgentRunner:
                             turns=total_turns,
                             stop_reason=AgentRunStopReason.STEERED,
                             started_at=started_at,
-                            calls=calls,
                             tools=tools,
                         )
                     if not executions:
@@ -722,7 +756,6 @@ class AgentRunner:
                             turns=total_turns,
                             stop_reason=AgentRunStopReason.COMPLETED,
                             started_at=started_at,
-                            calls=calls,
                             tools=tools,
                         )
                     if 0 < self._max_turns <= turns_since_confirmation:
@@ -742,7 +775,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=AgentRunStopReason.MAX_TURNS,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             except AgentRunRecoveryRequired:
@@ -754,7 +786,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=AgentRunStopReason.RECOVERY_REQUIRED,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             except RunStopRequested:
@@ -764,7 +795,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=AgentRunStopReason.STOPPED,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             except RunInterrupted:
@@ -781,7 +811,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=stop_reason,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             finally:
@@ -797,8 +826,7 @@ class AgentRunner:
         total_turns = 0
         turns_since_confirmation = 0
         response = None
-        calls = []
-        tools = []
+        tools = self._session_manager.session.active_run_tool_metrics()
         started_at = started_at or utc_now()
         with (
             self._run_control.execution(async_owner=True)
@@ -817,21 +845,10 @@ class AgentRunner:
                             turns=total_turns,
                             stop_reason=self._interruption_stop_reason(),
                             started_at=started_at,
-                            calls=calls,
                             tools=tools,
                         )
                     total_turns += 1
                     turns_since_confirmation += 1
-                    calls.append(
-                        ModelCallMetrics(
-                            model=response.model,
-                            duration_seconds=response.metrics.duration_seconds,
-                            time_to_first_chunk_seconds=(
-                                response.metrics.time_to_first_chunk_seconds
-                            ),
-                            usage=response.usage,
-                        )
-                    )
                     await self._persist_response_async(response)
                     if self._steering_pending():
                         await self._cancel_pending_tools_async()
@@ -840,7 +857,6 @@ class AgentRunner:
                             turns=total_turns,
                             stop_reason=AgentRunStopReason.STEERED,
                             started_at=started_at,
-                            calls=calls,
                             tools=tools,
                         )
                     executions = await self.handle_tool_calls_async(response)
@@ -853,7 +869,6 @@ class AgentRunner:
                             turns=total_turns,
                             stop_reason=AgentRunStopReason.STEERED,
                             started_at=started_at,
-                            calls=calls,
                             tools=tools,
                         )
                     if not executions:
@@ -862,7 +877,6 @@ class AgentRunner:
                             turns=total_turns,
                             stop_reason=AgentRunStopReason.COMPLETED,
                             started_at=started_at,
-                            calls=calls,
                             tools=tools,
                         )
                     if 0 < self._max_turns <= turns_since_confirmation:
@@ -882,7 +896,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=AgentRunStopReason.MAX_TURNS,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             except RunInterrupted:
@@ -899,7 +912,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=stop_reason,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             except AgentRunRecoveryRequired:
@@ -911,7 +923,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=AgentRunStopReason.RECOVERY_REQUIRED,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             except RunStopRequested:
@@ -921,7 +932,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=AgentRunStopReason.STOPPED,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             except asyncio.CancelledError:
@@ -943,7 +953,6 @@ class AgentRunner:
                     turns=total_turns,
                     stop_reason=stop_reason,
                     started_at=started_at,
-                    calls=calls,
                     tools=tools,
                 )
             finally:
@@ -1563,15 +1572,13 @@ class AgentRunner:
             self._raise_missing_headroom()
         context.remember_environment(request)
         context.apply_window(request.window)
-        started_at = perf_counter()
-        first_chunk_at = None
+        timing = _ResponseTiming(self._stream)
 
-        def measured_events():
-            nonlocal first_chunk_at
+        def measured_events() -> Iterator[ResponseEvent]:
+            """Measure each event before checking cancellation and presenting it."""
             for event in events:
+                timing.observe(event)
                 self._checkpoint()
-                if first_chunk_at is None:
-                    first_chunk_at = perf_counter()
                 yield event
 
         with (
@@ -1594,13 +1601,7 @@ class AgentRunner:
                 debug=self._debug,
                 interaction=self._interaction,
             )
-        completed_at = perf_counter()
-        response.metrics = ResponseMetrics(
-            duration_seconds=completed_at - started_at,
-            time_to_first_chunk_seconds=(
-                first_chunk_at - started_at if self._stream and first_chunk_at is not None else None
-            ),
-        )
+        response.metrics = timing.finish()
         self._response_target = (request.backend, request.window.model)
         return response
 
@@ -1655,16 +1656,13 @@ class AgentRunner:
             self._raise_missing_headroom()
         context.remember_environment(request)
         context.apply_window(request.window)
-        started_at = perf_counter()
-        first_chunk_at = None
+        timing = _ResponseTiming(self._stream)
 
         async def measured_events_async() -> AsyncIterator[ResponseEvent]:
-            """Check cancellation and record first-event timing while yielding backend events."""
-            nonlocal first_chunk_at
+            """Measure each event before checking cancellation and presenting it."""
             async for event in events:
+                timing.observe(event)
                 await self._checkpoint_async()
-                if first_chunk_at is None:
-                    first_chunk_at = perf_counter()
                 yield event
 
         with request.backend.file_projection(request.window.settings.file_input_mode):
@@ -1687,13 +1685,7 @@ class AgentRunner:
                     closer = getattr(events, "aclose", None)
                     if callable(closer):
                         await closer()
-        completed_at = perf_counter()
-        response.metrics = ResponseMetrics(
-            duration_seconds=completed_at - started_at,
-            time_to_first_chunk_seconds=(
-                first_chunk_at - started_at if self._stream and first_chunk_at is not None else None
-            ),
-        )
+        response.metrics = timing.finish()
         self._response_target = (request.backend, request.window.model)
         return response
 
@@ -1744,11 +1736,10 @@ class AgentRunner:
         turns: int,
         stop_reason: AgentRunStopReason,
         started_at: datetime,
-        calls: list[ModelCallMetrics],
         tools: list[ToolExecutionMetrics],
     ) -> AgentRunResult:
         """Persist and return one completed run's aggregate operation statistics."""
-        metrics = self._build_run_metrics(calls, tools)
+        metrics = self._build_run_metrics(tools)
         if stop_reason not in {
             AgentRunStopReason.PAUSED,
             AgentRunStopReason.STOPPED,
@@ -1768,11 +1759,10 @@ class AgentRunner:
         turns: int,
         stop_reason: AgentRunStopReason,
         started_at: datetime,
-        calls: list[ModelCallMetrics],
         tools: list[ToolExecutionMetrics],
     ) -> AgentRunResult:
         """Persist and return one completed run through async session storage."""
-        metrics = self._build_run_metrics(calls, tools)
+        metrics = self._build_run_metrics(tools)
         if stop_reason not in {
             AgentRunStopReason.PAUSED,
             AgentRunStopReason.STOPPED,
@@ -1798,20 +1788,11 @@ class AgentRunner:
             else AgentRunStopReason.CANCELLED
         )
 
-    def _build_run_metrics(
-        self,
-        calls: list[ModelCallMetrics],
-        tools: list[ToolExecutionMetrics],
-    ) -> RunMetrics:
+    def _build_run_metrics(self, tools: list[ToolExecutionMetrics]) -> RunMetrics:
         """Build aggregate run metrics from completed model and tool operations."""
+        calls = self._session_manager.session.active_run_model_metrics()
         usage_values = {}
-        for field in (
-            "input_tokens",
-            "output_tokens",
-            "total_tokens",
-            "cached_tokens",
-            "reasoning_tokens",
-        ):
+        for field in Usage.model_fields:
             values = [getattr(call.usage, field) for call in calls]
             usage_values[field] = (
                 sum(value for value in values if value is not None)
@@ -1825,13 +1806,13 @@ class AgentRunner:
             active_duration_seconds=calls_duration + tools_duration,
             model_duration_seconds=calls_duration,
             tool_duration_seconds=tools_duration,
-            model_calls=tuple(calls),
+            model_calls=calls,
             tools=tuple(tools),
             message_count=sum(isinstance(item, Message) for item in messages),
             item_count=len(messages),
             usage=Usage(**usage_values),
             model=self._session_manager.model,
-            context_tokens=self._session_manager.tokens,
+            context_tokens=calls[-1].usage.total_tokens if calls else None,
             context_window=self._session_manager.context_window,
         )
         return metrics

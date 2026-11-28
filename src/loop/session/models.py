@@ -8,7 +8,14 @@ from pydantic import BaseModel, Field, field_validator
 
 from .. import constants
 from ..instructions.models import CapturedInstruction
-from ..models import AgentRunStopReason, CompactionItem, Response, RunMetrics, ToolCall
+from ..models import (
+    AgentRunStopReason,
+    CompactionItem,
+    ModelCallMetrics,
+    Response,
+    RunMetrics,
+    ToolCall,
+)
 from ..permissions import AuthorizationResult
 from ..utils import as_utc
 from .window import CompactionCoverage
@@ -382,6 +389,20 @@ class RunStartedEvent(SessionEventModel):
     _normalize_started_at = field_validator("started_at")(as_utc)
 
 
+class ModelRequestCompletedEvent(SessionEventModel):
+    """Record one measured generation request at its response boundary.
+
+    Args:
+        type (Literal["model_request_completed"]): Event discriminator.
+        run_id (str | None): Identity of the active run, when the response belongs to one.
+        metrics (ModelCallMetrics): Timing and provider-reported usage for this request.
+    """
+
+    type: Literal["model_request_completed"] = "model_request_completed"
+    run_id: str | None = None
+    metrics: ModelCallMetrics
+
+
 class RunCompletedEvent(SessionEventModel):
     """Record aggregate and operation-level statistics for one agent run.
 
@@ -478,6 +499,7 @@ SessionEvent = Annotated[
     | InteractionRequestedEvent
     | InteractionSettledEvent
     | RunStartedEvent
+    | ModelRequestCompletedEvent
     | RunCompletedEvent
     | RunFailedEvent
     | RunRetryStartedEvent

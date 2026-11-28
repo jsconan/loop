@@ -4150,6 +4150,7 @@ def test_run_requeries_after_a_tool_call_and_records_local_items(tmp_path):
         interaction=interaction,
         tool_registry=registry,
         working_directory=tmp_path,
+        session=Session(name="Tool session", name_source="user"),
     )
     loop.run()
 
@@ -4168,15 +4169,19 @@ def test_run_requeries_after_a_tool_call_and_records_local_items(tmp_path):
     assert metrics.context_tokens == 12
     assert metrics.context_window == 1000
     assert len(metrics.model_calls) == 2
+    assert [call.usage.total_tokens for call in metrics.model_calls] == [10, 12]
+    assert metrics.usage.total_tokens == 22
     assert [event.type for event in loop.session.events] == [
         "conversation_item",
         "run_started",
+        "model_request_completed",
         "conversation_item",
         "permission",
         "tool_execution_started",
         "conversation_item",
         "tool_execution_completed",
         "conversation_item",
+        "model_request_completed",
         "run_completed",
     ]
     visible_items = [

@@ -38,6 +38,8 @@ from loop import (
     MemorySessionStore,
     Message,
     ModelAssignment,
+    ModelCallMetrics,
+    ModelRequestCompletedEvent,
     Operation,
     PolicyDecision,
     Reasoning,
@@ -565,7 +567,7 @@ def test_manager_replays_visible_session_items_in_durable_order():
 
 
 def test_manager_replays_permissions_and_run_statistics():
-    """Replay includes prompted approvals and run summaries while hiding automatic decisions."""
+    """Replay displays prompted approvals and one summary for a run with request measurements."""
     interaction = MagicMock(spec=Interaction)
     now = datetime(2026, 8, 20, tzinfo=UTC)
     operation = Operation(
@@ -614,6 +616,11 @@ def test_manager_replays_permissions_and_run_statistics():
                         "id": "automatic",
                         "result": result.model_copy(update={"prompted": False}),
                     }
+                ),
+                ModelRequestCompletedEvent(
+                    id="request-receipt",
+                    created_at=now,
+                    metrics=ModelCallMetrics(duration_seconds=1),
                 ),
                 RunCompletedEvent(
                     id="run",

@@ -27,6 +27,7 @@ from loop import (
     InstructionsManager,
     Interaction,
     Message,
+    ModelRequestCompletedEvent,
     ModelSelectionError,
     OpenAIBackend,
     OwnedToolTask,
@@ -133,6 +134,9 @@ def agent_runner(
     session_manager.hydrate_context_async = AsyncMock(side_effect=list)
     session_manager.commit_model_window_async = AsyncMock()
     session_manager.session = Session()
+    session_manager.add_response.side_effect = lambda response: session_manager.session.add_message(
+        response.model_copy(update={"metrics": response.metrics or ResponseMetrics()})
+    )
     run = SimpleNamespace(run_id="run-id", started_at=utc_now())
 
     def begin_run():
@@ -3477,7 +3481,7 @@ def test_runner_does_not_present_partial_usage_as_an_exact_aggregate():
         answer="",
         reasoning="",
         tool_calls=(call,),
-        usage=Usage(input_tokens=10, output_tokens=4),
+        usage=Usage(input_tokens=10, output_tokens=4, total_tokens=14),
         metrics=ResponseMetrics(duration_seconds=1),
     )
     final = Response(
@@ -3495,9 +3499,95 @@ def test_runner_does_not_present_partial_usage_as_an_exact_aggregate():
     metrics = sessions.record_run.call_args.args[2]
     assert metrics.usage.input_tokens == 22
     assert metrics.usage.output_tokens is None
+    assert metrics.usage.total_tokens is None
+    assert metrics.context_tokens is None
     assert metrics.model_duration_seconds == 3
     assert metrics.tool_duration_seconds == 0.5
     assert metrics.active_duration_seconds == 3.5
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_run_totals_include_operations_saved_before_a_cold_stop(
+    tmp_path, monkeypatch, asynchronous
+):
+    """Reopening a stopped run includes each saved request and tool exactly once in final totals."""
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
+    sessions = SessionManager(session_store=store, workspace_id="workspace")
+    sessions.add_user_message("Read the file.")
+    (tmp_path / "file.txt").write_text("example")
+    backend = Mock()
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(agent_runner_module, "perf_counter", lambda: clock.now)
+    monkeypatch.setattr("loop.tooling.tool_registry.perf_counter", Mock(side_effect=[4.0, 4.25]))
+    call = ToolCall(call_id="read", name="read_text_file", arguments='{"path":"file.txt"}')
+    answer = Message(role="assistant", content="Done.")
+    first_usage = Usage(input_tokens=10, output_tokens=3, total_tokens=13, cached_tokens=0)
+    second_usage = Usage(input_tokens=14, output_tokens=2, total_tokens=16, cached_tokens=5)
+
+    def first_events():
+        """Complete a model request for a local read."""
+        clock.now = 11.25
+        yield ToolCallCompleted(call=call)
+        yield ResponseCompleted(items=(call,), usage=first_usage)
+
+    def final_events():
+        """Complete the next request after an idle gap with the saved tool result."""
+        clock.now = 52.5
+        yield ResponseCompleted(items=(answer,), answer=answer.content, usage=second_usage)
+
+    async def async_events(events):
+        """Provide the same completion sequence through the asynchronous backend."""
+        for event in events:
+            yield event
+
+    backend.get_response.side_effect = [first_events(), RunStopRequested(), final_events()]
+    backend.get_response_async.side_effect = [
+        async_events(first_events()),
+        RunStopRequested(),
+        async_events(final_events()),
+    ]
+    runner = file_runner(tmp_path, backend, sessions=sessions)
+
+    stopped = asyncio.run(runner.run_async()) if asynchronous else runner.run()
+
+    assert stopped.stop_reason == "stopped"
+    assert stopped.metrics.usage == first_usage
+    assert stopped.metrics.model_duration_seconds == 1.25
+    assert stopped.metrics.tool_duration_seconds == 0.25
+    started = sessions.session.active_run
+    reopened = SessionManager(
+        session=sessions.session.id, session_store=store, workspace_id="workspace"
+    )
+    assert not any(isinstance(event, RunCompletedEvent) for event in reopened.session.events)
+    runner = file_runner(tmp_path, backend, sessions=reopened)
+    clock.now = 50.0
+
+    resumed = (
+        asyncio.run(runner.recover_session_async(confirmed=True))
+        if asynchronous
+        else runner.recover_session(confirmed=True)
+    )
+
+    assert resumed.pending is False
+    metrics = resumed.result.metrics
+    assert [call.usage for call in metrics.model_calls] == [first_usage, second_usage]
+    assert [call.model for call in metrics.model_calls] == ["local-model", "local-model"]
+    assert metrics.usage == Usage(
+        input_tokens=24, output_tokens=5, total_tokens=29, cached_tokens=5
+    )
+    assert metrics.context_tokens == 16
+    assert metrics.tools == stopped.metrics.tools
+    assert metrics.model_duration_seconds == 3.75
+    assert metrics.tool_duration_seconds == 0.25
+    assert metrics.active_duration_seconds == 4.0
+    completed = reopened.session.events[-1]
+    assert isinstance(completed, RunCompletedEvent)
+    assert completed.started_at == started.started_at
+    assert completed.run_id == started.run_id
+    assert reopened.session.active_run_model_metrics() == ()
+    assert (
+        sum(isinstance(event, ModelRequestCompletedEvent) for event in reopened.session.events) == 2
+    )
 
 
 def test_runner_rejects_a_negative_turn_limit():
@@ -3511,42 +3601,10 @@ def test_runner_continues_after_max_turns_when_user_affirms():
     call = ToolCall(call_id="call", name="echo", arguments="{}")
     response_with_tools = Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
     response_without_tools = Response(answer="finished", reasoning="")
-    interaction = MagicMock(spec=Interaction)
-    interaction.confirm.return_value = True
-    backend = model_backend()
-    agent = Agent("Assistant", tools=mock_agent_tools())
-    instructions = InstructionsManager()
-    session_manager = Mock()
-    session_manager.messages = []
-    session_manager.model_context = []
-    session_manager.session = Session()
-    session_manager.model = None
-    session_manager.tokens = 0
-    session_manager.context_window = None
-    session_manager.execution.side_effect = nullcontext
-    session_manager.session = Session()
-    selection = Mock()
-    working_directory = PathHolder(Path.cwd())
-    runner = AgentRunner(
-        AgentContext(
-            agent,
-            backend,
-            instructions,
-            session_manager,
-            selection,
-            working_directory,
-            settings=ContextSettings(),
-        ),
-        instructions,
-        Mock(),
-        session_manager,
-        selection,
-        Mock(),
-        interaction,
-        working_directory,
-        max_turns=1,
+    runner, _, interaction = agent_runner(
+        responses=[response_with_tools, response_without_tools], max_turns=1
     )
-    runner.query = Mock(side_effect=[response_with_tools, response_without_tools])
+    interaction.confirm.return_value = True
     execution = ToolExecutionMetrics(name="echo", duration_seconds=0.5, succeeded=True)
     runner.handle_tool_calls = Mock(side_effect=[(execution,), ()])
     result = runner.run()
@@ -3659,6 +3717,49 @@ def test_runner_queries_backend_asynchronously(tmp_path, streaming):
     backend.get_response_async.assert_called_once()
     backend.get_response.assert_not_called()
     runner.compaction.compact_if_needed_async.assert_awaited_once()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("output", "stream", "first_output_seconds"),
+    [("text", True, 1.5), ("text", False, None), ("empty", True, None), ("tool", True, 4.0)],
+)
+def test_model_request_timing_uses_first_output_and_terminal_receipt(
+    tmp_path, monkeypatch, asynchronous, output, stream, first_output_seconds
+):
+    """Empty stream events and work after terminal receipt do not inflate request timing."""
+    backend = Mock()
+    runner = file_runner(tmp_path, backend)
+    runner.stream = stream
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(agent_runner_module, "perf_counter", lambda: clock.now)
+
+    def events():
+        """Advance an isolated clock through empty, meaningful, terminal and cleanup phases."""
+        clock.now = 10.25
+        yield AnswerDelta(text="")
+        if output == "text":
+            clock.now = 11.5
+            yield AnswerDelta(text="partial")
+        clock.now = 14.0
+        call = ToolCall(call_id="c", name="echo", arguments="{}")
+        yield ResponseCompleted(items=(call,) if output == "tool" else ())
+        clock.now = 90.0
+
+    async def async_events():
+        """Yield the same normalized stream through the async adapter."""
+        for event in events():
+            yield event
+
+    backend.get_response.return_value = events()
+    backend.get_response_async.return_value = async_events()
+
+    response = asyncio.run(runner.query_async()) if asynchronous else runner.query()
+
+    assert clock.now == 90.0
+    assert response.metrics == ResponseMetrics(
+        duration_seconds=4.0, time_to_first_chunk_seconds=first_output_seconds
+    )
 
 
 def test_runner_async_recovery_waits_with_async_confirmation_and_control(tmp_path):

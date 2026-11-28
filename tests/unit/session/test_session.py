@@ -23,9 +23,12 @@ from loop import (
     InteractionSettledEvent,
     Message,
     ModelAssignment,
+    ModelCallMetrics,
+    ModelRequestCompletedEvent,
     Reasoning,
     Response,
     ResponseMetadata,
+    ResponseMetrics,
     RunFailedEvent,
     RunMetrics,
     RunRetryStartedEvent,
@@ -174,6 +177,33 @@ def test_session_adds_response_items_without_managing_model_assignment():
     assert session.tokens == 42
     assert Session.deserialize(session.serialize()).usage_boundary == 2
     assert session.model == "model-a"
+
+
+def test_measured_response_keeps_stats_even_without_a_conversation_item_or_active_run():
+    """A measured empty response persists one receipt using its resolved model assignment."""
+    session = Session()
+    session.add_message(
+        Response(
+            answer="",
+            reasoning="",
+            assignment=ModelAssignment(model="requested-model"),
+            metrics=ResponseMetrics(duration_seconds=0.25),
+            usage=Usage(input_tokens=0, output_tokens=0, total_tokens=0),
+        )
+    )
+
+    restored = Session.deserialize(session.serialize())
+
+    assert restored.messages == []
+    (receipt,) = restored.events
+    assert isinstance(receipt, ModelRequestCompletedEvent)
+    assert receipt.run_id is None
+    assert receipt.metrics == ModelCallMetrics(
+        model="requested-model",
+        duration_seconds=0.25,
+        usage=Usage(input_tokens=0, output_tokens=0, total_tokens=0),
+    )
+    assert restored.active_run_model_metrics() == ()
 
 
 def test_session_groups_model_metadata_as_one_assignment():
@@ -700,7 +730,7 @@ def test_session_externalizes_shipped_v11_inline_references():
     assert reference.next_cursor is not None
     assert reference.media_type == "text/plain"
     assert restored.persistence_snapshot().reference_artifacts[0].content == b"preview"
-    assert json.loads(restored.serialize())["version"] == 18
+    assert json.loads(restored.serialize())["version"] == 19
 
 
 def test_session_migrates_v13_snapshots_without_changing_existing_history():
@@ -723,7 +753,7 @@ def test_session_migrates_v13_snapshots_without_changing_existing_history():
     assert restored.messages == original.messages
     assert restored.messages[-1].output == recorded
     assert "decoding_loss" not in json.loads(restored.messages[-1].output)["result"]["stdout"]
-    assert json.loads(restored.serialize())["version"] == 18
+    assert json.loads(restored.serialize())["version"] == 19
 
 
 def test_session_persistence_snapshot_deduplicates_transient_reference_content():
@@ -855,19 +885,20 @@ def test_session_migrates_v12_snapshots_without_changing_existing_history():
     restored = Session.deserialize(json.dumps(payload))
 
     assert restored.messages == original.messages
-    assert json.loads(restored.serialize())["version"] == 18
+    assert json.loads(restored.serialize())["version"] == 19
 
 
-def test_session_migrates_v14_snapshots_without_changing_existing_history():
-    """Version 14 sessions retain canonical history while adopting the current schema."""
+@pytest.mark.parametrize("version", [14, 18])
+def test_session_migrates_recent_snapshots_without_changing_existing_history(version):
+    """Recent session versions retain canonical history while adopting the current schema."""
     original = Session(messages=[Message(role="user", content="question")])
     payload = json.loads(original.serialize())
-    payload["version"] = 14
+    payload["version"] = version
 
     restored = Session.deserialize(json.dumps(payload))
 
     assert restored.messages == original.messages
-    assert json.loads(restored.serialize())["version"] == 18
+    assert json.loads(restored.serialize())["version"] == 19
 
 
 @pytest.mark.parametrize("value", ["not-json", "[]", '{"version":99}'])
@@ -1227,6 +1258,12 @@ def test_session_deserialization_rejects_invalid_lifecycle_event_timelines():
         created_at=created_at,
         run_id=run.run_id,
     )
+    receipt = ModelRequestCompletedEvent(
+        id="request-receipt",
+        created_at=created_at,
+        run_id=run.run_id,
+        metrics=ModelCallMetrics(duration_seconds=0.25),
+    )
     invalid_timelines = {
         "input_session": [queued.model_copy(update={"session_id": "different-session"})],
         "duplicate_input": [queued, queued.model_copy(update={"id": "duplicate-event"})],
@@ -1280,6 +1317,8 @@ def test_session_deserialization_rejects_invalid_lifecycle_event_timelines():
             run,
             completed.model_copy(update={"run_id": "different-run"}),
         ],
+        "model_request_wrong_run": [run, receipt.model_copy(update={"run_id": "different-run"})],
+        "model_request_failed_run": [run, failed, receipt],
         "failure_without_run": [failed],
         "duplicate_failure": [run, failed, failed.model_copy(update={"id": "failed-again"})],
         "retry_without_failure": [run, retry_started],

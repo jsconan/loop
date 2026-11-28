@@ -77,6 +77,7 @@ from .models import (
     InputRejectedEvent,
     InteractionRequestedEvent,
     InteractionSettledEvent,
+    ModelRequestCompletedEvent,
     ModelWindowConflictError,
     PermissionEvent,
     ResponsePersisted,
@@ -764,6 +765,7 @@ class SessionManager:
                     InputRecalledEvent,
                     InteractionRequestedEvent,
                     InteractionSettledEvent,
+                    ModelRequestCompletedEvent,
                     RunFailedEvent,
                     RunRetryStartedEvent,
                     RunStartedEvent,
@@ -2464,19 +2466,20 @@ class SessionManager:
 
         Args:
             stop_reason (AgentRunStopReason): Reason the agent run returned control.
-            started_at (datetime): UTC time at which the run began.
+            started_at (datetime): Fallback UTC start time for a run without a start event.
             metrics (RunMetrics): Completed run statistics.
 
         Returns:
             RunCompletedEvent: Persisted event suitable for immediate presentation.
         """
+        run = self._session.active_run
         event = RunCompletedEvent(
             id=str(new_uuid()),
             created_at=utc_now(),
             stop_reason=stop_reason,
-            started_at=started_at,
+            started_at=run.started_at if run is not None else started_at,
             metrics=metrics,
-            run_id=self._session.active_run_id,
+            run_id=run.run_id if run is not None else None,
         )
         self._persist_event(event)
         return event
@@ -2491,7 +2494,7 @@ class SessionManager:
 
         Args:
             stop_reason (AgentRunStopReason): Reason the agent run returned control.
-            started_at (datetime): UTC time at which the run began.
+            started_at (datetime): Fallback UTC start time for a run without a start event.
             metrics (RunMetrics): Completed run statistics.
 
         Returns:
@@ -2500,13 +2503,14 @@ class SessionManager:
         Raises:
             asyncio.CancelledError: If the owning task is cancelled after persistence settles.
         """
+        run = self._session.active_run
         event = RunCompletedEvent(
             id=str(new_uuid()),
             created_at=utc_now(),
             stop_reason=stop_reason,
-            started_at=started_at,
+            started_at=run.started_at if run is not None else started_at,
             metrics=metrics,
-            run_id=self._session.active_run_id,
+            run_id=run.run_id if run is not None else None,
         )
         await self._persist_event_async(event)
         return event
