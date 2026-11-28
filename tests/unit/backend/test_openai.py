@@ -3401,7 +3401,7 @@ def test_completed_response_ignores_empty_text_and_invalid_metadata():
     sdk.responses.create.return_value = sdk_response(
         output=[reasoning, message],
         output_text="",
-        usage=SimpleNamespace(total_tokens=-1),
+        usage=SimpleNamespace(input_tokens=True, output_tokens=False, total_tokens=-1),
         model=42,
     )
 

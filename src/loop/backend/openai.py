@@ -656,7 +656,9 @@ class OpenAIBackend(Backend):
         value = response.get(field)
         if field == "token_ids":
             return len(value) if isinstance(value, list) else None
-        return value if type(value) is int and value >= 0 else None
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        return None
 
     def _validate_attributes(self) -> None:
         """Validate the backend attributes after initialization."""
@@ -2885,7 +2887,9 @@ class OpenAIBackend(Backend):
 
         def token_count(obj: object, field: str) -> int | None:
             value = value_of(obj, field)
-            return value if isinstance(value, int) and value >= 0 else None
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+            return None
 
         return Usage(
             input_tokens=token_count(usage, "input_tokens"),
