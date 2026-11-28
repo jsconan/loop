@@ -177,13 +177,22 @@ class SQLiteSessionStore:
         """
         return self._path
 
-    def save(self, session: Session, *, validate: Callable[[], None] | None = None) -> str:
+    def save(
+        self,
+        session: Session,
+        *,
+        validate: Callable[[], None] | None = None,
+        preserve_updated_at: bool = False,
+    ) -> str:
         """Persist a session snapshot atomically.
+
+        Unchanged snapshots retain their date.
 
         Args:
             session (Session): Session to persist.
             validate (Callable[[], None] | None): Guard invoked within the transaction just
                 before commit. An exception from the guard rolls back the transaction.
+            preserve_updated_at (bool): Keep the previously recorded update time for bookkeeping.
 
         Returns:
             str: The session's stable identifier.
@@ -252,20 +261,26 @@ class SQLiteSessionStore:
                         connection.execute(
                             """
                             UPDATE sessions SET
-                                name = ?, name_source = ?, updated_at = ?, message_count = ?,
-                                session = ?, revision = ?
-                            WHERE id = ? AND revision = ?
+                                name = :name, name_source = :name_source,
+                                updated_at = CASE
+                                    WHEN NOT :preserve_updated_at AND session <> :payload THEN :now
+                                    ELSE updated_at
+                                END,
+                                message_count = :message_count, session = :payload,
+                                revision = :new_revision
+                            WHERE id = :id AND revision = :revision
                             """,
-                            (
-                                session.name,
-                                session.name_source or SESSION_NAME_SOURCE_INITIAL,
-                                now,
-                                len(session.messages),
-                                snapshot.payload,
-                                new_revision,
-                                session.id,
-                                session.revision,
-                            ),
+                            {
+                                "name": session.name,
+                                "name_source": session.name_source or SESSION_NAME_SOURCE_INITIAL,
+                                "preserve_updated_at": preserve_updated_at,
+                                "now": now,
+                                "message_count": len(session.messages),
+                                "payload": snapshot.payload,
+                                "new_revision": new_revision,
+                                "id": session.id,
+                                "revision": session.revision,
+                            },
                         )
                     ) as cursor:
                         updated = cursor.rowcount
@@ -452,7 +467,7 @@ class SQLiteSessionStore:
             session.workspace_id = self._workspace_id
         self._validate_workspace(session)
         if needs_migration or needs_workspace:
-            self.save(session)
+            self.save(session, preserve_updated_at=True)
         return session
 
     def _validate_workspace(self, session: Session) -> None:

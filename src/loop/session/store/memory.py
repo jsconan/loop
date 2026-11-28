@@ -132,13 +132,22 @@ class MemorySessionStore:
     def _find_session(self, session_id: str) -> StoredSession | None:
         return next(filter(lambda s: s["id"] == session_id, self._sessions), None)
 
-    def save(self, session: Session, *, validate: Callable[[], None] | None = None) -> str:
+    def save(
+        self,
+        session: Session,
+        *,
+        validate: Callable[[], None] | None = None,
+        preserve_updated_at: bool = False,
+    ) -> str:
         """Persist a session snapshot in memory.
+
+        Unchanged snapshots retain their date.
 
         Args:
             session (Session): Session to persist.
             validate (Callable[[], None] | None): Guard invoked immediately before committing.
                 An exception from the guard aborts the save.
+            preserve_updated_at (bool): Keep the previously recorded update time for bookkeeping.
 
         Returns:
             str: The session's stable identifier.
@@ -180,7 +189,8 @@ class MemorySessionStore:
             self._references = references
             self._reference_handles = handles
             if stored_session:
-                stored_session["updated_at"] = now
+                if not preserve_updated_at and stored_session["session"] != snapshot.payload:
+                    stored_session["updated_at"] = now
                 stored_session["message_count"] = len(session.messages)
                 stored_session["name"] = session.name
                 stored_session["name_source"] = session.name_source or SESSION_NAME_SOURCE_INITIAL
@@ -230,7 +240,7 @@ class MemorySessionStore:
             session.name_source = stored_session["name_source"]
             session.revision = stored_session["revision"]
         if needs_migration:
-            self.save(session)
+            self.save(session, preserve_updated_at=True)
         return session
 
     def list(self) -> list[SessionInfo]:

@@ -1270,6 +1270,8 @@ class SessionManager:
     ) -> None:
         """Record safe identity metadata before presenting a blocking interaction.
 
+        Interaction bookkeeping preserves the session's activity date.
+
         Args:
             request_id (str): Unique UI request identity.
             kind (str): Prompt, confirmation, or terminal request type.
@@ -1292,12 +1294,17 @@ class SessionManager:
             kind=kind,
             question=question,
         )
-        await self._commit_async(lambda session: session.request_interaction(event))
+        await self._commit_async(
+            lambda session: session.request_interaction(event),
+            preserve_updated_at=True,
+        )
 
     async def record_interaction_settled_async(
         self, request_id: str, outcome: str, selection: str | None = None
     ) -> None:
         """Close a durable UI request with a safe selected label, never reusable authority.
+
+        Interaction bookkeeping preserves the session's activity date.
 
         Args:
             request_id (str): Unique UI request identity.
@@ -1309,7 +1316,8 @@ class SessionManager:
             asyncio.CancelledError: If persistence settles after cancellation.
         """
         await self._commit_async(
-            lambda session: session.settle_interaction(request_id, outcome, selection)
+            lambda session: session.settle_interaction(request_id, outcome, selection),
+            preserve_updated_at=True,
         )
 
     @property
@@ -1546,6 +1554,8 @@ class SessionManager:
     def load_session(self, session: Session | str) -> None:
         """Load a session from the store.
 
+        Revoking abandoned interactions during selection preserves the session's activity date.
+
         Args:
             session (Session | str): The session to load, or its identifier.
 
@@ -1643,7 +1653,12 @@ class SessionManager:
                 for request in candidate.pending_interactions:
                     candidate.settle_interaction(request.request_id, "revoked")
                 if load_from_store or session.revision > 0:
-                    self._save_snapshot(self._session_store, self._persistence_lock, candidate)
+                    self._save_snapshot(
+                        self._session_store,
+                        self._persistence_lock,
+                        candidate,
+                        preserve_updated_at=True,
+                    )
                 for session_field in fields(Session):
                     setattr(
                         session,
@@ -1930,12 +1945,14 @@ class SessionManager:
         name: str,
         *,
         require_initial_name: bool,
-    ) -> None:
+    ) -> bool:
         """Apply a generated name while its captured session and name state still match."""
-        if session.id == context.session_id and (
-            not require_initial_name or session.has_initial_name()
+        if session.id != context.session_id or (
+            require_initial_name and not session.has_initial_name()
         ):
-            session.rename(name, source=SESSION_NAME_SOURCE_GENERATED)
+            return False
+        session.rename(name, source=SESSION_NAME_SOURCE_GENERATED)
+        return True
 
     def add_message(self, message: ConversationItem | Response) -> None:
         """Add conversation items and persist the resulting complete session.
@@ -2523,13 +2540,14 @@ class SessionManager:
         """Append and persist one standalone timeline event asynchronously."""
         await self._commit_async(lambda session: session.events.append(event))
 
-    def _commit(self, mutation: Callable[[Session], None]) -> None:
-        """Apply and persist one session mutation atomically in memory."""
+    def _commit(self, mutation: Callable[[Session], bool | None]) -> None:
+        """Apply and persist one mutation atomically unless it returns false to skip the write."""
         with self._commit_lock:
             current = self._session
             previous = deepcopy(current)
             try:
-                mutation(current)
+                if mutation(current) is False:
+                    return
                 telemetry_activity("session.persistence.started", component="session_manager")
                 self._save_snapshot(self._session_store, self._persistence_lock, current)
                 telemetry_activity(
@@ -2554,13 +2572,14 @@ class SessionManager:
 
     async def _commit_async(
         self,
-        mutation: Callable[[Session], None],
+        mutation: Callable[[Session], bool | None],
         *,
         persisted_response: Response | None = None,
         validate: Callable[[], None] | None = None,
         cancel_checkpoint: bool = False,
+        preserve_updated_at: bool = False,
     ) -> None:
-        """Persist a detached mutation and notify response observers after a successful commit."""
+        """Persist a detached mutation unless it returns false, then notify response observers."""
         cancellation = None
         committed_session_id = None
         cancelled = Event() if cancel_checkpoint else None
@@ -2583,6 +2602,7 @@ class SessionManager:
                     self._persistence_lock,
                     snapshot,
                     guard,
+                    preserve_updated_at,
                 )
             )
             while not pending.done():
@@ -2599,7 +2619,8 @@ class SessionManager:
             try:
                 current = self._session
                 candidate = deepcopy(current)
-                mutation(candidate)
+                if mutation(candidate) is False:
+                    return
                 telemetry_activity("session.persistence.started", component="session_manager")
                 try:
                     await persist_async(
@@ -2696,12 +2717,15 @@ class SessionManager:
         persistence_lock: Lock,
         session: Session,
         validate: Callable[[], None] | None = None,
+        preserve_updated_at: bool = False,
     ) -> str:
         """Serialize store writes and persist one detached or active snapshot."""
         with persistence_lock:
-            if validate is not None:
-                return session_store.save(session, validate=validate)
-            return session_store.save(session)
+            return session_store.save(
+                session,
+                validate=validate,
+                preserve_updated_at=preserve_updated_at,
+            )
 
     async def _run_blocking_async(self, function: Callable[..., Any], *args: Any) -> Any:
         """Settle one synchronous operation before returning or propagating cancellation."""

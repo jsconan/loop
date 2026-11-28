@@ -1143,7 +1143,7 @@ def test_manager_adds_and_persists_one_conversation_item():
     manager.add_message(message)
 
     assert manager.messages == [message]
-    store.save.assert_called_once_with(session)
+    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
 
 
 def test_manager_adds_and_persists_an_iterable_of_items():
@@ -1165,7 +1165,7 @@ def test_manager_adds_and_persists_an_iterable_of_items():
         Message(role="user", content="question"),
         Message(role="assistant", content="answer"),
     ]
-    store.save.assert_called_once_with(session)
+    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
 
 
 def test_manager_constructs_and_persists_complete_user_messages():
@@ -1287,13 +1287,13 @@ def test_sync_and_async_session_commits_serialize_without_blocking_the_event_loo
     executor = ThreadPoolExecutor(max_workers=1)
     manager = SessionManager(session_store=store)
 
-    def slow_save(session):
+    def slow_save(session, **options):
         """Hold the first async snapshot while the synchronous writer waits."""
         if session.messages and session.messages[0].content == "async":
             save_started.set()
             if not release_save.wait(timeout=5):
                 raise TimeoutError("The test did not release the async session write.")
-        return original_save(session)
+        return original_save(session, **options)
 
     sync_started = Event()
 
@@ -1423,19 +1423,12 @@ def test_slow_async_session_store_leaves_the_event_loop_available_for_control():
             self.started = Event()
             self.release = Event()
 
-        def save(self, session: Session) -> str:
-            """Wait for test release before persisting the detached snapshot.
-
-            Args:
-                session (Session): Snapshot being committed by the session manager.
-
-            Returns:
-                str: Identifier of the saved session.
-            """
+        def save(self, session: Session, **options) -> str:
+            """Wait for test release before persisting the detached snapshot."""
             self.started.set()
             if not self.release.wait(timeout=2):
                 raise TimeoutError("The async owner did not release the slow test store.")
-            return super().save(session)
+            return super().save(session, **options)
 
     store = SlowStore()
     executor = ThreadPoolExecutor(max_workers=1)
@@ -1749,7 +1742,7 @@ def test_manager_priority_write_failure_preserves_previous_projection(monkeypatc
     accepted = manager.queue_input("waiting", priority=1)
     original = manager.session.serialize()
 
-    def fail_save(_session):
+    def fail_save(_session, **_options):
         """Simulate a durable store refusing the transition."""
         raise OSError("disk full")
 
@@ -1790,7 +1783,7 @@ def test_manager_recall_write_failure_preserves_the_pending_input(monkeypatch, a
     accepted = manager.queue_input("waiting", priority=1)
     original = manager.session.serialize()
 
-    def fail_save(_session):
+    def fail_save(_session, **_options):
         """Simulate a durable store refusing the recall transition."""
         raise OSError("disk full")
 
@@ -1936,17 +1929,19 @@ def test_sqlite_uncertain_tool_execution_requires_recovery_after_restart(tmp_pat
 
 
 def test_sqlite_interaction_restart_revokes_pending_request_durably(tmp_path):
-    """A pending SQLite interaction is revoked and remains settled after restart."""
+    """Restart revokes a pending interaction durably and leaves session chronology intact."""
     path = tmp_path / "sessions.sqlite3"
     workspace_id = "workspace"
+    store = SQLiteSessionStore(path, workspace_id=workspace_id)
     manager = SessionManager(
-        session_store=SQLiteSessionStore(path, workspace_id=workspace_id),
+        session_store=store,
         workspace_id=workspace_id,
     )
 
     async def request_confirmation():
         """Persist a confirmation tied to the active run and operation."""
         run = await manager.begin_run_async()
+        before = store.list()
         await manager.record_interaction_requested_async(
             "confirmation-request",
             kind="confirm",
@@ -1954,8 +1949,10 @@ def test_sqlite_interaction_restart_revokes_pending_request_durably(tmp_path):
             run_id=run.run_id,
             operation_id="write-operation",
         )
+        assert store.list() == before
+        return before
 
-    asyncio.run(request_confirmation())
+    before = asyncio.run(request_confirmation())
     session_id = manager.session.id
     restored = SessionManager(
         session=session_id,
@@ -1971,6 +1968,7 @@ def test_sqlite_interaction_restart_revokes_pending_request_durably(tmp_path):
     assert restored.session.pending_interactions == ()
     assert len(settled) == 1
     assert settled[0].outcome == "revoked"
+    assert store.list() == before
 
     reopened = SessionManager(
         session=session_id,
@@ -1983,6 +1981,22 @@ def test_sqlite_interaction_restart_revokes_pending_request_durably(tmp_path):
         for event in reopened.session.events
         if event.type == "interaction_settled" and event.request_id == "confirmation-request"
     ] == settled
+
+    async def decline_recovery():
+        """Journal a declined recovery confirmation without recording new work."""
+        await reopened.record_interaction_requested_async(
+            "recovery-prompt",
+            kind="confirm",
+            session_id=session_id,
+            run_id=reopened.session.active_run_id,
+            operation_id=None,
+        )
+        await reopened.record_interaction_settled_async("recovery-prompt", "answered", "No")
+
+    asyncio.run(decline_recovery())
+
+    assert store.list() == before
+    assert store.load(session_id).events[-1].selection == "No"
 
 
 @pytest.mark.parametrize("supplied_session", [False, True])
@@ -2754,12 +2768,19 @@ def test_async_automatic_name_does_not_overwrite_a_user_rename():
 
 
 def test_async_automatic_name_does_not_cross_a_session_switch():
-    """A generated title remains attached to its captured session after a session switch."""
+    """A stale generated title never writes to the replacement session."""
     started = asyncio.Event()
     release = asyncio.Event()
     calls = []
     original = Session()
     manager = SessionManager(session=original, session_store=MemorySessionStore())
+    other = Session(
+        id="other",
+        name="Other",
+        name_source="user",
+        messages=[Message(role="user", content="Review previous work")],
+    )
+    manager.store.save(other)
     manager.add_user_message("Question")
     manager.add_message(Message(role="assistant", content="Answer"))
     context = manager.session_name_context()
@@ -2780,7 +2801,8 @@ def test_async_automatic_name_does_not_cross_a_session_switch():
             )
         )
         await started.wait()
-        manager.load_session(Session(id="other", name="Other", name_source="user"))
+        manager.load_session(other.id)
+        manager.refresh_model_context("route", ModelAssignment(model="current-model"))
         release.set()
         await task
         await manager.generate_session_name_async(
@@ -2791,8 +2813,10 @@ def test_async_automatic_name_does_not_cross_a_session_switch():
     asyncio.run(scenario())
 
     assert original.name_source == "initial"
-    assert manager.session.id == "other"
-    assert manager.session.name == "Other"
+    assert manager.session.id == other.id
+    assert manager.session.model == "current-model"
+    assert manager.store.load(other.id) == other
+    assert manager.session.revision == other.revision
     assert calls == ["started"]
 
 
@@ -3066,7 +3090,7 @@ def test_manager_adds_a_tool_result_with_its_instruction_state():
     assert completed.call_id == "call-id"
     assert completed.succeeded is True
     assert completed.duration_seconds == 0.25
-    store.save.assert_called_once_with(session)
+    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
 
 
 def test_manager_records_tool_execution_start_only_for_known_calls():
@@ -3080,7 +3104,7 @@ def test_manager_records_tool_execution_start_only_for_known_calls():
 
     assert isinstance(session.events[-1], ToolExecutionStartedEvent)
     assert session.events[-1].call_id == "call"
-    store.save.assert_called_once_with(session)
+    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
     with pytest.raises(ValueError, match="Unknown tool call"):
         manager.record_tool_execution_started("missing")
 
@@ -3108,7 +3132,7 @@ def test_manager_caches_oversized_tool_results_before_persistence():
         ),
     )
     interaction.info.assert_called_once()
-    store.save.assert_called_once_with(session)
+    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
 
 
 def test_manager_restores_artifact_metadata_from_a_loaded_session():
@@ -3645,7 +3669,7 @@ def test_manager_persists_explicit_instruction_state_without_a_generation():
 
     assert session.instruction_working_directory == "/project"
     assert session.active_skills == [("review", "/skills/review/SKILL.md")]
-    store.save.assert_called_once_with(session)
+    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
 
 
 def test_manager_adds_a_response_without_reconciling_model_assignment():
@@ -3660,7 +3684,7 @@ def test_manager_adds_a_response_without_reconciling_model_assignment():
 
     assert manager.messages == [answer]
     assert manager.model is None
-    store.save.assert_called_once_with(session)
+    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
 
 
 def test_manager_exposes_durable_assignment_metadata():
@@ -3718,7 +3742,7 @@ def test_manager_persists_checkpoint_and_window_together():
     restored = Session.deserialize(session.serialize())
     assert restored.compactions[0].instructions.references == (reference,)
     assert restored.active_skills == [("review", "/skills/review/SKILL.md")]
-    store.save.assert_called_once_with(session)
+    store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
 
 
 def test_manager_rolls_back_compaction_when_persistence_fails():
@@ -3963,12 +3987,12 @@ def test_sync_save_cannot_publish_or_rollback_over_a_replacement_session(fails):
     replacement = Session(name="Replacement", name_source="user")
     original_save = store.save
 
-    def save(session):
+    def save(session, **options):
         """Switch sessions while the prior session's synchronous write is in progress."""
         manager.load_session(replacement)
         if fails:
             raise OSError("save failed")
-        return original_save(session)
+        return original_save(session, **options)
 
     store.save = save
     with pytest.raises(OSError if fails else RuntimeError):

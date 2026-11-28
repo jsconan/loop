@@ -829,7 +829,7 @@ def test_run_supplies_registered_dynamic_completion_capabilities(tmp_path):
 
 
 def test_resume_command_loads_a_persisted_session_id(tmp_path):
-    """Submitting a persisted session ID resumes its history and selected model."""
+    """Resume restores the selected model and history without changing the activity date."""
     interaction = MagicMock(spec=Interaction)
     interaction.prompt.side_effect = ["/resume internal-id", False]
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
@@ -838,8 +838,10 @@ def test_resume_command_loads_a_persisted_session_id(tmp_path):
         name="Alpha session",
         name_source="user",
         model="session-model",
+        messages=[Message(role="user", content="Saved question")],
     )
     store.save(selected)
+    saved = store.list()
     sessions = SessionManager(interaction=interaction, session_store=store)
     loop = Loop.create_default(
         backend=loop_backend(),
@@ -852,6 +854,8 @@ def test_resume_command_loads_a_persisted_session_id(tmp_path):
 
     assert sessions.session.id == "internal-id"
     assert loop.model == "session-model"
+    assert store.list() == saved
+    assert sessions.session.revision == selected.revision
     assert interaction.prompt.call_args_list[0].args == ()
 
 

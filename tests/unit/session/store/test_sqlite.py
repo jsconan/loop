@@ -416,18 +416,30 @@ def test_store_preserves_session_ownership_after_the_workspace_moves(tmp_path):
     assert restored.workspace_id == "workspace"
 
 
-def test_store_lists_most_recent_sessions_first(tmp_path):
-    """Listings order sessions by their latest persisted update."""
+def test_store_lists_most_recent_sessions_first(tmp_path, monkeypatch):
+    """An unchanged save preserves chronology while a changed snapshot advances it."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
-    first_id = store.save(Session())
-    second_id = store.save(Session())
-    with closing(sqlite3.connect(store.path)) as connection, connection:
-        connection.execute(
-            "UPDATE sessions SET updated_at = ? WHERE id = ?",
-            ("2000-01-01T00:00:00+00:00", first_id),
-        )
+    first = Session(messages=[Message(role="user", content="First prompt")])
+    second = Session(messages=[Message(role="user", content="Second prompt")])
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr("loop.session.store.sqlite.utc_now", lambda: now)
+    store.save(first)
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    store.save(second)
+    before = store.list()
 
-    assert [item.id for item in store.list()] == [second_id, first_id]
+    now = datetime(2026, 1, 3, tzinfo=UTC)
+    store.save(store.load(first.id))
+
+    assert store.list() == before
+    assert [item.id for item in before] == [second.id, first.id]
+
+    updated = store.load(first.id)
+    updated.add_message(Message(role="user", content="Follow-up"))
+    store.save(updated)
+
+    assert [item.id for item in store.list()] == [first.id, second.id]
+    assert store.list()[0].updated_at == now
     with pytest.raises(SessionNotFoundError, match="unknown"):
         store.load("unknown")
 
@@ -455,6 +467,7 @@ def test_store_migrates_and_names_existing_sessions(tmp_path):
     restored = store.load("legacy")
     assert restored.name == "Recover legacy sessions"
     assert restored.revision == 2
+    assert store.list()[0].updated_at == datetime(2026, 1, 1, tzinfo=UTC)
     store.save(restored)
     with closing(sqlite3.connect(path)) as connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)").fetchall()}
@@ -791,7 +804,7 @@ def test_store_rejects_a_concurrent_write_during_workspace_upgrade(tmp_path, mon
 
         def execute(self, sql, parameters=()):
             """Inject one competing revision update at the migration boundary."""
-            if "UPDATE sessions SET" in sql and "revision = ?" in sql:
+            if "UPDATE sessions SET" in sql and "revision = :revision" in sql:
                 with closing(connect(path)) as competing, competing:
                     competing.execute(
                         "UPDATE sessions SET revision = revision + 1 WHERE id = ?", (session.id,)

@@ -66,13 +66,22 @@ class SessionStore(Protocol):
             tuple[Path, ...]: Dedicated namespaces or an empty tuple to use the store's own root.
         """
 
-    def save(self, session: Session, *, validate: Callable[[], None] | None = None) -> str:
+    def save(
+        self,
+        session: Session,
+        *,
+        validate: Callable[[], None] | None = None,
+        preserve_updated_at: bool = False,
+    ) -> str:
         """Persist a session under its stable identifier.
+
+        Unchanged snapshots retain their date.
 
         Args:
             session (Session): Session to persist.
             validate (Callable[[], None] | None): Guard invoked immediately before committing.
                 An exception from the guard aborts the save.
+            preserve_updated_at (bool): Keep the previously recorded update time for bookkeeping.
 
         Returns:
             str: The session's stable identifier.

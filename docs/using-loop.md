@@ -110,7 +110,7 @@ Common session commands:
 
 - `/sessions` lists persisted session names, IDs, update times, and message counts; `/sessions export <id> [path]` exports that session without resuming it.
 - `/session` shows details for the current session; `/session export [path]` exports only that session. `/export` exports the current session; `/export <id> [path] [format]` selects a persisted session without resuming it. For an explicit destination on the active session, use `/export destination=<path>`.
-- `/resume` selects a saved session. Name completion keeps the session ID hidden.
+- `/resume` selects a saved session. Name completion keeps the session ID hidden. Reviewing a saved session, including declining recovery, preserves its activity date. Continuing work updates that date.
 - `/new` starts a new, unpersisted session.
 - `/rename [name]` gives the current session a name that automatic naming will not replace. `/session rename [name]` is an alias.
 - If `path` is omitted, Loop creates `loop-session-<session-id>.md` in the current directory; long or filesystem-unsafe IDs use a stable hash in the filename. Use `format=archive` for a self-contained ZIP; the generated filename ends in `.zip`. If the destination already exists, Loop asks a yes-or-no question and defaults to no.

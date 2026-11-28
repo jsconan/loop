@@ -246,7 +246,7 @@ def test_store_round_trips_snapshots_and_updates_metadata():
 
 
 def test_store_load_externalizes_session_owned_legacy_artifacts():
-    """Loading a legacy snapshot commits session-owned artifacts before returning it."""
+    """Loading commits migrated artifacts while preserving the legacy snapshot's date."""
     store = MemorySessionStore()
     payload = json.loads(Session(messages=[Message(role="user", content="review")]).serialize())
     payload["version"] = 11
@@ -282,6 +282,7 @@ def test_store_load_externalizes_session_owned_legacy_artifacts():
     assert restored.messages[0].context[0].content == "snapshot"
     assert restored.revision == 2
     assert store.load_reference(content_identity(b"snapshot")[1]) == b"snapshot"
+    assert store.list()[0].updated_at == datetime(2026, 10, 1, tzinfo=UTC)
 
 
 def test_store_rejects_stale_in_memory_snapshots():
@@ -302,14 +303,24 @@ def test_store_rejects_stale_in_memory_snapshots():
         store.save(Session(id="missing", revision=1))
 
 
-def test_store_lists_recent_sessions_first_and_keeps_instances_isolated():
-    """Listings follow update recency and separate stores do not share sessions."""
+def test_store_lists_recent_sessions_first_and_keeps_instances_isolated(monkeypatch):
+    """Chronology follows changed snapshots and separate stores retain separate histories."""
     store = MemorySessionStore()
-    first = Session()
-    second = Session()
+    first = Session(messages=[Message(role="user", content="First prompt")])
+    second = Session(messages=[Message(role="user", content="Second prompt")])
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr("loop.session.store.memory.utc_now", lambda: now)
     first_id = store.save(first)
+    now = datetime(2026, 1, 2, tzinfo=UTC)
     second_id = store.save(second)
-    first.messages.append(Message(role="user", content="updated"))
+    before = store.list()
+    now = datetime(2026, 1, 3, tzinfo=UTC)
+    store.save(first)
+
+    assert store.list() == before
+    assert [item.id for item in before] == [second_id, first_id]
+
+    first.add_message(Message(role="user", content="updated"))
     store.save(first)
 
     assert [item.id for item in store.list()] == [first_id, second_id]

@@ -569,7 +569,7 @@ class SessionInfo:
     Args:
         id (str): Persistent session identifier.
         name (str): Human-readable session name.
-        updated_at (datetime): Time of the latest persisted update.
+        updated_at (datetime): Time of the latest activity reflected in the listing.
         message_count (int): Number of conversation items in the session.
     """
 

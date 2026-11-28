@@ -556,11 +556,11 @@ def test_async_cancellation_at_sqlite_checkpoint_replacement(tmp_path, monkeypat
     if outcome == "restore_fails":
         save = store.save
 
-        def fail_restore(session, *, validate=None):
+        def fail_restore(session, **options):
             """Inject a storage failure only for the compensating write."""
             if session.revision > saved.revision and session.compactions == saved.compactions:
                 raise OSError("Restoration failed")
-            return save(session, validate=validate)
+            return save(session, **options)
 
         monkeypatch.setattr(store, "save", fail_restore)
 
