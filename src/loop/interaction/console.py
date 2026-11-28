@@ -16,6 +16,7 @@ from typing import Any, Literal
 from markdown_it import MarkdownIt
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, WordCompleter
+from prompt_toolkit.history import DummyHistory
 from rich.columns import Columns
 from rich.console import Console
 from rich.constrain import Constrain
@@ -252,7 +253,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 numeric indexes. Defaults to ``None``.
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
-            secret (bool): Whether entered text is masked. Defaults to ``False``.
+            secret (bool): Whether to mask input and disable history. Defaults to ``False``.
 
         Returns:
             object | False: The selected value or entered message, or ``False`` when the user
@@ -269,16 +270,17 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             approved = self.confirm(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
         while True:
-            try:
-                text = prompt.session.prompt(
-                    prompt.message,
-                    completer=prompt.completer,
-                    complete_in_thread=True,
-                    is_password=secret,
-                )
-            except (KeyboardInterrupt, EOFError):
-                return False
-            accepted, value = self._prompt_value(prompt, text, default)
+            with self._prompt_history(prompt, secret=secret):
+                try:
+                    text = prompt.session.prompt(
+                        prompt.message,
+                        completer=prompt.completer,
+                        complete_in_thread=True,
+                        is_password=secret,
+                    )
+                except (KeyboardInterrupt, EOFError):
+                    return False
+                accepted, value = self._prompt_value(prompt, text, default)
             if accepted:
                 return value
 
@@ -313,7 +315,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 numeric indexes. Defaults to ``None``.
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
-            secret (bool): Whether entered text is masked. Defaults to ``False``.
+            secret (bool): Whether to mask input and disable history. Defaults to ``False``.
             initial (str | None): Text to place in the editor without treating it as an answer.
                 Defaults to ``None``.
 
@@ -333,17 +335,18 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             approved = await self.confirm_async(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
         while True:
-            try:
-                text = await prompt.session.prompt_async(
-                    prompt.message,
-                    completer=prompt.completer,
-                    complete_in_thread=True,
-                    is_password=secret,
-                    default=initial or "",
-                )
-            except (KeyboardInterrupt, EOFError):
-                return False
-            accepted, value = self._prompt_value(prompt, text, default)
+            with self._prompt_history(prompt, secret=secret):
+                try:
+                    text = await prompt.session.prompt_async(
+                        prompt.message,
+                        completer=prompt.completer,
+                        complete_in_thread=True,
+                        is_password=secret,
+                        default=initial or "",
+                    )
+                except (KeyboardInterrupt, EOFError):
+                    return False
+                accepted, value = self._prompt_value(prompt, text, default)
             if accepted:
                 return value
 
@@ -419,6 +422,25 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             self.warning("Select one of the listed choices by index or value.")
             return False, None
         return True, user_input
+
+    @staticmethod
+    @contextmanager
+    def _prompt_history(prompt: ConsolePrompt, *, secret: bool) -> Generator[None, None, None]:
+        """Temporarily isolate a masked prompt from its native history."""
+        if not secret:
+            yield
+            return
+
+        session = prompt.session
+        buffer = session.default_buffer
+        history = buffer.history
+        session_history = session.history
+        session.history = buffer.history = DummyHistory()
+        try:
+            yield
+        finally:
+            session.history, buffer.history = session_history, history
+            buffer.reset()
 
     def user(self, message: str) -> None:
         """Write a completed user message to the terminal.

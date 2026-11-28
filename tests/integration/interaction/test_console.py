@@ -128,17 +128,19 @@ def test_async_response_presentation_keeps_native_input_available():
     assert manager.messages == []
 
 
-def test_cancelled_native_async_prompt_releases_input_for_the_next_prompt():
-    """Cancelling a real prompt cleans up its reader so the same session remains usable."""
+@pytest.mark.parametrize("secret", [False, True])
+def test_cancelled_native_async_prompt_releases_input_for_the_next_prompt(secret):
+    """Cancellation cleans up the native reader and restores the caller's history."""
     with create_pipe_input() as pipe:
         prompt = PromptSession(input=pipe, output=DummyOutput())
+        original_history = prompt.history
         interaction = ConsoleInteraction(session=prompt, choices_session=prompt)
 
         async def scenario():
             """Cancel at native startup, then reuse the owned input session."""
             started = asyncio.Event()
             prompt.app.pre_run_callables.append(started.set)
-            task = asyncio.create_task(interaction.prompt_async())
+            task = asyncio.create_task(interaction.prompt_async(secret=secret))
             try:
                 await started.wait()
                 task.cancel()
@@ -147,6 +149,7 @@ def test_cancelled_native_async_prompt_releases_input_for_the_next_prompt():
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            assert prompt.history is prompt.default_buffer.history is original_history
             pipe.send_text("next\n")
             return await interaction.prompt_async()
 

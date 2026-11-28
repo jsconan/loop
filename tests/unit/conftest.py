@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from prompt_toolkit.buffer import Buffer
 
 import loop.utils.asyncio as asyncio_utils
 from loop.permissions import PermissionPreset
@@ -276,8 +277,10 @@ def isolated_prompt_sessions(unit_patch):
 
     def create_session(*args, **kwargs):
         """Fail unconfigured input immediately instead of touching the host terminal."""
+        buffer = Buffer(history=kwargs.get("history"))
         return SimpleNamespace(
-            default_buffer=SimpleNamespace(text=""),
+            default_buffer=buffer,
+            history=buffer.history,
             prompt=Mock(side_effect=forbidden_resource),
             prompt_async=AsyncMock(side_effect=forbidden_resource),
         )

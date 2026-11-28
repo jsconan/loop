@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 from prompt_toolkit.completion import CompleteEvent, DummyCompleter
 from prompt_toolkit.document import Document
+from prompt_toolkit.history import DummyHistory, InMemoryHistory
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.prompt import Confirm
@@ -99,12 +100,23 @@ def test_prompt_forwards_an_explicit_completer_to_the_prompt_session():
 
 
 def test_prompt_masks_sensitive_input():
-    """Sensitive prompts request masked terminal input."""
+    """Sensitive prompts mask text and temporarily isolate the native history."""
     session = Mock()
-    session.prompt.return_value = "secret"
+    history = InMemoryHistory(["Previous input"])
+    session.history = session.default_buffer.history = history
+
+    def read_secret(*_args, **_kwargs):
+        """Observe the prompt's history policy while it reads sensitive input."""
+        assert isinstance(session.default_buffer.history, DummyHistory)
+        assert session.history is session.default_buffer.history
+        return "secret"
+
+    session.prompt.side_effect = read_secret
 
     assert ConsoleInteraction(session=session).prompt("API key:", secret=True) == "secret"
     assert session.prompt.call_args.kwargs["is_password"] is True
+    assert session.history is session.default_buffer.history is history
+    session.default_buffer.reset.assert_called_once_with()
 
 
 def test_prompt_displays_a_short_choice_list_and_returns_a_mapped_value_for_a_number(capsys):
