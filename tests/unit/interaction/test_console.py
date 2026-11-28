@@ -14,6 +14,7 @@ import pytest
 from prompt_toolkit.completion import CompleteEvent, DummyCompleter
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import DummyHistory, InMemoryHistory
+from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.prompt import Confirm
@@ -1110,18 +1111,53 @@ def test_table_displays_mapping_rows_with_the_standard_table_style(capsys):
     assert "True" in output
 
 
-def test_table_constrains_output_width_and_can_use_the_console_width(capsys):
-    """Tables cap rows at an explicit width and accept the console width when unbounded."""
+def test_table_constrains_output_width(capsys):
+    """Tables cap rows at an explicit width."""
     item = SimpleNamespace(name="item", description="x" * 100)
     interaction = ConsoleInteraction(console=Console(width=200))
 
     interaction.table([item], max_width=20)
-    constrained = capsys.readouterr().out
-    interaction.table([item], max_width=None)
-    unconstrained = capsys.readouterr().out
+    assert all(len(line) <= 20 for line in capsys.readouterr().out.splitlines())
 
-    assert all(len(line) <= 20 for line in constrained.splitlines())
-    assert "x" * 100 in unconstrained
+
+@pytest.mark.parametrize(("width", "full_name"), [(80, False), (192, True)])
+def test_table_can_fit_long_names_on_one_line_within_the_console_width(capsys, width, full_name):
+    """Single-line rows preserve the ID and clip names only when the terminal is too narrow."""
+    identifier = "01b12345-90ab-7abc-8def-0123456789ab"
+    name = (
+        "Notes about a long session with wide characters 東京 and a final implementation decision"
+    )
+    interaction = ConsoleInteraction(console=Console(width=width))
+
+    interaction.table(
+        [
+            {
+                "id": identifier,
+                "name": name,
+                "updated_at": "2026-11-28 22:15:12.765432+00:00",
+                "message_count": 27,
+            }
+        ],
+        columns=("id", "name", "updated_at", "message_count"),
+        no_wrap_columns=("id",),
+        wrap=False,
+        max_width=None,
+    )
+
+    lines = capsys.readouterr().out.splitlines()
+    rows = [line for line in lines if line.startswith("│")]
+    assert len(rows) == 1
+    assert all(cell_len(line) <= width for line in lines)
+    shown_id, shown_name, shown_date, count = (cell.strip() for cell in rows[0].split("│")[1:-1])
+    assert shown_id == identifier
+    assert count == "27"
+    if full_name:
+        assert shown_name == name
+        assert shown_date == "2026-11-28 22:15:12.765432+00:00"
+        assert cell_len(rows[0]) > 120
+    else:
+        assert shown_name.endswith("…")
+        assert name.startswith(shown_name[:-1])
 
 
 @pytest.mark.parametrize(

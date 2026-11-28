@@ -26,7 +26,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Confirm
 from rich.syntax import Syntax
-from rich.table import Table
+from rich.table import Column, Table
 from rich.text import Text
 from rich.tree import Tree
 
@@ -727,6 +727,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         title: str | Text | None = None,
         prefix: str = "  ",
         columns: Iterable[str] = ("name", "description"),
+        no_wrap_columns: Iterable[str] = (),
+        wrap: bool = True,
         max_width: int | None = constants.TABULAR_MAX_WIDTH,
         max_rows: int | None = None,
     ) -> None:
@@ -738,6 +740,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             title (str | Text | None): Optional title to write above the table.
             prefix (str): Text to prepend to the first value in each row.
             columns (Iterable[str]): Attribute names to display as columns.
+            no_wrap_columns (Iterable[str]): Names of columns to keep on one line when they fit.
+            wrap (bool): Whether to wrap long cells. With ``False``, long cells end in an ellipsis.
             max_width (int | None): Maximum table width in characters. Defaults to
                 ``TABULAR_MAX_WIDTH``. Pass ``None`` to use the console's available width.
             max_rows (int | None): Maximum number of objects to display. Displays every object
@@ -754,12 +758,19 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         if title:
             self._console.print(title, markup=False, highlight=False)
         column_names = tuple(columns)
-        table = Table(*column_names)
-        for column in table.columns:
-            column.overflow = "ellipsis"
+        unwrapped = frozenset(no_wrap_columns)
+        table = Table(
+            *(
+                Column(name, no_wrap=name in unwrapped, overflow="ellipsis")
+                for name in column_names
+            ),
+        )
         visible_items = items if max_rows is None else islice(items, max_rows)
+        no_wrap = None if wrap else True
         for item in visible_items:
-            values = [Text(str(self._value_for(item, column))) for column in column_names]
+            values = [
+                Text(str(self._value_for(item, column)), no_wrap=no_wrap) for column in column_names
+            ]
             if values:
                 values[0].plain = f"{prefix}{values[0].plain}"
             table.add_row(*values)

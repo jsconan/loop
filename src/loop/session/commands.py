@@ -495,11 +495,14 @@ class SessionCommands:
         context.interaction.info(f"Renamed session '{session_id}'.")
 
     def _list_sessions(self, context: CommandContext) -> None:
-        """Display persisted sessions from oldest to newest."""
+        """Display persisted session IDs and summaries from oldest to newest."""
         context.interaction.table(
             reversed(self._session_manager.store.list()),
             title="Persisted sessions:",
-            columns=("name", "updated_at", "message_count"),
+            columns=("id", "name", "updated_at", "message_count"),
+            no_wrap_columns=("id",),
+            wrap=False,
+            max_width=None,
         )
 
     def _show_session(self, context: CommandContext) -> None:

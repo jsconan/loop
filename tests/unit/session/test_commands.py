@@ -29,13 +29,13 @@ from loop.session.store import SQLiteSessionStore
 
 
 def test_session_commands_list_resume_rename_and_reset_sessions():
-    """Session commands restore the selected prompts and clear them for a fresh session."""
+    """Use a listed ID to restore the selected prompts, then clear them for a fresh session."""
     interaction = Mock(spec=ConsoleInteraction)
     store = MemorySessionStore()
     first = Session(name="First topic", name_source="user", model="served-model", tokens=1234)
     first.add_message(Message(role="user", content="Prior question"))
     first_id = store.save(first)
-    store.save(
+    second_id = store.save(
         Session(
             name="Second topic",
             name_source="user",
@@ -47,18 +47,25 @@ def test_session_commands_list_resume_rename_and_reset_sessions():
     manager.register_provider(SessionCommands(sessions, Mock()))
 
     manager.call("sessions")
-    listed = interaction.table.call_args.args[0]
-    manager.call("resume", first_id)
+    listed = list(interaction.table.call_args.args[0])
+    manager.call("resume", listed[0].id)
     assert sessions.session.model == "served-model"
     manager.call("rename", '"Renamed topic"')
     manager.call("new")
 
     assert interaction.table.call_args.kwargs["columns"] == (
+        "id",
         "name",
         "updated_at",
         "message_count",
     )
-    assert [session.name for session in listed] == ["First topic", "Second topic"]
+    assert interaction.table.call_args.kwargs["no_wrap_columns"] == ("id",)
+    assert interaction.table.call_args.kwargs["wrap"] is False
+    assert interaction.table.call_args.kwargs["max_width"] is None
+    assert [(session.id, session.name) for session in listed] == [
+        (first_id, "First topic"),
+        (second_id, "Second topic"),
+    ]
     interaction.user.assert_called_once_with("Prior question")
     assert interaction.replace_input_history.call_args_list == [call(("Prior question",)), call(())]
     assert store.load(first_id).name == "Renamed topic"
@@ -163,6 +170,7 @@ def test_sessions_namespace_matches_shortcuts_and_renames_stored_sessions():
     manager.call("sessions", "new")
 
     assert interaction.table.call_args.kwargs["columns"] == (
+        "id",
         "name",
         "updated_at",
         "message_count",

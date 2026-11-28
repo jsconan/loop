@@ -110,7 +110,7 @@ Loop saves a fresh session when it accepts queued input or records a conversatio
 
 Common session commands:
 
-- `/sessions` lists persisted session names, IDs, update times, and message counts; `/sessions export <id> [path]` exports that session without resuming it.
+- `/sessions` lists saved session IDs, names, update times, and message counts. The table uses one row per session and shortens fields with an ellipsis when space is tight. Copy an ID into `/resume <id>` to reopen the session. Use `/sessions export <id> [path]` to export it.
 - `/session` shows details for the current session; `/session export [path]` exports only that session. `/export` exports the current session; `/export <id> [path] [format]` selects a persisted session without resuming it. For an explicit destination on the active session, use `/export destination=<path>`.
 - Type a space after `/resume` or `/sessions resume` to browse every other saved session, most recently updated first. Use the arrow keys to scroll through the names or type part of a name or ID to narrow the list. Reviewing a saved session, including declining recovery, preserves its activity date. Continuing work updates that date.
 - `/new` starts a new, unpersisted session.

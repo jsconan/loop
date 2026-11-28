@@ -455,6 +455,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         title: str | Text | None = None,
         prefix: str = "  ",
         columns: Iterable[str] = ("name", "description"),
+        no_wrap_columns: Iterable[str] = (),
+        wrap: bool = True,
         max_width: int | None = constants.TABULAR_MAX_WIDTH,
         max_rows: int | None = None,
     ) -> None:
@@ -466,6 +468,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             title (str | Text | None): Optional title to display above the table.
             prefix (str): Text to prepend to the first value in each row.
             columns (Iterable[str]): Attribute names to display as columns.
+            no_wrap_columns (Iterable[str]): Names of columns to keep on one line when they fit.
+            wrap (bool): Whether to wrap long cells. With ``False``, long cells end in an ellipsis.
             max_width (int | None): Maximum table width in characters. Defaults to
                 ``TABULAR_MAX_WIDTH``. Pass ``None`` to use the interaction's available width.
             max_rows (int | None): Maximum number of objects to display. Displays every object
@@ -480,6 +484,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             title=title,
             prefix=prefix,
             columns=columns,
+            no_wrap_columns=no_wrap_columns,
+            wrap=wrap,
             max_width=max_width,
             max_rows=max_rows,
         )
