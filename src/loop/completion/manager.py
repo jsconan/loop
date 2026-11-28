@@ -13,11 +13,12 @@ from .models import CompletionMatch, CompletionValue
 
 
 class CompletionManager(Completer):
-    """Aggregate, rank, and bound independently registered completion adapters.
+    """Aggregate and rank suggestions, with a shared limit for ordinary matches.
 
     Args:
         adapters (Iterable[CompletionAdapter]): Adapters registered in tie-breaking order.
-        max_results (int): Maximum candidates yielded for one request. Defaults to 100.
+        max_results (int): Maximum candidates from matches that use the shared limit.
+            Defaults to 100. A nonpositive value disables the limit.
     """
 
     _adapters: list[CompletionAdapter]
@@ -75,8 +76,11 @@ class CompletionManager(Completer):
 
         ranked = sorted(collected, key=self._rank)
         seen = set()
-        yielded = 0
+        limit = self._max_results or None
+        limited_count = 0
         for value, match, _ in ranked:
+            if match.limit_results and limited_count == limit:
+                continue
             searchable = f"{value.display or ''} {value.value}".casefold()
             if match.fragment.casefold() not in searchable:
                 continue
@@ -85,15 +89,14 @@ class CompletionManager(Completer):
             if key in seen:
                 continue
             seen.add(key)
+            if match.limit_results:
+                limited_count += 1
             yield Completion(
                 text,
                 start_position=key[1],
                 display=f"{match.prefix}{value.display or value.value}",
                 display_meta=value.description,
             )
-            yielded += 1
-            if yielded == self._max_results:
-                return
 
     @staticmethod
     def _rank(

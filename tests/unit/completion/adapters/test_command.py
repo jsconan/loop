@@ -96,18 +96,23 @@ def test_schema_completion_infers_enum_literal_union_and_boolean_values():
 
 
 def test_schema_completion_accepts_annotated_dynamic_metadata():
-    """Annotated fields provide dynamic values for positional and named completion."""
-    dynamic = CommandCompletion(provider=lambda: (CompletionValue("session-two", "session"),))
+    """Annotated fields provide a full dynamic catalog for positional and named completion."""
+    dynamic = CommandCompletion(
+        provider=lambda: (CompletionValue("session-one"), CompletionValue("session-two")),
+        limit_results=False,
+    )
 
     def load(session_id: Annotated[str, dynamic]) -> None:
         """Load a session."""
 
-    completer = command_completer(command_for(load))
+    commands = (command_for(load),)
+    completer = CompletionManager((CommandCompletionAdapter(lambda: commands),), max_results=1)
 
-    assert [item.text for item in complete(completer, "/load ")] == ["session-two"]
+    assert [item.text for item in complete(completer, "/load ")] == ["session-one", "session-two"]
     assert [item.text for item in complete(completer, "/load two")] == ["session-two"]
-    assert [item.text for item in complete(completer, "/load session_id=two")] == [
-        "session_id=session-two"
+    assert [item.text for item in complete(completer, "/load session_id=")] == [
+        "session_id=session-one",
+        "session_id=session-two",
     ]
 
 

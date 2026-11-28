@@ -89,12 +89,14 @@ class CompletionMatch:
         replaced (str): Text before the cursor replaced by a selected candidate.
         prefix (str): Text prepended to each inserted and displayed candidate.
         state (object | None): Adapter-private state captured while matching.
+        limit_results (bool): Whether this match uses the shared suggestion limit.
     """
 
     fragment: str
     replaced: str
     prefix: str = ""
     state: object | None = None
+    limit_results: bool = True
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,7 @@ class CommandCompletion:
         next (CommandCompletion | None): Unconditional next completion level.
         schema_provider (SchemaCompletionProvider | str | None): Runtime model provider selected
             from tokens consumed before this level.
+        limit_results (bool): Whether suggestions at this level use the shared limit.
     """
 
     values: tuple[CompletionValue, ...] = ()
@@ -116,6 +119,7 @@ class CommandCompletion:
     children: Mapping[str, CommandCompletion] = field(default_factory=dict)
     next: CommandCompletion | None = None
     schema_provider: SchemaCompletionProvider | str | None = None
+    limit_results: bool = True
 
     @staticmethod
     def set_completion(target: object, completion: Self) -> None:

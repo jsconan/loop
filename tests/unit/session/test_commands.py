@@ -99,6 +99,49 @@ def test_resume_completion_excludes_the_active_session(command):
     }
 
 
+@pytest.mark.parametrize("command", ["/resume ", "/sessions resume "])
+def test_resume_completion_browses_and_filters_the_full_saved_history(command):
+    """Browsing and title searches reach older sessions beyond the normal completion limit."""
+    interaction = Mock(spec=ConsoleInteraction)
+    store = MemorySessionStore()
+    oldest = Session(
+        id="oldest-session",
+        name="Original plan",
+        name_source="user",
+        messages=[Message(role="user", content="Make a plan")],
+    )
+    store.save(oldest)
+    for number in range(102):
+        store.save(
+            Session(
+                id=f"review-{number:03}",
+                name="Design review",
+                name_source="user",
+                messages=[Message(role="user", content="Review the design")],
+            )
+        )
+    sessions = SessionManager(session="review-025", session_store=store)
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(SessionCommands(sessions, Mock()))
+    completer = CompletionManager((manager.completion_adapter,))
+
+    manager.call("sessions")
+    listed = interaction.table.call_args.args[0]
+    expected = [entry.id for entry in reversed(list(listed)) if entry.id != sessions.session.id]
+
+    def complete(fragment=""):
+        """Read the IDs offered by the real command completer."""
+        return [
+            item.text for item in completer.get_completions(Document(command + fragment), Mock())
+        ]
+
+    assert complete() == expected
+    assert expected[-1] == oldest.id
+    assert complete("dEsIgN") == expected[:-1]
+    assert complete("original") == [oldest.id]
+    assert complete("oldest-session") == [oldest.id]
+
+
 def test_sessions_namespace_matches_shortcuts_and_renames_stored_sessions():
     """The session namespace exposes lifecycle commands and the current-session export shortcut."""
     interaction = Mock(spec=ConsoleInteraction)

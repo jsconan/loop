@@ -224,9 +224,9 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
     Args:
         console (Console | None): Rich console used for terminal output. Defaults to a new console.
         session (PromptSession[str] | None): Prompt session used for editable user input. Defaults
-            to a new session with in-memory input history. When a conversation sets its editor
-            history, an injected backend records new messages according to its policy. Commands
-            stay in the active conversation's editor history.
+            to a new session with in-memory input history and limits set by its completer. When a
+            conversation sets its editor history, an injected backend records new messages
+            according to its policy. Commands stay in the active conversation's editor history.
         choices_session (PromptSession[str] | None): Prompt session used for editable user input
             with selectable choices. Defaults to a new session.
         markdown (bool): Whether to render model output as Markdown.
@@ -253,6 +253,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
     ) -> None:
         self._console = console or Console()
         self._session = session or PromptSession()
+        if session is None:
+            self._session.default_buffer.max_number_of_completions = sys.maxsize
         self._supplied_history = session.default_buffer.history if session is not None else None
         self._is_user_command = None
         self._choices_session = choices_session or PromptSession()

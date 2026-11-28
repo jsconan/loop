@@ -178,7 +178,7 @@ class CommandCompletionAdapter(CompletionAdapter):
                 parts = arguments.split(maxsplit=len(consumed))
                 remaining = parts[len(consumed)] if len(parts) > len(consumed) else ""
                 return self._match_model_arguments(model, remaining, before)
-        return CompletionMatch(fragment, fragment, state=node)
+        return CompletionMatch(fragment, fragment, state=node, limit_results=node.limit_results)
 
     def complete(self, match: CompletionMatch) -> Iterable[CompletionValue]:
         """Return static and dynamic values from the matched grammar state.
@@ -244,7 +244,10 @@ class CommandCompletionAdapter(CompletionAdapter):
             if grammar is None:
                 return None
             return CompletionMatch(
-                value_fragment, fragment, state=SchemaCompletionState(grammar, f"{name}=")
+                value_fragment,
+                fragment,
+                state=SchemaCompletionState(grammar, f"{name}="),
+                limit_results=grammar.limit_results,
             )
 
         remaining = [field_name for field_name in fields if field_name not in assigned]
@@ -258,7 +261,12 @@ class CommandCompletionAdapter(CompletionAdapter):
             if index != 0 or not positional_values
         ]
         values.extend(positional_values)
-        return CompletionMatch(fragment, fragment, state=tuple(values))
+        return CompletionMatch(
+            fragment,
+            fragment,
+            state=tuple(values),
+            limit_results=grammar is None or grammar.limit_results,
+        )
 
     @staticmethod
     def _field_completion(field) -> CommandCompletion | None:

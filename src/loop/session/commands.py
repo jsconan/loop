@@ -87,6 +87,7 @@ class SessionCommands:
         Returns:
             tuple[CommandRegistration, ...]: Session lifecycle commands.
         """
+        resume_completion = CommandCompletion(provider="resumable_sessions", limit_results=False)
         return (
             CommandRegistration(self.new, name="new"),
             CommandRegistration(self.rename, name="rename"),
@@ -118,7 +119,7 @@ class SessionCommands:
                     ),
                     children={
                         "new": CommandCompletion(),
-                        "resume": CommandCompletion(provider="resumable_sessions"),
+                        "resume": resume_completion,
                         "rename": CommandCompletion(
                             provider="sessions",
                             next=CommandCompletion(),
@@ -133,7 +134,7 @@ class SessionCommands:
             CommandRegistration(
                 self.resume,
                 name="resume",
-                completion=CommandCompletion(provider="resumable_sessions"),
+                completion=resume_completion,
             ),
         )
 

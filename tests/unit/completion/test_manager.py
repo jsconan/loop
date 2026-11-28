@@ -88,6 +88,35 @@ def test_manager_aggregates_ranks_deduplicates_and_bounds_registered_adapters():
     assert results[0].display_meta_text == "first"
 
 
+def test_manager_includes_every_catalog_match_alongside_bounded_suggestions():
+    """Full catalogs keep their ranking without spending the budget for ordinary suggestions."""
+    manager = CompletionManager(
+        (
+            StaticAdapter(
+                CompletionMatch("", ""),
+                (
+                    CompletionValue("first-suggestion", sort_order=1),
+                    CompletionValue("second-suggestion", sort_order=2),
+                ),
+            ),
+            StaticAdapter(
+                CompletionMatch("", "", limit_results=False),
+                (
+                    CompletionValue("newest-entry", sort_order=0),
+                    CompletionValue("oldest-entry", sort_order=3),
+                ),
+            ),
+        ),
+        max_results=1,
+    )
+
+    assert [item.text for item in complete(manager)] == [
+        "newest-entry",
+        "first-suggestion",
+        "oldest-entry",
+    ]
+
+
 def test_manager_alphabetizes_browsing_and_equally_relevant_matches():
     """Browsing catalogs and equally relevant filtered values use alphabetical order."""
     values = (

@@ -38,6 +38,22 @@ def test_console_interaction_does_not_claim_worker_calls_are_routed():
     assert ConsoleInteraction().worker_calls_routed is False
 
 
+def test_default_message_editor_uses_the_completers_own_limits(monkeypatch):
+    """Full catalogs reach the message editor while a supplied editor keeps its configuration."""
+    editor, choices, supplied = Mock(), Mock(), Mock()
+    editor.default_buffer.max_number_of_completions = 10_000
+    choices.default_buffer.max_number_of_completions = 10_000
+    supplied.default_buffer.max_number_of_completions = 250
+    monkeypatch.setattr(console_module, "PromptSession", Mock(side_effect=[editor, choices]))
+
+    ConsoleInteraction()
+    ConsoleInteraction(session=supplied, choices_session=choices)
+
+    assert editor.default_buffer.max_number_of_completions == sys.maxsize
+    assert choices.default_buffer.max_number_of_completions == 10_000
+    assert supplied.default_buffer.max_number_of_completions == 250
+
+
 def test_replacing_input_history_updates_only_the_primary_prompt_session():
     """The primary buffer receives the replacement and choice history stays independent."""
     session, choices = Mock(), Mock()
