@@ -4,6 +4,7 @@ import asyncio
 import inspect
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import partial
 from queue import Empty
 from threading import Event, Thread, get_ident
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -4856,8 +4857,17 @@ def test_async_controller_stop_signals_from_a_foreign_thread_identity(ui):
 
 
 def test_async_controller_marks_inline_conversation_end_as_delivered(ui):
-    """An inline conversation-ended event is not emitted twice after shutdown."""
-    controller = SessionController(ui)
+    """One completion message is delivered after shutdown through a wrapped interaction."""
+
+    class WrappedInteraction(MailboxInteraction):
+        """Forward completion through a wrapper that can be recreated on lookup."""
+
+        @property
+        def conversation_ended(self):
+            """Return a fresh callable for each lookup of the completion operation."""
+            return partial(super().conversation_ended)
+
+    controller = SessionController(WrappedInteraction(ui))
     controller.stop()
 
     async def conversation(_receive):

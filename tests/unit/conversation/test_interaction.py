@@ -1,7 +1,7 @@
 """Verify marshalled interaction and response-scope forwarding."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 from uuid import UUID
 
 import pytest
@@ -16,6 +16,7 @@ from loop import (
     ToolResultPresentationSpec,
 )
 from loop.conversation.interaction import ApprovalInteraction, MailboxInteraction
+from loop.conversation.models import EVENT_OUTPUT
 from loop.permissions import PermissionManager
 from loop.utils import ChoiceItem, interaction_operation, interaction_run
 
@@ -346,11 +347,10 @@ def test_mailbox_output_forwards_semantics_to_its_source(
     getattr(interaction, name)(*args, **kwargs)
 
     assert len(requests) == 1
-    assert requests[0].kind == "output"
-    assert requests[0].function == getattr(source, name)
+    assert requests[0].kind == EVENT_OUTPUT
     assert requests[0].args == args
     assert all(requests[0].kwargs[name] == value for name, value in kwargs.items())
-    getattr(source, name).assert_called_once_with(*requests[0].args, **requests[0].kwargs)
+    assert source.method_calls == [getattr(call, name)(*args, **requests[0].kwargs)]
 
 
 def test_mailbox_uses_direct_interaction_before_and_after_binding():

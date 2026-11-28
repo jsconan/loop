@@ -59,6 +59,7 @@ _QUEUE_CAPACITY = 16
 _STEERING_PRIORITY = 0
 _INPUT_PRIORITY = 1
 _STATUS_COMPONENT = "session_controller"
+_OUTPUT_EVENTS = frozenset({EVENT_OUTPUT, EVENT_TERMINAL_EXIT})
 
 
 def _same_recalled_command(original: str | None, value: object) -> bool:
@@ -156,7 +157,6 @@ class SessionController:
     _ready: bool
     _idle: bool
     _used: bool
-    _ended: bool
     _ui_thread: int | None
     _terminal_owned: bool
     _stopping: bool
@@ -201,7 +201,6 @@ class SessionController:
         self._ready = False
         self._idle = True
         self._used = False
-        self._ended = False
         self._ui_thread = None
         self._terminal_owned = False
         self._stopping = False
@@ -299,7 +298,7 @@ class SessionController:
                     CommandCapability.CONTEXT_UPDATE,
                 }
             )
-        if self._ended or self._stopping or self._control.stopped:
+        if self._interaction.conversation_end_reported or self._stopping or self._control.stopped:
             return frozenset({CommandCapability.CONTEXT_READ})
 
         capabilities = {
@@ -974,8 +973,8 @@ class SessionController:
                     primary.add_note(
                         f"Queue cancellation reporting also failed with {type(error).__name__}."
                     )
-        if self._control.stopped and not self._ended:
-            self._source.conversation_ended()
+        if self._control.stopped and not self._interaction.conversation_end_reported:
+            self._interaction.conversation_ended()
 
     async def run_async(
         self,
@@ -1062,8 +1061,8 @@ class SessionController:
                     primary.add_note(
                         f"Queue cancellation reporting also failed with {type(error).__name__}."
                     )
-        if self._control.stopped and not self._ended:
-            self._source.conversation_ended()
+        if self._control.stopped and not self._interaction.conversation_end_reported:
+            self._interaction.conversation_ended()
 
     def _execute(self, conversation: Callable) -> None:
         """Keep all conversation state on one owner and normalize requested interruption."""
@@ -1087,24 +1086,10 @@ class SessionController:
         if get_ident() == self._ui_thread:
             if not self._async_owner:
                 raise RuntimeError("Mailbox interaction must run outside the UI thread.")
-            if not isinstance(event, InteractionCall) or event.kind not in {
-                EVENT_OUTPUT,
-                EVENT_TERMINAL_EXIT,
-            }:
+            if not isinstance(event, InteractionCall) or event.kind not in _OUTPUT_EVENTS:
                 raise RuntimeError("Synchronous mailbox input cannot run on the UI thread.")
-            try:
-                result = event.function(*event.args, **event.kwargs)
-            except BaseException as error:
-                event.result.set_exception(error)
-                raise
-            else:
-                event.result.set_result(result)
-                if event.function == self._source.conversation_ended:
-                    self._ended = True
-                return result
-            finally:
-                if event.kind == EVENT_TERMINAL_EXIT:
-                    self._terminal_owned = False
+            self._deliver_output(event)
+            return event.result.result()
         loop = cast(asyncio.AbstractEventLoop, self._loop)
         events = cast(asyncio.Queue, self._events)
         asyncio.run_coroutine_threadsafe(events.put(event), loop).result()
@@ -1258,7 +1243,7 @@ class SessionController:
                         active_waiter = None
                     if (
                         isinstance(event, InteractionCall)
-                        and event.kind not in {EVENT_OUTPUT, EVENT_TERMINAL_EXIT}
+                        and event.kind not in _OUTPUT_EVENTS
                         and typing is not None
                     ):
                         if typing.done():
@@ -1349,7 +1334,7 @@ class SessionController:
             return
         if event.result.done():
             return
-        if event.kind not in {EVENT_OUTPUT, EVENT_TERMINAL_EXIT}:
+        if event.kind not in _OUTPUT_EVENTS:
             if self._interaction_revoked(event):
                 return
             with ExitStack() as resources:
@@ -1390,13 +1375,15 @@ class SessionController:
             if answered and not event.result.done():
                 event.result.set_result(result)
             return
+        self._deliver_output(event)
+
+    def _deliver_output(self, event: InteractionCall) -> None:
+        """Apply and acknowledge an output request on the UI owner."""
         try:
             result = event.function(*event.args, **event.kwargs)
         except BaseException as error:  # noqa: BLE001 - return failures to the blocked owner
             event.result.set_exception(error)
         else:
-            if event.function == self._source.conversation_ended:
-                self._ended = True
             event.result.set_result(result)
         finally:
             if event.kind == EVENT_TERMINAL_EXIT:

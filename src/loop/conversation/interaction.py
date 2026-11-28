@@ -37,11 +37,13 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
     _source: Interaction
     _dispatch: Callable[[InteractionCall], Any] | None
     _dispatch_async: Callable[[InteractionCall], Awaitable[Any]] | None
+    _conversation_end_reported: bool
 
     def __init__(self, source: Interaction) -> None:
         self._source = source
         self._dispatch = None
         self._dispatch_async = None
+        self._conversation_end_reported = False
 
     def bind(
         self,
@@ -56,8 +58,19 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             dispatch_async (Callable[[InteractionCall], Awaitable[Any]] | None): Optional async
                 dispatcher for input requests. Defaults to direct source input when unbound.
         """
+        if dispatch is not None:
+            self._conversation_end_reported = False
         self._dispatch = dispatch
         self._dispatch_async = dispatch_async
+
+    @property
+    def conversation_end_reported(self) -> bool:
+        """Report whether the UI has presented the conversation's end.
+
+        Returns:
+            bool: Whether completion was displayed since creation or the latest dispatcher binding.
+        """
+        return self._conversation_end_reported
 
     @property
     def supports_fresh_host_approval(self) -> bool:
@@ -532,7 +545,12 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
 
     def conversation_ended(self) -> None:
         """Display that the conversation has ended."""
-        self._call(self._source.conversation_ended)
+        self._call(self._report_conversation_end)
+
+    def _report_conversation_end(self) -> None:
+        """Record completion after the UI presents it."""
+        self._source.conversation_ended()
+        self._conversation_end_reported = True
 
 
 class ApprovalInteraction(MailboxInteraction):
