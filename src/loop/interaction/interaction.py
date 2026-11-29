@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from typing import Any, cast
+from typing import Any, Self, cast
 
 from prompt_toolkit.completion import Completer
 from rich.markdown import Markdown
@@ -96,6 +96,21 @@ class InteractionInput(ABC):
         """
 
 
+class EditDraft(str):
+    """Mark an editor draft whose interruption cancels an edit.
+
+    Args:
+        text (str): Editor text, including its original literal-message marker if present.
+    """
+
+    text: str
+
+    def __new__(cls, text: str) -> Self:
+        draft = super().__new__(cls, text)
+        draft.text = text
+        return draft
+
+
 class AsyncInteractionInput(ABC):
     """Provide optional native asynchronous input without changing synchronous adapters."""
 
@@ -146,7 +161,8 @@ class AsyncInteractionInput(ABC):
             secret (bool): Whether entered text must be masked by the interaction. Defaults to
                 ``False``.
             initial (str | None): Initial editor text. A ``SteeringMessage`` stays literal while
-                its leading word stays the same. Defaults to ``None``.
+                its leading word stays the same. An ``EditDraft`` can be cancelled by returning
+                an empty string. Defaults to ``None``.
 
         Returns:
             object | False: The selected value or stripped text entered by the user, or ``False``

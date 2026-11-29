@@ -1799,6 +1799,24 @@ def test_manager_recall_write_failure_preserves_the_pending_input(monkeypatch, a
     assert manager.session.serialize() == original
 
 
+def test_manager_edit_fences_the_session_and_saves_the_original_queue_position():
+    """Only the selected session receives a submitted edit to its queued message."""
+    store = MemorySessionStore()
+    manager = SessionManager(session_store=store)
+    session_id = manager.session.id
+    queued = manager.queue_input("original", priority=0)
+
+    with pytest.raises(ValueError, match="active session changed"):
+        asyncio.run(manager.edit_waiting_input_async("other", queued.input_id, "edited"))
+    assert store.load(session_id).pending_inputs == (queued,)
+
+    asyncio.run(manager.edit_waiting_input_async(session_id, queued.input_id, "edited"))
+
+    assert store.load(session_id).pending_inputs == (
+        queued.model_copy(update={"content": "edited", "bypass_commands": True}),
+    )
+
+
 def test_sqlite_input_acknowledgement_and_consumption_survive_restarts(tmp_path):
     """SQLite reloads accepted input until one atomic canonical message consumes it."""
     path = tmp_path / "sessions.sqlite3"

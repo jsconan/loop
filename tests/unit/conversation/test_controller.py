@@ -24,6 +24,7 @@ from loop import (
     ConsoleInteraction,
     Interaction,
     MemorySessionStore,
+    ProblemException,
     RunInterrupted,
     RunMetrics,
     SessionController,
@@ -42,11 +43,12 @@ from loop.conversation.models import (
     InputAdmission,
     InputAdmissionKind,
     InteractionCall,
+    MessageRecallOutcome,
     PendingInputPriorityOutcome,
-    PendingInputRecallOutcome,
     ResponseOutcome,
     SteeringOutcome,
 )
+from loop.interaction import EditDraft
 from loop.models import SteeringMessage
 from tests.scheduling import deliver_callbacks
 
@@ -245,7 +247,7 @@ def test_sync_admission_wakes_an_async_recall_waiter(ui, monkeypatch):
             assert not recall.done()
             release.set()
             assert await writer
-            assert await asyncio.wait_for(recall, timeout=1) is PendingInputRecallOutcome.RECALLED
+            assert await asyncio.wait_for(recall, timeout=1) is MessageRecallOutcome.RECALLED
         finally:
             release.set()
             finish.set()
@@ -1240,19 +1242,19 @@ def test_controller_recall_reports_empty_and_supports_memory_only_inputs(ui):
 
     async def scenario():
         """Exercise the public recall boundary with no input and then one queued input."""
-        assert await controller.recall_latest_async() is PendingInputRecallOutcome.NO_PENDING_INPUT
+        assert await controller.recall_latest_async() is MessageRecallOutcome.NO_MESSAGE
         with controller.control.execution():
             assert await controller.queue_async("waiting", ui) is True
             result = await controller.recall_latest_async()
         return result
 
-    assert asyncio.run(scenario()) is PendingInputRecallOutcome.RECALLED
+    assert asyncio.run(scenario()) is MessageRecallOutcome.RECALLED
     assert controller.status_snapshot().queued_inputs == 0
 
 
 @pytest.mark.parametrize("settlement", ["delivered", "consumed"])
 def test_controller_recall_skips_delivered_or_consumed_inputs(ui, settlement):
-    """Mailbox text already delivered or recorded in history cannot be recalled."""
+    """A pending delivery and a consumed admission both reject mailbox recall."""
     manager = SessionManager(session_store=MemorySessionStore())
     controller = SessionController(ui)
     controller.bind_session_manager(manager)
@@ -1268,7 +1270,12 @@ def test_controller_recall_skips_delivered_or_consumed_inputs(ui, settlement):
                 await manager.add_user_message_async("waiting", input_id=accepted.input_id)
             return await controller.recall_latest_async()
 
-    assert asyncio.run(scenario()) is PendingInputRecallOutcome.NO_PENDING_INPUT
+    if settlement == "delivered":
+        with pytest.raises(ProblemException) as failure:
+            asyncio.run(scenario())
+        assert failure.value.problem.code == "conversation.input_awaiting_redelivery"
+    else:
+        assert asyncio.run(scenario()) is MessageRecallOutcome.NO_MESSAGE
     assert controller.status_snapshot().queued_inputs == 1
     assert not any(event.type == "input_recalled" for event in manager.session.events)
 
@@ -1305,6 +1312,110 @@ def test_controller_recall_cancellation_keeps_mailbox_aligned_with_durable_state
     else:
         assert controller.status_snapshot().queued_inputs == 1
         assert [item.content for item in manager.session.pending_inputs] == ["waiting"]
+
+
+@pytest.mark.parametrize("phase", ["unbound", "empty", "write-failed", "session-changed"])
+def test_controller_edits_an_idle_message_only_when_its_draft_is_submitted(ui, phase):
+    """An idle controller preserves a parked input when its edit cannot be saved."""
+    store = MemorySessionStore()
+    sessions = SessionManager(session_store=store)
+    session_id = sessions.session.id
+    controller = SessionController(ui)
+    if phase != "unbound":
+        controller.bind_session_manager(sessions)
+    waiting = phase in {"write-failed", "session-changed"}
+    if waiting:
+        sessions.add_user_message("still recoverable")
+        sessions.queue_input("original", priority=1)
+    if phase == "write-failed":
+        sessions.edit_waiting_input_async = AsyncMock(side_effect=OSError("disk full"))
+
+    async def scenario():
+        """Submit the draft once, then inspect the editor before closing it."""
+        reads = 0
+
+        async def prompt(*_args, initial=None, **_kwargs):
+            """Report the draft before and after attempting its save."""
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                return "/edit"
+            if reads == 2 and waiting:
+                assert isinstance(initial, EditDraft) and initial == "original"
+                if phase == "session-changed":
+                    sessions.new_session()
+                return "replacement"
+            if phase == "write-failed":
+                assert isinstance(initial, EditDraft) and initial == "replacement"
+            elif waiting:
+                assert type(initial) is str and initial == "replacement"
+            return False
+
+        async def conversation(receive):
+            """Keep ordinary inputs parked until shutdown closes the mailbox."""
+            assert await receive(DummyCompleter()) is False
+            assert await controller.recall_latest_async() is MessageRecallOutcome.NO_MESSAGE
+
+        ui.prompt_async.side_effect = prompt
+        async with asyncio.timeout(5):
+            await controller.run_async(conversation, route_idle_commands=True)
+
+    asyncio.run(scenario())
+
+    if waiting:
+        assert [item.content for item in store.load(session_id).pending_inputs] == ["original"]
+    else:
+        ui.warning.assert_called_once_with("No message to edit.")
+    if phase == "write-failed":
+        assert ui.report.call_args.args[0].code == "conversation.edit_failed"
+
+
+def test_controller_recalls_the_newest_parked_input(ui):
+    """An accepted input parked outside the live mailbox still takes precedence."""
+    sessions = SessionManager(session_store=MemorySessionStore())
+    sessions.add_user_message("still recoverable")
+    sessions.queue_input("first waiting", priority=0)
+    newest = sessions.queue_input("newest waiting", priority=1)
+    controller = SessionController(ui)
+    controller.bind_session_manager(sessions)
+    ui.prompt_async.side_effect = ["/recall", False]
+
+    async def conversation(receive):
+        """Park ordinary admissions behind the session's recovery gate."""
+        assert await receive(DummyCompleter()) is False
+
+    asyncio.run(controller.run_async(conversation, route_idle_commands=True))
+
+    assert sessions.session.user_message_texts == ("still recoverable",)
+    assert sessions.session.events[-1].input_id == newest.input_id
+    assert ui.prompt_async.call_args_list[-1].kwargs["initial"] == newest.content
+    assert [event.content for event in sessions.session.pending_inputs] == ["first waiting"]
+
+
+@pytest.mark.parametrize("command", ["/edit", "/recall"])
+def test_controller_does_not_skip_the_latest_input_when_redelivery_is_parked(ui, command):
+    """An unconsumed delivery restored after restart protects all earlier prompts."""
+    store = MemorySessionStore()
+    original = SessionManager(session_store=store)
+    original.add_user_message("still recoverable")
+    original.queue_input("first waiting", priority=1)
+    newest = original.queue_input("awaiting redelivery", priority=0)
+    original.mark_input_delivered(newest.input_id)
+    sessions = SessionManager(session=original.session.id, session_store=store)
+    assert sessions.recovery_pending and not sessions.queued_input_can_resume
+    controller = SessionController(ui)
+    controller.bind_session_manager(sessions)
+    ui.prompt_async.side_effect = [command, False]
+
+    async def conversation(receive):
+        """Keep both admissions parked behind the session's recovery gate."""
+        assert await receive(DummyCompleter()) is False
+
+    asyncio.run(controller.run_async(conversation, route_idle_commands=True))
+
+    assert sessions.session.events == original.session.events
+    assert ui.prompt_async.call_args_list[-1].kwargs["initial"] is None
+    assert ui.report.call_args.args[0].code == "conversation.input_awaiting_redelivery"
 
 
 @pytest.mark.parametrize("action", ["/recall", "/queue"])
@@ -1421,7 +1532,7 @@ def test_withdrawal_ignores_steering_left_from_an_earlier_run(ui, durable, actio
             inputs.put_nowait("accidental answer")
             await accepted.wait()
             if action == "recall":
-                assert await controller.recall_latest_async() is PendingInputRecallOutcome.RECALLED
+                assert await controller.recall_latest_async() is MessageRecallOutcome.RECALLED
             else:
                 assert await controller.reprioritize_latest_async(steer=False) is (
                     PendingInputPriorityOutcome.UPDATED
@@ -1483,7 +1594,7 @@ def test_recall_after_steering_boundary_preserves_the_committed_decision(ui):
             await writing.wait()
             assert controller.control.commit_steering() is True
             finish_write.set()
-            assert await recall is PendingInputRecallOutcome.RECALLED
+            assert await recall is MessageRecallOutcome.RECALLED
             release.set()
             await task
         finally:
@@ -1504,7 +1615,7 @@ def test_recalling_explicit_steering_does_not_reverse_interruption(ui):
         """Interrupt an active run, then recall its pending correction."""
         with controller.control.execution():
             assert await controller.steer_async("correction", ui) is SteeringOutcome.INTERRUPTED
-            assert await controller.recall_latest_async() is PendingInputRecallOutcome.RECALLED
+            assert await controller.recall_latest_async() is MessageRecallOutcome.RECALLED
             assert controller.control.interrupted is True
             assert controller.control.cancellation_event.is_set()
 
@@ -1574,8 +1685,8 @@ def test_cancelled_withdrawal_preserves_the_deferred_steering_signal(ui, committ
     ("edit_command", "cancel_edit"),
     [("/edit", False), ("/edit", True), ("/recall", False), ("/recall", True)],
 )
-def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_command, cancel_edit):
-    """Edit restores the newest queued text, while cancellation keeps it recalled."""
+def test_edit_and_recall_handle_waiting_messages_on_submission(ui, edit_command, cancel_edit):
+    """Edit saves a waiting input in place, and recall closes it as soon as it opens."""
     manager = SessionManager(session_store=MemorySessionStore())
     controller = SessionController(ui)
     controller.bind_session_manager(manager)
@@ -1589,6 +1700,9 @@ def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_comm
         working = asyncio.Event()
         queued_twice = asyncio.Event()
         draft_ready = asyncio.Event()
+        submit = asyncio.Event()
+        editor_reopened = asyncio.Event()
+        stopping = asyncio.Event()
         release = asyncio.Event()
         queued_count = 0
 
@@ -1596,10 +1710,19 @@ def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_comm
             """Return submitted commands and expose recalled text as an editor default."""
             initial = kwargs.get("initial")
             if initial is not None:
-                assert isinstance(initial, SteeringMessage)
+                if edit_command == "/edit":
+                    assert isinstance(initial, EditDraft)
+                    assert isinstance(initial.text, SteeringMessage)
+                else:
+                    assert isinstance(initial, SteeringMessage)
                 assert initial == "/exit"
                 draft_ready.set()
-                return False if cancel_edit else SteeringMessage(f"{initial} edited")
+                await submit.wait()
+                if cancel_edit:
+                    return "" if edit_command == "/edit" else False
+                return SteeringMessage(f"{initial} edited")
+            if draft_ready.is_set():
+                editor_reopened.set()
             return await inputs.get()
 
         def report(message=""):
@@ -1609,6 +1732,8 @@ def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_comm
                 queued_count += 1
                 if queued_count == 2:
                     queued_twice.set()
+            if message.startswith("Stopping after"):
+                stopping.set()
 
         ui.prompt_async.side_effect = prompt
         ui.info.side_effect = report
@@ -1620,7 +1745,7 @@ def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_comm
                 working.set()
                 await release.wait()
             received.append(await receive(DummyCompleter()))
-            if not cancel_edit:
+            if not cancel_edit or edit_command == "/edit":
                 received.append(await receive(DummyCompleter()))
 
         task = asyncio.create_task(controller.run_async(conversation))
@@ -1632,10 +1757,22 @@ def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_comm
             await queued_twice.wait()
             inputs.put_nowait(edit_command)
             await draft_ready.wait()
+            if edit_command == "/edit":
+                assert [item.content for item in manager.session.pending_inputs] == [
+                    "first",
+                    "start",
+                    "/exit",
+                ]
+            submit.set()
+            if not cancel_edit or edit_command == "/edit":
+                await editor_reopened.wait()
+            else:
+                await stopping.wait()
             release.set()
             await task
         finally:
             release.set()
+            submit.set()
             controller.stop()
             await asyncio.gather(task, return_exceptions=True)
 
@@ -1643,6 +1780,14 @@ def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_comm
 
     queued = [event for event in manager.session.events if event.type == "input_queued"]
     recalled = [event for event in manager.session.events if event.type == "input_recalled"]
+    if edit_command == "/edit":
+        replacement = "/exit" if cancel_edit else "/exit edited"
+        assert not recalled
+        assert [event.content for event in queued] == ["start", "first", replacement]
+        assert queued[-1].sequence == 2 and queued[-1].priority == 1
+        assert [item.message for item in received[1:]] == ["first", replacement]
+        assert received[2].input_id == queued[-1].input_id
+        return
     assert [event.content for event in queued[:3]] == ["start", "first", "/exit"]
     assert (queued[1].priority, queued[2].priority) == (0, 1)
     assert len(recalled) == 1
@@ -1657,6 +1802,125 @@ def test_edit_recalls_latest_message_and_submits_it_as_a_new_input(ui, edit_comm
         assert queued[-1].sequence > queued[-2].sequence
         assert received[1].message == "first"
         assert received[2].message == "/exit edited"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_cancelled_waiting_edit_keeps_mailbox_in_step_with_the_saved_input(ui, committed):
+    """A cancelled edit updates the mailbox only if the session writer saved it."""
+    sessions = SessionManager(session_store=MemorySessionStore())
+    controller = SessionController(ui)
+    controller.bind_session_manager(sessions)
+    edit_waiting = sessions.edit_waiting_input_async
+
+    async def write(*args):
+        """Cancel as the writer reports its durable outcome."""
+        if committed:
+            await edit_waiting(*args)
+        raise asyncio.CancelledError
+
+    sessions.edit_waiting_input_async = write
+
+    async def scenario():
+        """Submit a waiting edit while an earlier, independent message has the owner."""
+        inputs = asyncio.Queue()
+
+        async def conversation(receive):
+            """Keep the queued input waiting until the editor command settles."""
+            original = await receive(DummyCompleter())
+            assert original.message == "original turn"
+            await sessions.add_user_message_async(original.message, input_id=original.input_id)
+            with controller.control.execution(async_owner=True):
+                assert await controller.queue_async("waiting", ui)
+                inputs.put_nowait("/edit")
+                inputs.put_nowait("edited")
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.Future()
+            assert await receive(DummyCompleter()) is False
+
+        read_inputs(ui, inputs)
+        inputs.put_nowait("original turn")
+        async with asyncio.timeout(5):
+            with pytest.raises(asyncio.CancelledError):
+                await controller.run_async(conversation)
+
+    with patch.object(
+        InputMailbox, "replace", autospec=True, side_effect=InputMailbox.replace
+    ) as replace_input:
+        asyncio.run(scenario())
+
+    (pending,) = sessions.session.pending_inputs
+    assert pending.content == ("edited" if committed else "waiting")
+    if committed:
+        replace_input.assert_called_once()
+        _, target, replacement = replace_input.call_args.args
+        assert target.input_id == replacement.input_id == pending.input_id
+        assert replacement.message == pending.content and replacement.bypass_commands
+    else:
+        replace_input.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["waiting", "delivered"])
+def test_controller_edit_preserves_the_selected_input_across_delivery(ui, phase):
+    """A queued edit replaces its input only while that input is waiting."""
+    controller = SessionController(ui)
+
+    async def scenario():
+        """Stage an edit while an earlier operation owns the conversation."""
+        inputs, opened = asyncio.Queue(), asyncio.Queue()
+        first, target_delivered, release, settle = (asyncio.Event() for _ in range(4))
+
+        async def prompt(*_args, initial=None, **_kwargs):
+            """Expose the draft and accept the next submitted input."""
+            opened.put_nowait(initial)
+            return await inputs.get()
+
+        async def conversation(receive):
+            """Deliver the original queue entry or its edit in mailbox order."""
+            assert await receive(DummyCompleter()) == "start"
+            with controller.control.execution():
+                first.set()
+                await release.wait()
+            target = await receive(DummyCompleter())
+            if phase == "waiting":
+                assert target == "replacement"
+                return
+            assert target == "target"
+            with controller.control.execution():
+                target_delivered.set()
+                await settle.wait()
+
+        ui.prompt_async.side_effect = prompt
+        task = asyncio.create_task(controller.run_async(conversation))
+        try:
+            async with asyncio.timeout(5):
+                assert await opened.get() is None
+                inputs.put_nowait("start")
+                await first.wait()
+                assert await opened.get() is None
+                assert await controller.queue_async("target", ui)
+                inputs.put_nowait("/edit")
+                initial = await opened.get()
+                assert isinstance(initial, EditDraft) and initial == "target"
+                if phase != "waiting":
+                    release.set()
+                    await target_delivered.wait()
+                inputs.put_nowait("replacement")
+                if phase == "waiting":
+                    assert await opened.get() is None
+                    release.set()
+                elif phase == "delivered":
+                    draft = await opened.get()
+                    assert draft == "replacement" and not isinstance(draft, EditDraft)
+                    assert not controller.control.interrupted
+                    settle.set()
+                await task
+        finally:
+            release.set()
+            settle.set()
+            controller.stop()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("method", ["queue", "steer"])

@@ -153,6 +153,18 @@ class InputMailbox:
         Returns:
             bool: Whether the target was found and updated.
         """
+        return self.replace(target, replace(target, priority=priority))
+
+    def replace(self, target: InputAdmission, replacement: InputAdmission) -> bool:
+        """Update a waiting admission without giving up its mailbox slot.
+
+        Args:
+            target (InputAdmission): Exact queued object to replace.
+            replacement (InputAdmission): New admission to store at that position.
+
+        Returns:
+            bool: Whether the target was present and replaced.
+        """
         with self._condition:
             index = next(
                 (position for position, item in enumerate(self._items) if item is target),
@@ -160,7 +172,7 @@ class InputMailbox:
             )
             if index is None:
                 return False
-            self._items[index] = replace(target, priority=priority)
+            self._items[index] = replacement
             heapify(self._items)
         return True
 

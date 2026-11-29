@@ -51,7 +51,7 @@ from ..models import (
     ToolResultPresentationSpec,
 )
 from ..utils import ChoiceItem, choice_items, format_tool_call_arguments, render_terminal_text
-from .interaction import AsyncInteractionInput, Interaction
+from .interaction import AsyncInteractionInput, EditDraft, Interaction
 from .models import ListMarker
 from .response import format_run_metrics
 
@@ -593,7 +593,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         """Read a user message without blocking the event loop.
 
         Preserve synchronous prompt choices, completion, defaults, and exit behavior.
-        Task cancellation propagates to the caller; terminal interruption returns ``False``.
+        Task cancellation propagates to the caller. Terminal interruption returns ``False``
+        during ordinary input and an empty string during an edit.
 
         Args:
             message (str | None): Prompt message displayed before reading input.
@@ -613,7 +614,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 non-empty input. Defaults to ``None``.
             secret (bool): Whether to mask input and disable history. Defaults to ``False``.
             initial (str | None): Initial editor text. A ``SteeringMessage`` stays literal while
-                its leading word stays the same. Defaults to ``None``.
+                its leading word stays the same. An ``EditDraft`` enables Ctrl+C to discard
+                the draft. Defaults to ``None``.
 
         Returns:
             object | False: The selected value or entered message, or ``False`` when the user
@@ -624,6 +626,9 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 ``completer``.
             asyncio.CancelledError: If the input task is cancelled.
         """
+        edit = initial if isinstance(initial, EditDraft) else None
+        if edit is not None:
+            initial = edit.text
         prompt = self._prepare_prompt(
             message,
             completer,
@@ -647,8 +652,10 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                         is_password=secret,
                         default=initial or "",
                     )
-                except (KeyboardInterrupt, EOFError):
-                    return False
+                except (KeyboardInterrupt, EOFError) as error:
+                    return (
+                        "" if edit is not None and isinstance(error, KeyboardInterrupt) else False
+                    )
                 accepted, value = self._prompt_value(prompt, text, default)
             if accepted:
                 return value

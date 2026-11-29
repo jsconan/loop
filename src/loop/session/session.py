@@ -785,13 +785,7 @@ class Session:
         Raises:
             ValueError: If the input is unknown, delivered, consumed, or rejected.
         """
-        pending = next((item for item in self.pending_inputs if item.input_id == input_id), None)
-        delivered = any(
-            isinstance(event, InputDeliveredEvent) and event.input_id == input_id
-            for event in self.events
-        )
-        if pending is None or delivered:
-            raise ValueError(f"Input '{input_id}' is not waiting in the mailbox.")
+        pending = self._waiting_input(input_id)
         if pending.priority == priority:
             return
         self.events.append(
@@ -813,6 +807,33 @@ class Session:
         Raises:
             ValueError: If the input is unknown, delivered, or already settled.
         """
+        self._waiting_input(input_id)
+        self.events.append(
+            InputRecalledEvent(id=str(new_uuid()), created_at=utc_now(), input_id=input_id)
+        )
+
+    def edit_waiting_input(self, input_id: str, content: str) -> None:
+        """Replace the text of an undelivered input at its original queue position.
+
+        Args:
+            input_id (str): Identity of the input selected for editing.
+            content (str): Submitted replacement, handled as message text.
+
+        Raises:
+            ValueError: If the input is unknown, delivered, or already settled.
+        """
+        self._waiting_input(input_id)
+        index = next(
+            index
+            for index, event in enumerate(self.events)
+            if isinstance(event, InputQueuedEvent) and event.input_id == input_id
+        )
+        self.events[index] = self.events[index].model_copy(
+            update={"content": content, "bypass_commands": True},
+        )
+
+    def _waiting_input(self, input_id: str) -> InputQueuedEvent:
+        """Validate that an accepted input is still undelivered."""
         pending = next((item for item in self.pending_inputs if item.input_id == input_id), None)
         delivered = any(
             isinstance(event, InputDeliveredEvent) and event.input_id == input_id
@@ -820,9 +841,7 @@ class Session:
         )
         if pending is None or delivered:
             raise ValueError(f"Input '{input_id}' is not waiting in the mailbox.")
-        self.events.append(
-            InputRecalledEvent(id=str(new_uuid()), created_at=utc_now(), input_id=input_id)
-        )
+        return pending
 
     @property
     def pending_interactions(self) -> tuple[InteractionRequestedEvent, ...]:

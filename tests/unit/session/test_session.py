@@ -1084,6 +1084,34 @@ def test_session_recall_closes_only_an_undelivered_pending_input():
         delivered_session.recall_input(delivered.input_id)
 
 
+def test_session_edits_a_waiting_input_at_its_existing_priority_and_sequence():
+    """Changing an undelivered message preserves its identity and mailbox order."""
+    session = Session()
+    queued = InputQueuedEvent(
+        id="accepted",
+        created_at=datetime(2026, 10, 21, tzinfo=UTC),
+        input_id="waiting",
+        session_id=session.id,
+        content="original",
+        priority=1,
+        sequence=7,
+    )
+    session.events.append(queued)
+    session.change_input_priority(queued.input_id, 0)
+
+    session.edit_waiting_input(queued.input_id, "/help as literal text")
+
+    restored = Session.deserialize(session.serialize())
+    assert restored.pending_inputs == (
+        queued.model_copy(
+            update={"content": "/help as literal text", "priority": 0, "bypass_commands": True}
+        ),
+    )
+    restored.mark_input_delivered(queued.input_id)
+    with pytest.raises(ValueError, match="not waiting"):
+        restored.edit_waiting_input(queued.input_id, "too late")
+
+
 def test_session_rejects_priority_changes_for_inputs_not_waiting():
     """Delivered and unknown inputs cannot be changed after leaving the mailbox."""
     session = Session()

@@ -368,7 +368,7 @@ class CommandManager:
                 to report it.
             ValueError: If dispatch requires an unavailable interaction.
         """
-        command = self._parse_user_command(user_input)
+        command = self.parse_user_command(user_input)
         if command is None:
             return False
         name, arguments = command
@@ -401,7 +401,7 @@ class CommandManager:
             ValidationError: Arguments fail schema validation without a reporting interaction.
             ValueError: Dispatch requires an unavailable interaction.
         """
-        command = self._parse_user_command(user_input)
+        command = self.parse_user_command(user_input)
         if command is None:
             return False
         name, arguments = command
@@ -417,11 +417,18 @@ class CommandManager:
         Returns:
             bool: Whether ``user_input`` is a command invocation.
         """
-        return self._parse_user_command(user_input) is not None
+        return self.parse_user_command(user_input) is not None
 
     @staticmethod
-    def _parse_user_command(user_input: str) -> tuple[str, str] | None:
-        """Parse command input once using the manager's command prefix."""
+    def parse_user_command(user_input: str) -> tuple[str, str] | None:
+        """Split a slash command into its name and arguments.
+
+        Args:
+            user_input (str): Input as submitted to the command manager.
+
+        Returns:
+            tuple[str, str] | None: Slash-free name and argument text, or None for a message.
+        """
         if not user_input.startswith("/"):
             return None
         parts = user_input[1:].split(maxsplit=1)

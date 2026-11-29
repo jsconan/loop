@@ -3,6 +3,7 @@
 __all__ = [
     "AsyncInteractionInput",
     "ConsoleInteraction",
+    "EditDraft",
     "Interaction",
     "InteractionInput",
     "InteractionOutput",
@@ -18,6 +19,7 @@ __all__ = [
 from .console import ConsoleInteraction
 from .interaction import (
     AsyncInteractionInput,
+    EditDraft,
     Interaction,
     InteractionInput,
     InteractionOutput,

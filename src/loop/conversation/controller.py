@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Generator, Mapping
+import logging
+import sqlite3
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import copy_context
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import count
 from queue import Empty, Full
 from threading import Lock, RLock, get_ident
@@ -24,12 +26,18 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from ..commands import CommandManager
 from ..completion import CompletionManager, CompletionValue
 from ..control import RunControl, RunInterrupted
-from ..interaction import AsyncInteractionInput, Interaction
+from ..errors import Problem, ProblemException, log_problem
+from ..interaction import AsyncInteractionInput, EditDraft, Interaction
 from ..models import CommandCapability, ConversationInputMode, SteeringMessage
-from ..session.models import InputDeliveredEvent, InputQueuedEvent, InputRecalledEvent
+from ..session.models import (
+    InputDeliveredEvent,
+    InputQueuedEvent,
+    InputRecalledEvent,
+    SessionExecutionConflictError,
+)
 from ..telemetry import telemetry_activity
 from ..utils import ChoiceItem, choice_items
-from .commands import ConversationCommands
+from .commands import EDIT_COMMAND, RECALL_COMMAND, ConversationCommands
 from .interaction import MailboxInteraction
 from .mailbox import InputMailbox
 from .models import (
@@ -45,8 +53,8 @@ from .models import (
     InputAdmission,
     InputAdmissionKind,
     InteractionCall,
+    MessageRecallOutcome,
     PendingInputPriorityOutcome,
-    PendingInputRecallOutcome,
     ResponseOutcome,
     RunStateChanged,
     SteeringOutcome,
@@ -60,6 +68,15 @@ _STEERING_PRIORITY = 0
 _INPUT_PRIORITY = 1
 _STATUS_COMPONENT = "session_controller"
 _OUTPUT_EVENTS = frozenset({EVENT_OUTPUT, EVENT_TERMINAL_EXIT})
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _MessageTarget:
+    """Identify the waiting user message selected for an edit."""
+
+    session_id: str | None
+    admission: InputAdmission
 
 
 class GuardedCompleter(Completer):
@@ -116,7 +133,9 @@ class SessionController:
     Plain text during an active run follows the configured queue or steering mode. Explicit
     ``/steer`` interrupts immediately; ``/queue`` queues input after the run. ``/pause`` parks at a
     safe checkpoint, while ``/stop`` settles the run and leaves this conversation owner available
-    for ``/continue``. Only application exit shuts down the runtime. Each controller runs once.
+    for ``/continue``. ``/recall`` takes a waiting message out of the queue.
+    ``/edit`` changes the selected message only when its draft is submitted.
+    Only application exit shuts down the runtime. Each controller runs once.
 
     Args:
         interaction (Interaction): UI implementing ``AsyncInteractionInput`` as well as output.
@@ -158,6 +177,8 @@ class SessionController:
     _draft: str | None
     _input_signal: asyncio.Event
     _async_owner: bool
+    _owner_input: InputAdmission | None
+    _edit: _MessageTarget | None
     _session_manager: SessionManager | None
     _queued_input_ids: set[str]
 
@@ -201,6 +222,8 @@ class SessionController:
         self._draft = None
         self._input_signal = asyncio.Event()
         self._async_owner = False
+        self._owner_input = None
+        self._edit = None
         self._session_manager = None
         self._queued_input_ids = set()
 
@@ -712,70 +735,197 @@ class SessionController:
             return PendingInputPriorityOutcome.INTERRUPTED
         return PendingInputPriorityOutcome.UPDATED
 
-    async def recall_latest_async(self) -> PendingInputRecallOutcome:
-        """Return the newest waiting mailbox message to the active editor.
+    async def recall_latest_async(self) -> MessageRecallOutcome:
+        """Recall a waiting message from the active session.
 
         Returns:
-            PendingInputRecallOutcome: Whether a waiting message was recalled.
+            MessageRecallOutcome: How the newest user message was returned to the editor.
 
         Raises:
+            ProblemException: The newest pending input is awaiting redelivery.
+            SessionExecutionConflictError: Another owner holds the session.
+            ValueError: The session selection or persisted state is invalid.
+            OSError: Session storage cannot be locked or saved.
+            sqlite3.Error: If the session database cannot commit the recall.
             asyncio.CancelledError: If durable persistence settles after cancellation.
         """
         await self._acquire_mailbox_lock_async()
         try:
-            session_manager = self._session_manager
-            session_id = session_manager.session.id if session_manager is not None else None
-            delivered_ids = (
-                {
-                    event.input_id
-                    for event in session_manager.session.events
-                    if isinstance(event, InputDeliveredEvent)
-                }
-                if session_manager is not None
-                else set()
-            )
-            pending_ids = (
-                {event.input_id for event in session_manager.session.pending_inputs}
-                if session_manager is not None
-                else set()
-            )
-            eligible = [
-                item
-                for item in self._inbox.snapshot()
-                if item.kind in {InputAdmissionKind.MESSAGE, InputAdmissionKind.RESUME}
+            if not self._accepts_queue_changes():
+                return MessageRecallOutcome.NO_MESSAGE
+            waiting = self._latest_waiting_input()
+            if waiting is not None:
+                await self._recall_waiting_input_async(waiting)
+                return MessageRecallOutcome.RECALLED
+            return MessageRecallOutcome.NO_MESSAGE
+        finally:
+            self._release_mailbox_lock()
+
+    async def edit_latest_async(self) -> bool:
+        """Open a draft for the newest waiting user message.
+
+        Returns:
+            bool: Whether the controller found a message to edit.
+
+        Raises:
+            ProblemException: The newest pending input is awaiting redelivery.
+            asyncio.CancelledError: If opening the editor is cancelled.
+        """
+        await self._acquire_mailbox_lock_async()
+        try:
+            manager = self._session_manager
+            session = manager.session if manager is not None else None
+            waiting = self._latest_waiting_input()
+            if waiting is not None:
+                self._edit = _MessageTarget(session.id if session is not None else None, waiting)
+                self._draft = SteeringMessage(waiting.message)
+                return True
+            return False
+        finally:
+            self._release_mailbox_lock()
+
+    def _latest_waiting_input(self) -> InputAdmission | None:
+        """Select by arrival order without skipping a delivery that was restored after restart."""
+        target = max(self._unclaimed_inputs(), key=lambda item: item.sequence, default=None)
+        if target is not None and target.input_id is not None:
+            session = cast("SessionManager", self._session_manager).session
+            if any(
+                isinstance(event, InputDeliveredEvent) and event.input_id == target.input_id
+                for event in session.events
+            ):
+                raise ProblemException(
+                    Problem(
+                        code="conversation.input_awaiting_redelivery",
+                        title="The newest message is awaiting redelivery",
+                        detail="Wait until the message starts processing again before changing it.",
+                        severity="warning",
+                    )
+                )
+        return target
+
+    def _unclaimed_inputs(self) -> Iterable[InputAdmission]:
+        """Find pending messages that have no current owner, including parked admissions."""
+        session_manager = self._session_manager
+        session_id = None
+        waiting = {}
+        if session_manager is not None:
+            session = session_manager.session
+            session_id = session.id
+            claimed_id = self._owner_input.input_id if self._owner_input is not None else None
+            waiting = {
+                event.input_id: event
+                for event in session.pending_inputs
+                if event.input_id != claimed_id
+            }
+        for item in self._inbox.snapshot():
+            if (
+                item.kind in {InputAdmissionKind.MESSAGE, InputAdmissionKind.RESUME}
                 and isinstance(item.message, str)
                 and (
                     item.input_id is None
-                    or (
-                        session_manager is not None
-                        and item.session_id == session_id
-                        and item.input_id in pending_ids
-                        and item.input_id not in delivered_ids
-                    )
+                    or (item.session_id == session_id and item.input_id in waiting)
                 )
-            ]
-            if not eligible:
-                return PendingInputRecallOutcome.NO_PENDING_INPUT
-            target = max(eligible, key=lambda item: item.sequence)
-            message = cast(str, target.message)
-            draft = SteeringMessage(message) if target.bypass_commands else message
-            if target.input_id is not None and session_manager is not None:
-                try:
-                    await session_manager.recall_input_async(target.input_id)
-                except asyncio.CancelledError:
-                    recalled = any(
-                        isinstance(event, InputRecalledEvent) and event.input_id == target.input_id
-                        for event in session_manager.session.events
-                    )
-                    if recalled:
-                        self._remove_recalled_input(target)
-                        self._draft = draft
-                    raise
-            self._remove_recalled_input(target)
-            self._draft = draft
+            ):
+                yield item
+        for saved in waiting.values():
+            if saved.input_id not in self._queued_input_ids:
+                yield self._admission_from_event(saved, track=False)
+
+    async def _recall_waiting_input_async(self, target: InputAdmission) -> None:
+        """Recall a selected undelivered message while holding the mailbox lock."""
+        session_manager = self._session_manager
+        message = cast(str, target.message)
+        draft = SteeringMessage(message) if target.bypass_commands else message
+        if target.input_id is not None and session_manager is not None:
+            try:
+                await session_manager.recall_input_async(target.input_id)
+            except asyncio.CancelledError:
+                recalled = any(
+                    isinstance(event, InputRecalledEvent) and event.input_id == target.input_id
+                    for event in session_manager.session.events
+                )
+                if recalled:
+                    self._remove_recalled_input(target)
+                    self._draft = draft
+                raise
+        self._remove_recalled_input(target)
+        self._draft = draft
+
+    async def _submit_edit_async(self, edit: _MessageTarget, value: str) -> None:
+        """Save a submitted draft and keep its text available if saving fails."""
+        try:
+            applied = await self._apply_edit_async(edit, value)
+        except (OSError, ValueError, sqlite3.Error, SessionExecutionConflictError) as error:
+            self._edit = edit
+            self._draft = value
+            problem = Problem.from_exception(
+                error,
+                code="conversation.edit_failed",
+                title="Could not save the edit",
+                detail="Your edit is still in the editor.",
+                operation="edit",
+            )
+            log_problem(_LOGGER, problem, error)
+            self._source.report(problem)
+        else:
+            if not applied:
+                self._draft = value
+                self._source.warning(
+                    "That message can no longer be edited. You can send the draft as a follow-up."
+                )
+
+    async def _apply_edit_async(self, edit: _MessageTarget, value: str) -> bool:
+        """Replace the exact waiting input that supplied the draft."""
+        await self._acquire_mailbox_lock_async()
+        try:
+            manager = self._session_manager
+            session = manager.session if manager is not None else None
+            session_id = session.id if session is not None else None
+            if session_id != edit.session_id or not self._accepts_queue_changes():
+                return False
+            selected = edit.admission
+            target = next(
+                (
+                    item
+                    for item in self._unclaimed_inputs()
+                    if (item.sequence, item.input_id) == (selected.sequence, selected.input_id)
+                ),
+                None,
+            )
+            if target is None:
+                return False
+            await self._edit_waiting_input_async(target, str(value))
+            return True
         finally:
             self._release_mailbox_lock()
-        return PendingInputRecallOutcome.RECALLED
+
+    async def _edit_waiting_input_async(self, target: InputAdmission, content: str) -> None:
+        """Replace queued text while preserving its identity and steering signal."""
+        edited = replace(target, message=SteeringMessage(content), bypass_commands=True)
+        if target.input_id is not None:
+            manager = cast("SessionManager", self._session_manager)
+            try:
+                await manager.edit_waiting_input_async(
+                    cast(str, target.session_id),
+                    target.input_id,
+                    content,
+                )
+            except asyncio.CancelledError:
+                # The writer can commit before surfacing cancellation to the editor.
+                if any(
+                    item.input_id == target.input_id
+                    and item.session_id == target.session_id
+                    and item.content == content
+                    and item.bypass_commands
+                    for item in manager.session.pending_inputs
+                ):
+                    self._inbox.replace(target, edited)
+                raise
+        self._inbox.replace(target, edited)
+
+    def _accepts_queue_changes(self) -> bool:
+        """Allow queue changes while the conversation accepts input."""
+        return not self._stopping
 
     def _remove_recalled_input(self, admission: InputAdmission) -> None:
         """Remove a recalled admission and release its durable mailbox identity."""
@@ -787,7 +937,7 @@ class SessionController:
     def _withdraw_steering(self, admission: InputAdmission) -> None:
         """Withdraw the steering request associated with this exact admission."""
         if admission.priority == _STEERING_PRIORITY:
-            self._control.withdraw_steering(id(admission))
+            self._control.withdraw_steering(admission.input_id or admission.sequence)
 
     @property
     def interaction(self) -> Interaction:
@@ -1106,6 +1256,7 @@ class SessionController:
                 with self._mailbox_access():
                     try:
                         admission = self._inbox.get_nowait(commands_only=commands_only)
+                        self._owner_input = admission
                         break
                     except Empty:
                         pass
@@ -1144,6 +1295,7 @@ class SessionController:
         self._ensure_input_history()
         await self._send_async(RunStateChanged(completer))
         admission = await self._get_input_async()
+        self._owner_input = admission
         if admission.kind is InputAdmissionKind.STOP:
             return False
         if self._control.stopped:
@@ -1196,7 +1348,11 @@ class SessionController:
                         self._input.prompt_async(
                             completer=self._completer,
                             default="",
-                            initial=self._draft,
+                            initial=(
+                                EditDraft(self._draft or "")
+                                if self._edit is not None
+                                else self._draft
+                            ),
                         )
                     )
                     self._draft = None
@@ -1299,6 +1455,7 @@ class SessionController:
             self._ready = True
             self._idle = event.state is ConversationRunState.IDLE
             if event.state is ConversationRunState.IDLE:
+                self._owner_input = None
                 self._idle_command_pending = False
                 await self._restore_pending_inputs_async()
             self._completer = GuardedCompleter(
@@ -1377,19 +1534,26 @@ class SessionController:
                 submitted.result()
             return
         value = submitted.result()
+        edit, self._edit = self._edit, None
         if value is False:
             self._stop()
             self._source.info("Stopping after the active operation settles...")
             return
         command_manager = cast(CommandManager, self._command_manager)
         if not isinstance(value, SteeringMessage) and command_manager.is_user_command(value):
-            if route_idle_commands and (
-                self._idle
-                or (
-                    self._session_manager is not None
-                    and self._session_manager.recovery_pending
-                    and not self._control.active
-                    and self._pending is None
+            # Edit and recall need to observe delivery before the agent's run scope opens.
+            command = command_manager.parse_user_command(value)
+            if (
+                route_idle_commands
+                and (command is None or command[0] not in (EDIT_COMMAND, RECALL_COMMAND))
+                and (
+                    self._idle
+                    or (
+                        self._session_manager is not None
+                        and self._session_manager.recovery_pending
+                        and not self._control.active
+                        and self._pending is None
+                    )
                 )
             ):
                 self._idle_command_pending = await self._enqueue_async(value, command=True)
@@ -1399,7 +1563,10 @@ class SessionController:
                 )
             return
         if value == "":
-            self._source.warning("Please enter a message!")
+            if edit is None:
+                self._source.warning("Please enter a message!")
+        elif edit is not None:
+            self._command_task = asyncio.create_task(self._submit_edit_async(edit, value))
         elif self._session_manager is not None:
             resume = (
                 self._control.paused
@@ -1632,7 +1799,9 @@ class SessionController:
         )
         return self._admission_from_event(event)
 
-    def _admission_from_event(self, event: InputQueuedEvent) -> InputAdmission:
+    def _admission_from_event(
+        self, event: InputQueuedEvent, *, track: bool = True
+    ) -> InputAdmission:
         """Convert a persisted accepted input into its ordered mailbox record."""
         admission = InputAdmission(
             event.priority,
@@ -1643,7 +1812,8 @@ class SessionController:
             session_id=event.session_id,
             bypass_commands=event.bypass_commands,
         )
-        self._queued_input_ids.add(event.input_id)
+        if track:
+            self._queued_input_ids.add(event.input_id)
         return admission
 
     def _reject_admission(self, admission: InputAdmission) -> None:
@@ -1682,15 +1852,7 @@ class SessionController:
                     break
                 if event.input_id in self._queued_input_ids:
                     continue
-                admission = InputAdmission(
-                    event.priority,
-                    event.sequence,
-                    InputAdmissionKind.MESSAGE,
-                    event.content,
-                    input_id=event.input_id,
-                    session_id=event.session_id,
-                    bypass_commands=event.bypass_commands,
-                )
+                admission = self._admission_from_event(event, track=False)
                 try:
                     if not self._put_mailbox_item_locked(admission):
                         break
@@ -1723,7 +1885,7 @@ class SessionController:
             with self._mailbox_access():
                 accepted = self._control.request_steering(
                     lambda: self._put_mailbox_item_locked(durable_admission),
-                    key=id(durable_admission),
+                    key=durable_admission.input_id or durable_admission.sequence,
                 )
         except Full:
             accepted = False
@@ -1775,7 +1937,7 @@ class SessionController:
             try:
                 accepted = self._control.request_steering(
                     lambda: self._put_mailbox_item_locked(durable_admission),
-                    key=id(durable_admission),
+                    key=durable_admission.input_id or durable_admission.sequence,
                 )
             except Full:
                 accepted = False

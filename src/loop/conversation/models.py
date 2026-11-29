@@ -58,10 +58,10 @@ class PendingInputPriorityOutcome(Enum):
     INTERRUPTED = "interrupted"
 
 
-class PendingInputRecallOutcome(Enum):
-    """Describe whether a waiting input was returned to the editor."""
+class MessageRecallOutcome(Enum):
+    """Describe how the newest waiting message was returned to the editor."""
 
-    NO_PENDING_INPUT = "no_pending_input"
+    NO_MESSAGE = "no_message"
     RECALLED = "recalled"
 
 

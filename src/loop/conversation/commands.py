@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import TYPE_CHECKING, Annotated, Protocol
 
 from ..commands import CommandContext, CommandRegistration, CommandRemainder
 from ..completion import CommandCompletion, CompletionValue
+from ..errors import Problem, ProblemException
 from ..models import CommandCapability
+from ..session.models import SessionExecutionConflictError
 from .models import (
     ConversationStatus,
+    MessageRecallOutcome,
     PendingInputPriorityOutcome,
-    PendingInputRecallOutcome,
     ResponseOutcome,
     SteeringOutcome,
 )
 
 if TYPE_CHECKING:
     from ..interaction import Interaction
+
+STEER_COMMAND = "steer"
+QUEUE_COMMAND = "queue"
+EDIT_COMMAND = "edit"
+RECALL_COMMAND = "recall"
 
 
 class ConversationControl(Protocol):
@@ -136,14 +144,30 @@ class ConversationControl(Protocol):
             asyncio.CancelledError: If durable persistence settles after cancellation.
         """
 
-    async def recall_latest_async(self) -> PendingInputRecallOutcome:
-        """Return the newest waiting message to the editor.
+    async def recall_latest_async(self) -> MessageRecallOutcome:
+        """Return the newest waiting user message to the editor.
 
         Returns:
-            PendingInputRecallOutcome: Whether a message was recalled.
+            MessageRecallOutcome: Whether Loop recalled a waiting input.
 
         Raises:
+            ProblemException: The newest pending input is awaiting redelivery.
+            SessionExecutionConflictError: Another owner holds the session.
+            ValueError: The session selection or persisted state is invalid.
+            OSError: Session storage cannot be locked or saved.
+            sqlite3.Error: If the session database cannot commit the recall.
             asyncio.CancelledError: If durable persistence settles after cancellation.
+        """
+
+    async def edit_latest_async(self) -> bool:
+        """Open an edit of the newest waiting user message.
+
+        Returns:
+            bool: Whether a message was found and opened for editing.
+
+        Raises:
+            ProblemException: The newest pending input is awaiting redelivery.
+            asyncio.CancelledError: If opening the editor is cancelled.
         """
 
 
@@ -225,24 +249,24 @@ class ConversationCommands:
             ),
             CommandRegistration(
                 self.steer_async,
-                name="steer",
+                name=STEER_COMMAND,
                 completion=CommandCompletion(),
                 capabilities=frozenset({CommandCapability.CONVERSATION_ACTIVE}),
             ),
             CommandRegistration(
                 self.queue_async,
-                name="queue",
+                name=QUEUE_COMMAND,
                 completion=CommandCompletion(),
                 capabilities=frozenset({CommandCapability.CONVERSATION_ACTIVE}),
             ),
             CommandRegistration(
                 self.edit_async,
-                name="edit",
+                name=EDIT_COMMAND,
                 capabilities=frozenset({CommandCapability.CONVERSATION_ACTIVE}),
             ),
             CommandRegistration(
-                self.edit_async,
-                name="recall",
+                self.recall_async,
+                name=RECALL_COMMAND,
                 capabilities=frozenset({CommandCapability.CONVERSATION_ACTIVE}),
             ),
         )
@@ -388,7 +412,24 @@ class ConversationCommands:
             context.interaction.info("Queued input for the next run.")
 
     async def edit_async(self, context: CommandContext) -> None:
-        """Move the newest waiting message into the input editor.
+        """Open the latest message for editing and apply changes on submission.
+
+        Args:
+            context (CommandContext): Interaction used to report edit availability.
+
+        Raises:
+            ProblemException: The newest pending input is awaiting redelivery.
+            asyncio.CancelledError: If opening the editor is cancelled.
+        """
+        if await self._control.edit_latest_async():
+            context.interaction.info(
+                "Editing the message. Press Enter to save or Ctrl+C to cancel."
+            )
+        else:
+            context.interaction.warning("No message to edit.")
+
+    async def recall_async(self, context: CommandContext) -> None:
+        """Remove the newest waiting message and open its text in the editor.
 
         Args:
             context (CommandContext): Interaction used to report the recall outcome.
@@ -397,11 +438,23 @@ class ConversationCommands:
             None: After reporting the recall outcome.
 
         Raises:
+            ProblemException: If the message could not be recalled safely.
             asyncio.CancelledError: If durable persistence is cancelled after its write settles.
         """
-        outcome = await self._control.recall_latest_async()
-        if outcome is PendingInputRecallOutcome.NO_PENDING_INPUT:
-            context.interaction.warning("No pending message to edit.")
+        try:
+            outcome = await self._control.recall_latest_async()
+        except (OSError, ValueError, sqlite3.Error, SessionExecutionConflictError) as error:
+            raise ProblemException(
+                Problem.from_exception(
+                    error,
+                    code="conversation.recall_failed",
+                    title="Could not recall the message",
+                    detail="The message could not be recalled from the active session.",
+                    operation="recall",
+                )
+            ) from error
+        if outcome is MessageRecallOutcome.NO_MESSAGE:
+            context.interaction.warning("No message to recall.")
         else:
             context.interaction.info("Pending message moved to the editor.")
 

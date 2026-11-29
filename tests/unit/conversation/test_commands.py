@@ -16,6 +16,7 @@ from loop import (
     CompletionManager,
     CompletionValue,
     Interaction,
+    ProblemException,
 )
 from loop.conversation.commands import (
     ConversationCommands,
@@ -24,8 +25,8 @@ from loop.conversation.commands import (
 )
 from loop.conversation.models import (
     ConversationStatus,
+    MessageRecallOutcome,
     PendingInputPriorityOutcome,
-    PendingInputRecallOutcome,
     ResponseOutcome,
     SteeringOutcome,
 )
@@ -53,7 +54,7 @@ def test_provider_declares_state_capabilities_and_response_completion():
         "steer_async",
         "queue_async",
         "edit_async",
-        "edit_async",
+        "recall_async",
     ]
     assert registrations[1].capabilities == frozenset({CommandCapability.RUN_ACTIVE})
     assert registrations[2].capabilities == frozenset({CommandCapability.RUN_ACTIVE})
@@ -84,6 +85,7 @@ def test_control_protocol_declares_sync_and_async_control_methods():
     assert iscoroutinefunction(ConversationControl.queue_async)
     assert iscoroutinefunction(ConversationControl.reprioritize_latest_async)
     assert iscoroutinefunction(ConversationControl.recall_latest_async)
+    assert iscoroutinefunction(ConversationControl.edit_latest_async)
 
 
 def test_recovery_provider_declares_state_gated_async_commands():
@@ -442,24 +444,56 @@ def test_steer_without_arguments_reprioritizes_and_interrupts(
     ("outcome", "method", "feedback"),
     [
         (
-            PendingInputRecallOutcome.NO_PENDING_INPUT,
+            MessageRecallOutcome.NO_MESSAGE,
             "warning",
-            "No pending message to edit.",
+            "No message to recall.",
         ),
         (
-            PendingInputRecallOutcome.RECALLED,
+            MessageRecallOutcome.RECALLED,
             "info",
             "Pending message moved to the editor.",
         ),
     ],
 )
-def test_edit_reports_recall_outcomes(command_context, outcome, method, feedback):
-    """The edit and recall aliases report empty and successful mailbox recalls."""
+def test_recall_reports_outcomes(command_context, outcome, method, feedback):
+    """Recall reports whether it withdrew waiting input."""
     context, interaction = command_context
     control = Mock()
     control.recall_latest_async = AsyncMock(return_value=outcome)
 
-    asyncio.run(ConversationCommands(control).edit_async(context))
+    asyncio.run(ConversationCommands(control).recall_async(context))
 
     control.recall_latest_async.assert_awaited_once_with()
     getattr(interaction, method).assert_called_once_with(feedback)
+
+
+def test_recall_surfaces_a_write_failure_as_a_command_problem(command_context):
+    """A failed recall can be reported without shutting down the conversation."""
+    context, interaction = command_context
+    control = Mock()
+    control.recall_latest_async = AsyncMock(side_effect=OSError("session storage unavailable"))
+
+    with pytest.raises(ProblemException, match="could not be recalled") as error:
+        asyncio.run(ConversationCommands(control).recall_async(context))
+
+    assert error.value.problem.code == "conversation.recall_failed"
+    interaction.info.assert_not_called()
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_edit_opens_a_draft_without_recalling(command_context, opened):
+    """Edit opens a draft and tells the user how to save or cancel it."""
+    context, interaction = command_context
+    control = Mock()
+    control.edit_latest_async = AsyncMock(return_value=opened)
+
+    asyncio.run(ConversationCommands(control).edit_async(context))
+
+    control.edit_latest_async.assert_awaited_once_with()
+    control.recall_latest_async.assert_not_called()
+    if opened:
+        interaction.info.assert_called_once_with(
+            "Editing the message. Press Enter to save or Ctrl+C to cancel."
+        )
+    else:
+        interaction.warning.assert_called_once_with("No message to edit.")

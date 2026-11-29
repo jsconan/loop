@@ -74,12 +74,15 @@ from loop.configuration import (
     ConfigurationManager,
     ContextSettings,
 )
-from loop.conversation import ConversationCommands, ConversationRecoveryCommands
+from loop.conversation import (
+    ConversationCommands,
+    ConversationRecoveryCommands,
+    MessageRecallOutcome,
+)
 from loop.conversation.interaction import MailboxInteraction
 from loop.conversation.models import (
     AdmittedConversationInput,
     PendingInputPriorityOutcome,
-    PendingInputRecallOutcome,
 )
 from loop.models import SteeringMessage
 from loop.permissions import PermissionLoadFailure
@@ -2287,7 +2290,7 @@ def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
             await recovery_wait.wait()
             if edit_pending:
                 recalled_id = sessions.session.pending_inputs[-1].input_id
-                assert await controller.recall_latest_async() is PendingInputRecallOutcome.RECALLED
+                assert await controller.recall_latest_async() is MessageRecallOutcome.RECALLED
                 expected.pop()
                 assert all(item.input_id != recalled_id for item in sessions.session.pending_inputs)
                 assert (

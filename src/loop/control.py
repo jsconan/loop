@@ -44,7 +44,7 @@ class RunControl:
     _lock: Lock
     _stopped: bool
     _state: RunControlState
-    _steering_requests: set[int | None]
+    _steering_requests: set[int | str | None]
     _steering_committed: bool
     _cancelled: bool
     _async_loop: asyncio.AbstractEventLoop | None
@@ -250,13 +250,13 @@ class RunControl:
             self._wake_checkpoint_waiters()
         return True
 
-    def request_steering(self, admit: Callable[[], bool], *, key: int | None = None) -> bool:
+    def request_steering(self, admit: Callable[[], bool], *, key: int | str | None = None) -> bool:
         """Atomically admit steering while an active run publishes its safe-boundary signal.
 
         Args:
             admit (Callable[[], bool]): Nonblocking mailbox admission callback. It must not
                 perform UI interaction or wait for another task.
-            key (int | None): Identity of the admitted input, or ``None`` for an unattributed
+            key (int | str | None): Identity of the admitted input, or ``None`` for an unattributed
                 request. Defaults to ``None``.
 
         Returns:
@@ -268,11 +268,11 @@ class RunControl:
             self._steering_requests.add(key)
             return True
 
-    def withdraw_steering(self, key: int | None) -> None:
+    def withdraw_steering(self, key: int | str | None) -> None:
         """Withdraw one request without reversing a committed steering decision.
 
         Args:
-            key (int | None): Identity supplied when the steering request was admitted.
+            key (int | str | None): Identity supplied when the steering request was admitted.
         """
         with self._lock:
             self._steering_requests.discard(key)

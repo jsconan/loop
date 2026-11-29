@@ -1235,6 +1235,31 @@ class SessionManager:
         """
         await self._commit_async(lambda session: session.recall_input(input_id))
 
+    async def edit_waiting_input_async(self, session_id: str, input_id: str, content: str) -> None:
+        """Save an edit to an undelivered input while retaining its position and identity.
+
+        Args:
+            session_id (str): Session that owned the input when the editor opened.
+            input_id (str): Identity of the selected pending input.
+            content (str): Replacement message text.
+
+        Raises:
+            ValueError: If the session selection changed or the input is no longer waiting.
+            OSError: If persistence fails.
+            sqlite3.Error: If the session database cannot commit the edit.
+            asyncio.CancelledError: If persistence settles after cancellation.
+        """
+
+        def edit(session: Session) -> None:
+            """Update the captured admission inside the session writer."""
+            if session.id != session_id:
+                raise ValueError("The active session changed before its input could be edited.")
+            session.edit_waiting_input(input_id, content)
+
+        with telemetry_span(session_id=session_id):
+            await self._commit_async(edit)
+            telemetry_audit("session.input.edited")
+
     def reject_input(self, input_id: str) -> None:
         """Persist that a previously accepted input could not be admitted or prepared.
 

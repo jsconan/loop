@@ -33,7 +33,7 @@ from loop import (
     ToolResultPresentationSpec,
     constants,
 )
-from loop.interaction import AsyncInteractionInput, ConsoleInteraction
+from loop.interaction import AsyncInteractionInput, ConsoleInteraction, EditDraft
 from loop.interaction import console as console_module
 from loop.models import SteeringMessage, Usage
 
@@ -113,7 +113,10 @@ def test_restored_history_distinguishes_literal_messages_from_identical_commands
     asyncio.run(scenario())
 
 
-def test_managed_history_preserves_a_literal_quit_word_when_resuming_its_draft(monkeypatch):
+@pytest.mark.parametrize("editing", [False, True])
+def test_managed_history_preserves_a_literal_quit_word_when_resuming_its_draft(
+    monkeypatch, editing
+):
     """A suspended literal draft can reopen without enabling its exit shortcut."""
     session = Mock()
     session.history = session.default_buffer.history = InMemoryHistory()
@@ -126,7 +129,8 @@ def test_managed_history_preserves_a_literal_quit_word_when_resuming_its_draft(m
         literal = await submit_history_entry(interaction, session, previous=1)
         assert type(literal) is SteeringMessage
         assert literal == "q"
-        reopened = await submit_history_entry(interaction, session, "Q", initial=literal)
+        initial = EditDraft(literal) if editing else literal
+        reopened = await submit_history_entry(interaction, session, "Q", initial=initial)
         assert type(reopened) is SteeringMessage
         assert reopened == "Q"
         assert await submit_history_entry(interaction, session, "q") is False
@@ -731,6 +735,16 @@ def test_prompt_async_restores_initial_editor_text():
         is_password=False,
         default="unfinished draft",
     )
+
+
+@pytest.mark.parametrize(("error", "expected"), [(KeyboardInterrupt, ""), (EOFError, False)])
+def test_edit_draft_handles_terminal_cancellation_without_exiting(error, expected):
+    """Ctrl+C cancels the edit locally and end-of-file remains an exit request."""
+    session = Mock()
+    session.prompt_async = AsyncMock(side_effect=error)
+    interaction = ConsoleInteraction(session=session)
+
+    assert asyncio.run(interaction.prompt_async(initial=EditDraft("draft"))) == expected
 
 
 def test_async_input_adapter_can_omit_editor_text_support():
