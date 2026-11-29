@@ -15,6 +15,9 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, DummyCompleter
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import DummyHistory, InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding.key_processor import KeyPress
+from prompt_toolkit.keys import Keys
 from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import Markdown
@@ -480,30 +483,60 @@ def test_prompt_accepts_an_iterable_of_explicit_indexes():
     )
 
 
-def test_prompt_highlights_exact_indexes_only_in_its_active_editor():
-    """The render hook previews the selected row while retaining the original shortcut text."""
+@pytest.mark.parametrize("custom_bindings", [False, True])
+def test_prompt_highlights_exact_indexes_only_in_its_active_editor(custom_bindings):
+    """The full menu preserves the shortcut and scopes keyboard navigation to the choice editor."""
     session = Mock()
+    original_bindings = KeyBindings() if custom_bindings else None
+    session.key_bindings = original_bindings
     buffer = session.default_buffer = Buffer()
+    session.app.current_buffer = buffer
+    session.app.is_done = False
     event = session.app.before_render
 
     def enter_index(*_args, completer, **_options):
-        """Observe completion and focus before submitting a case-insensitive index."""
+        """Navigate the menu from a case-insensitive index with the caret inside the text."""
         (highlight,) = event.add_handler.call_args.args
-        app = SimpleNamespace(is_done=False, current_buffer=buffer)
+        (up,) = session.key_bindings.get_bindings_for_keys((Keys.Up,))
+        (down,) = session.key_bindings.get_bindings_for_keys((Keys.Down,))
+        (tab,) = session.key_bindings.get_bindings_for_keys((Keys.Tab,))
         buffer.document = Document("allow")
-        highlight(app)
+        highlight(session.app)
         assert buffer.complete_state is None
+        assert not down.filter()
 
-        buffer.document = Document(" Y ")
-
+        buffer.document = Document(" Y ", cursor_position=1)
         assert list(completer.get_completions(buffer.document, CompleteEvent())) == []
         highlight(SimpleNamespace(is_done=True, current_buffer=buffer))
-        highlight(SimpleNamespace(is_done=False, current_buffer=Buffer()))
+        session.app.current_buffer = Buffer()
+        highlight(session.app)
         assert buffer.complete_state is None
+        assert not down.filter()
+        session.app.current_buffer = buffer
 
-        highlight(app)
-        assert buffer.complete_state.current_completion.display_text == "(Y) Allow once"
+        highlight(session.app)
+        menu = buffer.complete_state
+        assert [row.display_text for row in menu.completions] == ["(N) Deny", "(Y) Allow once"]
+        assert menu.complete_index == 1
         assert buffer.text == " Y "
+        assert buffer.cursor_position == 1
+
+        assert down.filter()
+        down.handler(SimpleNamespace(arg=1, key_sequence=[KeyPress(Keys.Down)]))
+        assert tab.filter()
+        tab.handler(SimpleNamespace())
+        highlight(session.app)
+        assert menu.complete_index == 0
+        assert buffer.text == "N"
+
+        assert up.filter()
+        up.handler(SimpleNamespace(arg=1, key_sequence=[KeyPress(Keys.Up)]))
+        assert menu.complete_index == 1
+        assert buffer.text == " Y "
+
+        buffer.document = Document("y")
+        highlight(session.app)
+        assert buffer.complete_state.complete_index == 1
         return buffer.text
 
     session.prompt.side_effect = enter_index
@@ -514,6 +547,7 @@ def test_prompt_highlights_exact_indexes_only_in_its_active_editor():
         == "approve"
     )
     event.remove_handler.assert_called_once_with(event.add_handler.call_args.args[0])
+    assert session.key_bindings is original_bindings
 
 
 def test_prompt_masks_choice_input_without_showing_its_selection():

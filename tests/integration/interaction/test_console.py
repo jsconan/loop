@@ -129,35 +129,39 @@ def test_native_restoration_respects_disabled_history():
 
 
 @pytest.mark.parametrize(
-    ("choices", "indexes", "edits", "selected"),
+    ("choices", "indexes", "labels", "edits", "selected"),
     [
         (
             {"deny": "Deny", "approve": "Allow once"},
             ("N", "Y"),
+            ("(N) Deny", "(Y) Allow once"),
             [
-                ("y", "y", "(Y) Allow once"),
-                ("\x7fn", "n", "(N) Deny"),
-                ("\x7fY\t", "Y", "(Y) Allow once"),
+                ("y", "y", 1),
+                ("\x1b[A", "N", 0),
+                ("\t", "N", 0),
+                ("\x1b[B", "y", 1),
+                ("\x1b[B", "N", 0),
             ],
-            "approve",
+            "deny",
         ),
         (
             [f"Model {number}" for number in range(1, 11)],
             None,
+            tuple(f"({number}) Model {number}" for number in range(1, 11)),
             [
-                ("1", "1", "(1) Model 1"),
-                ("0", "10", "(10) Model 10"),
-                ("\x7f", "1", "(1) Model 1"),
-                ("0", "10", "(10) Model 10"),
+                ("1", "1", 0),
+                ("0", "10", 9),
+                ("\x7f", "1", 0),
+                ("\x1b[A", "10", 9),
             ],
             "Model 10",
         ),
     ],
 )
-def test_native_choice_highlights_the_typed_index_before_submission(
-    choices, indexes, edits, selected
+def test_native_choice_keeps_the_full_menu_when_an_index_matches(
+    choices, indexes, labels, edits, selected
 ):
-    """Exact indexes focus their own row while the typed input stays editable."""
+    """Exact indexes focus their rows, and arrows can select another row before Enter."""
     with create_pipe_input() as pipe:
         prompt = PromptSession(input=pipe, output=DummyOutput())
         interaction = ConsoleInteraction(session=prompt, choices_session=prompt)
@@ -171,18 +175,18 @@ def test_native_choice_highlights_the_typed_index_before_submission(
                 buffer = app.current_buffer
                 state = buffer.complete_state
                 if state and state.completions:
-                    focused = state.current_completion
-                    renders.put_nowait((buffer.text, focused.display_text if focused else None))
+                    labels = tuple(item.display_text for item in state.completions)
+                    renders.put_nowait((buffer.text, labels, state.complete_index))
 
             prompt.app.after_render.add_handler(capture_menu)
             task = asyncio.create_task(interaction.prompt_async(choices=choices, index=indexes))
             try:
                 async with asyncio.timeout(5):
-                    for keys, typed, label in edits:
+                    for keys, typed, position in edits:
                         while not renders.empty():
                             renders.get_nowait()
                         pipe.send_text(keys)
-                        assert await renders.get() == (typed, label)
+                        assert await renders.get() == (typed, labels, position)
                         assert not task.done()
                     pipe.send_text("\n")
                     assert await task == selected
@@ -191,6 +195,27 @@ def test_native_choice_highlights_the_typed_index_before_submission(
                 await asyncio.gather(task, return_exceptions=True)
 
         asyncio.run(scenario())
+
+
+def test_native_choice_accepts_an_arrow_without_waiting_for_a_redraw():
+    """A shortcut, an arrow, and Enter can arrive together and select the alternate choice."""
+    with create_pipe_input() as pipe:
+        prompt = PromptSession(input=pipe, output=DummyOutput())
+        interaction = ConsoleInteraction(session=prompt, choices_session=prompt)
+
+        assert (
+            asyncio.run(
+                submit_prompt(
+                    prompt,
+                    pipe,
+                    interaction,
+                    "y\x1b[A\n",
+                    choices={"deny": "Deny", "approve": "Allow once"},
+                    index=("N", "Y"),
+                )
+            )
+            == "deny"
+        )
 
 
 def test_sandbox_prompt_displays_details_only_when_requested(tmp_path):

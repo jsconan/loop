@@ -25,7 +25,10 @@ from prompt_toolkit.completion import (
     WordCompleter,
 )
 from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.history import DummyHistory, History, InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bindings
+from prompt_toolkit.keys import Keys
 from rich.columns import Columns
 from rich.console import Console
 from rich.constrain import Constrain
@@ -131,7 +134,8 @@ class _ChoiceCompleter(WordCompleter):
         choices (tuple[ChoiceItem, ...]): Validated choices with unique indexes and names.
     """
 
-    _indexes: dict[str, ChoiceItem]
+    _choices: tuple[ChoiceItem, ...]
+    _positions: dict[str, int]
 
     def __init__(self, choices: tuple[ChoiceItem, ...]) -> None:
         super().__init__(
@@ -141,7 +145,10 @@ class _ChoiceCompleter(WordCompleter):
             match_middle=True,
             display_dict={choice.name: choice.label for choice in choices},
         )
-        self._indexes = {choice.index.casefold(): choice for choice in choices}
+        self._choices = choices
+        self._positions = {
+            choice.index.casefold(): position for position, choice in enumerate(choices)
+        }
 
     def get_completions(
         self,
@@ -157,16 +164,16 @@ class _ChoiceCompleter(WordCompleter):
         Yields:
             Completion: Matching labels with their selection indexes displayed.
         """
-        if self._index_choice(document.text) is None:
+        if self._index_position(document.text) is None:
             yield from super().get_completions(document, complete_event)
 
-    def _index_choice(self, text: str) -> ChoiceItem | None:
-        """Resolve the entire input as a selection index."""
-        return self._indexes.get(text.strip().casefold())
+    def _index_position(self, text: str) -> int | None:
+        """Return the catalog position for an exact selection index."""
+        return self._positions.get(text.strip().casefold())
 
     @contextmanager
     def highlight_indexes(self, session: PromptSession[str]) -> Generator[None, None, None]:
-        """Highlight exact indexes in the active prompt's completion menu.
+        """Keep the full choice menu navigable when an exact index is entered.
 
         Args:
             session (PromptSession[str]): Editor used to read the choice.
@@ -175,26 +182,75 @@ class _ChoiceCompleter(WordCompleter):
             None: Control while the prompt is active.
         """
         buffer = session.default_buffer
+        index_menu: CompletionState | None = None
+        bindings = KeyBindings()
+
+        def show_menu(offset: int = 0) -> None:
+            """Focus the typed index and move from it when navigating."""
+            nonlocal index_menu
+            text = buffer.text
+            position = self._index_position(text)
+            if position is None:
+                return
+            if index_menu is None or buffer.complete_state is not index_menu:
+                # Replace the whole index when navigating, even if the caret is inside it.
+                index_menu = CompletionState(
+                    Document(text),
+                    completions=[
+                        Completion(
+                            text if row == position else choice.index,
+                            start_position=-len(text),
+                            display=choice.label,
+                        )
+                        for row, choice in enumerate(self._choices)
+                    ],
+                    complete_index=position,
+                )
+                buffer.complete_state = index_menu
+            else:
+                index_menu.go_to_index(position)
+            if offset:
+                buffer.go_to_completion((position + offset) % len(self._choices))
 
         def highlight(app: Application[str]) -> None:
-            """Show the choice without replacing the typed index."""
-            if app.is_done or app.current_buffer is not buffer:
-                return
-            choice = self._index_choice(buffer.text)
-            if choice is not None:
-                # The completion engine drops a single candidate that makes no edit.
-                buffer.complete_state = CompletionState(
-                    buffer.document,
-                    completions=[Completion("", display=choice.label)],
-                    complete_index=0,
-                )
+            """Show the menu without replacing the typed index."""
+            if not app.is_done and app.current_buffer is buffer:
+                show_menu()
 
+        @Condition
+        def selecting_index() -> bool:
+            """Limit choice navigation to the editor containing an exact index."""
+            return (
+                session.app.current_buffer is buffer
+                and self._index_position(buffer.text) is not None
+            )
+
+        @bindings.add(Keys.Up, filter=selecting_index)
+        @bindings.add(Keys.Down, filter=selecting_index)
+        def navigate(event: KeyPressEvent) -> None:
+            """Move to another row even when the input has yet to redraw."""
+            offset = -event.arg if event.key_sequence[-1].key == Keys.Up else event.arg
+            show_menu(offset)
+
+        @bindings.add(Keys.Tab, filter=selecting_index)
+        @bindings.add(Keys.BackTab, filter=selecting_index)
+        def keep_selection(_event: KeyPressEvent) -> None:
+            """Keep an exact index selected when asked to complete it."""
+            show_menu()
+
+        previous_bindings = session.key_bindings
+        session.key_bindings = (
+            bindings
+            if previous_bindings is None
+            else merge_key_bindings([previous_bindings, bindings])
+        )
         render = session.app.before_render
         render.add_handler(highlight)
         try:
             yield
         finally:
             render.remove_handler(highlight)
+            session.key_bindings = previous_bindings
 
 
 class _ConversationHistory(InMemoryHistory):
@@ -480,8 +536,9 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 input. One choice is confirmed directly, two through nine are shown as a numbered
                 list, and larger catalogs are arranged in columns. Defaults to ``None``.
             index (Iterable[str] | Mapping[object, str] | None): Optional selection indexes to
-                display alongside each choice. In an unmasked list, an exact index highlights
-                its row and Enter submits the choice. Defaults to numeric indexes.
+                display alongside each choice. In an unmasked list, an exact index highlights its
+                row in the full menu. Arrow keys move the selection and Enter submits it.
+                Defaults to numeric indexes.
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
             secret (bool): Whether to mask input and disable history. Defaults to ``False``.
@@ -549,8 +606,9 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 input. One choice is confirmed directly, two through nine are shown as a numbered
                 list, and larger catalogs are arranged in columns. Defaults to ``None``.
             index (Iterable[str] | Mapping[object, str] | None): Optional selection indexes to
-                display alongside each choice. In an unmasked list, an exact index highlights
-                its row and Enter submits the choice. Defaults to numeric indexes.
+                display alongside each choice. In an unmasked list, an exact index highlights its
+                row in the full menu. Arrow keys move the selection and Enter submits it.
+                Defaults to numeric indexes.
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
             secret (bool): Whether to mask input and disable history. Defaults to ``False``.

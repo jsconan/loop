@@ -28,7 +28,7 @@ Interruption acts at the next safe boundary. Partial model output is discarded, 
 
 When a tool, command, or recovery operation asks a question, press Enter on an empty editor or use `/respond` to open that question's input prompt. Text already queued for the conversation never becomes an approval. An unsent editor draft stays intact when a question arrives. Startup questions appear before ordinary conversation input begins.
 
-For a list of choices, type the index shown in parentheses to highlight its row, then press Enter to submit it. The index stays in the editor, so you can keep typing a longer index such as `10`. You can also type the choice name or search by part of its name and browse the matches with the arrow keys or Tab.
+For a list of choices, type the index shown in parentheses to highlight its row in the full menu. Use Up or Down to move to another choice and Enter to submit the highlighted row. The index stays editable, so you can keep typing a longer index such as `10`. You can also type the choice name or search by part of its name and browse the matches with the arrow keys or Tab.
 
 Up to 16 inputs, including corrections, may wait behind active work. A full queue explicitly rejects further inputs; rejected steering does not interrupt the current run. With a durable session store, Loop saves accepted text before confirming queue admission and restores unconsumed inputs when that session is reopened. Recovery of an interrupted run comes first; queued follow-ups stay pending until recovery is resolved. Inputs are consumed atomically with their canonical user messages, and attached paths are resolved and snapshotted at that point. Memory-only sessions cannot restore inputs after process exit.
 
