@@ -15,8 +15,16 @@ from typing import Any, Literal
 
 from markdown_it import MarkdownIt
 from prompt_toolkit import PromptSession
-from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.completion import Completer, WordCompleter
+from prompt_toolkit.application import Application
+from prompt_toolkit.buffer import Buffer, CompletionState
+from prompt_toolkit.completion import (
+    CompleteEvent,
+    Completer,
+    Completion,
+    DummyCompleter,
+    WordCompleter,
+)
+from prompt_toolkit.document import Document
 from prompt_toolkit.history import DummyHistory, History, InMemoryHistory
 from rich.columns import Columns
 from rich.console import Console
@@ -114,6 +122,79 @@ class ConsolePrompt:
         return text.casefold() in self.exit_commands or (
             self.is_user_command is not None and self.is_user_command(text)
         )
+
+
+class _ChoiceCompleter(WordCompleter):
+    """Complete choice names and highlight an exact selection index.
+
+    Args:
+        choices (tuple[ChoiceItem, ...]): Validated choices with unique indexes and names.
+    """
+
+    _indexes: dict[str, ChoiceItem]
+
+    def __init__(self, choices: tuple[ChoiceItem, ...]) -> None:
+        super().__init__(
+            [choice.name for choice in choices],
+            ignore_case=True,
+            sentence=True,
+            match_middle=True,
+            display_dict={choice.name: choice.label for choice in choices},
+        )
+        self._indexes = {choice.index.casefold(): choice for choice in choices}
+
+    def get_completions(
+        self,
+        document: Document,
+        complete_event: CompleteEvent,
+    ) -> Generator[Completion]:
+        """Offer label matches when the input is available for text completion.
+
+        Args:
+            document (Document): Current editor input and cursor position.
+            complete_event (CompleteEvent): Trigger for the completion request.
+
+        Yields:
+            Completion: Matching labels with their selection indexes displayed.
+        """
+        if self._index_choice(document.text) is None:
+            yield from super().get_completions(document, complete_event)
+
+    def _index_choice(self, text: str) -> ChoiceItem | None:
+        """Resolve the entire input as a selection index."""
+        return self._indexes.get(text.strip().casefold())
+
+    @contextmanager
+    def highlight_indexes(self, session: PromptSession[str]) -> Generator[None, None, None]:
+        """Highlight exact indexes in the active prompt's completion menu.
+
+        Args:
+            session (PromptSession[str]): Editor used to read the choice.
+
+        Yields:
+            None: Control while the prompt is active.
+        """
+        buffer = session.default_buffer
+
+        def highlight(app: Application[str]) -> None:
+            """Show the choice without replacing the typed index."""
+            if app.is_done or app.current_buffer is not buffer:
+                return
+            choice = self._index_choice(buffer.text)
+            if choice is not None:
+                # The completion engine drops a single candidate that makes no edit.
+                buffer.complete_state = CompletionState(
+                    buffer.document,
+                    completions=[Completion("", display=choice.label)],
+                    complete_index=0,
+                )
+
+        render = session.app.before_render
+        render.add_handler(highlight)
+        try:
+            yield
+        finally:
+            render.remove_handler(highlight)
 
 
 class _ConversationHistory(InMemoryHistory):
@@ -399,8 +480,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 input. One choice is confirmed directly, two through nine are shown as a numbered
                 list, and larger catalogs are arranged in columns. Defaults to ``None``.
             index (Iterable[str] | Mapping[object, str] | None): Optional selection indexes to
-                display alongside each choice. If omitted, indexes are automatically generated as
-                numeric indexes. Defaults to ``None``.
+                display alongside each choice. In an unmasked list, an exact index highlights
+                its row and Enter submits the choice. Defaults to numeric indexes.
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
             secret (bool): Whether to mask input and disable history. Defaults to ``False``.
@@ -413,14 +494,21 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             ValueError: If ``choices`` or ``index`` are invalid, or choices are used with a custom
                 ``completer``.
         """
-        prompt = self._prepare_prompt(message, completer, exit_commands, choices, index)
+        prompt = self._prepare_prompt(
+            message,
+            completer,
+            exit_commands,
+            choices,
+            index,
+            secret=secret,
+        )
         if prompt.choices is not None and len(prompt.choices) == 1:
             choice = prompt.choices[0]
             self.info(f"\nOnly one choice available: {choice.name}")
             approved = self.confirm(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
         while True:
-            with self._prompt_history(prompt, secret=secret):
+            with self._prompt_editor(prompt, secret=secret):
                 try:
                     text = prompt.session.prompt(
                         prompt.message,
@@ -461,8 +549,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 input. One choice is confirmed directly, two through nine are shown as a numbered
                 list, and larger catalogs are arranged in columns. Defaults to ``None``.
             index (Iterable[str] | Mapping[object, str] | None): Optional selection indexes to
-                display alongside each choice. If omitted, indexes are automatically generated as
-                numeric indexes. Defaults to ``None``.
+                display alongside each choice. In an unmasked list, an exact index highlights
+                its row and Enter submits the choice. Defaults to numeric indexes.
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
             secret (bool): Whether to mask input and disable history. Defaults to ``False``.
@@ -478,14 +566,21 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 ``completer``.
             asyncio.CancelledError: If the input task is cancelled.
         """
-        prompt = self._prepare_prompt(message, completer, exit_commands, choices, index)
+        prompt = self._prepare_prompt(
+            message,
+            completer,
+            exit_commands,
+            choices,
+            index,
+            secret=secret,
+        )
         if prompt.choices is not None and len(prompt.choices) == 1:
             choice = prompt.choices[0]
             self.info(f"\nOnly one choice available: {choice.name}")
             approved = await self.confirm_async(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
         while True:
-            with self._prompt_history(prompt, secret=secret, initial=initial):
+            with self._prompt_editor(prompt, secret=secret, initial=initial):
                 try:
                     text = await prompt.session.prompt_async(
                         prompt.message,
@@ -507,6 +602,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         exit_commands: str | Iterable[str] | None,
         choices: Iterable[str | ChoiceItem] | Mapping[object, str] | None,
         index: Iterable[str] | Mapping[object, str] | None,
+        *,
+        secret: bool,
     ) -> ConsolePrompt:
         """Validate input choices and prepare their shared terminal presentation."""
         if index is not None and choices is None:
@@ -532,12 +629,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                     self.list(displayed_choices)
                 else:
                     self.columns(displayed_choices)
-                completer = WordCompleter(
-                    [choice.name for choice in normalized_choices],
-                    ignore_case=True,
-                    sentence=True,
-                    match_middle=True,
-                )
+                completer = DummyCompleter() if secret else _ChoiceCompleter(normalized_choices)
         conversation_prompt = message is None and normalized_choices is None
         if message is None:
             message = "\nYou:"
@@ -586,20 +678,24 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
 
     @staticmethod
     @contextmanager
-    def _prompt_history(
+    def _prompt_editor(
         prompt: ConsolePrompt,
         *,
         secret: bool,
         initial: str | None = None,
     ) -> Generator[None, None, None]:
-        """Prepare unmasked history or temporarily isolate a masked prompt from it."""
+        """Scope history and index highlighting to the active editor prompt."""
         session = prompt.session
         buffer = session.default_buffer
         history = buffer.history
         if not secret:
             if isinstance(history, _ConversationHistory):
                 history.start_prompt(initial, prompt.is_command)
-            yield
+            if isinstance(prompt.completer, _ChoiceCompleter):
+                with prompt.completer.highlight_indexes(session):
+                    yield
+            else:
+                yield
             return
 
         session_history = session.history

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, DummyCompleter
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import DummyHistory, InMemoryHistory
@@ -407,17 +408,17 @@ def test_prompt_accepts_a_direct_label_with_explicit_indexes():
 
 
 def test_prompt_autocompletes_display_labels():
-    """Choice completion replaces a typed label fragment with the displayed value."""
+    """Choice completion searches label fragments and displays the associated index."""
     session = Mock()
     session.prompt.return_value = "First choice"
 
     ConsoleInteraction(choices_session=session).prompt(choices=["First choice", "Second choice"])
 
     completer = session.prompt.call_args.kwargs["completer"]
-    completions = list(completer.get_completions(Document("sec"), CompleteEvent()))
+    completions = list(completer.get_completions(Document("ECOND"), CompleteEvent()))
 
-    assert [(completion.text, completion.start_position) for completion in completions] == [
-        ("Second choice", -3)
+    assert [(item.text, item.start_position, item.display_text) for item in completions] == [
+        ("Second choice", -5, "(2) Second choice")
     ]
 
 
@@ -479,20 +480,57 @@ def test_prompt_accepts_an_iterable_of_explicit_indexes():
     )
 
 
-def test_prompt_passes_index_kwarg_to_choices_session():
-    """Explicit indexes are incorporated into displayed choice labels."""
+def test_prompt_highlights_exact_indexes_only_in_its_active_editor():
+    """The render hook previews the selected row while retaining the original shortcut text."""
     session = Mock()
-    session.prompt.return_value = "a"
+    buffer = session.default_buffer = Buffer()
+    event = session.app.before_render
 
-    ConsoleInteraction(choices_session=session).prompt(
-        choices=["first", "second"], index=["a", "b"]
+    def enter_index(*_args, completer, **_options):
+        """Observe completion and focus before submitting a case-insensitive index."""
+        (highlight,) = event.add_handler.call_args.args
+        app = SimpleNamespace(is_done=False, current_buffer=buffer)
+        buffer.document = Document("allow")
+        highlight(app)
+        assert buffer.complete_state is None
+
+        buffer.document = Document(" Y ")
+
+        assert list(completer.get_completions(buffer.document, CompleteEvent())) == []
+        highlight(SimpleNamespace(is_done=True, current_buffer=buffer))
+        highlight(SimpleNamespace(is_done=False, current_buffer=Buffer()))
+        assert buffer.complete_state is None
+
+        highlight(app)
+        assert buffer.complete_state.current_completion.display_text == "(Y) Allow once"
+        assert buffer.text == " Y "
+        return buffer.text
+
+    session.prompt.side_effect = enter_index
+    assert (
+        ConsoleInteraction(choices_session=session).prompt(
+            choices={"deny": "Deny", "approve": "Allow once"}, index=("N", "Y")
+        )
+        == "approve"
     )
+    event.remove_handler.assert_called_once_with(event.add_handler.call_args.args[0])
 
-    # Verify the prompt was called (session.prompt is used with the completer)
-    assert session.prompt.called
-    # When indexes are provided, a WordCompleter is still set up for label autocompletion
-    completer = session.prompt.call_args.kwargs.get("completer")
-    assert completer is not None
+
+def test_prompt_masks_choice_input_without_showing_its_selection():
+    """Masked choice prompts accept their indexes and keep the selection out of the menu."""
+    session = Mock()
+    session.prompt.return_value = "y"
+
+    assert (
+        ConsoleInteraction(choices_session=session).prompt(
+            choices={"deny": "Deny", "approve": "Allow once"}, index=("n", "y"), secret=True
+        )
+        == "approve"
+    )
+    options = session.prompt.call_args.kwargs
+    assert options["is_password"] is True
+    assert list(options["completer"].get_completions(Document("allow"), CompleteEvent())) == []
+    session.app.before_render.add_handler.assert_not_called()
 
 
 def test_prompt_rejects_an_explicit_index_without_choices():

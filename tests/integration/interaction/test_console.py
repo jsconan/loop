@@ -128,6 +128,71 @@ def test_native_restoration_respects_disabled_history():
         asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("choices", "indexes", "edits", "selected"),
+    [
+        (
+            {"deny": "Deny", "approve": "Allow once"},
+            ("N", "Y"),
+            [
+                ("y", "y", "(Y) Allow once"),
+                ("\x7fn", "n", "(N) Deny"),
+                ("\x7fY\t", "Y", "(Y) Allow once"),
+            ],
+            "approve",
+        ),
+        (
+            [f"Model {number}" for number in range(1, 11)],
+            None,
+            [
+                ("1", "1", "(1) Model 1"),
+                ("0", "10", "(10) Model 10"),
+                ("\x7f", "1", "(1) Model 1"),
+                ("0", "10", "(10) Model 10"),
+            ],
+            "Model 10",
+        ),
+    ],
+)
+def test_native_choice_highlights_the_typed_index_before_submission(
+    choices, indexes, edits, selected
+):
+    """Exact indexes focus their own row while the typed input stays editable."""
+    with create_pipe_input() as pipe:
+        prompt = PromptSession(input=pipe, output=DummyOutput())
+        interaction = ConsoleInteraction(session=prompt, choices_session=prompt)
+
+        async def scenario():
+            """Observe the live completion menu before confirming the selection."""
+            renders = asyncio.Queue()
+
+            def capture_menu(app):
+                """Capture the input and highlighted row when the menu has choices."""
+                buffer = app.current_buffer
+                state = buffer.complete_state
+                if state and state.completions:
+                    focused = state.current_completion
+                    renders.put_nowait((buffer.text, focused.display_text if focused else None))
+
+            prompt.app.after_render.add_handler(capture_menu)
+            task = asyncio.create_task(interaction.prompt_async(choices=choices, index=indexes))
+            try:
+                async with asyncio.timeout(5):
+                    for keys, typed, label in edits:
+                        while not renders.empty():
+                            renders.get_nowait()
+                        pipe.send_text(keys)
+                        assert await renders.get() == (typed, label)
+                        assert not task.done()
+                    pipe.send_text("\n")
+                    assert await task == selected
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(scenario())
+
+
 def test_sandbox_prompt_displays_details_only_when_requested(tmp_path):
     """Actual choice input can show and hide full scope before denying the command."""
     output = StringIO()
