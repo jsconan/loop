@@ -1169,6 +1169,57 @@ def test_config_get_displays_non_secret_entries(tmp_path):
     assert [entry.path for entry in entries] == ["app.debug"]
 
 
+def test_config_get_reads_the_selected_layer_beneath_overrides(tmp_path):
+    """Scoped inspection exposes the requested stored value and leaves effective settings intact."""
+    config = ConfigurationManager(tmp_path / "user.toml", tmp_path / ".loop" / "config.toml")
+    config.load({"LOOP_TEMPERATURE": "0.9"})
+    config.set("app.temperature", 0.1, scope="user")
+    config.set("app.temperature", 0.2, scope="workspace")
+    config.set_session("app.temperature", 0.3)
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = CommandManager(
+        providers=(ConfigurationCommands(config, Mock()),), interaction=interaction
+    )
+
+    for scope, value in (("user", 0.1), ("workspace", 0.2), ("session", 0.3)):
+        for selector in (scope, f"scope={scope}"):
+            assert manager.handle_user_command(f"/config get app.temperature {selector}")
+            [entry] = interaction.table.call_args.args[0]
+            assert (entry.path, entry.value, entry.source) == ("app.temperature", value, scope)
+
+    assert config.effective.app.temperature == 0.3
+    interaction.prompt.assert_not_called()
+
+
+def test_config_get_handles_sparse_scopes_and_secrets(tmp_path):
+    """Layer listings include explicit values and keep absent and private settings distinct."""
+    config = ConfigurationManager(tmp_path / "user.toml", tmp_path / ".loop" / "config.toml")
+    config.load({})
+    config.set_session("app.temperature", None)
+    config.set_session("backend.api_key", "disposable-fixture-secret")
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = CommandManager(
+        providers=(ConfigurationCommands(config, Mock()),), interaction=interaction
+    )
+
+    manager.call("config", "get scope=session")
+    [session] = interaction.table.call_args.args[0]
+    assert (session.path, session.value, session.source) == ("app.temperature", "None", "session")
+
+    manager.call("config", "get app.temperature scope=workspace")
+    [missing] = interaction.table.call_args.args[0]
+    assert (missing.value, missing.source) == ("Not set", "—")
+
+    interaction.table.reset_mock()
+    manager.call("config", "get scope=workspace")
+    interaction.info.assert_called_once_with("No public settings in workspace scope.")
+    manager.call("config", "get backend.api_key scope=session")
+    assert "Secret fields are not displayed" in interaction.report.call_args.args[0].detail
+    manager.call("config", "get app.temperature user scope=session")
+    assert "Supply the get scope only once" in interaction.report.call_args.args[0].detail
+    interaction.table.assert_not_called()
+
+
 def test_config_without_arguments_displays_only_non_secret_entries(tmp_path):
     """The read-only config command omits secret configuration entries."""
     configuration = ConfigurationManager(tmp_path / ".loop" / "config.toml")
@@ -1837,9 +1888,15 @@ def test_config_completion_lists_arguments_for_selected_operation(tmp_path):
     secret_arguments = list(completion.get_completions(Document("/config secret "), Mock()))
     reset_arguments = list(completion.get_completions(Document("/config reset "), Mock()))
     reload_arguments = list(completion.get_completions(Document("/config reload "), Mock()))
+    get_scopes = list(completion.get_completions(Document("/config get app.debug scope="), Mock()))
 
     assert {value.text for value in actions} == {"get", "set", "secret", "reset", "reload"}
-    assert {value.text for value in get_arguments} >= {"app.debug"}
+    assert {value.text for value in get_arguments} >= {"app.debug", "scope="}
+    assert {value.text for value in get_scopes} == {
+        "scope=session",
+        "scope=user",
+        "scope=workspace",
+    }
     assert "path=" not in {value.text for value in get_arguments}
     assert "backend.api_key" not in {value.text for value in get_arguments}
     assert "path=" not in {value.text for value in set_arguments}

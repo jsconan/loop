@@ -367,7 +367,7 @@ def test_named_environment_fields_precede_saved_values_and_session_overrides(tmp
     assert settings.app.model == "named-model"
     assert settings.app.debug is False
     assert manager.source_for("app.model") == "environment"
-    assert manager.source_for("app.debug") == "workspace"
+    assert manager.source_for("app.debug") == "user"
     manager.set_session("app.model", "session-model")
     assert manager.effective.app.model == "session-model"
     assert manager.source_for("app.model") == "session"
@@ -853,11 +853,46 @@ def test_manager_exposes_effective_values_sources_and_reload(tmp_path):
     assert manager.get("backend.default_model") == "environment-model"
     assert str(manager.get("backend.api_key")) == "**********"
     assert manager.source_for("backend.default_model") == "environment"
-    assert manager.source_for("backend.api_key") == "workspace"
+    assert manager.source_for("backend.api_key") == "user"
     assert (
         manager.reload({"DEFAULT_MODEL": "reloaded-model"}).backend.default_model
         == "reloaded-model"
     )
+
+
+def test_scoped_values_reflect_loaded_configuration_during_defaults_recovery(tmp_path):
+    """Bypassed durable values stay absent until the selected layer is saved."""
+    user_path = tmp_path / "user.toml"
+    user_path.write_text('[backend]\napi_key = "disposable-fixture-secret"\n')
+    manager = ConfigurationManager(user_path, tmp_path / "workspace.toml")
+    manager.load({})
+    assert str(manager.scoped_values("user")["backend.api_key"]) == "**********"
+
+    manager.use_defaults()
+    assert manager.scoped_values("user") == {}
+    assert manager.scoped_values("workspace") == {}
+    assert manager.source_for("app.stream") == "default"
+
+    manager.set("app.debug", True, scope="workspace")
+    assert manager.scoped_values("workspace") == {"app.debug": True}
+    assert manager.scoped_values("user") == {}
+    assert manager.source_for("app.debug") == "workspace"
+    assert manager.source_for("app.stream") == "default"
+
+    manager.set("app.stream", False, scope="user")
+    assert manager.scoped_values("user")["app.stream"] is False
+    assert manager.source_for("app.stream") == "user"
+
+
+def test_single_file_provenance_matches_the_user_scope(tmp_path):
+    """The sole configuration file is the user layer for reads, writes, and provenance."""
+    manager = ConfigurationManager(tmp_path / "user.toml")
+    manager.load({})
+    manager.set("app.temperature", 0.4, scope="user")
+
+    assert manager.source_for("app.temperature") == "user"
+    assert manager.scoped_values("user")["app.temperature"] == 0.4
+    assert manager.scoped_values("workspace") == {}
 
 
 def test_reload_reads_user_and_workspace_files_without_discarding_session_overrides(tmp_path):
@@ -893,7 +928,7 @@ def test_reload_keeps_the_prior_snapshot_when_external_configuration_is_invalid(
         manager.reload()
 
     assert manager.effective.app.debug is False
-    assert manager.source_for("app.debug") == "workspace"
+    assert manager.source_for("app.debug") == "user"
 
 
 @pytest.mark.parametrize("path", ["backend", "backend.default_model.extra"])
@@ -1091,7 +1126,7 @@ def test_unset_all_removes_only_the_selected_scope(tmp_path):
 
     assert manager.unset_all(scope="user").app.debug is False
     assert manager.effective.app.stream is False
-    assert manager.source_for("app.debug") == "workspace"
+    assert manager.source_for("app.debug") == "user"
     assert manager.source_for("app.stream") == "session"
     document = manager.path.read_text(encoding="utf-8")
     assert "config_version" in document

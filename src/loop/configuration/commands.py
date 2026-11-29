@@ -52,17 +52,23 @@ class ConfigurationReloadFailure(Exception):
 
 
 class ConfigurationGetArguments(BaseModel):
-    """Describe the path accepted by configuration get.
+    """Describe the setting and source accepted by configuration get.
 
     Args:
-        path (str): Public configuration path to display.
+        path (str | None): Public configuration path, or all values in an explicit scope.
+        scope (Literal["session", "user", "workspace"] | None): Scope to inspect, or ``None`` for
+            the effective value.
     """
 
     path: Annotated[
-        str,
-        Field(description="Public configuration path to display."),
+        str | None,
+        Field(description="Setting to display, or omit to list a selected scope."),
         CommandCompletion(provider="configuration_read_entries"),
-    ]
+    ] = None
+    scope: Annotated[
+        Literal["session", "user", "workspace"] | None,
+        Field(description="Scope to inspect, or omit to display the effective value."),
+    ] = None
 
 
 class ConfigurationSetArguments(BaseModel):
@@ -206,7 +212,7 @@ class ConfigurationCommands:
                     values=(
                         CompletionValue(
                             "get",
-                            "Display one configuration entry.",
+                            "Display a setting or a selected configuration layer.",
                             required_capabilities=frozenset({CommandCapability.CONTEXT_READ}),
                         ),
                         CompletionValue(
@@ -334,11 +340,11 @@ class ConfigurationCommands:
         ] = None,
         value: Annotated[
             str | None,
-            Field(description="New setting value for the set operation."),
+            Field(description="New value for set, or positional scope for get."),
         ] = None,
         scope: Annotated[
             Literal["session", "user", "workspace"] | None,
-            Field(description="Override scope; app.yolo defaults to session."),
+            Field(description="Scope to inspect or update. app.yolo edits default to session."),
         ] = None,
     ) -> None:
         """Show, update, reset, or reload configuration. Enabling app.yolo skips eligible
@@ -350,15 +356,17 @@ class ConfigurationCommands:
             action (Literal["get", "set", "secret", "reset", "reload"] | None): Configuration
                 operation, or ``None`` to show every setting.
             path (str | None): Setting path such as ``app.temperature``.
-            value (str | None): New setting value for the set operation.
-            scope (Literal["session", "user", "workspace"] | None): Override scope, or ``None``
-                to choose it interactively for ordinary settings. YOLO defaults to session.
+            value (str | None): New setting value for set or positional scope for get.
+            scope (Literal["session", "user", "workspace"] | None): Scope to inspect or modify.
+                Reads default to effective settings. Unscoped edits prompt for a scope, with YOLO
+                and direct host execution edits defaulting to session.
 
         Returns:
             None: After displaying or applying the requested configuration operation.
 
         Raises:
             CommandArgumentError: If the operation is unavailable or its arguments are invalid.
+            ValidationError: If a positional scope is invalid.
             ProblemException: If an interactive prompt requires unavailable asynchronous input.
             asyncio.CancelledError: If asynchronous prompt input is cancelled.
         """
@@ -378,12 +386,16 @@ class ConfigurationCommands:
                         "working; its owner requires an idle session."
                     )
         if action is None:
-            self._show(context, None)
+            self._show(context, None, scope)
             return
         if action == "get":
-            if path is None:
+            if value is not None:
+                if scope is not None:
+                    raise CommandArgumentError("Supply the get scope only once.")
+                scope = ConfigurationGetArguments.model_validate({"scope": value}).scope
+            if path is None and scope is None:
                 raise CommandArgumentError("The get operation requires a setting path.")
-            self._show(context, path)
+            self._show(context, path, scope)
             return
         if action == "reload":
             if path is not None or value is not None or scope is not None:
@@ -716,13 +728,17 @@ class ConfigurationCommands:
                     paths.append(f"{section_name}.{field_name}")
         return tuple(paths)
 
-    def _show(self, context: CommandContext, path: str | None) -> None:
-        """Render effective settings and current YOLO availability without exposing secrets."""
-        entries = tuple(entry for entry in self._configuration.entries if not entry.secret)
+    def _show(
+        self,
+        context: CommandContext,
+        path: str | None,
+        scope: Literal["session", "user", "workspace"] | None,
+    ) -> None:
+        """Display scoped or effective settings without showing secret fields."""
+        all_entries = self._configuration.entries
+        entries = tuple(entry for entry in all_entries if not entry.secret)
         if path is not None:
-            entry = next(
-                (entry for entry in self._configuration.entries if entry.path == path), None
-            )
+            entry = next((entry for entry in all_entries if entry.path == path), None)
             if entry is None:
                 raise CommandArgumentError(f"Unknown configuration field '{path}'.")
             if entry.secret:
@@ -730,14 +746,23 @@ class ConfigurationCommands:
                     "Secret fields are not displayed with 'get'. Use 'secret' to update them."
                 )
             entries = (entry,)
+        scoped = self._configuration.scoped_values(scope) if scope is not None else None
+        if scoped is not None and path is None:
+            entries = tuple(entry for entry in entries if entry.path in scoped)
+            if not entries:
+                context.interaction.info(f"No public settings in {scope} scope.")
+                return
         requested = self._configuration.effective.app.yolo
         active = requested
-        if path is None or path == "app.yolo":
+        if scoped is None and (path is None or path == "app.yolo"):
             active = self._yolo_active() if self._yolo_active is not None else requested
         displayed_entries = []
         for entry in entries:
-            value = entry.value
-            if entry.path == "app.yolo":
+            if scoped is not None and entry.path not in scoped:
+                displayed_entries.append(replace(entry, value="Not set", source="—"))
+                continue
+            value = entry.value if scoped is None else scoped[entry.path]
+            if scoped is None and entry.path == "app.yolo":
                 if requested and not active:
                     value = "No (blocked by administrator policy)"
                 else:
@@ -748,14 +773,16 @@ class ConfigurationCommands:
                 value = repr(value)
             elif value is None:
                 value = "None"
-            status = self._pending(entry.path) if self._pending is not None else None
+            status = (
+                self._pending(entry.path) if scoped is None and self._pending is not None else None
+            )
             if status is not None:
                 value = f"{value} ({status})"
-            displayed_entries.append(replace(entry, value=value) if value != entry.value else entry)
+            displayed_entries.append(replace(entry, value=value, source=scope or entry.source))
         entries = tuple(displayed_entries)
         context.interaction.table(
             entries,
-            title="Application configuration:",
+            title=f"{scope.title()} configuration:" if scope else "Application configuration:",
             columns=("path", "value", "source", "description"),
         )
 
@@ -821,7 +848,7 @@ class ConfigurationCommands:
             raise CommandArgumentError(str(error)) from error
         context.interaction.info(f"Updated {path} for {scope}: {status}")
         if path == "app.yolo":
-            self._show(context, path)
+            self._show(context, path, None)
             if not self._configuration.effective.app.yolo and CommandCapability.RUN_ACTIVE in (
                 context.capabilities or frozenset()
             ):

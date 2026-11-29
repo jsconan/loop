@@ -4,7 +4,7 @@
 
 The CLI stores a complete, commented user configuration in the platform-native application configuration directory. An optional `.loop/config.toml` contains workspace-specific overrides. Both files are private to your account; do not commit secrets from the local override.
 
-Most settings resolve in this order, from lowest to highest priority: built-in defaults, user configuration, workspace overrides, environment variables, and session overrides. Configuration commands ask for a scope when one is omitted. `app.yolo` accepts a trusted user setting or a session setting; `/config set app.yolo` defaults to session scope. Workspace files cannot control YOLO, and unrelated environment variables such as `APP` and `APP__YOLO` are ignored.
+Most settings resolve in this order, from lowest to highest priority: built-in defaults, user configuration, workspace overrides, environment variables, and session overrides. Configuration edits ask for a scope when one is omitted. `app.yolo` accepts a trusted user setting or a session setting. `/config set app.yolo` defaults to session scope. Workspace files cannot control YOLO, and unrelated environment variables such as `APP` and `APP__YOLO` are ignored.
 
 The application uses one active workspace per process. Sessions and permission policies belong to that workspace. Telemetry, the audit database, and the `app.log` file are shared across workspaces.
 
@@ -104,6 +104,8 @@ Use `/config` to browse, inspect, change, or reset effective settings. Completio
 ```text
 /config
 /config get app.temperature
+/config get app.temperature scope=user
+/config get scope=workspace
 /config set app.temperature 0.7 scope=session
 /config set app.stream false scope=workspace
 /config set app.yolo true
@@ -113,6 +115,8 @@ Use `/config` to browse, inspect, change, or reset effective settings. Completio
 /config reset app.temperature scope=workspace
 /config reset  # prompts for scope and confirmation
 ```
+
+`/config get <path> scope=<user|workspace|session>` displays the value explicitly set in that loaded layer. You can also pass the scope after the setting path, as in `/config get app.temperature user`. An absent field appears as **Not set**. Use `/config get scope=<scope>` to list the public entries present in a layer. Omit the scope to inspect effective values and their sources.
 
 Reset behavior depends on the scope. At workspace scope, reset removes the override so the user setting applies. At user or session scope, reset restores the built-in default.
 

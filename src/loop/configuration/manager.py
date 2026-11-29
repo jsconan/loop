@@ -208,7 +208,7 @@ class ConfigurationManager:
         """Return the durable configuration path.
 
         Returns:
-            Path: Workspace TOML configuration path.
+            Path: User TOML configuration path.
         """
         return self._path
 
@@ -592,6 +592,38 @@ class ConfigurationManager:
         """
         section, field = self._split_path(dotted_path)
         return self._sources.get(f"{section}.{field}", "default")
+
+    def scoped_values(self, scope: Literal["session", "user", "workspace"]) -> dict[str, object]:
+        """Return the values explicitly present in one loaded configuration layer.
+
+        Args:
+            scope (Literal["session", "user", "workspace"]): Layer to inspect.
+
+        Returns:
+            dict[str, object]: Values by setting path, with secrets represented by ``SecretStr``.
+                A bypassed or absent layer has no entries.
+        """
+        with self._state_lock:
+            if scope == "session":
+                values = self._session_values.copy()
+            else:
+                path, document = (
+                    (self.path, self._document)
+                    if scope == "user"
+                    else (self._workspace_path, self._workspace_document)
+                )
+                if self._defaults_only and path not in self._recovery_saved:
+                    return {}
+                values = {
+                    f"{section}.{field}": value
+                    for section, table in document.unwrap().items()
+                    if isinstance(table, Mapping)
+                    for field, value in table.items()
+                }
+            return {
+                path: _configuration_adapter(*self._split_path(path)).validate_python(value)
+                for path, value in values.items()
+            }
 
     @property
     def saved_yolo(self) -> bool | None:
@@ -1057,6 +1089,8 @@ class ConfigurationManager:
         effective, sources = self._resolved(
             self._document, self._workspace_document, self._environment
         )
+        if self._defaults_only and self.path not in self._recovery_saved:
+            sources = {path: scope for path, scope in sources.items() if scope != "user"}
         self._effective = effective
         self._sources = sources
         return effective
@@ -1075,12 +1109,7 @@ class ConfigurationManager:
             """Return a validated section table."""
             return values.setdefault(section, {})
 
-        sources = self._configured_sources(
-            values, "user" if self._workspace_path is not None else "workspace"
-        )
-        for path in ("app.yolo", "app.allow_direct_host_execution"):
-            if path in sources:
-                sources[path] = "user"
+        sources = self._configured_sources(values, "user")
         workspace_values = workspace_document.unwrap()
         self._validate_loaded_fields(workspace_values, str(self._workspace_path))
         if isinstance(workspace_values.get("app"), Mapping) and {
@@ -1195,7 +1224,7 @@ class ConfigurationManager:
         return sections[0], sections[1]
 
     @staticmethod
-    def _configured_sources(values: Mapping[str, Any], source: str = "workspace") -> dict[str, str]:
+    def _configured_sources(values: Mapping[str, Any], source: str) -> dict[str, str]:
         """Return provenance for values explicitly present in a TOML document."""
         return {
             f"{section}.{field}": source
