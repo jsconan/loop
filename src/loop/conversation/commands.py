@@ -145,10 +145,10 @@ class ConversationControl(Protocol):
         """
 
     async def recall_latest_async(self) -> MessageRecallOutcome:
-        """Return the newest waiting user message to the editor.
+        """Return the newest waiting or started user message to the editor.
 
         Returns:
-            MessageRecallOutcome: Whether Loop recalled a waiting input.
+            MessageRecallOutcome: Whether Loop recalled an input or rewound the conversation.
 
         Raises:
             ProblemException: The newest pending input is awaiting redelivery.
@@ -160,7 +160,7 @@ class ConversationControl(Protocol):
         """
 
     async def edit_latest_async(self) -> bool:
-        """Open an edit of the newest waiting user message.
+        """Open an edit of the newest waiting or started user message.
 
         Returns:
             bool: Whether a message was found and opened for editing.
@@ -429,7 +429,7 @@ class ConversationCommands:
             context.interaction.warning("No message to edit.")
 
     async def recall_async(self, context: CommandContext) -> None:
-        """Remove the newest waiting message and open its text in the editor.
+        """Remove the newest waiting message or rewind from the selected user message.
 
         Args:
             context (CommandContext): Interaction used to report the recall outcome.
@@ -455,6 +455,10 @@ class ConversationCommands:
             ) from error
         if outcome is MessageRecallOutcome.NO_MESSAGE:
             context.interaction.warning("No message to recall.")
+        elif outcome is MessageRecallOutcome.REWOUND:
+            context.interaction.info(
+                "Message recalled and moved to the editor. Files and tool effects remain."
+            )
         else:
             context.interaction.info("Pending message moved to the editor.")
 

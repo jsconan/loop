@@ -20,6 +20,7 @@ from rich.console import Console
 from loop import (
     AgentRunStopReason,
     AnswerCompleted,
+    AnswerDelta,
     CommandContext,
     CommandManager,
     ConsoleInteraction,
@@ -715,6 +716,330 @@ def test_native_input_queues_and_controls_active_model_execution(tmp_path, mode)
     assert "Queued input" in output.getvalue() or "Steering accepted" in output.getvalue()
     assert ("answer 1" if mode == "recall-steer" else "answer 2") in output.getvalue()
     assert controller.running is False
+
+
+@pytest.mark.parametrize(
+    ("command", "phase"),
+    [
+        ("/recall", "streaming"),
+        ("/recall", "completed"),
+        ("/edit", "streaming"),
+        ("/edit", "completed"),
+        ("/edit", "finishes-during-edit"),
+        ("/edit", "cancelled"),
+    ],
+)
+def test_native_edit_and_recall_open_the_draft_at_the_right_boundary(tmp_path, command, phase):
+    """Recall rewinds immediately, and edit waits for Enter or cancels without interrupting."""
+    workspace_id = "fixture-workspace"
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id=workspace_id)
+    sessions = SessionManager(session_store=store, workspace_id=workspace_id)
+    sessions.rename_session("Recall fixture")
+    save_completed_turn(sessions, "earlier prompt", "earlier answer")
+    session_id = sessions.session.id
+    output = StringIO()
+    requests = []
+    streaming = phase != "completed"
+
+    async def scenario(pipe):
+        """Submit both commands through the native editor and observe the next model request."""
+        first_response, stream_closed, draft_opened, replacement = (
+            asyncio.Event() for _ in range(4)
+        )
+        finish_stream, original_completed = asyncio.Event(), asyncio.Event()
+        drafts = asyncio.Queue()
+        bindings = KeyBindings()
+
+        @bindings.add("f2")
+        def capture_draft(event):
+            """Capture the real editor's text without changing or submitting it."""
+            drafts.put_nowait(event.current_buffer.text)
+
+        prompt = PromptSession(input=pipe, output=DummyOutput(), key_bindings=bindings)
+        source = ConsoleInteraction(session=prompt, console=Console(file=output), markdown=False)
+        controller = SessionController(source)
+        controller.bind_session_manager(sessions)
+        original_info, original_metrics = source.info, source.run_metrics
+
+        def info(text=""):
+            """Observe when the command finishes opening the editor."""
+            original_info(text)
+            if text.startswith(("Message recalled", "Editing the message")):
+                draft_opened.set()
+
+        def run_metrics(metrics):
+            """Distinguish the completed first response from the replacement."""
+            original_metrics(metrics)
+            if sessions.session.user_message_texts[-1] == "replacement prompt":
+                replacement.set()
+            else:
+                original_completed.set()
+                if not streaming:
+                    first_response.set()
+
+        async def respond(**kwargs):
+            """Hold generation open until it finishes naturally or is interrupted."""
+            requests.append([item.content for item in kwargs["input"] if isinstance(item, Message)])
+            if len(requests) == 1:
+                answer = "discarded answer"
+                if streaming:
+                    try:
+                        yield AnswerDelta(text="discarded partial response")
+                        first_response.set()
+                        await finish_stream.wait()
+                    finally:
+                        stream_closed.set()
+            else:
+                answer = "replacement answer"
+            yield AnswerCompleted(text=answer)
+            yield ResponseCompleted(
+                answer=answer, items=(Message(role="assistant", content=answer),)
+            )
+
+        source.info, source.run_metrics = info, run_metrics
+        backend = model_backend(get_response_async=respond)
+        registry = ToolRegistry()
+        loop = Loop.create_default(
+            backend,
+            interaction=controller.interaction,
+            run_control=controller.control,
+            session_manager=sessions,
+            working_directory=tmp_path,
+            tool_registry=registry,
+            session_name_generator=LocalSessionNameGenerator(),
+        )
+        loop.register_command_provider(ConversationCommands(controller))
+        controller.bind_command_manager(loop.command_manager)
+        task = asyncio.create_task(
+            controller.run_async(
+                lambda receive: loop.run_async(input_source=receive), route_idle_commands=True
+            )
+        )
+        try:
+            async with asyncio.timeout(5):
+                pipe.send_text("discarded prompt\n")
+                await first_response.wait()
+                pipe.send_text(f"{command}\n")
+                await draft_opened.wait()
+                restored = store.load(session_id)
+                if command == "/recall":
+                    assert stream_closed.is_set() is streaming
+                    assert restored.user_message_texts == ("earlier prompt",)
+                    assert restored.recovery_state() is None and restored.pending_inputs == ()
+                else:
+                    assert not stream_closed.is_set()
+                    assert restored.user_message_texts == ("earlier prompt", "discarded prompt")
+                pipe.send_text("\x1bOQ")
+                assert await drafts.get() == "discarded prompt"
+                if phase == "cancelled":
+                    pipe.send_text("\x03\x1bOQ")
+                    assert await drafts.get() == ""
+                    assert not stream_closed.is_set()
+                if phase in {"finishes-during-edit", "cancelled"}:
+                    finish_stream.set()
+                    await original_completed.wait()
+                if phase != "cancelled":
+                    pipe.send_text("\x15replacement prompt\n")
+                    await replacement.wait()
+                pipe.send_text("/exit\n")
+                await task
+        finally:
+            finish_stream.set()
+            controller.stop()
+            await asyncio.gather(task, return_exceptions=True)
+            registry.close()
+            loop.command_manager.close()
+
+    with create_pipe_input() as pipe:
+        asyncio.run(scenario(pipe))
+
+    expected = [["earlier prompt", "earlier answer", "discarded prompt"]]
+    if phase != "cancelled":
+        expected.append(["earlier prompt", "earlier answer", "replacement prompt"])
+    assert requests == expected
+    final = store.load(session_id)
+    tail = (
+        ["discarded prompt", "discarded answer"]
+        if phase == "cancelled"
+        else ["replacement prompt", "replacement answer"]
+    )
+    assert [item.content for item in final.messages] == ["earlier prompt", "earlier answer", *tail]
+    assert final.recovery_state() is None and final.pending_inputs == ()
+
+
+@pytest.mark.parametrize("phase", ["cancel", "save", "save-after-later-message"])
+def test_native_edit_draft_keeps_the_selected_message_as_work_advances(tmp_path, phase):
+    """The native draft survives delivery, final output, and a subsequent user's message."""
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="fixture-workspace")
+    sessions = SessionManager(session_store=store, workspace_id="fixture-workspace")
+    sessions.rename_session("Queued edit fixture")
+    session_id = sessions.session.id
+    requests = []
+    save_edit = phase != "cancel"
+    later_message = phase == "save-after-later-message"
+
+    async def scenario(pipe):
+        """Keep the native editor open while its target and later work can advance."""
+        first_started, finish_first, target_started, finish_target, target_closed, queued = (
+            asyncio.Event() for _ in range(6)
+        )
+        later_started, later_closed = asyncio.Event(), asyncio.Event()
+        completed = asyncio.Queue()
+        drafts = asyncio.Queue()
+        bindings = KeyBindings()
+
+        @bindings.add("f2")
+        def capture_draft(event):
+            """Observe the current draft without changing the buffer."""
+            drafts.put_nowait(event.current_buffer.text)
+
+        prompt = PromptSession(input=pipe, output=DummyOutput(), key_bindings=bindings)
+        source = ConsoleInteraction(
+            session=prompt, console=Console(file=StringIO()), markdown=False
+        )
+        controller = SessionController(source)
+        controller.bind_session_manager(sessions)
+        original_info, original_metrics = source.info, source.run_metrics
+
+        def info(text=""):
+            """Expose when the requested message has entered the durable queue."""
+            original_info(text)
+            if text.startswith("Queued input"):
+                queued.set()
+
+        def run_metrics(metrics):
+            """Report the latest user input when an owner finishes its run."""
+            original_metrics(metrics)
+            completed.put_nowait(sessions.session.user_message_texts[-1])
+
+        async def respond(**kwargs):
+            """Expose each live generation before it can finish or be interrupted."""
+            history = [item.content for item in kwargs["input"] if isinstance(item, Message)]
+            requests.append(history)
+            user_text = history[-1]
+            if user_text == "first prompt":
+                yield AnswerDelta(text="first partial")
+                first_started.set()
+                await finish_first.wait()
+            elif user_text == "queued prompt":
+                try:
+                    yield AnswerDelta(text="queued partial")
+                    target_started.set()
+                    await finish_target.wait()
+                finally:
+                    target_closed.set()
+            elif user_text == "later prompt":
+                try:
+                    yield AnswerDelta(text="later partial")
+                    later_started.set()
+                    await asyncio.Future()
+                finally:
+                    later_closed.set()
+            answer = f"answer to {user_text}"
+            yield AnswerCompleted(text=answer)
+            yield ResponseCompleted(
+                answer=answer, items=(Message(role="assistant", content=answer),)
+            )
+
+        source.info, source.run_metrics = info, run_metrics
+        registry = ToolRegistry()
+        loop = Loop.create_default(
+            model_backend(get_response_async=respond),
+            interaction=controller.interaction,
+            run_control=controller.control,
+            session_manager=sessions,
+            working_directory=tmp_path,
+            tool_registry=registry,
+            session_name_generator=LocalSessionNameGenerator(),
+        )
+        loop.register_command_provider(ConversationCommands(controller))
+        controller.bind_command_manager(loop.command_manager)
+        task = asyncio.create_task(
+            controller.run_async(
+                lambda receive: loop.run_async(input_source=receive), route_idle_commands=True
+            )
+        )
+        try:
+            async with asyncio.timeout(5):
+                pipe.send_text("first prompt\n")
+                await first_started.wait()
+                pipe.send_text("/queue queued prompt\n")
+                await queued.wait()
+                pipe.send_text("/edit\n\x1bOQ")
+                assert await drafts.get() == "queued prompt"
+                pipe.send_text("\x15edited prompt\x1bOQ")
+                assert await drafts.get() == "edited prompt"
+                assert [item.content for item in store.load(session_id).pending_inputs] == [
+                    "queued prompt"
+                ]
+                finish_first.set()
+                assert await completed.get() == "first prompt"
+                await target_started.wait()
+                assert store.load(session_id).user_message_texts == (
+                    "first prompt",
+                    "queued prompt",
+                )
+                pipe.send_text("\x1bOQ")
+                assert await drafts.get() == "edited prompt"
+                assert not target_closed.is_set()
+
+                if later_message:
+                    assert await controller.queue_async("later prompt", source)
+                    finish_target.set()
+                    assert await completed.get() == "queued prompt"
+                    await later_started.wait()
+                    assert store.load(session_id).user_message_texts == (
+                        "first prompt",
+                        "queued prompt",
+                        "later prompt",
+                    )
+                    pipe.send_text("\x1bOQ")
+                    assert await drafts.get() == "edited prompt"
+                    assert not later_closed.is_set()
+
+                if save_edit:
+                    pipe.send_text("\n")
+                    while await completed.get() != "edited prompt":
+                        pass
+                else:
+                    pipe.send_text("\x03\x1bOQ")
+                    assert await drafts.get() == ""
+                    assert not target_closed.is_set()
+                    finish_target.set()
+                    assert await completed.get() == "queued prompt"
+                assert target_closed.is_set()
+                if later_message:
+                    assert later_closed.is_set()
+                pipe.send_text("/exit\n")
+                await task
+        finally:
+            finish_first.set()
+            finish_target.set()
+            controller.stop()
+            await asyncio.gather(task, return_exceptions=True)
+            registry.close()
+            loop.command_manager.close()
+
+    with create_pipe_input() as pipe:
+        asyncio.run(scenario(pipe))
+
+    earlier = ["first prompt", "answer to first prompt"]
+    expected_requests = [["first prompt"], [*earlier, "queued prompt"]]
+    if later_message:
+        expected_requests.append(
+            [*earlier, "queued prompt", "answer to queued prompt", "later prompt"]
+        )
+    final_text = "edited prompt" if save_edit else "queued prompt"
+    if save_edit:
+        expected_requests.append([*earlier, final_text])
+    assert requests == expected_requests
+    final = store.load(session_id)
+    assert [item.content for item in final.messages] == [
+        *earlier,
+        final_text,
+        f"answer to {final_text}",
+    ]
+    assert final.pending_inputs == () and final.recovery_state() is None
 
 
 @pytest.mark.parametrize("from_history", [False, True])

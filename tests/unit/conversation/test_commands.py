@@ -453,10 +453,15 @@ def test_steer_without_arguments_reprioritizes_and_interrupts(
             "info",
             "Pending message moved to the editor.",
         ),
+        (
+            MessageRecallOutcome.REWOUND,
+            "info",
+            "Message recalled and moved to the editor. Files and tool effects remain.",
+        ),
     ],
 )
 def test_recall_reports_outcomes(command_context, outcome, method, feedback):
-    """Recall reports whether it withdrew waiting input."""
+    """Recall reports whether it withdrew waiting input or rewound a turn."""
     context, interaction = command_context
     control = Mock()
     control.recall_latest_async = AsyncMock(return_value=outcome)
@@ -467,7 +472,7 @@ def test_recall_reports_outcomes(command_context, outcome, method, feedback):
     getattr(interaction, method).assert_called_once_with(feedback)
 
 
-def test_recall_surfaces_a_write_failure_as_a_command_problem(command_context):
+def test_recall_surfaces_a_rewind_failure_as_a_command_problem(command_context):
     """A failed recall can be reported without shutting down the conversation."""
     context, interaction = command_context
     control = Mock()

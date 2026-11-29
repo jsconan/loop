@@ -59,10 +59,11 @@ class PendingInputPriorityOutcome(Enum):
 
 
 class MessageRecallOutcome(Enum):
-    """Describe how the newest waiting message was returned to the editor."""
+    """Describe how the newest message was returned to the editor."""
 
     NO_MESSAGE = "no_message"
     RECALLED = "recalled"
+    REWOUND = "rewound"
 
 
 class ResponseOutcome(Enum):

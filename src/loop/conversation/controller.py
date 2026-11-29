@@ -61,9 +61,10 @@ from .models import (
 )
 
 if TYPE_CHECKING:
-    from ..session import SessionManager
+    from ..session import Session, SessionManager
 
 _QUEUE_CAPACITY = 16
+_EDIT_PRIORITY = -1
 _STEERING_PRIORITY = 0
 _INPUT_PRIORITY = 1
 _STATUS_COMPONENT = "session_controller"
@@ -73,10 +74,26 @@ _LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class _MessageTarget:
-    """Identify the waiting user message selected for an edit."""
+    """Identify the user message selected for an edit or recall."""
 
     session_id: str | None
-    admission: InputAdmission
+    admission: InputAdmission | None = None
+    message_event_id: str | None = None
+
+    @property
+    def input_id(self) -> str | None:
+        """Return the durable admission identity, when available."""
+        return self.admission.input_id if self.admission is not None else None
+
+
+@dataclass
+class _MessageRewind:
+    """Reserve a rewind from the selected message at the owner's next idle boundary."""
+
+    target: _MessageTarget
+    result: asyncio.Future[MessageRecallOutcome]
+    replacement: str | None = None
+    writing: bool = False
 
 
 class GuardedCompleter(Completer):
@@ -133,7 +150,7 @@ class SessionController:
     Plain text during an active run follows the configured queue or steering mode. Explicit
     ``/steer`` interrupts immediately; ``/queue`` queues input after the run. ``/pause`` parks at a
     safe checkpoint, while ``/stop`` settles the run and leaves this conversation owner available
-    for ``/continue``. ``/recall`` takes a waiting message out of the queue.
+    for ``/continue``. ``/recall`` takes a waiting message or rewinds a settled user turn.
     ``/edit`` changes the selected message only when its draft is submitted.
     Only application exit shuts down the runtime. Each controller runs once.
 
@@ -178,6 +195,7 @@ class SessionController:
     _input_signal: asyncio.Event
     _async_owner: bool
     _owner_input: InputAdmission | None
+    _pending_rewind: _MessageRewind | None
     _edit: _MessageTarget | None
     _session_manager: SessionManager | None
     _queued_input_ids: set[str]
@@ -223,6 +241,7 @@ class SessionController:
         self._input_signal = asyncio.Event()
         self._async_owner = False
         self._owner_input = None
+        self._pending_rewind = None
         self._edit = None
         self._session_manager = None
         self._queued_input_ids = set()
@@ -736,7 +755,7 @@ class SessionController:
         return PendingInputPriorityOutcome.UPDATED
 
     async def recall_latest_async(self) -> MessageRecallOutcome:
-        """Recall a waiting message from the active session.
+        """Recall a waiting message or rewind from the selected user message.
 
         Returns:
             MessageRecallOutcome: How the newest user message was returned to the editor.
@@ -751,18 +770,28 @@ class SessionController:
         """
         await self._acquire_mailbox_lock_async()
         try:
-            if not self._accepts_queue_changes():
+            if not self._can_start_rewind():
                 return MessageRecallOutcome.NO_MESSAGE
             waiting = self._latest_waiting_input()
             if waiting is not None:
                 await self._recall_waiting_input_async(waiting)
                 return MessageRecallOutcome.RECALLED
-            return MessageRecallOutcome.NO_MESSAGE
+            session_manager = self._session_manager
+            if session_manager is None or not self.running:
+                return MessageRecallOutcome.NO_MESSAGE
+            selected = self._latest_started_message(session_manager.session)
+            if selected is None:
+                return MessageRecallOutcome.NO_MESSAGE
+            target, _ = selected
+            if self._ready and self._idle and self._owner_input is None:
+                return await self._rewind_message_async(target)
+            rewind = self._defer_message_rewind(target)
         finally:
             self._release_mailbox_lock()
+        return await self._wait_for_message_rewind_async(rewind)
 
     async def edit_latest_async(self) -> bool:
-        """Open a draft for the newest waiting user message.
+        """Open a draft for the newest waiting or started user message.
 
         Returns:
             bool: Whether the controller found a message to edit.
@@ -780,9 +809,31 @@ class SessionController:
                 self._edit = _MessageTarget(session.id if session is not None else None, waiting)
                 self._draft = SteeringMessage(waiting.message)
                 return True
-            return False
+            if session is None:
+                return False
+            selected = self._latest_started_message(session)
+            if selected is None:
+                return False
+            self._edit, content = selected
+            self._draft = SteeringMessage(content)
+            return True
         finally:
             self._release_mailbox_lock()
+
+    def _latest_started_message(self, session: Session) -> tuple[_MessageTarget, str] | None:
+        """Capture the owner admission or the last canonical user message under the mailbox lock."""
+        delivered = self._owner_input
+        if (
+            delivered is not None
+            and delivered.session_id == session.id
+            and delivered.input_id is not None
+        ):
+            return _MessageTarget(session.id, delivered), cast(str, delivered.message)
+        latest = session.latest_user_message
+        if latest is None:
+            return None
+        event_id, content = latest
+        return _MessageTarget(session.id, message_event_id=event_id), content
 
     def _latest_waiting_input(self) -> InputAdmission | None:
         """Select by arrival order without skipping a delivery that was restored after restart."""
@@ -855,6 +906,10 @@ class SessionController:
         """Save a submitted draft and keep its text available if saving fails."""
         try:
             applied = await self._apply_edit_async(edit, value)
+        except Full:
+            self._edit = edit
+            self._draft = value
+            self._source.warning("The input queue is full. Your edit is still in the editor.")
         except (OSError, ValueError, sqlite3.Error, SessionExecutionConflictError) as error:
             self._edit = edit
             self._draft = value
@@ -875,29 +930,40 @@ class SessionController:
                 )
 
     async def _apply_edit_async(self, edit: _MessageTarget, value: str) -> bool:
-        """Replace the exact waiting input that supplied the draft."""
+        """Replace a waiting message or rewind from its captured history position."""
         await self._acquire_mailbox_lock_async()
         try:
             manager = self._session_manager
             session = manager.session if manager is not None else None
             session_id = session.id if session is not None else None
-            if session_id != edit.session_id or not self._accepts_queue_changes():
+            if session_id != edit.session_id or not self._can_start_rewind():
                 return False
+            input_id = edit.input_id
             selected = edit.admission
-            target = next(
-                (
-                    item
-                    for item in self._unclaimed_inputs()
-                    if (item.sequence, item.input_id) == (selected.sequence, selected.input_id)
-                ),
-                None,
-            )
-            if target is None:
+            if selected is not None:
+                target = next(
+                    (
+                        item
+                        for item in self._unclaimed_inputs()
+                        if (item.sequence, item.input_id) == (selected.sequence, input_id)
+                    ),
+                    None,
+                )
+                if target is not None:
+                    await self._edit_waiting_input_async(target, str(value))
+                    return True
+            if session is None or not session.can_rewind_user_message(
+                input_id, edit.message_event_id
+            ):
                 return False
-            await self._edit_waiting_input_async(target, str(value))
-            return True
+            if self._ready and self._idle and self._owner_input is None:
+                result = await self._rewind_message_async(edit, replacement=str(value))
+                return result is MessageRecallOutcome.REWOUND
+            self._require_edit_slot()
+            rewind = self._defer_message_rewind(edit, replacement=str(value))
         finally:
             self._release_mailbox_lock()
+        return await self._wait_for_message_rewind_async(rewind) is MessageRecallOutcome.REWOUND
 
     async def _edit_waiting_input_async(self, target: InputAdmission, content: str) -> None:
         """Replace queued text while preserving its identity and steering signal."""
@@ -923,9 +989,84 @@ class SessionController:
                 raise
         self._inbox.replace(target, edited)
 
-    def _accepts_queue_changes(self) -> bool:
-        """Allow queue changes while the conversation accepts input."""
-        return not self._stopping
+    def _can_start_rewind(self) -> bool:
+        """Allow at most one rewind while the conversation accepts input."""
+        return not self._stopping and self._pending_rewind is None
+
+    def _defer_message_rewind(
+        self,
+        target: _MessageTarget,
+        *,
+        replacement: str | None = None,
+    ) -> _MessageRewind:
+        """Reserve the owner's next safe boundary for this recall or edit."""
+        rewind = _MessageRewind(
+            target,
+            asyncio.get_running_loop().create_future(),
+            replacement,
+        )
+        self._pending_rewind = rewind
+        return rewind
+
+    async def _wait_for_message_rewind_async(self, rewind: _MessageRewind) -> MessageRecallOutcome:
+        """Interrupt the foreground run and wait for the owner's rewind boundary."""
+        active = asyncio.create_task(self._control.wait_until_active_async())
+        try:
+            action = "recalling the message" if rewind.replacement is None else "saving the edit"
+            self._source.info(f"Waiting for the current operation to settle before {action}.")
+            if not self.request_interrupt():
+                done, _ = await asyncio.wait(
+                    {active, rewind.result},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if active in done and not rewind.result.done():
+                    self.request_interrupt()
+            return await rewind.result
+        finally:
+            rewind.result.cancel()
+            self._pending_rewind = None
+            active.cancel()
+            await asyncio.gather(active, return_exceptions=True)
+
+    async def _rewind_message_async(
+        self,
+        target: _MessageTarget,
+        *,
+        replacement: str | None = None,
+    ) -> MessageRecallOutcome:
+        """Publish the draft or enqueue the edit after a single rewind commit."""
+        manager = cast("SessionManager", self._session_manager)
+        if replacement is not None:
+            self._require_edit_slot()
+        result = await manager.rewind_user_message_async(
+            cast(str, target.session_id),
+            input_id=target.input_id,
+            message_event_id=target.message_event_id,
+            replacement=(replacement, _EDIT_PRIORITY) if replacement is not None else None,
+        )
+        if result is None:
+            return MessageRecallOutcome.NO_MESSAGE
+        message, accepted = result
+        if accepted is None:
+            self._draft = SteeringMessage(message)
+        else:
+            admission = replace(
+                self._admission_from_event(accepted), kind=InputAdmissionKind.RESUME
+            )
+            if self._put_mailbox_item_locked(admission):
+                self._report_enqueued(self._source)
+        return MessageRecallOutcome.REWOUND
+
+    def _require_edit_slot(self) -> None:
+        """Keep the original conversation if the replacement cannot enter the mailbox."""
+        if self._inbox.size() >= self._inbox.capacity:
+            raise Full
+
+    def _abandon_waiting_rewind(self) -> None:
+        """Release a rewind waiter that still has to reach the mailbox mutation boundary."""
+        rewind = self._pending_rewind
+        if rewind is not None and not rewind.writing and not rewind.result.done():
+            rewind.result.set_result(MessageRecallOutcome.NO_MESSAGE)
 
     def _remove_recalled_input(self, admission: InputAdmission) -> None:
         """Remove a recalled admission and release its durable mailbox identity."""
@@ -1418,6 +1559,7 @@ class SessionController:
                     if completion.error is not None:
                         raise completion.error
                     worker_done = True
+                    self._abandon_waiting_rewind()
                 if active_waiter is not None and active_waiter in done:
                     active_waiter.result()
                     self._idle_command_pending = False
@@ -1452,18 +1594,22 @@ class SessionController:
     async def _deliver_async(self, event: InteractionCall | RunStateChanged) -> None:
         """Apply one UI event or await its blocking request through the native input surface."""
         if isinstance(event, RunStateChanged):
-            self._ready = True
-            self._idle = event.state is ConversationRunState.IDLE
-            if event.state is ConversationRunState.IDLE:
-                self._owner_input = None
-                self._idle_command_pending = False
-                await self._restore_pending_inputs_async()
-            self._completer = GuardedCompleter(
-                event.completer,
-                self._gate,
-                self._command_completer,
-            )
-            event.result.set_result(None)
+            try:
+                self._ready = True
+                self._idle = event.state is ConversationRunState.IDLE
+                if self._idle:
+                    await self._enter_idle_async()
+                self._completer = GuardedCompleter(
+                    event.completer,
+                    self._gate,
+                    self._command_completer,
+                )
+            except BaseException:
+                self._stop()
+                raise
+            finally:
+                if not event.result.done():
+                    event.result.set_result(None)
             return
         if event.result.done():
             return
@@ -1521,6 +1667,31 @@ class SessionController:
         finally:
             if event.kind == EVENT_TERMINAL_EXIT:
                 self._terminal_owned = False
+
+    async def _enter_idle_async(self) -> None:
+        """Finish a deferred rewind before the owner can claim its next input."""
+        self._owner_input = None
+        self._idle_command_pending = False
+        rewind = self._pending_rewind
+        if rewind is not None:
+            await self._acquire_mailbox_lock_async()
+            try:
+                if not rewind.result.done():
+                    rewind.writing = True
+                    outcome = await self._rewind_message_async(
+                        rewind.target,
+                        replacement=rewind.replacement,
+                    )
+                    if not rewind.result.done():
+                        rewind.result.set_result(outcome)
+            except Exception as error:  # noqa: BLE001 - return failure to the command
+                if not rewind.result.done():
+                    rewind.result.set_exception(error)
+            finally:
+                # If the driver is cancelled during the write, release the command waiter too.
+                rewind.result.cancel()
+                self._release_mailbox_lock()
+        await self._restore_pending_inputs_async()
 
     async def _accept_async(
         self,
@@ -2085,6 +2256,7 @@ class SessionController:
             return 0
         self._stopping = True
         self._control.stop()
+        self._abandon_waiting_rewind()
         if self._answer_input is not None:
             self._answer_input.cancel()
         if self._message_input is not None:
