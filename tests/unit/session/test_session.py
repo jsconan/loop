@@ -39,6 +39,7 @@ from loop import (
     ToolExecutionCompletedEvent,
     ToolExecutionStartedEvent,
     ToolResult,
+    TurnRecalledEvent,
     UnsupportedConversationItemError,
     Usage,
 )
@@ -747,7 +748,7 @@ def test_session_externalizes_shipped_v11_inline_references():
     assert reference.next_cursor is not None
     assert reference.media_type == "text/plain"
     assert restored.persistence_snapshot().reference_artifacts[0].content == b"preview"
-    assert json.loads(restored.serialize())["version"] == 19
+    assert json.loads(restored.serialize())["version"] == 20
 
 
 def test_session_migrates_v13_snapshots_without_changing_existing_history():
@@ -770,7 +771,7 @@ def test_session_migrates_v13_snapshots_without_changing_existing_history():
     assert restored.messages == original.messages
     assert restored.messages[-1].output == recorded
     assert "decoding_loss" not in json.loads(restored.messages[-1].output)["result"]["stdout"]
-    assert json.loads(restored.serialize())["version"] == 19
+    assert json.loads(restored.serialize())["version"] == 20
 
 
 def test_session_persistence_snapshot_deduplicates_transient_reference_content():
@@ -902,10 +903,10 @@ def test_session_migrates_v12_snapshots_without_changing_existing_history():
     restored = Session.deserialize(json.dumps(payload))
 
     assert restored.messages == original.messages
-    assert json.loads(restored.serialize())["version"] == 19
+    assert json.loads(restored.serialize())["version"] == 20
 
 
-@pytest.mark.parametrize("version", [14, 18])
+@pytest.mark.parametrize("version", [14, 18, 19])
 def test_session_migrates_recent_snapshots_without_changing_existing_history(version):
     """Recent session versions retain canonical history while adopting the current schema."""
     original = Session(messages=[Message(role="user", content="question")])
@@ -915,7 +916,7 @@ def test_session_migrates_recent_snapshots_without_changing_existing_history(ver
     restored = Session.deserialize(json.dumps(payload))
 
     assert restored.messages == original.messages
-    assert json.loads(restored.serialize())["version"] == 19
+    assert json.loads(restored.serialize())["version"] == 20
 
 
 @pytest.mark.parametrize("value", ["not-json", "[]", '{"version":99}'])
@@ -1110,6 +1111,288 @@ def test_session_edits_a_waiting_input_at_its_existing_priority_and_sequence():
     restored.mark_input_delivered(queued.input_id)
     with pytest.raises(ValueError, match="not waiting"):
         restored.edit_waiting_input(queued.input_id, "too late")
+
+
+def test_session_rewind_requires_the_selected_event_even_for_identical_user_text():
+    """An exact user message identity defines the rewind even when subsequent text matches."""
+    session = Session()
+    assert session.latest_user_message is None
+    prompt = Message(role="user", content="same words")
+    session.add_message(prompt)
+    first, text = session.latest_user_message
+    assert text == prompt.content and session.can_rewind_user_message(None, first)
+    session.add_message(prompt)
+    second, _ = session.latest_user_message
+
+    assert first != second
+    assert session.can_rewind_user_message(None, first)
+    assert session.rewind_user_message(message_event_id=first) == text
+    assert session.latest_user_message is None
+    assert session.rewind_user_message(message_event_id=second) is None
+
+
+@pytest.mark.parametrize("route", ["same-route", "new-route"])
+def test_session_rewinds_a_committed_turn_and_its_model_state(route):
+    """Rewind prunes the turn and its checkpoint while protecting retained model context."""
+    session = Session()
+    now = datetime(2026, 10, 21, tzinfo=UTC)
+    earlier = [
+        Message(role="user", content="earlier prompt"),
+        Message(role="assistant", content="earlier answer"),
+    ]
+    session.add_messages(earlier)
+    checkpoint = Compaction(
+        id="earlier-checkpoint",
+        boundary=len(earlier),
+        created_at=now,
+        model="model",
+        context=(Message(role="assistant", content="earlier summary"),),
+        instructions=InstructionSnapshot(working_directory="/project", content="", digest="digest"),
+    )
+    session.add_compaction(checkpoint)
+    window = ModelWindow(
+        id="window",
+        route="same-route",
+        model="model",
+        layout="leading",
+        settings=WindowSettings(agent_name="Loop"),
+        baseline=InstructionsManager().prepare(Agent("Loop")),
+        tools=(),
+        checkpoint_id=checkpoint.id,
+    )
+    session.windows.append(window)
+    dispatch = ModelDispatch(id="earlier-request", window_id=window.id, position=len(earlier))
+    session.dispatches.append(dispatch)
+    accepted = InputQueuedEvent(
+        id="accepted",
+        created_at=now,
+        input_id="target",
+        session_id=session.id,
+        content="/help literal",
+        priority=0,
+        sequence=0,
+        bypass_commands=True,
+    )
+    session.events.append(accepted)
+    session.mark_input_delivered(accepted.input_id)
+    session.add_message(Message(role="user", content=accepted.content))
+    session.consume_input(accepted.input_id, len(earlier))
+    session.add_messages([function_call(), Message(role="assistant", content="discarded answer")])
+    session.events.append(
+        ToolExecutionStartedEvent(id="tool-marker", created_at=now, call_id="call_123")
+    )
+    discarded = checkpoint.model_copy(
+        update={
+            "id": "new-checkpoint",
+            "boundary": len(session.messages),
+            "context": (Message(role="assistant", content="discarded summary"),),
+        }
+    )
+    session.add_compaction(discarded)
+    latest_window = window.model_copy(
+        update={
+            "id": "new-window",
+            "route": route,
+            "checkpoint_id": discarded.id,
+            "provider_state_start": len(session.messages),
+            "follows_default": True,
+        }
+    )
+    session.windows.append(latest_window)
+    session.dispatches.append(
+        ModelDispatch(
+            id="discarded-request", window_id=latest_window.id, position=len(session.messages)
+        )
+    )
+    session.pending_dispatch = "discarded-request"
+    session.tokens = 400
+    session.usage_boundary = len(session.messages)
+    pending = accepted.model_copy(
+        update={"id": "waiting", "input_id": "waiting", "content": "queued next", "sequence": 1}
+    )
+    session.events.append(pending)
+
+    assert session.rewind_user_message(accepted.input_id) == accepted.content
+
+    restored = Session.deserialize(session.serialize())
+    assert restored.messages == earlier
+    assert restored.compactions == [checkpoint]
+    assert restored.dispatches == [dispatch]
+    assert restored.pending_dispatch is None
+    assert restored.tokens == 0 and restored.usage_boundary is None
+    assert restored.window.route == route
+    assert restored.window.follows_default
+    expected_checkpoint = checkpoint if route == window.route else None
+    assert restored.checkpoint() == expected_checkpoint
+    assert restored.model_context() == (
+        list(checkpoint.context) if expected_checkpoint is not None else earlier
+    )
+    assert restored.pending_inputs == (pending,)
+    assert all(not isinstance(event, ToolExecutionStartedEvent) for event in restored.events)
+    assert isinstance(restored.events[-1], TurnRecalledEvent)
+    assert restored.events[-1].input_ids == (accepted.input_id,)
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_session_rewind_preserves_outcomes_of_earlier_calls(settled):
+    """Calls owned by retained history keep their outcome even if resolved after the cutoff."""
+    session = Session()
+    now = datetime(2026, 10, 21, tzinfo=UTC)
+    original = Message(role="user", content="earlier")
+    tool = function_call()
+    session.add_message(original)
+    session.add_message(Response(answer="", reasoning="", items=(tool,), tool_calls=(tool,)))
+    session.add_message(Message(role="user", content="correction"))
+    session.add_tool_call_event(tool.call_id)
+    earlier_start = ToolExecutionStartedEvent(
+        id="earlier-start", created_at=now, call_id=tool.call_id
+    )
+    session.events.append(earlier_start)
+    result = ToolResult(call_id=tool.call_id, output="earlier result")
+    if settled:
+        session.add_message(result)
+        session.events.append(
+            ToolExecutionCompletedEvent(
+                id="earlier-finish",
+                created_at=now,
+                call_id=tool.call_id,
+                duration_seconds=1,
+                succeeded=True,
+            )
+        )
+    session.add_message(tool)
+    session.add_message(ToolResult(call_id=tool.call_id, output="discarded result"))
+    session.events.append(
+        ToolExecutionStartedEvent(id="discarded-start", created_at=now, call_id=tool.call_id)
+    )
+
+    event_id, _ = session.latest_user_message
+    assert session.rewind_user_message(message_event_id=event_id) == "correction"
+
+    restored = Session.deserialize(session.serialize())
+    assert restored.messages == ([original, tool, result] if settled else [original, tool])
+    assert [event for event in restored.events if isinstance(event, ToolExecutionStartedEvent)] == [
+        earlier_start
+    ]
+    assert [item.status for item in restored.recovery_state().pending_calls] == [
+        "result_available" if settled else "outcome_unknown"
+    ]
+
+
+def test_session_recall_targets_the_delivered_input_even_before_consumption():
+    """Recall closes a delivered admission by identity without touching earlier messages."""
+    session = Session()
+    earlier = Message(role="user", content="earlier")
+    session.add_message(earlier)
+    queued = InputQueuedEvent(
+        id="queued",
+        created_at=datetime(2026, 10, 21, tzinfo=UTC),
+        input_id="input",
+        session_id=session.id,
+        content="preparing",
+        priority=1,
+        sequence=0,
+    )
+    session.events.append(queued)
+    session.mark_input_delivered(queued.input_id)
+
+    assert session.rewind_user_message("unknown") is None
+    assert session.rewind_user_message(queued.input_id, message_event_id="wrong") is None
+    assert session.rewind_user_message(queued.input_id) == queued.content
+    assert session.rewind_user_message(queued.input_id) is None
+    restored = Session.deserialize(session.serialize())
+    assert restored.messages == [earlier]
+    assert restored.pending_inputs == ()
+
+    payload = json.loads(session.serialize())
+    payload["events"][-1]["input_ids"].append(queued.input_id)
+    with pytest.raises(ValueError, match="Invalid serialized session"):
+        Session.deserialize(json.dumps(payload))
+
+
+@pytest.mark.parametrize("early_consumption", [False, True])
+def test_session_rewind_removes_subsequent_consumptions_and_preserves_waiting_inputs(
+    early_consumption,
+):
+    """The selected admission defines the cutoff and removed inputs cannot run again."""
+    session = Session()
+    assert session.rewind_user_message() is None
+    earlier, selected, later, waiting = (
+        InputQueuedEvent(
+            id=f"queued-{text}",
+            created_at=datetime(2026, 10, 21, tzinfo=UTC),
+            input_id=f"input-{text}",
+            session_id=session.id,
+            content=text,
+            priority=1,
+            sequence=sequence,
+        )
+        for sequence, text in enumerate(("earlier", "selected", "later", "waiting"))
+    )
+    for admission in (earlier, selected, later):
+        session.events.append(admission)
+        session.mark_input_delivered(admission.input_id)
+        timeline_index = len(session.events)
+        item_index = len(session.messages)
+        session.add_message(Message(role="user", content=admission.content))
+        if admission is not earlier:
+            session.consume_input(admission.input_id, item_index)
+            if early_consumption and admission is selected:
+                session.events.insert(timeline_index, session.events.pop())
+        session.add_message(Message(role="assistant", content=f"Answer to {admission.content}"))
+    session.consume_input(earlier.input_id, 0)
+    session.events.append(waiting)
+    session.tokens = 10
+    session.usage_boundary = 1
+
+    session = Session.deserialize(session.serialize())
+    assert session.rewind_user_message("missing") is None
+    assert session.rewind_user_message() is None
+    assert session.user_message_texts == ("earlier", "selected", "later")
+    assert session.rewind_user_message(selected.input_id) == "selected"
+
+    restored = Session.deserialize(session.serialize())
+    assert [message.content for message in restored.messages] == ["earlier", "Answer to earlier"]
+    assert restored.pending_inputs == (waiting,)
+    assert restored.events[-1].input_ids == (selected.input_id, later.input_id)
+    assert restored.rewind_user_message(selected.input_id) is None
+    assert restored.tokens == 10 and restored.usage_boundary == 1
+
+
+@pytest.mark.parametrize(
+    "outcome, selection", [("answered", "Yes"), ("answered", "No"), ("revoked", None)]
+)
+def test_session_rewind_keeps_settlements_for_retained_requests(outcome, selection):
+    """Rewinding a later message preserves the exact outcome of an earlier approval."""
+    session = Session(messages=[Message(role="user", content="earlier")])
+    earlier = InteractionRequestedEvent(
+        id="earlier-request-event",
+        created_at=datetime(2026, 10, 21, tzinfo=UTC),
+        request_id="earlier",
+        session_id=session.id,
+        kind="confirm",
+    )
+    later = earlier.model_copy(update={"id": "later-request-event", "request_id": "later"})
+    session.request_interaction(earlier)
+    session.add_message(Message(role="user", content="selected"))
+    selected, _ = session.latest_user_message
+    session.settle_interaction(earlier.request_id, outcome, selection)
+    session.request_interaction(later)
+    session.settle_interaction(later.request_id, "answered", "Yes")
+    session = Session.deserialize(session.serialize())
+
+    assert session.rewind_user_message(message_event_id=selected) == "selected"
+
+    restored = Session.deserialize(session.serialize())
+    assert restored.pending_interactions == ()
+    assert [event for event in restored.events if isinstance(event, InteractionRequestedEvent)] == [
+        earlier,
+    ]
+    assert [
+        (event.request_id, event.outcome, event.selection)
+        for event in restored.events
+        if isinstance(event, InteractionSettledEvent)
+    ] == [(earlier.request_id, outcome, selection)]
 
 
 def test_session_rejects_priority_changes_for_inputs_not_waiting():

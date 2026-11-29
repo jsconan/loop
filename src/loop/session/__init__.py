@@ -59,6 +59,7 @@ __all__ = [
     "ToolExecutionCompletedEvent",
     "ToolExecutionStartedEvent",
     "ToolRecoveryStatus",
+    "TurnRecalledEvent",
     "UnsupportedConversationItemError",
     "WindowSettings",
     "export_session",
@@ -114,6 +115,7 @@ from .models import (
     ToolExecutionCompletedEvent,
     ToolExecutionStartedEvent,
     ToolRecoveryStatus,
+    TurnRecalledEvent,
     UnsupportedConversationItemError,
 )
 from .naming import (

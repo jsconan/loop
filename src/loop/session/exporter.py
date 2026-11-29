@@ -31,6 +31,7 @@ from .models import (
     RunCompletedEvent,
     RunStartedEvent,
     ToolExecutionCompletedEvent,
+    TurnRecalledEvent,
     UnsupportedConversationItemError,
 )
 from .session import Session
@@ -143,6 +144,8 @@ def _render_markdown(session: Session) -> str:
             _append_item(lines, session.messages[event.item_index])
         elif isinstance(event, CompactionEvent):
             lines.extend(("## Context compacted", "", "The active context was compacted.", ""))
+        elif isinstance(event, TurnRecalledEvent):
+            lines.extend(("## User message recalled", ""))
         elif isinstance(event, PermissionEvent):
             decision = event.result.decision.value
             if event.result.approval_choice is not None:

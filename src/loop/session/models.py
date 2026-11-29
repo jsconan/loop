@@ -333,6 +333,18 @@ class InputRecalledEvent(SessionEventModel):
     input_id: str = Field(min_length=1)
 
 
+class TurnRecalledEvent(SessionEventModel):
+    """Record a conversation rewind and close the inputs it removed.
+
+    Args:
+        type (Literal["turn_recalled"]): Event discriminator.
+        input_ids (tuple[str, ...]): Durable input identities removed by the rewind.
+    """
+
+    type: Literal["turn_recalled"] = "turn_recalled"
+    input_ids: tuple[str, ...] = ()
+
+
 class InteractionRequestedEvent(SessionEventModel):
     """Record a pending UI request with its nonsecret decision question.
 
@@ -496,6 +508,7 @@ SessionEvent = Annotated[
     | InputConsumedEvent
     | InputRejectedEvent
     | InputRecalledEvent
+    | TurnRecalledEvent
     | InteractionRequestedEvent
     | InteractionSettledEvent
     | RunStartedEvent

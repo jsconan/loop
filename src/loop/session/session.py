@@ -61,12 +61,13 @@ from .models import (
     SessionRecoveryState,
     ToolExecutionCompletedEvent,
     ToolExecutionStartedEvent,
+    TurnRecalledEvent,
     UnsupportedConversationItemError,
 )
 from .naming import initial_session_name, normalize_session_name, validate_session_source
 from .window import ModelDispatch, ModelWindow
 
-_SCHEMA_VERSION = 19
+_SCHEMA_VERSION = 20
 _EVENT_ADAPTER = TypeAdapter(SessionEvent)
 _ITEM_TYPES = {
     "message": Message,
@@ -765,6 +766,8 @@ class Session:
                 )
             elif isinstance(event, (InputConsumedEvent, InputRejectedEvent, InputRecalledEvent)):
                 settled.add(event.input_id)
+            elif isinstance(event, TurnRecalledEvent):
+                settled.update(event.input_ids)
         return tuple(
             sorted(
                 (event for input_id, event in queued.items() if input_id not in settled),
@@ -842,6 +845,198 @@ class Session:
         if pending is None or delivered:
             raise ValueError(f"Input '{input_id}' is not waiting in the mailbox.")
         return pending
+
+    @property
+    def latest_user_message(self) -> tuple[str, str] | None:
+        """Identify the most recent canonical user message without changing the session.
+
+        Returns:
+            tuple[str, str] | None: Conversation event identity and prompt text, if one exists.
+        """
+        item = self._user_item()
+        return (item[1].id, item[2].content) if item is not None else None
+
+    def can_rewind_user_message(self, input_id: str | None, message_event_id: str | None) -> bool:
+        """Check that the captured identity still refers to a user message or pending input.
+
+        Args:
+            input_id (str | None): Durable admission identity, when available.
+            message_event_id (str | None): Canonical user event identity, when available.
+
+        Returns:
+            bool: Whether the captured target still exists in this conversation.
+        """
+        return self._rewind_target(input_id, message_event_id) is not None
+
+    def rewind_user_message(
+        self,
+        input_id: str | None = None,
+        *,
+        message_event_id: str | None = None,
+    ) -> str | None:
+        """Remove a selected user message and the conversation history that follows it.
+
+        Args:
+            input_id (str | None): Identity of the selected accepted input, when available.
+            message_event_id (str | None): Require the selected canonical user event.
+
+        Returns:
+            str | None: Recalled input text, or None if neither identity matches.
+        """
+        target = self._rewind_target(input_id, message_event_id)
+        if target is None:
+            return None
+        if isinstance(target, InputQueuedEvent):
+            input_ids = (target.input_id,)
+            content = target.content
+        else:
+            timeline_index, event, message = target
+            input_ids = self._rewind_from_user_message(event.item_index, timeline_index)
+            content = message.content
+        self.events.append(
+            TurnRecalledEvent(id=str(new_uuid()), created_at=utc_now(), input_ids=input_ids)
+        )
+        return content
+
+    def _user_item(
+        self,
+        *,
+        item_index: int | None = None,
+        event_id: str | None = None,
+    ) -> tuple[int, ConversationItemEvent, Message] | None:
+        """Find a user message and its position in the timeline."""
+        for timeline_index in range(len(self.events) - 1, -1, -1):
+            event = self.events[timeline_index]
+            if (
+                not isinstance(event, ConversationItemEvent)
+                or (item_index is not None and event.item_index != item_index)
+                or (event_id is not None and event.id != event_id)
+            ):
+                continue
+            message = self.messages[event.item_index]
+            if isinstance(message, Message) and message.role == "user":
+                return timeline_index, event, message
+        return None
+
+    def _rewind_target(
+        self,
+        input_id: str | None,
+        message_event_id: str | None,
+    ) -> InputQueuedEvent | tuple[int, ConversationItemEvent, Message] | None:
+        """Resolve an exact target against the current conversation and admissions."""
+        if input_id is None:
+            return (
+                self._user_item(event_id=message_event_id) if message_event_id is not None else None
+            )
+        consumed = next(
+            (
+                event
+                for event in self.events
+                if isinstance(event, InputConsumedEvent) and event.input_id == input_id
+            ),
+            None,
+        )
+        if consumed is not None:
+            return self._user_item(item_index=consumed.item_index, event_id=message_event_id)
+        if message_event_id is not None:
+            return None
+        return next((item for item in self.pending_inputs if item.input_id == input_id), None)
+
+    def _rewind_from_user_message(self, boundary: int, timeline_boundary: int) -> tuple[str, ...]:
+        """Retain earlier history and return the durable inputs removed from it."""
+        messages = self.messages[:boundary]
+        events = []
+        recalled_inputs = []
+        retained_requests = {
+            event.request_id
+            for event in self.events[:timeline_boundary]
+            if isinstance(event, InteractionRequestedEvent)
+        }
+        retained_results = {}
+        for call, result in sorted(self.tool_result_indices().items(), key=lambda pair: pair[1]):
+            if call < boundary <= result:
+                retained_results[result] = len(messages)
+                messages.append(self.messages[result])
+        retained_calls = {item.call_id for item in messages if isinstance(item, ToolCall)}
+        discarded_calls = set()
+        for event_index, event in enumerate(self.events):
+            if isinstance(event, ConversationItemEvent):
+                index = event.item_index
+                if index < boundary:
+                    events.append(event)
+                elif index in retained_results:
+                    events.append(event.model_copy(update={"item_index": retained_results[index]}))
+                elif isinstance(self.messages[index], ToolCall):
+                    discarded_calls.add(self.messages[index].call_id)
+            elif isinstance(event, InputConsumedEvent):
+                if event.item_index < boundary:
+                    events.append(event)
+                else:
+                    recalled_inputs.append(event.input_id)
+            elif isinstance(event, (ToolExecutionStartedEvent, ToolExecutionCompletedEvent)):
+                if event.call_id in retained_calls and event.call_id not in discarded_calls:
+                    events.append(event)
+            elif isinstance(event, InteractionSettledEvent):
+                if event.request_id in retained_requests:
+                    events.append(event)
+            elif event_index < timeline_boundary or isinstance(
+                event,
+                (
+                    InputQueuedEvent,
+                    InputPriorityChangedEvent,
+                    InputDeliveredEvent,
+                    InputRejectedEvent,
+                    InputRecalledEvent,
+                    TurnRecalledEvent,
+                ),
+            ):
+                events.append(event)
+
+        self.messages = messages
+        self.events = events
+        checkpoint_count = sum(isinstance(event, CompactionEvent) for event in events)
+        del self.compactions[checkpoint_count:]
+        self._rewind_model_context(boundary)
+        return tuple(recalled_inputs)
+
+    def _rewind_model_context(self, boundary: int) -> None:
+        """Retain only reusable checkpoints and dispatch state before the recalled message."""
+        checkpoint_ids = {checkpoint.id for checkpoint in self.compactions}
+        current = self.window
+        windows = [
+            window
+            for window in self.windows
+            if window.provider_state_start <= boundary
+            and (window.checkpoint_id is None or window.checkpoint_id in checkpoint_ids)
+        ]
+        if current is not None and (not windows or windows[-1] is not current):
+            previous = windows[-1] if windows else None
+            if previous is not None and (previous.route, previous.model, previous.layout) == (
+                current.route,
+                current.model,
+                current.layout,
+            ):
+                windows[-1] = previous.model_copy(
+                    update={"follows_default": current.follows_default}
+                )
+            else:
+                # Keep the route guard even when portable history must replace provider state.
+                windows.append(
+                    current.model_copy(
+                        update={"checkpoint_id": None, "provider_state_start": boundary},
+                    )
+                )
+        self.windows = windows
+        window_ids = {window.id for window in windows}
+        self.dispatches = [
+            record
+            for record in self.dispatches
+            if record.position <= boundary and record.window_id in window_ids
+        ]
+        self.pending_dispatch = None
+        if self.usage_boundary is None or self.usage_boundary > boundary:
+            self.tokens = 0
+            self.usage_boundary = None
 
     @property
     def pending_interactions(self) -> tuple[InteractionRequestedEvent, ...]:
@@ -1234,6 +1429,11 @@ class Session:
                 ):
                     raise TypeError("Invalid serialized input recall.")
                 settled_inputs.add(event.input_id)
+            elif isinstance(event, TurnRecalledEvent):
+                for input_id in event.input_ids:
+                    if input_id not in queued_inputs or input_id in settled_inputs:
+                        raise TypeError("Invalid serialized turn recall.")
+                    settled_inputs.add(input_id)
             elif isinstance(event, InteractionRequestedEvent):
                 if event.session_id != session_id or event.request_id in requested_interactions:
                     raise TypeError("Invalid serialized interaction request.")
@@ -1311,7 +1511,7 @@ class Session:
             )
 
         version = payload.get("version")
-        legacy_compactions = version not in {18, _SCHEMA_VERSION}
+        legacy_compactions = version not in {18, 19, _SCHEMA_VERSION}
         legacy_reasoning = version in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
         if version in {4, 5, 6, 7, 8, 9, 10, 11}:
             try:
@@ -1321,7 +1521,7 @@ class Session:
         if version == 11:
             payload["version"] = _SCHEMA_VERSION
             version = _SCHEMA_VERSION
-        elif version in {12, 13, 14, 16, 17, 18}:
+        elif version in {12, 13, 14, 16, 17, 18, 19}:
             payload = dict(payload)
             payload["version"] = _SCHEMA_VERSION
             version = _SCHEMA_VERSION

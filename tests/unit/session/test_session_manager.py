@@ -1799,6 +1799,32 @@ def test_manager_recall_write_failure_preserves_the_pending_input(monkeypatch, a
     assert manager.session.serialize() == original
 
 
+def test_manager_rewind_commits_and_replays_only_the_retained_turn():
+    """Replaying a rewound session shows the retained exchange and a recall marker."""
+    store = MemorySessionStore()
+    manager = SessionManager(session_store=store)
+    session_id = manager.session.id
+    manager.add_user_message("earlier prompt")
+    manager.add_message(Message(role="assistant", content="earlier answer"))
+    manager.add_user_message("recalled prompt")
+    recalled_id, _ = manager.session.latest_user_message
+    manager.add_message(Message(role="assistant", content="recalled answer"))
+    manager.add_user_message("later prompt")
+    manager.add_message(Message(role="assistant", content="later answer"))
+
+    assert asyncio.run(
+        manager.rewind_user_message_async(session_id, message_event_id=recalled_id),
+    ) == ("recalled prompt", None)
+
+    restored = SessionManager(session=session_id, session_store=store)
+    output = response_interaction()
+    restored.replay(interaction=output)
+    output.user.assert_called_once_with("earlier prompt")
+    output.answer.assert_called_once_with("earlier answer")
+    output.info.assert_called_once_with("A user message was recalled.")
+    assert restored.session.serialize() == manager.session.serialize()
+
+
 def test_manager_edit_fences_the_session_and_saves_the_original_queue_position():
     """Only the selected session receives a submitted edit to its queued message."""
     store = MemorySessionStore()
@@ -1815,6 +1841,52 @@ def test_manager_edit_fences_the_session_and_saves_the_original_queue_position()
     assert store.load(session_id).pending_inputs == (
         queued.model_copy(update={"content": "edited", "bypass_commands": True}),
     )
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_manager_saves_the_rewind_and_edited_admission_together(monkeypatch, write_fails):
+    """The prior turn and its replacement change together in one persisted revision."""
+    store = MemorySessionStore()
+    manager = SessionManager(session_store=store)
+    manager.add_user_message("original")
+    manager.add_message(Message(role="assistant", content="original reply"))
+    session_id = manager.session.id
+    event_id, _ = manager.session.latest_user_message
+    previous = store.load(session_id)
+    options = {"message_event_id": event_id, "replacement": ("edited", -1)}
+    if write_fails:
+        monkeypatch.setattr(store, "save", Mock(side_effect=OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            asyncio.run(manager.rewind_user_message_async(session_id, **options))
+        assert store.load(session_id) == manager.session == previous
+    else:
+        original, accepted = asyncio.run(manager.rewind_user_message_async(session_id, **options))
+        restored = store.load(session_id)
+        assert original == "original"
+        assert restored.revision == previous.revision + 1
+        assert restored.messages == []
+        assert restored.pending_inputs == (accepted,)
+        assert accepted.content == "edited" and accepted.bypass_commands
+
+
+def test_manager_rewind_fences_session_selection_and_preserves_history_on_failure(monkeypatch):
+    """A stale recall request or rejected write leaves the original snapshot intact."""
+    store = MemorySessionStore()
+    manager = SessionManager(session_store=store)
+    assert asyncio.run(manager.rewind_user_message_async(manager.session.id)) is None
+    manager.add_user_message("keep this prompt")
+    session_id = manager.session.id
+    event_id, _ = manager.session.latest_user_message
+    original = manager.session.serialize()
+
+    with pytest.raises(ValueError, match="active session changed"):
+        asyncio.run(manager.rewind_user_message_async("other-session", message_event_id=event_id))
+
+    monkeypatch.setattr(store, "save", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(manager.rewind_user_message_async(session_id, message_event_id=event_id))
+
+    assert manager.session.serialize() == store.load(session_id).serialize() == original
 
 
 def test_sqlite_input_acknowledgement_and_consumption_survive_restarts(tmp_path):

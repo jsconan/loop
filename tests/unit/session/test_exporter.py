@@ -110,6 +110,27 @@ def _external_reference_session(content: bytes) -> Session:
     return Session.deserialize(session.serialize())
 
 
+def test_markdown_export_keeps_the_recall_marker_without_the_recalled_turn(tmp_path):
+    """A rewind remains visible in the transcript without its removed prompt and response."""
+    session = Session(
+        messages=[
+            Message(role="user", content="Earlier prompt"),
+            Message(role="user", content="Discarded prompt"),
+            Message(role="assistant", content="Discarded answer"),
+        ]
+    )
+    event_id, _ = session.latest_user_message
+    assert session.rewind_user_message(message_event_id=event_id) == "Discarded prompt"
+    target = tmp_path / "recall.md"
+
+    export_session(session, MemorySessionStore(), target)
+
+    transcript = target.read_text()
+    assert "Earlier prompt" in transcript
+    assert "## User message recalled" in transcript
+    assert "Discarded" not in transcript
+
+
 def test_markdown_export_renders_timeline_and_omits_private_payloads(tmp_path):
     """Markdown prefers reasoning summaries and omits captured context and approval prompts."""
     session = Session(

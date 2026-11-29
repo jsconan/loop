@@ -93,6 +93,7 @@ from .models import (
     SessionWorkspaceMismatchError,
     ToolExecutionCompletedEvent,
     ToolExecutionStartedEvent,
+    TurnRecalledEvent,
 )
 from .naming import BackendSessionNameGenerator, initial_session_name
 from .session import Session
@@ -752,6 +753,9 @@ class SessionManager:
             if isinstance(event, RunCompletedEvent):
                 output.run_metrics(event.metrics)
                 continue
+            if isinstance(event, TurnRecalledEvent):
+                output.info("A user message was recalled.")
+                continue
             if isinstance(
                 event,
                 (
@@ -1096,7 +1100,7 @@ class SessionManager:
         """
         if not isinstance(content, str):
             raise TypeError("Input content must be text.")
-        event = self._new_input_event(content, priority, bypass_commands)
+        event = self._new_input_event(self._session, content, priority, bypass_commands)
         self._persist_event(event)
         return event
 
@@ -1124,12 +1128,13 @@ class SessionManager:
         """
         if not isinstance(content, str):
             raise TypeError("Input content must be text.")
-        event = self._new_input_event(content, priority, bypass_commands)
+        event = self._new_input_event(self._session, content, priority, bypass_commands)
         await self._persist_event_async(event)
         return event
 
+    @staticmethod
     def _new_input_event(
-        self,
+        session: Session,
         content: str,
         priority: int,
         bypass_commands: bool,
@@ -1137,11 +1142,7 @@ class SessionManager:
         """Create the next input event using session-owned sequence and run state."""
         sequence = (
             max(
-                (
-                    event.sequence
-                    for event in self._session.events
-                    if isinstance(event, InputQueuedEvent)
-                ),
+                (event.sequence for event in session.events if isinstance(event, InputQueuedEvent)),
                 default=-1,
             )
             + 1
@@ -1150,12 +1151,12 @@ class SessionManager:
             id=str(new_uuid()),
             created_at=utc_now(),
             input_id=str(new_uuid()),
-            session_id=self._session.id,
+            session_id=session.id,
             content=content,
             priority=priority,
             sequence=sequence,
             bypass_commands=bypass_commands,
-            run_id=self._session.active_run_id,
+            run_id=session.active_run_id,
         )
 
     def mark_input_delivered(self, input_id: str) -> None:
@@ -1259,6 +1260,61 @@ class SessionManager:
         with telemetry_span(session_id=session_id):
             await self._commit_async(edit)
             telemetry_audit("session.input.edited")
+
+    async def rewind_user_message_async(
+        self,
+        session_id: str,
+        *,
+        input_id: str | None = None,
+        message_event_id: str | None = None,
+        replacement: tuple[str, int] | None = None,
+    ) -> tuple[str, InputQueuedEvent | None] | None:
+        """Rewind from an exact user message and optionally admit its edit in the same snapshot.
+
+        Args:
+            session_id (str): Session captured when recall was requested.
+            input_id (str | None): Identity of the selected accepted input, when available.
+            message_event_id (str | None): Require the selected canonical user event.
+            replacement (tuple[str, int] | None): Edited text and its queue priority. Defaults to
+                recalling without a replacement.
+
+        Returns:
+            tuple[str, InputQueuedEvent | None] | None: Recalled text and any accepted
+                replacement, or None if there is no matching input.
+
+        Raises:
+            SessionExecutionConflictError: Another owner holds the session.
+            SessionRevisionConflictError: A newer snapshot is already persisted.
+            ValueError: The session selection changed or its working storage is invalid.
+            OSError: Session storage cannot be locked or saved.
+            sqlite3.Error: The session database cannot commit the rewind.
+            asyncio.CancelledError: If persistence settles after cancellation.
+        """
+        result = None
+
+        def rewind(session: Session) -> bool:
+            """Stage the exact recall in the detached snapshot."""
+            nonlocal result
+            message = session.rewind_user_message(input_id, message_event_id=message_event_id)
+            if message is None:
+                return False
+            event = None
+            if replacement is not None:
+                content, priority = replacement
+                event = self._new_input_event(session, content, priority, True)
+                session.events.append(event)
+            result = (message, event)
+            return True
+
+        with self.execution(), telemetry_span(session_id=session_id):
+            if self._session.id != session_id:
+                raise ValueError("The active session changed before its message could be recalled.")
+            await self._commit_async(rewind)
+            if result is not None:
+                telemetry_audit(
+                    "session.turn.recalled" if replacement is None else "session.turn.edited"
+                )
+        return result
 
     def reject_input(self, input_id: str) -> None:
         """Persist that a previously accepted input could not be admitted or prepared.
