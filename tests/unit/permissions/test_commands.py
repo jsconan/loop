@@ -30,7 +30,10 @@ from loop import (
     PermissionPreset,
     PermissionRule,
     PolicyScope,
+    ProcessBoundary,
+    ProcessTarget,
     SessionTarget,
+    constants,
 )
 from loop.execution.sandbox import SandboxRequest
 from loop.interaction import ConsoleInteraction
@@ -1093,6 +1096,42 @@ def test_invalid_permission_inspection_does_not_revoke_egress(tmp_path, selector
         assert lease.mock_calls == []
     finally:
         permissions.unbind_egress(lease)
+
+
+def test_permissions_explains_processes_at_their_actual_shell_boundary(tmp_path):
+    """Process explanations use the sandbox command plan or the explicit host gate."""
+    permissions = PermissionManager(tmp_path)
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = command_manager(permissions, interaction)
+    source = 'printf "%s" "a b"'
+    selector = f"explain run_command process.execute {shlex.quote(source)}"
+
+    manager.call("permissions", selector)
+    assert facts(interaction, "Permission decision")["Effective decision"] == "ask"
+
+    permissions.add_rule(
+        PermissionRule(
+            id="exact-shell",
+            decision=Decision.DENY,
+            action=Action.PROCESS_EXECUTE,
+            target=ProcessTarget(
+                argv=(constants.SHELL_COMMAND_PATH, constants.SHELL_COMMAND_OPTION, source),
+                cwd=str(tmp_path),
+                boundary=ProcessBoundary.SANDBOXED,
+            ),
+        )
+    )
+    manager.call("permissions", selector)
+    assert facts(interaction, "Permission decision")["Determining sources"] == (
+        "rule:workspace:exact-shell"
+    )
+
+    manager.call(
+        "permissions", f"explain request_host_command process.execute {shlex.quote(source)}"
+    )
+    assert facts(interaction, "Permission decision")["Determining sources"] == (
+        "boundary:host_execution_disabled"
+    )
 
 
 def test_permissions_show_all_prints_only_definitions_in_order(tmp_path):

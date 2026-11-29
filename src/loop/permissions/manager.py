@@ -198,6 +198,7 @@ _ASYNC_POLICY_ATTEMPTS = 3
 _POLICY_LOCK_POLL_SECONDS = 0.01
 _MAX_CANCELLATION_NOTES = 8
 _RESET_PENDING_SUFFIX = ".reset-pending"
+_HOST_COMMAND_TOOL_ID = "request_host_command"
 _BROAD_NETWORK_POLICY_ORIGIN = "https://loop.invalid"
 _SIMPLE_COMMAND = re.compile(r"[A-Za-z0-9_./:@+=,-]+(?: [A-Za-z0-9_./:@+=,-]+)+")
 _LIVE_MANAGERS: WeakSet[PermissionManager] = WeakSet()
@@ -3418,8 +3419,8 @@ class PermissionManager:
             Operation(
                 tool_id=tool_id,
                 action=Action.PROCESS_EXECUTE,
-                target=ProcessTarget(
-                    argv=(constants.SHELL_COMMAND_PATH, constants.SHELL_COMMAND_OPTION, source),
+                target=ProcessTarget.shell(
+                    source,
                     cwd=str(request.cwd),
                     boundary=ProcessBoundary.SANDBOXED,
                 ),
@@ -4383,7 +4384,7 @@ class PermissionManager:
     ) -> str | None:
         """Bind exact shell context to the selected grant scope and current authority."""
         root = self._workspace_root
-        if root is None or tool_id != "request_host_command" or not cwd.is_relative_to(root):
+        if root is None or tool_id != _HOST_COMMAND_TOOL_ID or not cwd.is_relative_to(root):
             return None
         try:
             identity = root.stat()
@@ -4497,7 +4498,7 @@ class PermissionManager:
             if self._workspace_root is None:
                 raise ValueError("A current workspace is required for a trusted host grant.")
             signature = self._trusted_host_signature(
-                source, self._workspace_root, "request_host_command", scope
+                source, self._workspace_root, _HOST_COMMAND_TOOL_ID, scope
             )
             if signature is None:
                 raise ValueError("The workspace identity is unavailable.")
@@ -4555,7 +4556,7 @@ class PermissionManager:
             ):
                 return None
             signature = self._trusted_host_signature(
-                request.source, request.cwd, "request_host_command", scope
+                request.source, request.cwd, _HOST_COMMAND_TOOL_ID, scope
             )
             if signature is None:
                 return None
@@ -6108,7 +6109,7 @@ class PermissionManager:
         Args:
             tool (str): Registered tool identity to evaluate.
             action (Action): Typed action to evaluate.
-            resource (str): Path, URL, command, or session identifier.
+            resource (str): Path, URL, shell source, or session identifier.
 
         Returns:
             PolicyDecision: Effective policy decision and determining sources.
@@ -6146,13 +6147,15 @@ class PermissionManager:
                 origin += f":{parsed.port}"
             target = NetworkTarget(url=resource, origin=origin)
         elif action is Action.PROCESS_EXECUTE:
-            argv = tuple(shlex.split(resource))
-            if not argv:
+            if not resource.strip():
                 raise ValueError("Process explanation requires a non-empty command line.")
-            target = ProcessTarget(
-                argv=argv,
+            boundary = (
+                ProcessBoundary.HOST if tool == _HOST_COMMAND_TOOL_ID else ProcessBoundary.SANDBOXED
+            )
+            target = ProcessTarget.shell(
+                resource,
                 cwd=str(self._workspace_root or Path.cwd()),
-                boundary=ProcessBoundary.HOST,
+                boundary=boundary,
             )
         else:
             target = SessionTarget(identifier=resource)

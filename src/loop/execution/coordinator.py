@@ -623,8 +623,8 @@ class CommandExecutionCoordinator:
             Operation(
                 tool_id=offer.tool_id,
                 action=Action.PROCESS_EXECUTE,
-                target=ProcessTarget(
-                    argv=(constants.SHELL_COMMAND_PATH, constants.SHELL_COMMAND_OPTION, source),
+                target=ProcessTarget.shell(
+                    source,
                     cwd=str(current_request.cwd),
                     boundary=ProcessBoundary.HOST,
                 ),

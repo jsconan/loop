@@ -22,6 +22,7 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
+from .. import constants
 from ..errors import safe_error_detail
 from ..sandbox_catalog import SANDBOX_OPTIONS, validate_sandbox_options
 from ..utils import VirtualPath, YAMLError, load_yaml, sha256_digest
@@ -299,6 +300,24 @@ class ProcessTarget(BaseModel):
     argv: tuple[str, ...]
     cwd: str
     boundary: ProcessBoundary = ProcessBoundary.HOST
+
+    @classmethod
+    def shell(cls, source: str, *, cwd: str, boundary: ProcessBoundary) -> ProcessTarget:
+        """Describe the process target used by Loop's opaque shell commands.
+
+        Args:
+            source (str): Shell source passed as one argument.
+            cwd (str): Working directory used for policy matching.
+            boundary (ProcessBoundary): Host or sandbox boundary selected by the caller.
+
+        Returns:
+            ProcessTarget: Exact shell invocation for operation matching.
+        """
+        return cls(
+            argv=(constants.SHELL_COMMAND_PATH, constants.SHELL_COMMAND_OPTION, source),
+            cwd=cwd,
+            boundary=boundary,
+        )
 
 
 class SessionTarget(BaseModel):

@@ -91,11 +91,7 @@ def _command_plan(arguments: dict[str, object]) -> OperationPlan:
             Operation(
                 tool_id="",
                 action=Action.PROCESS_EXECUTE,
-                target=ProcessTarget(
-                    argv=(constants.SHELL_COMMAND_PATH, constants.SHELL_COMMAND_OPTION, source),
-                    cwd=cwd,
-                    boundary=ProcessBoundary.SANDBOXED,
-                ),
+                target=ProcessTarget.shell(source, cwd=cwd, boundary=ProcessBoundary.SANDBOXED),
             ),
         ),
     )
@@ -113,11 +109,7 @@ def _host_command_plan(arguments: dict[str, object]) -> OperationPlan:
             Operation(
                 tool_id="",
                 action=Action.PROCESS_EXECUTE,
-                target=ProcessTarget(
-                    argv=(constants.SHELL_COMMAND_PATH, constants.SHELL_COMMAND_OPTION, source),
-                    cwd=cwd,
-                    boundary=ProcessBoundary.HOST,
-                ),
+                target=ProcessTarget.shell(source, cwd=cwd, boundary=ProcessBoundary.HOST),
             ),
         ),
     )

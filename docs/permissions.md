@@ -30,7 +30,7 @@ Start with these commands:
 
 Workspace files store complete values. Provenance labels workspace values that match the built-in baseline as `default` and attributes explicit session overrides to `session`, including equal values. Rule and approval rows list the scope of the record. Durable views include the policy file and its namespace identity when enrolled.
 
-The effective view includes managed network and path denials. In YOLO mode, it shows managed fresh-human rules as `deny`. Loop applies path rules and remembered approvals when the request matches and clears the applicable boundaries. Use `explain` to see the decision and determining source for a particular operation. A decision can be `allow`, `ask`, or `deny`.
+The effective view includes managed network and path denials. In YOLO mode, it shows managed fresh-human rules as `deny`. Loop applies path rules and remembered approvals when the request matches and clears the applicable boundaries. Use `explain` to see the decision and determining source for a particular operation. A decision can be `allow`, `ask`, or `deny`. A process explanation evaluates the shell command at the workspace root using the named tool's execution boundary.
 
 | Read command | Available scopes |
 | --- | --- |
