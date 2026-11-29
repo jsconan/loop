@@ -31,6 +31,7 @@ __all__ = [
     "PermissionLoadResult",
     "PermissionManager",
     "PermissionNamespaceError",
+    "PermissionPolicyStatus",
     "PermissionPreset",
     "PermissionPresetError",
     "PermissionRecorder",
@@ -73,7 +74,7 @@ from .inspection import (
     match_git_mutation,
     shell_tokens,
 )
-from .manager import PermissionManager
+from .manager import PermissionManager, PermissionPolicyStatus
 from .models import (
     Action,
     ApprovalChoice,

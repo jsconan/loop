@@ -67,7 +67,7 @@ from ..utils import (
 )
 from .audit import SQLitePermissionAudit
 from .inspection import CommandAnalysis, CommandInspection
-from .managed import ManagedPolicyError, ManagedPolicySnapshot, ManagedPolicyStore
+from .managed import ManagedPolicy, ManagedPolicyError, ManagedPolicySnapshot, ManagedPolicyStore
 from .models import (
     PERMISSION_POLICY_VERSION,
     Action,
@@ -97,7 +97,6 @@ from .models import (
     PermissionRule,
     PolicyDecision,
     PolicyLimitClassifications,
-    PolicyLimitOverrides,
     PolicyLimits,
     PolicyScope,
     PresetReplacementPreview,
@@ -122,7 +121,8 @@ from .protection import (
 
 
 def _settle_egress_leases(
-    leases: tuple[EgressRevocationLease, ...], action: Callable[[EgressRevocationLease], bool]
+    leases: tuple[EgressRevocationLease, ...],
+    action: Callable[[EgressRevocationLease], bool],
 ) -> list[bool]:
     """Settle independent attempt channels together within their control deadlines."""
     if len(leases) < 2:
@@ -251,6 +251,49 @@ class RememberedApproval(NamedTuple):
     rule_ids: tuple[str, ...]
     cancellation: asyncio.CancelledError | None
     applied: bool
+
+
+class PermissionPolicyStatus(NamedTuple):
+    """Capture the policy and enforcement state used by one inspection report.
+
+    Args:
+        managed (ManagedPolicy | None): Detached active administrator policy, if available.
+        managed_directory (Path | None): Protected administrator policy directory.
+        managed_error (str | None): Why administrator policy requires recovery, if applicable.
+        namespace_identities (dict[str, str]): Expected identities by enrolled scope.
+        namespace_errors (dict[str, str]): Recovery diagnostics by scope.
+        sandbox_option_blocks (dict[str, str]): Boundaries blocking enabled or remembered options.
+        workspace (PermissionConfiguration): Defined workspace policy.
+        session (SessionPolicyOverrides): Defined session overrides and retry records.
+        effective (PermissionConfiguration): Resolved policy with active managed limits.
+        user_rules (tuple[PermissionRule, ...]): Defined user operation rules.
+        paths (dict[ApprovalChoice, dict[str, SandboxPathAccess]]): Sandbox paths by scope.
+        sandbox_approvals (dict[ApprovalChoice, tuple[SandboxedCommandRule, ...]]): Sandbox
+            approvals by scope.
+        trusted_host_grants (tuple[HostCommandRule, ...]): Defined host grants across scopes.
+        managed_rules (tuple[PermissionRule, ...]): Applied managed rules in the active mode.
+        ready (bool): Whether policy recovery permits admission.
+        yolo (bool): Whether automatic decisions are active.
+        host_eligible (bool): Whether explicit host requests may seek separate authorization.
+    """
+
+    managed: ManagedPolicy | None
+    managed_directory: Path | None
+    managed_error: str | None
+    namespace_identities: dict[str, str]
+    namespace_errors: dict[str, str]
+    sandbox_option_blocks: dict[str, str]
+    workspace: PermissionConfiguration
+    session: SessionPolicyOverrides
+    effective: PermissionConfiguration
+    user_rules: tuple[PermissionRule, ...]
+    paths: dict[ApprovalChoice, dict[str, SandboxPathAccess]]
+    sandbox_approvals: dict[ApprovalChoice, tuple[SandboxedCommandRule, ...]]
+    trusted_host_grants: tuple[HostCommandRule, ...]
+    managed_rules: tuple[PermissionRule, ...]
+    ready: bool
+    yolo: bool
+    host_eligible: bool
 
 
 class PermissionManager:
@@ -698,9 +741,13 @@ class PermissionManager:
         with self._policy_lock:
             if self._yolo:
                 self._managed_current_error()
-            return self._yolo and all(
-                generation == self._yolo_generation for generation in self._yolo_suspensions
-            )
+            return self._yolo_active()
+
+    def _yolo_active(self) -> bool:
+        """Read the mode after the owner has checked protected policy."""
+        return self._yolo and all(
+            generation == self._yolo_generation for generation in self._yolo_suspensions
+        )
 
     def recovery_retry_generation(self) -> int | None:
         """Capture the no-prompt generation for an explicit uncertain-outcome retry.
@@ -1544,21 +1591,25 @@ class PermissionManager:
 
     def _sandbox_hard_paths(self) -> tuple[Path, ...]:
         """Freeze trusted exact names and their current destinations for native admission."""
-        designated = self.effective_configuration.limits.hard_denied_paths
-        if self._managed_policy is not None:
-            designated += self._managed_policy.policy.hard_denied_paths
         return tuple(
             dict.fromkeys(
                 (
                     *self._sandbox_path_denials(),
                     *(
                         path
-                        for configured in designated
+                        for configured in self._hard_path_designations()
                         for path in (Path(configured), Path(configured).resolve())
                     ),
                 )
             )
         )
+
+    def _hard_path_designations(self) -> tuple[str, ...]:
+        """Combine trusted workspace and managed path designations."""
+        paths = self._configuration.limits.hard_denied_paths
+        if self._managed_policy is not None:
+            paths += self._managed_policy.policy.hard_denied_paths
+        return paths
 
     def _bind_sandbox_protection(self, request: SandboxRequest, revision: int) -> SandboxRequest:
         """Attach the same hard-resource snapshot to preparation and actual admission."""
@@ -3225,9 +3276,7 @@ class PermissionManager:
                     "scope), then request the general grant again. That grant can reach private "
                     "host and network services."
                 )
-            if limits.deny_local_networks or (
-                self._managed_policy is not None and self._managed_policy.policy.deny_local_networks
-            ):
+            if self._sandbox_local_network_denied(limits):
                 return (
                     "The sandbox-local network limit denies a general network grant, which "
                     "would also expose host loopback. Use mediated egress on a qualified backend "
@@ -3259,11 +3308,7 @@ class PermissionManager:
             bool: Whether the command may request its isolated loopback interface.
         """
         with self._policy_lock:
-            if (
-                self.effective_configuration.limits.deny_local_networks
-                or self._managed_policy is not None
-                and self._managed_policy.policy.deny_local_networks
-            ):
+            if self._sandbox_local_network_denied(self.effective_configuration.limits):
                 return False
             if tool_id is None:
                 return True
@@ -3273,6 +3318,12 @@ class PermissionManager:
                 target=NetworkAccessTarget(scope="local"),
             )
             return self._evaluate_operation(operation).decision is not Decision.DENY
+
+    def _sandbox_local_network_denied(self, limits: PolicyLimits) -> bool:
+        """Combine the resolved local limit and the managed ceiling."""
+        return limits.deny_local_networks or (
+            self._managed_policy is not None and self._managed_policy.policy.deny_local_networks
+        )
 
     def sandbox_egress_limit(self, tool_id: str, origins: tuple[str, ...]) -> str | None:
         """Explain rules that a destination-only mediator cannot enforce.
@@ -6061,6 +6112,10 @@ class PermissionManager:
 
         Returns:
             PolicyDecision: Effective policy decision and determining sources.
+
+        Raises:
+            ValueError: If the resource cannot identify a target for the action.
+            OSError: Mediated egress cannot settle a protected policy change.
         """
         if action in _READ_ACTIONS | _WRITE_ACTIONS:
             path = Path(resource)
@@ -6101,7 +6156,9 @@ class PermissionManager:
             )
         else:
             target = SessionTarget(identifier=resource)
-        return self.evaluate((Operation(tool_id=tool, action=action, target=target),))
+        operation = Operation(tool_id=tool, action=action, target=target)
+        with self.policy_update():
+            return self._evaluate_policy((operation,))
 
     def save(self) -> None:
         """Persist the complete policy atomically.
@@ -6411,199 +6468,79 @@ class PermissionManager:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return f"sha256:{sha256_digest(encoded)}"
 
-    def describe(self, view: str = "all") -> str:
-        """Return a user-facing summary of selected policy layers.
-
-        Args:
-            view (str): ``all``, ``workspace``, ``session``, ``effective``, or ``managed``.
+    def policy_status(self) -> PermissionPolicyStatus:
+        """Capture detached inspection data under one policy transaction.
 
         Returns:
-            str: Requested defaults, limits, rules, and their policy sources.
+            PermissionPolicyStatus: Independent snapshot of current policy status.
 
         Raises:
-            ValueError: If ``view`` is not supported.
+            OSError: Mediated egress cannot settle a protected policy change.
         """
-        if view not in {"all", "workspace", "session", "effective", "managed"}:
-            raise ValueError(f"Unknown permission policy view '{view}'.")
         with self.policy_update():
-            self._managed_current_error()
-        path = str(self._configuration_path) if self._configuration_path else "in memory"
-        lines = [f"Permission policy: {path}"]
-        if self.effective_configuration.defaults.get(Action.PROCESS_EXECUTE) is Decision.ASK:
-            lines.append(
-                "  Sandbox process approval is ask. To explicitly opt into automatic execution, "
-                "review '/permissions default set workspace process.execute allow'; "
-                "filesystem approvals and host consent remain separate."
-            )
-        if self._managed_error is not None:
-            lines.append(f"  Managed enforcement: recovery required ({self._managed_error})")
-        elif self._managed_policy is None:
-            lines.append("  Managed enforcement: unavailable (no protected installation)")
-        else:
-            managed = self._managed_policy.policy
-            lines.append(
-                f"  Managed enforcement: active identity={managed.identity} "
-                f"revision={managed.revision} source={self._managed_policy_store.directory}"
-            )
-            if view in {"all", "managed"}:
-                lines.append(
-                    f"  Managed restrictions: require_sandbox={managed.require_sandbox}, "
-                    f"forbid_host={managed.forbid_host}, "
-                    f"deny_local_networks={managed.deny_local_networks}, "
-                    f"forbidden_backend_options={list(managed.forbidden_backend_options)}, "
-                    f"forbid_yolo={managed.forbid_yolo}, rules={len(managed.rules)}"
+            self._namespace_recovery_decision()
+            remembered_options = self._configuration.command_backend_options.values()
+            sandbox_option_blocks = {
+                name: reason
+                for name in sandbox_options()
+                if (
+                    name in self._configuration.backend_options
+                    or any(name in options for options in remembered_options)
                 )
-                lines.extend(f"    {self._describe_rule(rule)}" for rule in managed.rules)
-        if self._namespace_catalog_path is not None:
-            for scope in ("workspace", "user"):
-                lines.append(
-                    f"  {scope} namespace identity: {self.policy_namespace_identity(scope)}"
-                )
-                if error := self._namespace_errors.get(scope):
-                    lines.append(f"  {scope} namespace recovery required: {error}")
-        if view in {"all", "workspace"}:
-            lines.extend(self._describe_configuration("Workspace policy", self._configuration))
-        if view in {"all", "session"}:
-            lines.extend(self._describe_session_overrides())
-        if view in {"all", "effective"}:
-            lines.extend(
-                self._describe_configuration(
-                    "Effective policy", self.effective_configuration, annotate_sources=True
-                )
-            )
-        lines.append(
-            "Precedence: protected and managed boundaries > deny rule > managed fresh human > "
-            "exact allow rule > ask rule > allow rule > default"
-        )
-        return "\n".join(lines)
-
-    def _describe_configuration(
-        self,
-        heading: str,
-        configuration: PermissionConfiguration,
-        *,
-        annotate_sources: bool = False,
-    ) -> list[str]:
-        """Return display lines for one complete configuration."""
-        write_scope = (
-            "workspace and private session scratch"
-            if configuration.workspace_command_writes
-            else "private session scratch"
-        )
-        lines = [f"{heading}:", f"  Ordinary command write request: {write_scope}"]
-        for name, detail in sandbox_options().items():
-            enabled = name in configuration.backend_options
-            retained = sum(
-                name in names for names in configuration.command_backend_options.values()
-            )
-            limit = (
-                self._sandbox_option_boundary(name)
-                if annotate_sources and (enabled or retained)
+                and (reason := self._sandbox_option_boundary(name)) is not None
+            }
+            managed = (
+                self._managed_policy.policy.model_copy(deep=True)
+                if self._managed_policy is not None and self._managed_error is None
                 else None
             )
-            status = (
-                f"unavailable ({limit})"
-                if limit
-                else (
-                    f"workspace requests {'on' if enabled else 'off'}, "
-                    f"remembered command scopes {retained}"
+            ready = self._managed_error is None and not self._namespace_errors
+            yolo = self._yolo_active()
+            effective = self.effective_configuration
+            if managed is not None:
+                effective.limits = effective.limits.model_copy(
+                    update={
+                        "deny_local_networks": self._sandbox_local_network_denied(effective.limits),
+                        "hard_denied_paths": tuple(dict.fromkeys(self._hard_path_designations())),
+                    }
                 )
-            )
-            lines.append(f"  {detail['label']}: {status}")
-        lines.append("  Defaults:")
-        for action in Action:
-            source = (
-                (" [session]" if action in self._session_overrides.defaults else " [workspace]")
-                if annotate_sources
-                else ""
-            )
-            decision = configuration.defaults.get(action, Decision.DENY)
-            lines.append(f"    {action.value}: {decision.value}{source}")
-        lines.append("  Limits:")
-        for name in _LIMIT_NAMES:
-            value = getattr(configuration.limits, name)
-            rendered = (", ".join(value) or "none") if isinstance(value, tuple) else str(value)
-            source = (
-                (
-                    " [session]"
-                    if getattr(self._session_overrides.limits, name) is not None
-                    else " [workspace]"
+            managed_rules = (
+                tuple(
+                    rule.model_copy(update={"decision": self._managed_review_decision(yolo)})
+                    if rule.decision is Decision.ASK
+                    else rule
+                    for rule in managed.rules
                 )
-                if annotate_sources
-                else ""
+                if managed is not None
+                else ()
             )
-            if name in {"readable_roots", "writable_roots", "network_origins"}:
-                classification = getattr(configuration.limit_classifications, name).value
-                provenance = configuration.limit_classifications.sources[name]
-                lines.append(
-                    f"    {name}: {rendered}{source} "
-                    f"(classification={classification}, source={provenance})"
-                )
-            else:
-                lines.append(f"    {name}: {rendered}{source}")
-        rules = configuration.rules
-        lines.append("  Rules:" if rules else "  Rules: none")
-        if rules:
-            session_ids = {rule.id for rule in self._session_overrides.rules}
-            lines.extend(
-                f"  {self._describe_rule(rule)}"
-                f" [{'session' if rule.id in session_ids else 'workspace'}]"
-                if annotate_sources
-                else f"  {self._describe_rule(rule)}"
-                for rule in rules
+            with self._host_rules_lock:
+                session = self.session_overrides
+            return PermissionPolicyStatus(
+                managed=managed,
+                managed_directory=self._managed_policy_store.directory,
+                managed_error=self._managed_error,
+                namespace_identities={
+                    scope: self.policy_namespace_identity(scope) for scope in ("workspace", "user")
+                }
+                if self._namespace_catalog_path is not None
+                else {},
+                namespace_errors=dict(self._namespace_errors),
+                sandbox_option_blocks=sandbox_option_blocks,
+                workspace=self.configuration,
+                session=session,
+                effective=effective,
+                user_rules=self.user_rules,
+                paths={scope: self.sandbox_path_rules(scope) for scope in _PATH_SCOPES},
+                sandbox_approvals={
+                    scope: self.sandboxed_command_rules(scope) for scope in _PATH_SCOPES
+                },
+                trusted_host_grants=self.trusted_host_command_rules(),
+                managed_rules=managed_rules,
+                ready=ready,
+                yolo=yolo,
+                host_eligible=ready and self.direct_host_execution_enabled,
             )
-        return lines
-
-    def _describe_session_overrides(self) -> list[str]:
-        """Return display lines for process-local policy differences."""
-        overrides = self._session_overrides
-        lines = ["Session overrides:"]
-        if (
-            not overrides.defaults
-            and overrides.limits == PolicyLimitOverrides()
-            and not overrides.rules
-        ):
-            return [*lines, "  none"]
-        lines.append("  Defaults:")
-        lines.extend(
-            f"    {action.value}: {decision.value}"
-            for action, decision in sorted(
-                overrides.defaults.items(), key=lambda item: item[0].value
-            )
-        )
-        if not overrides.defaults:
-            lines.append("    none")
-        lines.append("  Limits:")
-        limit_count = 0
-        for name in _LIMIT_NAMES:
-            value = getattr(overrides.limits, name)
-            if value is None:
-                continue
-            rendered = (", ".join(value) or "none") if isinstance(value, tuple) else str(value)
-            lines.append(f"    {name}: {rendered}")
-            limit_count += 1
-        if not limit_count:
-            lines.append("    none")
-        lines.append("  Rules:" if overrides.rules else "  Rules: none")
-        lines.extend(f"  {self._describe_rule(rule)}" for rule in overrides.rules)
-        return lines
-
-    @staticmethod
-    def _describe_rule(rule: PermissionRule) -> str:
-        description = f" — {rule.description}" if rule.description else ""
-        source = (
-            f" [preset={rule.source.preset_id}@{rule.source.revision} "
-            f"hash={rule.source.content_hash}]"
-            if rule.source is not None
-            else ""
-        )
-        target = rule.target.model_dump_json() if rule.target is not None else None
-        tool_match = " tool_match=exact" if rule.tool_exact else ""
-        return (
-            f"{rule.id} {rule.decision.value} tool={rule.tool}{tool_match} "
-            f"action={rule.action.value if rule.action else '*'} "
-            f"resource={target or rule.resource or '*'}{description}{source}"
-        )
 
     @staticmethod
     def _without_legacy_host_limit(payload: dict) -> dict:
@@ -7692,15 +7629,17 @@ class PermissionManager:
         for effect in (Decision.DENY, Decision.ASK):
             selected = tuple(rule for rule in matching if rule.decision is effect)
             if selected:
-                denied = effect is Decision.DENY or self.yolo
+                decision = (
+                    effect if effect is Decision.DENY else self._managed_review_decision(self.yolo)
+                )
                 return PolicyDecision(
-                    decision=Decision.DENY if denied else Decision.ASK,
+                    decision=decision,
                     reason=(
                         "Administrator policy denies this operation."
                         if effect is Decision.DENY
                         else "Administrator policy requires a fresh human decision; YOLO cannot "
                         "satisfy it."
-                        if self.yolo
+                        if decision is Decision.DENY
                         else "Administrator policy requires a fresh human decision."
                     ),
                     sources=tuple(
@@ -7709,6 +7648,11 @@ class PermissionManager:
                     ),
                 )
         return None
+
+    @staticmethod
+    def _managed_review_decision(yolo: bool) -> Decision:
+        """Require fresh human approval when it is available."""
+        return Decision.DENY if yolo else Decision.ASK
 
     def _evaluate_user_operation_policy(self, operation: Operation) -> PolicyDecision:
         """Evaluate user rules and defaults after protected constraints."""
@@ -8158,15 +8102,12 @@ class PermissionManager:
                 scratch_data=scratch_data,
             ):
                 return True
-        designated = self.effective_configuration.limits.hard_denied_paths
-        if self._managed_policy is not None:
-            designated += self._managed_policy.policy.hard_denied_paths
         application_roots = (
             ()
             if all(candidate.is_relative_to(temporary) for candidate in (requested, path))
             else self._protected_read_roots
         )
-        for configured in (*designated, *application_roots):
+        for configured in (*self._hard_path_designations(), *application_roots):
             for root in (Path(configured), Path(configured).resolve()):
                 if any(
                     candidate.is_relative_to(root)

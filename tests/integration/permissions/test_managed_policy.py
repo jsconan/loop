@@ -189,7 +189,7 @@ def test_native_root_policy_is_authoritative_for_yolo_and_host(tmp_path):
     assert manager.evaluate(session).sources == ("managed:deny:native-deny-session",)
     assert manager.authorize(session).decision is Decision.DENY
     assert manager.evaluate(host).sources == ("managed:host_forbidden",)
-    assert "active identity=" in manager.describe("managed")
+    assert manager.policy_status().managed.identity == _NATIVE_IDENTITY
 
     class RefusingHost:
         """Fail if a denied mediated request incorrectly crosses to host execution."""

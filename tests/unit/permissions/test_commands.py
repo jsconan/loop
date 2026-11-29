@@ -3,10 +3,12 @@
 import asyncio
 import shlex
 import time
+from io import StringIO
 from unittest.mock import Mock
 
 import pytest
 from prompt_toolkit.document import Document
+from rich.console import Console
 
 from loop import (
     Action,
@@ -21,6 +23,7 @@ from loop import (
     Decision,
     FileTarget,
     Interaction,
+    NetworkTarget,
     Operation,
     PermissionConfiguration,
     PermissionManager,
@@ -31,9 +34,15 @@ from loop import (
 )
 from loop.execution.sandbox import SandboxRequest
 from loop.interaction import ConsoleInteraction
-from loop.permissions import PermissionCommands
+from loop.permissions import PermissionCommands, SandboxPathAccess
+from loop.permissions.managed import (
+    ManagedPolicy,
+    ManagedPolicyError,
+    ManagedPolicySnapshot,
+    ManagedPolicyStore,
+)
 from loop.sandbox_catalog import SANDBOX_OPTIONS, sandbox_options
-from loop.utils import ShutdownRequested
+from loop.utils import ShutdownRequested, dump_yaml, load_yaml
 from loop.workspace import Workspace, WorkspaceRepository
 
 
@@ -54,22 +63,50 @@ def test_permissions_manages_paths_in_each_scope(tmp_path, monkeypatch):
     command.call("permissions", f"path set user deny {path}")
     command.call("permissions", f"path set session deny {path}")
     command.call("permissions", "path list")
-    output = interaction.info.call_args.args[0]
-    assert "system read" in output
-    assert "installed read" in output
-    assert f"workspace read {str(runtime)!r}" in output
-    assert f"session deny {str(runtime)!r}" in output
-    assert f"user deny {str(runtime)!r}" in output
+    output = table_rows(interaction, "Sandbox paths")
+    assert output == [
+        {"Scope": "system", "Access": "read", "Path": str(tmp_path / "system")},
+        {"Scope": "installed", "Access": "read", "Path": str(tmp_path / "runtime")},
+        {"Scope": "workspace", "Access": "read", "Path": str(runtime)},
+        {"Scope": "user", "Access": "deny", "Path": str(runtime)},
+        {"Scope": "session", "Access": "deny", "Path": str(runtime)},
+    ]
     command.call("permissions", f"path set workspace write {path}")
     command.call("permissions", f"path set user read-only {path}")
     command.call("permissions", "path list")
-    assert f"workspace write {str(runtime)!r}" in interaction.info.call_args.args[0]
-    assert f"user read-only {str(runtime)!r}" in interaction.info.call_args.args[0]
+    assert {"Scope": "workspace", "Access": "write", "Path": str(runtime)} in table_rows(
+        interaction, "Sandbox paths"
+    )
+    assert {"Scope": "user", "Access": "read-only", "Path": str(runtime)} in table_rows(
+        interaction, "Sandbox paths"
+    )
     command.call("permissions", f"path remove user {path}")
     command.call("permissions", f"path remove user {path}")
     assert "unchanged" in interaction.info.call_args.args[0]
     command.call("permissions", "path remove user")
     interaction.report.assert_called()
+
+
+@pytest.mark.parametrize("scope", ["workspace", "user", "session"])
+def test_permissions_show_and_list_isolate_selected_path_rules(tmp_path, scope):
+    """A scoped policy view and path listing show only that scope's saved paths."""
+    output = StringIO()
+    interaction = ConsoleInteraction(console=Console(file=output, width=110))
+    permissions = PermissionManager(tmp_path, user_configuration_path=tmp_path / "user.yaml")
+    manager = command_manager(permissions, interaction)
+    paths = {name: f"/{name}-only-_literal_-`|`" for name in ("workspace", "user", "session")}
+    for name, path in paths.items():
+        manager.call("permissions", f"path set {name} deny {shlex.quote(path)}")
+    assert "Invalid command" not in output.getvalue()
+
+    for arguments in (f"show {scope}", f"path list {scope}"):
+        output.seek(0)
+        output.truncate()
+        manager.call("permissions", arguments)
+        rendered = output.getvalue()
+        assert paths[scope] in rendered
+        assert "Access" in rendered and "Path" in rendered
+        assert all(path not in rendered for name, path in paths.items() if name != scope)
 
 
 def test_permissions_sandbox_rules_can_be_listed_and_removed(tmp_path):
@@ -94,7 +131,9 @@ def test_permissions_sandbox_rules_can_be_listed_and_removed(tmp_path):
     assert permissions.authorize_sandboxed_command(approved, tool_id="run_command")
     rule = permissions.sandboxed_command_rules(ApprovalChoice.SESSION)[0]
     command.call("permissions", "sandbox")
-    assert rule.id in interaction.info.call_args.args[0]
+    assert table_rows(interaction, "Sandboxed command approvals") == [
+        {"Scope": "session", "Approval ID": rule.id, "Match": "Exact", "Command": "git status"}
+    ]
     command.call("permissions", f"sandbox remove session {rule.id}")
     assert not permissions.sandboxed_command_rules(ApprovalChoice.SESSION)
     command.call("permissions", f"sandbox remove session {rule.id}")
@@ -114,7 +153,9 @@ def test_permissions_controls_ordinary_workspace_write_requests(tmp_path):
     command.call("permissions", "sandbox workspace-write on")
     assert "includes workspace and private session scratch" in interaction.info.call_args.args[0]
     command.call("permissions", "show workspace")
-    assert "Ordinary command write request: workspace" in interaction.info.call_args.args[0]
+    assert facts(interaction, "Sandbox settings")["Ordinary command writes"] == (
+        "Workspace and private session scratch"
+    )
     command.call("permissions", "sandbox workspace-write off")
     assert "includes private session scratch" in interaction.info.call_args.args[0]
     command.call("permissions", "sandbox workspace-write narrow")
@@ -160,13 +201,164 @@ def test_permissions_shows_and_changes_macos_host_capability(
     assert command_name in interaction.report.call_args.args[0].detail
 
 
+def test_permissions_managed_view_reports_restrictions_and_recovery(tmp_path, monkeypatch):
+    """The effective and managed reports expose active restrictions and fail-closed status."""
+    monkeypatch.setattr("loop.permissions.commands.sandbox_options", lambda: SANDBOX_OPTIONS)
+    monkeypatch.setattr("loop.permissions.manager.sandbox_options", lambda: SANDBOX_OPTIONS)
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    catalog = tmp_path / "data" / "workspaces.sqlite"
+    identity = WorkspaceRepository(catalog).initialize(Workspace.discover(workspace)).id
+    store = Mock(spec=ManagedPolicyStore)
+    store.directory = tmp_path / "managed"
+    store.expectation_path = None
+    store.load.return_value = None
+    store.may_be_installed.return_value = True
+    policy = PermissionManager(
+        workspace,
+        workspace_id=identity,
+        namespace_catalog_path=catalog,
+        user_namespace_identity=str(catalog.parent),
+        configuration_path=catalog.parent / identity / "permissions.yaml",
+        user_configuration_path=catalog.parent / "permissions.yaml",
+        bootstrap_pristine_policy=True,
+        managed_policy_store=store,
+    )
+    policy.set_sandbox_option("account_lookup", True)
+    managed = ManagedPolicy(
+        version=1,
+        revision=3,
+        identity="a" * 32,
+        require_sandbox=True,
+        deny_local_networks=True,
+        forbidden_backend_options=("account_lookup",),
+        hard_denied_paths=("/administrator-only",),
+        rules=(PermissionRule(id="managed-deny", decision=Decision.DENY),),
+    )
+    store.load.return_value = ManagedPolicySnapshot(managed, ())
+    policy.reload()
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = command_manager(policy, interaction)
+
+    manager.call("permissions", "show managed")
+    shown = facts(interaction, "Managed policy")
+    assert shown["Managed enforcement"] == "Active · revision 3"
+    assert shown["Identity"] == managed.identity
+    assert shown["Require sandbox"] == "Yes"
+    assert shown["Deny local networks"] == "Yes"
+    assert shown["Hard-denied paths"] == "/administrator-only"
+    assert [row["Rule ID"] for row in table_rows(interaction, "Managed rules")] == ["managed-deny"]
+
+    interaction.reset_mock()
+    manager.call("permissions", "show workspace")
+    capability = SANDBOX_OPTIONS["account_lookup"]["label"]
+    assert facts(interaction, "Sandbox settings")[capability].startswith("Workspace requests on")
+    assert not any(
+        str(call.kwargs["title"]).strip() == "Managed policy"
+        for call in interaction.table.call_args_list
+    )
+
+    manager.call("permissions", "show effective")
+    assert "Administrator policy prohibits" in facts(interaction, "Sandbox settings")[capability]
+    assert facts(interaction, "Effective policy")["Direct-host gate"] == "Closed"
+    limits = {row["Limit"]: row for row in table_rows(interaction, "Effective permission limits")}
+    assert limits["local-network"] == {
+        "Limit": "local-network",
+        "Value": "deny",
+        "Boundary": "hard",
+    }
+    assert limits["hard-denied paths"]["Value"] == "/administrator-only"
+    [rule] = table_rows(interaction, "Permission rules")
+    assert (rule["Scope"], rule["Rule ID"]) == ("managed", "managed-deny")
+
+    manager.call("permissions", "show")
+    limits = {row["Limit"]: row for row in table_rows(interaction, "Effective permission limits")}
+    assert limits["local-network"]["Scope"] == "managed"
+    assert limits["hard-denied paths"]["Scope"] == "managed"
+
+    document = load_yaml(policy.configuration_path.read_text())
+    document["limits"]["hard_denied_paths"] = ["/workspace-only"]
+    policy.configuration_path.write_text(dump_yaml(document))
+    policy.reload()
+    manager.call("permissions", "show")
+    [hard_paths] = [
+        row
+        for row in table_rows(interaction, "Effective permission limits")
+        if row["Limit"] == "hard-denied paths"
+    ]
+    assert hard_paths["Value"] == "/workspace-only\n/administrator-only"
+    assert hard_paths["Scope"] == "workspace, managed"
+
+    store.load.side_effect = ManagedPolicyError("Protected policy is unavailable.")
+    manager.call("permissions", "show managed")
+    assert facts(interaction, "Managed policy") == {
+        "Managed enforcement": "Recovery required · Protected policy is unavailable.",
+    }
+    manager.call("permissions", "show effective")
+    assert facts(interaction, "Effective policy")["Policy admission"] == "Blocked for recovery"
+
+
+def test_permissions_applied_report_resolves_managed_review_in_yolo(tmp_path):
+    """An applied report shows the live gates and the actual effect of managed review rules."""
+    store = Mock(spec=ManagedPolicyStore)
+    store.directory = tmp_path / "managed"
+    store.expectation_path = None
+    store.load.return_value = ManagedPolicySnapshot(
+        ManagedPolicy(
+            version=1,
+            revision=1,
+            identity="b" * 32,
+            rules=(
+                PermissionRule(
+                    id="fresh-review", decision=Decision.ASK, action=Action.SESSION_MUTATE
+                ),
+                PermissionRule(id="blocked", decision=Decision.DENY, action=Action.NETWORK_REQUEST),
+            ),
+        ),
+        (),
+    )
+    permissions = PermissionManager(
+        tmp_path, managed_policy_store=store, yolo=True, allow_direct_host_execution=True
+    )
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = command_manager(permissions, interaction)
+
+    manager.call("permissions", "show")
+    applied = facts(interaction, "Effective policy")
+    assert applied["Approval mode"] == "YOLO"
+    assert applied["Direct-host gate"] == "Open for separate authorization"
+    assert {
+        row["Rule ID"]: row["Decision"] for row in table_rows(interaction, "Permission rules")
+    } == {
+        "fresh-review": "deny",
+        "blocked": "deny",
+    }
+    [local] = [
+        row
+        for row in table_rows(interaction, "Effective permission limits")
+        if row["Limit"] == "local-network"
+    ]
+    assert (local["Value"], local["Scope"]) == ("allow", "default")
+    decision = permissions.explain("test", Action.SESSION_MUTATE, "state")
+    assert decision.decision is Decision.DENY
+    assert decision.sources == ("managed:human:fresh-review",)
+
+    manager.call("permissions", "show managed")
+    assert {
+        row["Rule ID"]: row["Decision"] for row in table_rows(interaction, "Managed rules")
+    } == {
+        "fresh-review": "ask",
+        "blocked": "deny",
+    }
+
+
 def test_permissions_host_rules_can_be_listed_and_revoked(tmp_path):
     """A recorded host choice has a user-visible session revocation command."""
     interaction = Mock(spec=ConsoleInteraction)
     permissions = PermissionManager(tmp_path, interaction=interaction)
     command = command_manager(permissions, interaction)
     command.call("permissions", "host list")
-    assert "none" in interaction.info.call_args.args[0]
+    assert "None configured." in str(interaction.info.call_args.args[0])
     approved = SandboxRequest.create(
         source="printf host",
         cwd=tmp_path,
@@ -180,8 +372,10 @@ def test_permissions_host_rules_can_be_listed_and_revoked(tmp_path):
         workspace_id="test",
     )
     rule = permissions.remember_host_command_rule(approved)
-    command.call("permissions", "host list")
-    assert rule.id in interaction.info.call_args.args[0]
+    command.call("permissions", "host list session")
+    [listed] = table_rows(interaction, "Session host command approvals")
+    assert listed["Approval ID"] == rule.id
+    assert listed["Version"] == "2"
     command.call("permissions", f"host remove {rule.id}")
     assert not permissions.host_command_rules()
     command.call("permissions", f"host remove {rule.id}")
@@ -205,7 +399,9 @@ def test_permissions_trusted_host_grant_is_confirmed_listed_and_revoked(tmp_path
     rule = permissions.trusted_host_command_rules()[0]
     assert "host user's authority" in interaction.info.call_args_list[-2].args[0]
     command.call("permissions", "host trusted")
-    assert rule.id in interaction.info.call_args.args[0]
+    assert [row["Approval ID"] for row in table_rows(interaction, "Trusted host grants")] == [
+        rule.id
+    ]
     command.call("permissions", f"host untrust {rule.id}")
     assert not permissions.trusted_host_command_rules()
     command.call("permissions", f"host untrust {rule.id}")
@@ -322,10 +518,18 @@ def test_permissions_host_trust_command_manages_durable_scopes(tmp_path, scope):
     command.call("permissions", f"host trust {scope.value} 'printf host'")
     rule = permissions.trusted_host_command_rules()[0]
     assert rule.scope is scope
-    command.call("permissions", "host trusted")
-    assert f"{scope.value} {rule.id}" in interaction.info.call_args.args[0]
+    permissions.trust_host_command("printf session")
+    command.call("permissions", f"host trusted {scope.value}")
+    [listed] = table_rows(interaction, "Trusted host grants")
+    assert (listed["Scope"], listed["Approval ID"], listed["Version"]) == (
+        scope.value,
+        rule.id,
+        "2",
+    )
     command.call("permissions", f"host untrust {scope.value} {rule.id}")
-    assert permissions.trusted_host_command_rules() == ()
+    assert [rule.scope for rule in permissions.trusted_host_command_rules()] == [
+        ApprovalChoice.SESSION
+    ]
     permissions.close()
 
 
@@ -370,10 +574,32 @@ def test_permissions_sandbox_cli_preserves_other_persisted_scope(tmp_path):
     )
     workspace_rule = permissions.sandboxed_command_rules(ApprovalChoice.WORKSPACE)[0]
     user_rule = permissions.sandboxed_command_rules(ApprovalChoice.USER)[0]
+    command.call("permissions", "sandbox list workspace")
+    [row] = table_rows(interaction, "Sandboxed command approvals")
+    assert row["Approval ID"] == workspace_rule.id
+    command.call("permissions", "show user")
+    [row] = table_rows(interaction, "Sandboxed command approvals")
+    assert row["Approval ID"] == user_rule.id
     command.call("permissions", f"sandbox remove workspace {workspace_rule.id}")
     command.call("permissions", "sandbox list")
-    assert user_rule.id in interaction.info.call_args.args[0]
-    assert workspace_rule.id not in interaction.info.call_args.args[0]
+    assert [
+        row["Approval ID"] for row in table_rows(interaction, "Sandboxed command approvals")
+    ] == [user_rule.id]
+
+
+def table_rows(interaction, title):
+    """Return the most recent rows presented under the given heading."""
+    call = next(
+        call
+        for call in reversed(interaction.table.call_args_list)
+        if str(call.kwargs["title"]).strip() == title
+    )
+    return [{name: str(value) for name, value in row.items()} for row in call.args[0]]
+
+
+def facts(interaction, title):
+    """Return labeled values from a presented settings table."""
+    return {row["Setting"]: row["Value"] for row in table_rows(interaction, title)}
 
 
 def command_manager(permissions, interaction):
@@ -469,24 +695,34 @@ def test_permission_commands_reject_prompting_changes_during_runs(tmp_path):
     assert manager.handle_user_command(
         "/permissions rule add session allow read_text_file filesystem.read /docs"
     )
-    assert permissions.session_rules[-1].resource == "/docs"
+    rule = permissions.session_rules[-1]
+    assert rule.resource == "/docs"
 
+    interaction.report.reset_mock()
     for command in (
+        "/permissions rule",
         "/permissions rule list",
         "/permissions sandbox list",
         "/permissions sandbox workspace-write off",
         "/permissions host list",
+        "/permissions preset",
         "/permissions preset list",
+        f"/permissions rule remove session {rule.id}",
+        "/permissions sandbox remove session missing-id",
+        "/permissions host remove missing-id",
     ):
         assert manager.handle_user_command(command)
+    assert not permissions.session_rules
+    interaction.report.assert_not_called()
     interaction.prompt.assert_not_called()
 
 
 @pytest.mark.parametrize(
     ("command", "heading"),
     [
-        ("/permissions sandbox", "Sandboxed command approvals:"),
-        ("/permissions host", "Session host command approvals:"),
+        ("/permissions sandbox", "Sandboxed command approvals"),
+        ("/permissions host", "Session host command approvals"),
+        ("/permissions host trusted user", "Trusted host grants"),
     ],
 )
 def test_bare_approval_listings_are_available_during_runs(tmp_path, command, heading):
@@ -507,7 +743,7 @@ def test_bare_approval_listings_are_available_during_runs(tmp_path, command, hea
     assert manager.handle_user_command(command)
 
     interaction.info.assert_called_once()
-    assert interaction.info.call_args.args[0].startswith(heading)
+    assert str(interaction.info.call_args.args[0]).strip() == f"{heading}\n  None configured."
     interaction.report.assert_not_called()
     interaction.prompt.assert_not_called()
 
@@ -655,15 +891,45 @@ def test_permissions_rule_without_mutation_lists_scoped_rules(tmp_path):
     manager = command_manager(permissions, interaction)
 
     manager.call("permissions", "rule")
-    listed = interaction.info.call_args.args[0]
-    assert "Workspace permission rules:\n  workspace-rule" in listed
-    assert "Session permission rules:\n  session-rule" in listed
+    listed = table_rows(interaction, "Permission rules")
+    assert [(row["Scope"], row["Rule ID"]) for row in listed] == [
+        ("workspace", "workspace-rule"),
+        ("session", "session-rule"),
+    ]
 
     manager.call("permissions", "rule list session")
-    scoped = interaction.info.call_args.args[0]
-    assert "Session permission rules:\n  session-rule" in scoped
-    assert "Workspace permission rules:" not in scoped
+    [scoped] = table_rows(interaction, "Session permission rules")
+    assert (scoped["Scope"], scoped["Rule ID"]) == ("session", "session-rule")
     interaction.report.assert_not_called()
+
+
+def test_permissions_user_rule_view_preserves_exact_target_and_provenance(tmp_path):
+    """User rule listings show remembered typed targets and exclude workspace rules."""
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt.return_value = ApprovalChoice.USER
+    permissions = PermissionManager(
+        tmp_path, user_configuration_path=tmp_path / "user.yaml", interaction=interaction
+    )
+    permissions.add_rule(
+        PermissionRule(id="workspace-rule", decision=Decision.DENY, action=Action.SESSION_MUTATE)
+    )
+    requested = Operation(
+        tool_id="fetch_url",
+        action=Action.NETWORK_REQUEST,
+        target=NetworkTarget(url="https://example.com/api", origin="https://example.com"),
+    )
+    result = permissions.authorize((requested,))
+    [rule_id] = result.installed_rule_ids
+    manager = command_manager(permissions, interaction)
+
+    for arguments in ("rule list user", "show user"):
+        interaction.reset_mock()
+        manager.call("permissions", arguments)
+        [row] = table_rows(interaction, "User permission rules")
+        assert (row["Scope"], row["Rule ID"], row["Decision"]) == ("user", rule_id, "allow")
+        assert "fetch_url (exact)" in row["Match"]
+        assert '"kind":"network"' in row["Match"] and "https://example.com/api" in row["Match"]
+        interaction.report.assert_not_called()
 
 
 def test_permissions_show_and_explain_report_the_complete_effective_policy(tmp_path):
@@ -676,23 +942,248 @@ def test_permissions_show_and_explain_report_the_complete_effective_policy(tmp_p
     manager.call("permissions", "rule add session deny read_text_file filesystem.read '*'")
 
     manager.call("permissions", "show")
-    shown = interaction.info.call_args.args[0]
-    assert "deny_private_networks: True" in shown
-    assert "Workspace policy:" in shown
-    assert "Session overrides:" in shown
-    assert "[workspace]" in shown
-    assert "[session]" in shown
-    assert "Precedence:" in shown
+    [private_network] = [
+        row
+        for row in table_rows(interaction, "Effective permission limits")
+        if row["Limit"] == "private-network"
+    ]
+    assert private_network["Value"] == "deny"
+    assert private_network["Scope"] == "default"
+    sources = {row["Scope"]: row["Source"] for row in table_rows(interaction, "Policy sources")}
+    assert sources["workspace"] == str(permissions.configuration_path)
+    assert sources["session"] == "Current Loop process"
+    assert {row["Scope"] for row in table_rows(interaction, "Permission rules")} == {
+        "workspace",
+        "session",
+    }
+    assert any(
+        "Precedence" in getattr(call.args[0], "markup", "")
+        for call in interaction.info.call_args_list
+    )
 
     manager.call("permissions", "help")
-    assert "limit" in interaction.info.call_args.args[0]
-    assert "  /permissions reset\n" in interaction.info.call_args.args[0]
-    assert "  /permissions reset user\n" in interaction.info.call_args.args[0]
+    help_text = interaction.info.call_args.args[0].markup
+    assert "`limit list`" in help_text
+    assert "`/permissions reset`" in help_text
+    assert "`/permissions reset user`" in help_text
 
     manager.call("permissions", "explain read_text_file filesystem.read file.txt")
-    explained = interaction.info.call_args.args[0]
-    assert "Effective decision: deny" in explained
-    assert "rule:" in explained
+    explained = facts(interaction, "Permission decision")
+    assert explained["Effective decision"] == "deny"
+    assert explained["Determining sources"].startswith("rule:session:")
+
+
+def test_effective_limits_fit_a_narrow_terminal(tmp_path):
+    """A narrow terminal preserves limit names and full column labels."""
+    output = StringIO()
+    interaction = ConsoleInteraction(console=Console(file=output, width=62))
+    manager = command_manager(PermissionManager(tmp_path), interaction)
+
+    manager.call("permissions", "show")
+
+    limits = output.getvalue().split("Effective permission limits\n", 1)[1].split("\n\n", 1)[0]
+    assert "network-origin" in limits and "private-network" in limits
+    assert "Boundary" in limits and "Scope" in limits
+    assert "…" not in limits
+
+
+def test_permissions_show_reports_applied_policy_with_provenance(tmp_path):
+    """An unscoped report presents every applied policy family with its sources."""
+    interaction = Mock(spec=ConsoleInteraction)
+    permissions = PermissionManager(tmp_path, user_configuration_path=tmp_path / "user.yaml")
+    manager = command_manager(permissions, interaction)
+    permissions.set_default(Action.FILESYSTEM_DELETE, Decision.DENY)
+    permissions.set_default(Action.PROCESS_EXECUTE, Decision.ASK, scope=PolicyScope.SESSION)
+    permissions.update_sandbox_paths(ApprovalChoice.USER, {"/user-only": SandboxPathAccess.DENY})
+
+    for arguments in ("", "show"):
+        interaction.reset_mock()
+        manager.call("permissions", arguments)
+        defaults = {row["Action"]: row for row in table_rows(interaction, "Effective defaults")}
+        assert defaults["filesystem.read"]["Scope"] == "default"
+        assert (
+            defaults["filesystem.delete"]["Scope"],
+            defaults["filesystem.delete"]["Decision"],
+        ) == ("workspace", "deny")
+        assert defaults["process.execute"]["Scope"] == "session"
+        assert {
+            "Scope": "user",
+            "Access": "deny",
+            "Path": "/user-only",
+        } in table_rows(interaction, "Sandbox path rules")
+        assert {"Effective permission limits", "Sandbox settings"} <= {
+            str(call.kwargs["title"]).strip() for call in interaction.table.call_args_list
+        }
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["show effective", "limit list session", "preset diff session supervised"],
+)
+def test_permission_inspection_releases_egress_before_rendering(tmp_path, selector):
+    """An inspection resumes unchanged egress authority before delivering output."""
+    permissions = PermissionManager(tmp_path)
+    lease = Mock()
+    permissions.bind_egress(permissions.egress_policy_revision(), lease)
+    interaction = Mock(spec=ConsoleInteraction)
+    resume_counts = []
+    interaction.table.side_effect = lambda *args, **kwargs: resume_counts.append(
+        lease.resume.call_count
+    )
+    manager = command_manager(permissions, interaction)
+
+    try:
+        manager.call("permissions", selector)
+
+        assert resume_counts and set(resume_counts) == {1}
+        lease.revoke_revision.assert_not_called()
+    finally:
+        permissions.unbind_egress(lease)
+
+
+def test_permissions_show_uses_one_snapshot_during_rendering(tmp_path):
+    """Changes during output only appear in the next inspection."""
+    permissions = PermissionManager(tmp_path)
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = command_manager(permissions, interaction)
+    permissions.update_sandbox_paths(ApprovalChoice.SESSION, {"/original": SandboxPathAccess.DENY})
+
+    def change_policy(_items, *, title, **_options):
+        """Change the live policy after the snapshot reaches the interaction."""
+        if str(title).strip() == "Effective policy":
+            permissions.update_sandbox_paths(
+                ApprovalChoice.SESSION, {"/new": SandboxPathAccess.DENY}
+            )
+
+    interaction.table.side_effect = change_policy
+    manager.call("permissions", "show")
+
+    paths = {row["Path"] for row in table_rows(interaction, "Sandbox path rules")}
+    assert "/original" in paths
+    assert "/new" not in paths
+    assert "/new" in permissions.sandbox_path_rules(ApprovalChoice.SESSION)
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "show unknown",
+        "show session extra",
+        "path list invalid",
+        "default list invalid",
+        "limit list user",
+        "host trusted invalid",
+        "preset diff user supervised",
+        "explain run_command",
+        "explain run_command process.execute ''",
+    ],
+)
+def test_invalid_permission_inspection_does_not_revoke_egress(tmp_path, selector):
+    """Malformed inspection never changes a live policy lease."""
+    permissions = PermissionManager(tmp_path)
+    lease = Mock()
+    permissions.bind_egress(permissions.egress_policy_revision(), lease)
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = command_manager(permissions, interaction)
+
+    try:
+        manager.call("permissions", selector)
+
+        interaction.report.assert_called_once()
+        assert lease.mock_calls == []
+    finally:
+        permissions.unbind_egress(lease)
+
+
+def test_permissions_show_all_prints_only_definitions_in_order(tmp_path):
+    """All prints the five defined layers from the built-in policy through session overrides."""
+    interaction = Mock(spec=ConsoleInteraction)
+    permissions = PermissionManager(tmp_path)
+    manager = command_manager(permissions, interaction)
+    permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
+    permissions.set_default(Action.PROCESS_EXECUTE, Decision.DENY, scope=PolicyScope.SESSION)
+
+    manager.call("permissions", "show all")
+    layers = [
+        str(call.kwargs["title"]).strip()
+        for call in interaction.table.call_args_list
+        if str(call.kwargs["title"]).strip().endswith(" policy")
+    ]
+    assert layers == [
+        "Default policy",
+        "Managed policy",
+        "User policy",
+        "Workspace policy",
+        "Session policy",
+    ]
+    assert {"Action": "process.execute", "Decision": "ask"} in table_rows(
+        interaction, "Built-in defaults"
+    )
+    assert {"Action": "process.execute", "Decision": "allow"} in table_rows(
+        interaction, "Workspace defaults"
+    )
+    assert table_rows(interaction, "Session defaults") == [
+        {"Action": "process.execute", "Decision": "deny"}
+    ]
+
+
+def test_permissions_default_view_displays_the_built_in_baseline(tmp_path):
+    """The default view reads the shipped policy beyond workspace and session changes."""
+    interaction = Mock(spec=ConsoleInteraction)
+    permissions = PermissionManager(tmp_path)
+    permissions.set_default(Action.PROCESS_EXECUTE, Decision.DENY)
+    permissions.set_limit("deny_private_networks", False)
+    permissions.set_limit("deny_local_networks", True, scope=PolicyScope.SESSION)
+    manager = command_manager(permissions, interaction)
+
+    manager.call("permissions", "show default")
+
+    assert facts(interaction, "Default policy")["Source"] == "Built-in supervised policy"
+    defaults = {
+        row["Action"]: row["Decision"] for row in table_rows(interaction, "Built-in defaults")
+    }
+    assert defaults["process.execute"] == "ask"
+    limits = {
+        row["Limit"]: row["Value"] for row in table_rows(interaction, "Built-in permission limits")
+    }
+    assert limits["local-network"] == "allow"
+    assert limits["private-network"] == "deny"
+    assert "Workspace policy" not in {
+        str(call.kwargs["title"]).strip() for call in interaction.table.call_args_list
+    }
+
+
+def test_permissions_workspace_view_displays_only_defined_defaults(tmp_path):
+    """A sparse workspace policy displays its entries and resolves missing actions to deny."""
+    interaction = Mock(spec=ConsoleInteraction)
+    permissions = PermissionManager(
+        tmp_path, configuration=PermissionConfiguration(defaults={Action.PROCESS_EXECUTE: "allow"})
+    )
+    manager = command_manager(permissions, interaction)
+
+    manager.call("permissions", "show workspace")
+    assert table_rows(interaction, "Workspace defaults") == [
+        {"Action": "process.execute", "Decision": "allow"}
+    ]
+    manager.call("permissions", "show effective")
+    assert {"Action": "filesystem.read", "Decision": "deny"} in table_rows(
+        interaction, "Effective defaults"
+    )
+
+
+def test_permissions_effective_view_checks_current_recovery_gate(tmp_path):
+    """A reset marker appearing after startup blocks policy admission in the report."""
+    interaction = Mock(spec=ConsoleInteraction)
+    permissions = PermissionManager(tmp_path)
+    permissions.set_default(Action.PROCESS_EXECUTE, Decision.DENY)
+    permissions.configuration_path.with_name("permissions.yaml.reset-pending").touch()
+    manager = command_manager(permissions, interaction)
+
+    manager.call("permissions", "show effective")
+
+    applied = facts(interaction, "Effective policy")
+    assert applied["Policy admission"] == "Blocked for recovery"
+    assert "reset is pending" in applied["Workspace recovery required"]
 
 
 def test_permissions_reload_can_continue_with_policy_operations_blocked(tmp_path):
@@ -816,12 +1307,30 @@ def test_permissions_commands_manage_and_display_session_boundaries(tmp_path):
     manager.call("permissions", "limit add session network-origin https://my-host.local")
     manager.call("permissions", "default set session process.execute allow")
     manager.call("permissions", "show session")
-    shown = interaction.info.call_args.args[0]
-    assert "deny_local_networks: True" in shown
-    assert "network_origins: https://my-host.local" in shown
+    shown = {
+        row["Limit"]: row["Value"] for row in table_rows(interaction, "Session permission limits")
+    }
+    assert shown == {"local-network": "deny", "network-origin": "https://my-host.local"}
+    manager.call("permissions", "default list session")
+    assert table_rows(interaction, "Session defaults") == [
+        {"Action": "process.execute", "Decision": "allow"}
+    ]
+    manager.call("permissions", "show effective")
+    [process] = [
+        row
+        for row in table_rows(interaction, "Effective defaults")
+        if row["Action"] == "process.execute"
+    ]
+    assert process == {"Action": "process.execute", "Decision": "allow"}
+    [local_network] = [
+        row
+        for row in table_rows(interaction, "Effective permission limits")
+        if row["Limit"] == "local-network"
+    ]
+    assert local_network == {"Limit": "local-network", "Value": "deny", "Boundary": "hard"}
     assert PermissionManager(tmp_path).configuration.limits == permissions.configuration.limits
     manager.call("permissions", "show managed")
-    assert "Managed enforcement: unavailable" in interaction.info.call_args.args[0]
+    assert facts(interaction, "Managed policy")["Managed enforcement"].startswith("Unavailable")
 
     manager.call("permissions", "limit reset session local-network")
     manager.call("permissions", "default reset session process.execute")
@@ -843,16 +1352,20 @@ def test_permissions_limit_without_mutation_lists_scoped_values(tmp_path):
     manager = command_manager(permissions, interaction)
 
     manager.call("permissions", "limit")
-    listed = interaction.info.call_args.args[0]
-    assert "Workspace permission limits:" in listed
-    assert "Session permission limits:" in listed
-    assert "  local-network: true" in listed
-    assert "  private-network: inherited" in listed
+    workspace = {
+        row["Limit"]: row["Value"] for row in table_rows(interaction, "Workspace permission limits")
+    }
+    session = {
+        row["Limit"]: row["Value"] for row in table_rows(interaction, "Session permission limits")
+    }
+    assert workspace["local-network"] == "allow"
+    assert session["local-network"] == "deny"
+    assert session["private-network"] == "Inherited"
 
+    interaction.reset_mock()
     manager.call("permissions", "limit list workspace")
-    scoped = interaction.info.call_args.args[0]
-    assert "Workspace permission limits:" in scoped
-    assert "Session permission limits:" not in scoped
+    interaction.table.assert_called_once()
+    assert str(interaction.table.call_args.kwargs["title"]).strip() == "Workspace permission limits"
     interaction.report.assert_not_called()
 
 
@@ -877,9 +1390,23 @@ def test_permissions_classifies_collection_limits_through_trusted_command(tmp_pa
     manager.call("permissions", "limit classify session write-root approval")
     manager.call("permissions", "limit list")
 
-    output = interaction.info.call_args.args[0]
-    assert "read-root: workspace, app-temp (classification=hard, source=user)" in output
-    assert "write-root: inherited (classification=approval, source=session)" in output
+    [read_root] = [
+        row
+        for row in table_rows(interaction, "Workspace permission limits")
+        if row["Limit"] == "read-root"
+    ]
+    [write_root] = [
+        row
+        for row in table_rows(interaction, "Session permission limits")
+        if row["Limit"] == "write-root"
+    ]
+    assert (read_root["Value"], read_root["Boundary"]) == ("workspace\napp-temp", "hard (user)")
+    assert (write_root["Value"], write_root["Boundary"]) == (
+        "Inherited",
+        "approval (session)",
+    )
+    manager.call("permissions", "show session")
+    assert table_rows(interaction, "Session permission limits") == [write_root]
     assert permissions.configuration.limit_classifications.readable_roots.value == "hard"
     assert (
         permissions.effective_configuration.limit_classifications.writable_roots.value == "approval"
@@ -906,14 +1433,20 @@ def test_permissions_initialize_binds_exact_workspace_and_user_identity(tmp_path
 
     manager.call("permissions", "initialize workspace wrong")
     interaction.report.assert_called()
-    assert "workspace namespace recovery required" in permissions.describe()
+    manager.call("permissions", "show workspace")
+    shown = facts(interaction, "Workspace policy")
+    assert "Recovery required" in shown
+    assert shown["Namespace identity"] == workspace.id
 
     manager.call("permissions", f"initialize workspace {workspace.id}")
     manager.call("permissions", f"initialize user {shlex.quote(str(catalog.parent))}")
 
     assert permissions.configuration.namespace_generation is not None
-    assert "recovery required" not in permissions.describe()
     assert "Initialized the user permission policy." in interaction.info.call_args.args[0]
+    manager.call("permissions", "show user")
+    shown = facts(interaction, "User policy")
+    assert shown["Namespace identity"] == str(catalog.parent)
+    assert "Recovery required" not in shown
 
 
 @pytest.mark.parametrize("declined", [False, object()])
@@ -931,12 +1464,15 @@ def test_permissions_preset_commands_preview_and_confirm_scoped_policy_replaceme
     manager = command_manager(permissions, interaction)
 
     manager.call("permissions", "preset list")
-    assert "workspace@2" in interaction.info.call_args.args[0]
+    assert "workspace@2" in {row["Preset"] for row in table_rows(interaction, "Permission presets")}
     manager.call("permissions", "preset show workspace")
-    assert "Permission preset: workspace@2" in interaction.info.call_args.args[0]
-    assert "filesystem.create: allow" in interaction.info.call_args.args[0]
+    assert facts(interaction, "Permission preset")["Preset"] == "workspace@2"
+    assert {"Action": "filesystem.create", "Decision": "allow"} in table_rows(
+        interaction, "Preset defaults"
+    )
     manager.call("permissions", "preset diff workspace workspace")
-    assert "Unchanged: enforcement limits" in interaction.info.call_args.args[0]
+    assert facts(interaction, "Permission preset replacement")["Scope"] == "workspace"
+    assert "Existing enforcement limits still apply." in interaction.info.call_args.args[0]
 
     interaction.confirm.return_value = declined
     manager.call("permissions", "preset replace workspace workspace")
@@ -965,7 +1501,10 @@ def test_permissions_preset_list_reports_an_empty_catalog(monkeypatch, tmp_path)
 
     manager.call("permissions", "preset")
 
-    interaction.info.assert_called_once_with("Permission presets: none")
+    interaction.info.assert_called_once()
+    assert (
+        str(interaction.info.call_args.args[0]).strip() == "Permission presets\n  None configured."
+    )
 
 
 def test_permissions_preset_diff_describes_empty_replacements_and_replace_reports_success(tmp_path):
@@ -975,10 +1514,10 @@ def test_permissions_preset_diff_describes_empty_replacements_and_replace_report
     manager = command_manager(permissions, interaction)
 
     manager.call("permissions", "preset diff session locked")
-    diff = interaction.info.call_args.args[0]
-    assert "Replaced defaults:" in diff
-    assert "Removed rules: none" in diff
-    assert "Installed rules: none" in diff
+    assert {row["Current"] for row in table_rows(interaction, "Defaults")} == {"Inherited"}
+    messages = [str(call.args[0]).strip() for call in interaction.info.call_args_list]
+    assert "Removed rules\n  None configured." in messages
+    assert "Installed rules\n  None configured." in messages
 
     interaction.confirm.return_value = True
     manager.call("permissions", "preset replace session locked")
@@ -1030,7 +1569,12 @@ def test_permissions_preset_diff_renders_installed_rules(tmp_path):
 
     manager.call("permissions", "preset diff workspace rules")
 
-    assert "preset:workspace:rules:1:allow-read allow" in interaction.info.call_args.args[0]
+    [installed] = table_rows(interaction, "Installed rules")
+    assert installed["Rule ID"] == "preset:workspace:rules:1:allow-read"
+    assert installed["Decision"] == "allow"
+    assert "Preset rules@1" in installed["Match"]
+    manager.call("permissions", "preset show rules")
+    assert [row["Rule ID"] for row in table_rows(interaction, "Preset rules")] == ["allow-read"]
 
 
 def test_permissions_command_rejects_every_malformed_branch(tmp_path):
@@ -1041,6 +1585,12 @@ def test_permissions_command_rejects_every_malformed_branch(tmp_path):
     invalid = (
         "unknown",
         "show extra",
+        "path list once",
+        "sandbox list user workspace",
+        "host list workspace",
+        "host trusted deny",
+        "limit list user",
+        "default list user",
         "explain tool invalid resource",
         "default set workspace filesystem.read invalid",
         "default invalid workspace filesystem.read",
@@ -1064,7 +1614,9 @@ def test_permissions_command_rejects_every_malformed_branch(tmp_path):
         "user reset",
     )
     for arguments in invalid:
+        interaction.report.reset_mock()
         manager.call("permissions", arguments)
+        interaction.report.assert_called_once()
         assert "Usage: /permissions" in interaction.report.call_args.args[0].detail
 
 
@@ -1102,7 +1654,27 @@ def test_registered_permissions_grammar_completes_described_policy_domains_and_r
             ),
         )
     )
-    assert "managed" in {item.text for item in complete(completer, "/permissions show ")}
+    assert {item.text for item in complete(completer, "/permissions show ")} == {
+        "all",
+        "default",
+        "effective",
+        "managed",
+        "session",
+        "user",
+        "workspace",
+    }
+    for collection in ("path list", "sandbox list", "host trusted", "rule list"):
+        assert {item.text for item in complete(completer, f"/permissions {collection} ")} == {
+            "session",
+            "user",
+            "workspace",
+        }
+    for collection in ("default list", "limit list"):
+        assert {item.text for item in complete(completer, f"/permissions {collection} ")} == {
+            "session",
+            "workspace",
+        }
+    assert {item.text for item in complete(completer, "/permissions host list ")} == {"session"}
 
     commands = complete(completer, "/permissions ")
     assert {item.text for item in commands} == {

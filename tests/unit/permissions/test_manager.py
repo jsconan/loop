@@ -580,7 +580,7 @@ def test_managed_denial_and_host_prohibition_override_user_grants(tmp_path, yolo
     )
     assert manager.evaluate(host).sources == ("managed:sandbox_required",)
     assert manager.direct_host_execution_enabled is False
-    assert "identity=" in manager.describe("managed")
+    assert manager.policy_status().managed.identity == "a" * 32
     protected = (file_operation(Action.FILESYSTEM_READ, store.directory / "managed-policy.json"),)
     assert manager.evaluate(protected).sources == ("boundary:protected_path",)
     expectation = (file_operation(Action.FILESYSTEM_READ, store.expectation_path),)
@@ -688,7 +688,9 @@ def test_managed_replacement_denies_until_trusted_reload(tmp_path):
     payload["rules"] = [{"id": "deny-read", "decision": "deny", "action": "filesystem.read"}]
     policy.write_text(json.dumps(payload))
     assert manager.evaluate(operations).sources == ("managed:recovery_required",)
-    assert "recovery required" in manager.describe("managed")
+    status = manager.policy_status()
+    assert status.managed is None
+    assert "Administrator policy changed" in status.managed_error
     manager.reload()
     assert manager.evaluate(operations).sources == ("managed:deny:deny-read",)
     payload["revision"] = 1
@@ -727,7 +729,10 @@ def test_unmanaged_platform_and_nonmanaged_views_remain_available(tmp_path):
     store.load.return_value = None
     store.may_be_installed.return_value = False
     manager = PermissionManager(tmp_path, managed_policy_store=store)
-    assert "unavailable" in manager.describe("managed")
+    status = manager.policy_status()
+    assert status.managed is None
+    assert status.managed_directory is None
+    assert status.managed_error is None
     assert (
         manager.evaluate(
             (operation(Action.SESSION_MUTATE, target=SessionTarget(identifier="item")),)
@@ -735,9 +740,6 @@ def test_unmanaged_platform_and_nonmanaged_views_remain_available(tmp_path):
         is Decision.ASK
     )
     store.load.assert_called_once()
-
-    active = PermissionManager(tmp_path, managed_policy_store=managed_store(tmp_path))
-    assert "Managed restrictions:" not in active.describe("workspace")
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -1076,9 +1078,7 @@ def test_macos_opt_in_uses_only_enrolled_owner_state_below_managed_ceiling(
     manager = PermissionManager(**arguments, bootstrap_pristine_policy=True)
     assert name not in manager.configuration.backend_options
     manager.set_sandbox_option(name, True)
-    assert f"{SANDBOX_OPTIONS[name]['label']}: workspace requests on" in manager.describe(
-        "effective"
-    )
+    assert name not in manager.policy_status().sandbox_option_blocks
     managed = managed_store(tmp_path, forbidden_backend_options=(name,))
     restricted = PermissionManager(**arguments, managed_policy_store=managed)
     assert "Administrator policy prohibits" in restricted.sandbox_option_limit(name)
@@ -1088,18 +1088,16 @@ def test_macos_opt_in_uses_only_enrolled_owner_state_below_managed_ceiling(
     )
     assert restricted.requestable_sandbox_options((name,)) == ()
 
-    assert f"{SANDBOX_OPTIONS[name]['label']}: workspace requests on" in restricted.describe(
-        "workspace"
-    )
-    assert f"{SANDBOX_OPTIONS[name]['label']}: unavailable (Administrator" in restricted.describe(
-        "effective"
+    assert name in restricted.configuration.backend_options
+    assert (
+        "Administrator policy prohibits" in restricted.policy_status().sandbox_option_blocks[name]
     )
     with pytest.raises(ValueError, match="Administrator policy prohibits"):
         restricted.set_sandbox_option(name, True)
     restricted.set_sandbox_option(name, False)
     restricted.set_sandbox_option(other, True)
     assert restricted.sandbox_option_limit(other) is None
-    assert f"forbidden_backend_options=['{name}']" in restricted.describe("managed")
+    assert restricted.policy_status().managed.forbidden_backend_options == (name,)
     path.write_text(path.read_text() + "\n")
     assert "recovery required" in restricted.sandbox_option_limit(other)
 
@@ -1888,7 +1886,7 @@ def test_policy_namespace_requires_explicit_trusted_first_use(tmp_path):
     )
 
     assert manager.evaluate((operation,)).decision is Decision.DENY
-    assert "recovery required" in manager.describe()
+    assert set(manager.policy_status().namespace_errors) == {"workspace", "user"}
     with pytest.raises(PermissionNamespaceError, match="Trusted authorization"):
         manager.initialize_policy_namespace("workspace", workspace_id, authorized=False)
     with pytest.raises(PermissionNamespaceError, match="exact namespace identity"):
@@ -1901,7 +1899,7 @@ def test_policy_namespace_requires_explicit_trusted_first_use(tmp_path):
     assert (
         manager.configuration.limit_classifications.readable_roots is LimitClassification.APPROVAL
     )
-    assert "recovery required" not in manager.describe()
+    assert not manager.policy_status().namespace_errors
 
     reloaded = PermissionManager(**arguments)
     assert reloaded.configuration.namespace_generation == manager.configuration.namespace_generation
@@ -2033,7 +2031,7 @@ def test_legacy_namespace_migrates_values_and_rejects_missing_or_restored_marker
 
     migrated = PermissionManager(**arguments)
 
-    assert "workspace namespace recovery required" not in migrated.describe(), migrated.describe()
+    assert "workspace" not in migrated.policy_status().namespace_errors
     assert migrated.configuration.limits == original.limits
     assert migrated.configuration.limit_classifications.readable_roots is LimitClassification.HARD
     assert migrated.configuration.limit_classifications.sources["readable_roots"] == "legacy"
@@ -2046,14 +2044,14 @@ def test_legacy_namespace_migrates_values_and_rejects_missing_or_restored_marker
     saved = path.read_bytes()
     path.unlink()
     missing = PermissionManager(**arguments)
-    assert "Initialized policy is missing" in missing.describe()
+    assert "Initialized policy is missing" in missing.policy_status().namespace_errors["workspace"]
     with pytest.raises(PermissionNamespaceError, match="Existing policy or backup data"):
         missing.initialize_policy_namespace("workspace", workspace_id, authorized=True)
 
     path.write_bytes(backup.read_bytes())
     path.chmod(0o600)
     rolled_back = PermissionManager(**arguments)
-    assert "mismatched generation" in rolled_back.describe()
+    assert "mismatched generation" in rolled_back.policy_status().namespace_errors["workspace"]
     path.write_bytes(saved)
     assert PermissionManager(**arguments).configuration.namespace_generation == generation
 
@@ -2112,7 +2110,7 @@ def test_markerless_legacy_policy_rejects_non_mapping_limits(tmp_path):
     path.write_text("version: 1\nlimits: []\n", encoding="utf-8")
 
     refused = PermissionManager(**arguments)
-    assert "Policy content is invalid" in refused.describe()
+    assert "Policy content is invalid" in refused.policy_status().namespace_errors["workspace"]
     assert path.read_text(encoding="utf-8") == "version: 1\nlimits: []\n"
     refused.close()
 
@@ -2142,7 +2140,9 @@ def test_markerless_policy_rejects_empty_or_nonmapping_document(tmp_path, conten
 
     manager = PermissionManager(**arguments)
 
-    assert "Policy document must be a mapping" in manager.describe()
+    assert (
+        "Policy document must be a mapping" in manager.policy_status().namespace_errors["workspace"]
+    )
     assert path.read_text(encoding="utf-8") == content
 
 
@@ -2173,7 +2173,9 @@ def test_legacy_group_writable_policy_migrates_only_beneath_private_ancestor(tmp
         Mock(side_effect=ValueError("not private")),
     )
     refused = PermissionManager(**arguments)
-    assert "Policy file provenance is invalid" in refused.describe()
+    assert (
+        "Policy file provenance is invalid" in refused.policy_status().namespace_errors["workspace"]
+    )
     assert path.read_text(encoding="utf-8") == "version: 1\n"
 
 
@@ -2184,13 +2186,19 @@ def test_marked_group_writable_policy_and_aliased_parent_are_untrusted(tmp_path)
     manager.initialize_policy_namespace("workspace", workspace_id, authorized=True)
     path = arguments["configuration_path"]
     path.chmod(0o664)
-    assert "Policy file provenance is invalid" in PermissionManager(**arguments).describe()
+    assert (
+        "Policy file provenance is invalid"
+        in PermissionManager(**arguments).policy_status().namespace_errors["workspace"]
+    )
 
     path.chmod(0o600)
     alias = tmp_path / "policy-alias"
     alias.symlink_to(path.parent, target_is_directory=True)
     aliased = {**arguments, "configuration_path": alias / path.name}
-    assert "Policy directory has an aliased ancestor" in PermissionManager(**aliased).describe()
+    assert (
+        "Policy directory has an aliased ancestor"
+        in PermissionManager(**aliased).policy_status().namespace_errors["workspace"]
+    )
 
 
 def test_policy_namespace_resumes_new_publication_after_interruption(tmp_path, monkeypatch):
@@ -2208,7 +2216,7 @@ def test_policy_namespace_resumes_new_publication_after_interruption(tmp_path, m
     monkeypatch.setattr(manager, "_persist_configuration", original)
     recovered = PermissionManager(**arguments)
     assert recovered.configuration.namespace_generation is not None
-    assert "workspace namespace recovery required" not in recovered.describe()
+    assert "workspace" not in recovered.policy_status().namespace_errors
 
     catalog = arguments["namespace_catalog_path"]
     with closing(sqlite3.connect(catalog)) as connection, connection:
@@ -2250,7 +2258,10 @@ def test_reserved_new_namespace_preserves_backups_when_recreating_defaults(
         blocked.require_policy_ready()
         assert path.exists()
     else:
-        assert "Reserved new policy has backup evidence requiring recovery" in blocked.describe()
+        assert (
+            "Reserved new policy has backup evidence requiring recovery"
+            in blocked.policy_status().namespace_errors[scope]
+        )
         assert not path.exists()
     assert backup.read_bytes() == b"prior-restrictive-policy"
 
@@ -2298,14 +2309,17 @@ def test_policy_namespace_resumes_legacy_publication_and_checks_backup(tmp_path,
     backup = next(path.parent.glob(f"{path.name}.*.legacy.bak"))
     backup.write_text("different", encoding="utf-8")
     mismatched = PermissionManager(**arguments)
-    assert "backup generation does not match" in mismatched.describe()
+    assert (
+        "backup generation does not match"
+        in mismatched.policy_status().namespace_errors["workspace"]
+    )
 
     backup.unlink()
     innocent = tmp_path / "innocent-backup"
     innocent.write_bytes(path.read_bytes())
     backup.symlink_to(innocent)
     linked = PermissionManager(**arguments)
-    assert "backup provenance is invalid" in linked.describe()
+    assert "backup provenance is invalid" in linked.policy_status().namespace_errors["workspace"]
     assert innocent.read_bytes() == path.read_bytes()
     backup.unlink()
 
@@ -2315,7 +2329,7 @@ def test_policy_namespace_resumes_legacy_publication_and_checks_backup(tmp_path,
     assert (
         resumed.configuration.limit_classifications.readable_roots is LimitClassification.APPROVAL
     )
-    assert "workspace namespace recovery required" not in resumed.describe()
+    assert "workspace" not in resumed.policy_status().namespace_errors
 
 
 @pytest.mark.parametrize("failure", ["catalog_link", "policy_link", "reset_link"])
@@ -2374,7 +2388,7 @@ def test_initialized_namespace_rejects_missing_or_untrusted_state(tmp_path, fail
         target=FileTarget(path=str(tmp_path / "file")),
     )
     assert reloaded.evaluate((operation,)).decision is Decision.DENY
-    assert "workspace namespace recovery required" in reloaded.describe()
+    assert "workspace" in reloaded.policy_status().namespace_errors
     assert asyncio.run(reloaded.evaluate_async((operation,))).decision is Decision.DENY
 
 
@@ -2416,7 +2430,8 @@ def test_marked_policy_rejects_incomplete_persisted_schema(tmp_path, missing):
     path.write_text(dump_yaml(payload), encoding="utf-8")
 
     reloaded = PermissionManager(**arguments)
-    assert "Marked policy" in reloaded.describe()
+    scope = "user" if missing == "user-rules" else "workspace"
+    assert "Marked policy" in reloaded.policy_status().namespace_errors[scope]
     assert (
         reloaded.evaluate((file_operation(Action.FILESYSTEM_READ, tmp_path),)).decision
         is Decision.DENY
@@ -2456,7 +2471,7 @@ def test_marked_previous_workspace_schema_migrates_with_exact_backup(tmp_path, l
         assert telemetry.close(1)
     finally:
         set_telemetry(None)
-    assert "recovery required" not in migrated.describe()
+    assert not migrated.policy_status().namespace_errors
     migrated.require_policy_ready()
     assert migrated.configuration.version == 10
     assert migrated.configuration.namespace_generation == generation
@@ -2504,7 +2519,10 @@ def test_marked_schema_migration_rejects_conflicting_archive(tmp_path):
     backup.write_text("conflict", encoding="utf-8")
 
     refused = PermissionManager(**arguments)
-    assert "Schema policy backup generation does not match" in refused.describe()
+    assert (
+        "Schema policy backup generation does not match"
+        in refused.policy_status().namespace_errors["workspace"]
+    )
     with pytest.raises(PermissionNamespaceError, match="Restore or repair the workspace policy"):
         refused.require_policy_ready()
     assert path.read_bytes() == original
@@ -2543,7 +2561,10 @@ def test_marked_schema_migration_refuses_changed_policy(tmp_path, monkeypatch, o
 
     monkeypatch.setattr(PermissionManager, "_read_namespaced_file", staticmethod(changing_read))
     refused = PermissionManager(**arguments)
-    assert "Policy changed during schema migration" in refused.describe()
+    assert (
+        "Policy changed during schema migration"
+        in refused.policy_status().namespace_errors["workspace"]
+    )
     assert path.read_text(encoding="utf-8") == "changed"
     refused.close()
 
@@ -2579,7 +2600,10 @@ def test_marked_previous_schema_still_rejects_other_missing_limits(tmp_path):
     path.write_text(dump_yaml(payload), encoding="utf-8")
 
     refused = PermissionManager(**arguments)
-    assert "Marked policy limits or provenance are incomplete" in refused.describe()
+    assert (
+        "Marked policy limits or provenance are incomplete"
+        in refused.policy_status().namespace_errors["workspace"]
+    )
     refused.close()
 
 
@@ -2623,7 +2647,7 @@ def test_user_namespace_migrates_legacy_rules_and_disables_missing_user_policy(t
     assert load_yaml(path.read_text())["namespace_generation"] is not None
     path.unlink()
     reloaded = PermissionManager(**arguments)
-    assert "user namespace recovery required" in reloaded.describe()
+    assert "user" in reloaded.policy_status().namespace_errors
     assert reloaded.user_rules == ()
     operation = file_operation(Action.FILESYSTEM_READ, tmp_path / "ordinary")
     assert reloaded.evaluate((operation,)).sources == ("namespace:user:recovery_required",)
@@ -2634,7 +2658,7 @@ def test_user_namespace_migrates_legacy_rules_and_disables_missing_user_policy(t
     safe = tmp_path / "unrelated"
     safe.write_text("version: 1\n", encoding="utf-8")
     path.symlink_to(safe)
-    assert "user namespace recovery required" in PermissionManager(**arguments).describe()
+    assert "user" in PermissionManager(**arguments).policy_status().namespace_errors
 
 
 def test_policy_namespace_follows_relocation_and_rejects_copied_marker(tmp_path):
@@ -2673,7 +2697,7 @@ def test_policy_namespace_follows_relocation_and_rejects_copied_marker(tmp_path)
     }
     assert (
         "marker has no independent registry anchor"
-        in PermissionManager(**copy_arguments).describe()
+        in PermissionManager(**copy_arguments).policy_status().namespace_errors["workspace"]
     )
 
 
@@ -2694,7 +2718,7 @@ def test_namespaced_reset_interruption_requires_explicit_restore(tmp_path, monke
         manager.reset_configuration("workspace")
 
     pending = PermissionManager(**arguments)
-    assert "reset is pending" in pending.describe()
+    assert "reset is pending" in pending.policy_status().namespace_errors["workspace"]
     with pytest.raises(PermissionNamespaceError, match="reset is pending"):
         pending.reset_configuration("workspace")
     archive = next(path.parent.glob(f"{path.name}.*.bak"))
@@ -2875,7 +2899,7 @@ def test_interrupted_user_reset_blocks_restart_and_yolo(tmp_path, monkeypatch, y
     assert not path.exists()
     interaction = None if headless else Mock(spec=Interaction)
     blocked = PermissionManager(**arguments, yolo=yolo, interaction=interaction)
-    assert "reset is pending" in blocked.describe()
+    assert "reset is pending" in blocked.policy_status().namespace_errors["user"]
     if interaction is not None:
         interaction.prompt.assert_not_called()
     with pytest.raises(PermissionNamespaceError, match="reset is pending"):
@@ -2969,7 +2993,9 @@ def test_policy_namespace_argument_and_protected_storage_guards(tmp_path):
     nested.mkdir()
     assert (
         "workspace intersects protected application storage"
-        in PermissionManager(**{**arguments, "protected_host_roots": (nested,)}).describe()
+        in PermissionManager(**{**arguments, "protected_host_roots": (nested,)})
+        .policy_status()
+        .namespace_errors["workspace"]
     )
 
 
@@ -3006,7 +3032,10 @@ def test_policy_namespace_rejects_existing_reservation_and_identity_changes(tmp_
         )
     with pytest.raises(PermissionNamespaceError, match="Workspace identity"):
         manager.initialize_policy_namespace("user", user_identity, authorized=True)
-    assert "Workspace policy identity does not match" in PermissionManager(**arguments).describe()
+    assert (
+        "Workspace policy identity does not match"
+        in PermissionManager(**arguments).policy_status().namespace_errors["workspace"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -3038,7 +3067,7 @@ def test_policy_namespace_rejects_inconsistent_reservations(tmp_path, failure, e
         payload = load_yaml(path.read_text())
         payload["namespace_generation"] = "0" * 32
         path.write_text(dump_yaml(payload), encoding="utf-8")
-    assert expected in PermissionManager(**arguments).describe()
+    assert expected in PermissionManager(**arguments).policy_status().namespace_errors["workspace"]
 
 
 def test_concurrent_policy_namespace_creators_publish_only_one_generation(tmp_path):
@@ -3128,7 +3157,7 @@ def test_namespace_identity_and_recovery_block_policy_writes(tmp_path):
         manager._read_namespaced_configuration(arguments["configuration_path"], "workspace", None)
 
     wrong = PermissionManager(**{**arguments, "user_namespace_identity": "wrong-user"})
-    assert "User policy identity does not match" in wrong.describe()
+    assert "User policy identity does not match" in wrong.policy_status().namespace_errors["user"]
     with pytest.raises(PermissionNamespaceError, match="User identity does not match"):
         wrong.initialize_policy_namespace("user", "wrong-user", authorized=True)
 
@@ -3628,7 +3657,10 @@ def test_legacy_namespace_refuses_change_during_migration(tmp_path, monkeypatch)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("version: 1\n", encoding="utf-8")
     monkeypatch.setattr(PermissionManager, "_read_storage_revision", Mock(return_value=b"changed"))
-    assert "Legacy policy changed during migration" in PermissionManager(**arguments).describe()
+    assert (
+        "Legacy policy changed during migration"
+        in PermissionManager(**arguments).policy_status().namespace_errors["workspace"]
+    )
     assert path.read_text(encoding="utf-8") == "version: 1\n"
 
 
@@ -4053,7 +4085,7 @@ def test_marked_user_policy_migrates_with_exact_backup(tmp_path, missing_host_gr
     path.write_bytes(original)
     recovered = PermissionManager(**arguments)
     assert recovered.trusted_host_command_rules() == ()
-    assert "recovery required" not in recovered.describe()
+    assert not recovered.policy_status().namespace_errors
     saved = load_yaml(path.read_text(encoding="utf-8"))
     assert saved["version"] == 10
     assert saved["trusted_host_command_rules"] == []
@@ -8995,7 +9027,6 @@ def test_workspace_approval_persists_exact_rules_and_audit_metadata(tmp_path):
     assert approved.approval_choice is ApprovalChoice.WORKSPACE
     assert len(approved.installed_rule_ids) == 1
     assert reloaded.persistent_rules[0].tool_exact is True
-    assert "tool_match=exact" in reloaded.describe("workspace")
     assert reloaded.authorize((target,)).decision is Decision.ALLOW
 
 
@@ -10039,7 +10070,8 @@ def test_preset_rules_retain_the_selected_artifact_provenance(tmp_path):
 
     installed = manager.persistent_rules[0]
     assert installed.source and installed.source.preset_id == "custom"
-    assert "preset=custom@1" in manager.describe("workspace")
+    assert installed.source.revision == "1"
+    assert installed.source.content_hash == preset.content_hash
 
 
 def test_rule_identifiers_are_unique_across_workspace_and_session_layers(tmp_path):
@@ -10155,20 +10187,6 @@ def test_workspace_resets_restore_application_bootstrap_values(tmp_path):
     assert manager.reset_limit("deny_private_networks", scope=PolicyScope.WORKSPACE) is False
     with pytest.raises(ValueError, match="Unknown permission limit"):
         manager.reset_limit("unknown")
-
-
-def test_policy_views_validate_names_and_render_sparse_session_overrides(tmp_path):
-    """Each policy view is selectable and sparse session sections remain explicit."""
-    manager = PermissionManager(tmp_path)
-    manager.set_limit("deny_private_networks", False, scope=PolicyScope.SESSION)
-
-    assert "Workspace policy:" in manager.describe("workspace")
-    assert "Effective policy:" in manager.describe("effective")
-    session = manager.describe("session")
-    assert "Defaults:\n    none" in session
-    assert "deny_private_networks: False" in session
-    with pytest.raises(ValueError, match="Unknown permission policy view"):
-        manager.describe("unknown")
 
 
 def test_policy_mutations_are_transactional_when_persistence_fails(tmp_path, monkeypatch):
@@ -10292,7 +10310,7 @@ def test_namespaced_policy_publication_stays_owner_only_under_permissive_umask(t
         assert path.parent.stat().st_mode & 0o777 == 0o700
     reloaded = PermissionManager(**arguments)
     assert reloaded.configuration.namespace_generation == manager.configuration.namespace_generation
-    assert "recovery required" not in reloaded.describe()
+    assert not reloaded.policy_status().namespace_errors
 
 
 def test_explain_constructs_every_typed_target_without_prompting(tmp_path):
@@ -10343,40 +10361,6 @@ def test_remove_rule_scans_past_nonmatching_rules():
         )
     )
     assert result.sources == ("rule:session:first",)
-
-
-def test_describe_exposes_defaults_boundaries_and_rule_identity(tmp_path):
-    """Policy summaries expose every effective policy dimension."""
-    manager = PermissionManager(tmp_path)
-    manager.add_rule(
-        PermissionRule(
-            id="docs",
-            decision=Decision.ALLOW,
-            tool="read_*",
-            action=Action.FILESYSTEM_READ,
-            resource="*/docs/*",
-        ),
-        scope=PolicyScope.SESSION,
-    )
-    description = manager.describe()
-    assert "Workspace policy:" in description
-    assert "  Rules: none" in description
-    assert "Session overrides:" in description
-
-    manager.add_rule(
-        PermissionRule(id="persisted", decision=Decision.DENY),
-        scope=PolicyScope.SESSION,
-    )
-    configured = PermissionManager(
-        configuration=PermissionConfiguration(
-            rules=[PermissionRule(id="docs", decision=Decision.ALLOW)]
-        )
-    )
-
-    description = configured.describe()
-    assert "filesystem.read: allow" in description
-    assert "readable_roots: workspace" in description
-    assert "docs allow tool=*" in description
 
 
 def test_in_memory_policy_cannot_be_saved():

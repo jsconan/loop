@@ -9,13 +9,36 @@ The default **supervised** policy allows scoped file reads and asks before most 
 Start with these commands:
 
 ```text
-/permissions
+/permissions show
 /permissions help
 /permissions show effective
+/permissions show default
+/permissions show all
 /permissions explain run_command process.execute "git status"
 ```
 
-`show effective` includes workspace settings and temporary session overrides. `explain` shows the decision and which default, rule, or boundary determined it. Every operation has an action, such as `filesystem.read`, `filesystem.delete`, `network.request`, or `process.execute`. A decision can be `allow`, `ask`, or `deny`.
+| View | Displays |
+| --- | --- |
+| `/permissions` or `/permissions show` | Full applied policy with the source of each layer and the scope of its values. |
+| `/permissions show effective` | Applied policy, including active boundaries, rule matches, and approval settings. |
+| `/permissions show default` | Built-in decisions, limits, and sandbox defaults before overrides. |
+| `/permissions show managed` | Protected administrator policy as defined and its current availability. |
+| `/permissions show user` | Defined user rules, sandbox paths, and remembered approvals. |
+| `/permissions show workspace` | Defined workspace decisions, limits, sandbox settings, rules, and approvals. |
+| `/permissions show session` | Defined overrides and approvals for the current Loop process. |
+| `/permissions show all` | The five definitions in order: default, managed, user, workspace, and session. |
+
+Workspace files store complete values. Provenance labels workspace values that match the built-in baseline as `default` and attributes explicit session overrides to `session`, including equal values. Rule and approval rows list the scope of the record. Durable views include the policy file and its namespace identity when enrolled.
+
+The effective view includes managed network and path denials. In YOLO mode, it shows managed fresh-human rules as `deny`. Loop applies path rules and remembered approvals when the request matches and clears the applicable boundaries. Use `explain` to see the decision and determining source for a particular operation. A decision can be `allow`, `ask`, or `deny`.
+
+| Read command | Available scopes |
+| --- | --- |
+| `/permissions default list`, `/permissions limit list` | Workspace, session |
+| `/permissions rule list`, `/permissions path list`, `/permissions sandbox list`, `/permissions host trusted` | Workspace, user, session |
+| `/permissions host list` | Session |
+
+Append the scope as the final argument, such as `/permissions path list user`. An unscoped listing includes every scope it supports. The unscoped path listing also includes system and installed runtime paths.
 
 | Action | Applies to |
 | --- | --- |
@@ -57,7 +80,7 @@ Permission YAML uses version 1.2 by default. An explicit YAML version directive 
 
 Workspace and user permission policies use integer schema version 10. Loop backs up and migrates valid versions 1 through 9 before use. Durable policy files carry a generation linked to the independent workspace registry. Loop creates missing workspace and user policies with built-in defaults, including when a previously initialized file has been deleted, and reports the creation. Existing backups remain available for restoration; a newly discovered workspace needs no permission setup. A valid older policy without a generation migrates conservatively, retains its explicit limits and rules, and archives its original bytes before publication; a missing local-network limit becomes a hard deny. A complete, registry-marked version 1 policy is likewise archived and published with the current version before admission. If its workspace policy lacks `deny_local_networks`, migration sets it to `true`: the missing key could also be a truncated hard deny, so a trusted user must run `/permissions limit set workspace local-network allow` to enable it afterward. An older user policy gains an empty host-grant collection. Migration removes the obsolete `allow_host_processes` field without transferring either value to the trusted application setting. Older host grants retain their inactive version-one approval semantics until the user renews them. Existing values, rules, and generation are preserved. The newly explicit `filesystem.execute` capability defaults to allow, retaining existing native execution behavior. Saved process asks and denies remain unchanged; ambiguous older defaults retain ask. `process.execute` defaults to `ask`. Existing explicit `allow` choices remain saved; `/permissions default set workspace process.execute ask` restores command approval for those policies. Versions 1 and 2 gain the previously absent empty `hard_denied_paths` collection while retaining their other limits. Conflicting migration backups, incomplete or malformed policy content, and copied or mismatched generations open startup recovery before model work. Select temporary defaults to continue without modifying the file, an archived reset to replace it, or repair and reload it. A damaged independent registry requires repair of the workspace identity before policy admission. The trusted `/permissions initialize <workspace|user> <identity>` command and headless `loop --initialize-policy <workspace|user> <identity>` remain available for explicit recovery when no policy or backup data exists; they refuse conflicting state and must run outside a sandbox. If the entire same-user policy store and its independent registry are lost, Loop cannot distinguish that loss from a new installation and starts from built-in defaults; restore a trusted backup to retain previous rules. In-memory library policies have only the lifetime of their manager and do not provide durable migration protection.
 
-The recovery initialization commands are `/permissions initialize workspace <workspace-identity>` and `/permissions initialize user <user-identity>`. Copy the exact identity from `/permissions show`; quote an identity containing spaces. Completion offers the configured identity while Loop is idle. Initialization refuses an existing policy, backup, or incomplete reset. Ordinary first use does not require these commands.
+The recovery initialization commands are `/permissions initialize workspace <workspace-identity>` and `/permissions initialize user <user-identity>`. Copy the exact identity from `/permissions show workspace` or `/permissions show user`. Quote an identity containing spaces. Completion offers the configured identity while Loop is idle. Initialization refuses an existing policy, backup, or incomplete reset. Ordinary first use does not require these commands.
 
 Policy saves refuse pre-existing staging entries that are links or special files. Cooperating Loop managers use an advisory lock and reject writes and resets when the policy bytes have changed since that manager loaded them; reload before retrying. A busy lock also refuses the update, and a reset refuses an existing archive name rather than overwriting it. Each Loop save records a new revision in a YAML comment, even when policy values return to an earlier state. Direct editors do not take the lock, so finish editing before saving through Loop and reload afterward. A running manager with a durable namespace rechecks the registry identity, generation, and both policy files before each admission; a changed namespace denies further requests until reload or recovery. A manager without a durable namespace continues using its loaded policy until reload, except that a pending reset marker denies admission until trusted recovery and reload. The policy and lock directory must be trusted: these locks do not prevent host processes with the same user identity from replacing files or ignoring the lock. On systems without no-follow file opening, any existing staging entry prevents a save.
 
@@ -140,7 +163,7 @@ The command includes any backend resources it needs in the same process approval
 | Look up system users and groups | The host directory service can return account and group metadata, including directory-supplied password fields, and contact directory servers while direct command networking is disabled. |
 | Use process pools for parallel work | Stock runtimes can use host POSIX named semaphores. The native owner filter protects live unrelated objects. Names and capacity are shared, and forced termination can leave a same-user object that another command can open or unlink. |
 
-Host account lookup and stock process pools default to off and can be requested independently. A protected administrator policy can prohibit any option key using `forbidden_backend_options`. The command tool advertises only services available under the current backend and enrollment. An imported checkout policy cannot enable them. Owners can inspect the workspace settings with `/permissions show` and revoke an option with `/permissions sandbox <backend-option> off`. Revocation invalidates past command approvals containing that option in the workspace and requests cancellation of affected owned jobs. A subsequent explicit request requires a new decision. Saved tasks use only the services in their owner-controlled definition.
+Host account lookup and stock process pools default to off and can be requested independently. A protected administrator policy can prohibit any option key using `forbidden_backend_options`. The command tool advertises only services available under the current backend and enrollment. An imported checkout policy cannot enable them. Owners can inspect the workspace settings with `/permissions show workspace` and revoke an option with `/permissions sandbox <backend-option> off`. Revocation invalidates past command approvals containing that option in the workspace and requests cancellation of affected owned jobs. A subsequent explicit request requires a new decision. Saved tasks use only the services in their owner-controlled definition.
 
 ### Sandbox paths
 

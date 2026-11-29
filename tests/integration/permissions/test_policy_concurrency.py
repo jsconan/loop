@@ -808,7 +808,7 @@ raise RuntimeError('Expected controlled process death')
         ).fetchone() == ("initialized",)
     restarted = PermissionManager(**arguments)
     if pending:
-        assert "reset is pending" in restarted.describe()
+        assert "reset is pending" in restarted.policy_status().namespace_errors[scope]
     elif scope == "workspace":
         expected = Decision.ALLOW if published else Decision.DENY
         assert restarted.configuration.defaults[Action.FILESYSTEM_READ] is expected
