@@ -712,12 +712,16 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         self._console.print(f"\n[DEBUG EVENT]: {type(value)}", style="dim blue", markup=False)
         self._console.print(pformat(value), style="dim", markup=False, highlight=False)
 
-    def info(self, message: str = "") -> None:
+    def info(self, message: str | Text | Markdown = "") -> None:
         """Write neutral status information to the terminal.
 
         Args:
-            message (str): Status text to write, or an empty string for a blank line.
+            message (str | Text | Markdown): Literal, styled, or Markdown status text.
+                Markdown source is shown as text when Markdown rendering is disabled.
+                An empty string writes a blank line.
         """
+        if isinstance(message, Markdown) and not self._markdown:
+            message = message.markup
         self._console.print(message, markup=False, highlight=False)
 
     def table(
@@ -736,7 +740,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
 
         Args:
             items (Iterable[object | Mapping[str, Any]]): Rows whose mappings or attributes
-                provide the displayed values.
+                provide the displayed values. Rich Text cells retain their styling.
             title (str | Text | None): Optional title to write above the table.
             prefix (str): Text to prepend to the first value in each row.
             columns (Iterable[str]): Attribute names to display as columns.
@@ -768,12 +772,16 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         visible_items = items if max_rows is None else islice(items, max_rows)
         no_wrap = None if wrap else True
         for item in visible_items:
-            values = [
-                Text(str(self._value_for(item, column)), no_wrap=no_wrap) for column in column_names
-            ]
-            if values:
-                values[0].plain = f"{prefix}{values[0].plain}"
-            table.add_row(*values)
+            cells = []
+            for index, column in enumerate(column_names):
+                value = self._value_for(item, column)
+                cell = value.copy() if isinstance(value, Text) else Text(str(value))
+                if no_wrap is not None:
+                    cell.no_wrap = no_wrap
+                if index == 0 and prefix:
+                    cell = cell.blank_copy().append(prefix).append_text(cell)
+                cells.append(cell)
+            table.add_row(*cells)
         self._console.print(Constrain(table, max_width))
 
     def list(

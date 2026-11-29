@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.completion import Completer
+from rich.markdown import Markdown
 from rich.text import Text
 
 from .. import constants
@@ -440,11 +441,12 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         """
         self._call(self._source.debug, value)
 
-    def info(self, message: str = "") -> None:
+    def info(self, message: str | Text | Markdown = "") -> None:
         """Display neutral status information.
 
         Args:
-            message (str): Status text to display, or an empty string for a blank line.
+            message (str | Text | Markdown): Literal, styled, or Markdown status text.
+                An empty string displays a blank line.
         """
         self._call(self._source.info, message)
 
@@ -464,7 +466,7 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
 
         Args:
             items (Iterable[object | Mapping[str, Any]]): Rows whose mappings or attributes
-                provide the displayed values.
+                provide the displayed values. Rich Text cells retain their styling.
             title (str | Text | None): Optional title to display above the table.
             prefix (str): Text to prepend to the first value in each row.
             columns (Iterable[str]): Attribute names to display as columns.

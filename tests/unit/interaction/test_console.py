@@ -1054,6 +1054,18 @@ def test_info_supports_a_blank_separator(capsys):
     assert capsys.readouterr().out == "\n"
 
 
+@pytest.mark.parametrize(("markdown", "expected"), [(True, "Heading"), (False, "**Heading**")])
+def test_info_renders_explicit_markdown_using_the_terminal_setting(markdown, expected):
+    """Status Markdown follows the console preference and plain text stays literal."""
+    output = StringIO()
+    interaction = ConsoleInteraction(console=Console(file=output), markdown=markdown)
+
+    interaction.info(Markdown("**Heading**"))
+    interaction.info("**Literal**")
+
+    assert [line.rstrip() for line in output.getvalue().splitlines()] == [expected, "**Literal**"]
+
+
 def test_table_preserves_partial_title_style_and_titled_object_catalog():
     """Tables preserve styled title spans, prefix, ordered attributes, and values."""
     output = StringIO()
@@ -1080,6 +1092,19 @@ def test_table_preserves_partial_title_style_and_titled_object_catalog():
     assert "/beta" in rendered
     assert "2" in rendered
     assert "first" not in rendered
+
+
+def test_table_preserves_styled_cells_with_a_prefix():
+    """Prefixing a styled first cell preserves its spans and reusable original value."""
+    output = StringIO()
+    console = Console(file=output, force_terminal=True, color_system="standard", width=80)
+    cell = Text("styled", style="bold red")
+
+    ConsoleInteraction(console=console).table([{"name": cell}], prefix="/", columns=("name",))
+
+    assert "\x1b[1;31mstyled\x1b[0m" in output.getvalue()
+    assert "/styled" in Text.from_ansi(output.getvalue()).plain
+    assert cell.plain == "styled"
 
 
 def test_table_handles_missing_attributes_empty_columns_and_row_limits(capsys):
