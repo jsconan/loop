@@ -66,8 +66,8 @@ class Loop:
         working_directory (PathReference): Current workspace-directory reference.
         owns_session_name_generator (bool): Whether the naming service is a backend-dependent
             default owned by this loop. Defaults to ``False`` for explicitly assembled loops.
-        skill_hints_enabled (bool): Whether ``$skill`` references prioritize matching metadata for
-            one default-configured request. Defaults to ``False`` for explicitly assembled loops.
+        skill_marker (str | None): Character introducing request-scoped skill hints, or
+            ``None`` to disable built-in hints. Defaults to ``None``.
         run_control (RunControl | None): Optional stop signal for the active conversation run.
             Defaults to no external stop signal.
         interaction (Interaction | None): Optional original user interface for conversation input.
@@ -86,7 +86,7 @@ class Loop:
     _mention_manager: MentionManager
     _agent_runner: AgentRunner
     _owns_session_name_generator: bool
-    _skill_hints_enabled: bool
+    _skill_marker: str | None
     _run_control: RunControl | None
     _session_name_task_group: asyncio.TaskGroup | None
     _session_name_tasks: dict[str, asyncio.Task[None]]
@@ -103,7 +103,7 @@ class Loop:
         mention_manager: MentionManager,
         working_directory: Path | PathReference,
         owns_session_name_generator: bool = False,
-        skill_hints_enabled: bool = False,
+        skill_marker: str | None = None,
         run_control: RunControl | None = None,
         interaction: Interaction | None = None,
     ) -> None:
@@ -116,7 +116,7 @@ class Loop:
         self._completion_manager = completion_manager
         self._session_name_generator = session_name_generator
         self._owns_session_name_generator = owns_session_name_generator
-        self._skill_hints_enabled = skill_hints_enabled
+        self._skill_marker = skill_marker
         self._run_control = run_control
         self._session_name_task_group = None
         self._session_name_tasks = {}
@@ -141,6 +141,8 @@ class Loop:
         instructions_manager: InstructionsManager | None = None,
         interaction: Interaction | None = None,
         command_marker: str = constants.DEFAULT_COMMAND_MARKER,
+        path_marker: str = constants.DEFAULT_PATH_MARKER,
+        skill_marker: str = constants.DEFAULT_SKILL_MARKER,
         permission_manager: PermissionManager | None = None,
         tool_registry: ToolRegistry | None = None,
         mention_manager: MentionManager | None = None,
@@ -177,9 +179,14 @@ class Loop:
                 follow the configured permission manager, including YOLO mode.
             command_marker (str): Single printable, non-alphanumeric, non-whitespace character
                 for user command dispatch and completion. Defaults to ``/``.
+            path_marker (str): Single printable, non-alphanumeric, non-whitespace character
+                for built-in project path mentions and completion. Defaults to ``@``.
+            skill_marker (str): Single printable, non-alphanumeric, non-whitespace character
+                for built-in skill hints and completion. Defaults to ``$``.
             permission_manager (PermissionManager | None): Tool authorization service.
             tool_registry (ToolRegistry | None): Tools exposed by the default agent.
-            mention_manager (MentionManager | None): Mention resolution service.
+            mention_manager (MentionManager | None): Injected mention resolution and completion
+                service, or ``None`` to use the built-in path mentions and skill hints.
             working_directory (Path | str | PathReference | None): Initial directory or stable
                 workspace-owned reference.
             agents_filenames (tuple[str, ...]): Project instruction filenames in precedence order.
@@ -204,15 +211,17 @@ class Loop:
             Loop: Fully assembled interactive application.
 
         Raises:
-            ValueError: If the command marker is invalid or collides with a mention marker.
+            ValueError: If a configured marker is invalid or active markers collide.
         """
         CompletionAdapter.validate_marker(command_marker)
-        mention_markers = (
-            (constants.DEFAULT_PATH_MARKER, constants.DEFAULT_SKILL_MARKER)
-            if mention_manager is None
-            else mention_manager.markers
-        )
-        if command_marker in mention_markers:
+        if mention_manager is None:
+            CompletionAdapter.validate_marker(path_marker)
+            CompletionAdapter.validate_marker(skill_marker)
+            mention_markers = (path_marker, skill_marker)
+        else:
+            mention_markers = mention_manager.markers
+        markers = (command_marker, *mention_markers)
+        if len(set(markers)) != len(markers):
             raise ValueError("Command and mention markers must be distinct.")
         if session_manager is not None:
             configured_sessions = session_manager
@@ -356,31 +365,33 @@ class Loop:
             ),
         )
         configured_commands.register_providers(providers)
-        skill_hints_enabled = mention_manager is None
-        configured_mentions = mention_manager or MentionManager(
-            (
-                ProjectPathMentionHandler(
-                    directory_reference,
-                    sync_blocking_runner=configured_commands.run_blocking,
-                    async_blocking_runner=configured_commands.run_blocking_async,
-                ),
+        configured_mentions = mention_manager
+        skill_completion: tuple[MarkerCompletionAdapter, ...] = ()
+        if configured_mentions is None:
+            configured_mentions = MentionManager(
+                (
+                    ProjectPathMentionHandler(
+                        directory_reference,
+                        marker=path_marker,
+                        sync_blocking_runner=configured_commands.run_blocking,
+                        async_blocking_runner=configured_commands.run_blocking_async,
+                    ),
+                )
             )
-        )
-        completion_adapters = list(configured_mentions.completion_adapters)
-        if skill_hints_enabled:
-            completion_adapters.append(
+            skill_completion = (
                 MarkerCompletionAdapter(
-                    constants.DEFAULT_SKILL_MARKER,
+                    skill_marker,
                     lambda: tuple(
                         CompletionValue(skill.name, skill.description)
                         for skill in configured_instructions.skill_manager.skills
                     ),
-                )
+                ),
             )
         configured_completion = CompletionManager(
             (
                 configured_commands.completion_adapter,
-                *completion_adapters,
+                *configured_mentions.completion_adapters,
+                *skill_completion,
             )
         )
         return cls(
@@ -392,7 +403,7 @@ class Loop:
             mention_manager=configured_mentions,
             working_directory=directory_reference,
             owns_session_name_generator=owns_name_generator,
-            skill_hints_enabled=skill_hints_enabled,
+            skill_marker=skill_marker if skill_completion else None,
             run_control=run_control,
         )
 
@@ -873,11 +884,10 @@ class Loop:
                             self._model_selection.restore(self._restore_context())
                             self._recover_session()
                     continue
-                if self._skill_hints_enabled:
+                if self._skill_marker is not None:
                     try:
                         if not self._instructions_manager.set_skill_catalog_priorities(
-                            self._mentioned_skills(user_input, constants.DEFAULT_SKILL_MARKER),
-                            self.agent,
+                            self._mentioned_skills(user_input, self._skill_marker), self.agent
                         ):
                             self._interaction.warning(
                                 "Referenced skill metadata could not fit in the instruction "
@@ -908,7 +918,7 @@ class Loop:
                     self._interaction.report(problem)
                     if admitted_input is not None:
                         self._session_manager.reject_input(admitted_input.input_id)
-                    if self._skill_hints_enabled:
+                    if self._skill_marker is not None:
                         self._clear_skill_catalog_priorities()
                     continue
                 try:
@@ -940,7 +950,7 @@ class Loop:
                             result = self._agent_runner.run()
                             self._complete_agent_run(result)
                 finally:
-                    if self._skill_hints_enabled:
+                    if self._skill_marker is not None:
                         self._clear_skill_catalog_priorities()
 
         self._interaction.conversation_ended()
@@ -1013,11 +1023,10 @@ class Loop:
                             await self._model_selection.restore_async(self._restore_context())
                             await self._recover_session_async()
                     continue
-                if self._skill_hints_enabled:
+                if self._skill_marker is not None:
                     try:
                         if not await self._instructions_manager.set_skill_catalog_priorities_async(
-                            self._mentioned_skills(user_input, constants.DEFAULT_SKILL_MARKER),
-                            self.agent,
+                            self._mentioned_skills(user_input, self._skill_marker), self.agent
                         ):
                             self._interaction.warning(
                                 "Referenced skill metadata could not fit in the instruction "
@@ -1048,7 +1057,7 @@ class Loop:
                     self._interaction.report(problem)
                     if admitted_input is not None:
                         await self._session_manager.reject_input_async(admitted_input.input_id)
-                    if self._skill_hints_enabled:
+                    if self._skill_marker is not None:
                         await self._clear_skill_catalog_priorities_async()
                     continue
                 try:
@@ -1081,7 +1090,7 @@ class Loop:
                             result = await self._agent_runner.run_async()
                             await self._complete_agent_run_async(result)
                 finally:
-                    if self._skill_hints_enabled:
+                    if self._skill_marker is not None:
                         await self._clear_skill_catalog_priorities_async()
 
         self._interaction.conversation_ended()

@@ -187,8 +187,13 @@ def test_default_loop_routes_async_runner_confirmations_through_yolo(tmp_path):
     interaction.confirm_async.assert_awaited_once_with("Proceed?", default=False)
 
 
-@pytest.mark.parametrize("command_marker", ["@", "$"])
-def test_default_loop_rejects_duplicate_input_markers(tmp_path, command_marker):
+@pytest.mark.parametrize(
+    ("command_marker", "path_marker", "skill_marker"),
+    [("/", "%", "%"), ("@", "@", "$"), ("$", "@", "$")],
+)
+def test_default_loop_rejects_duplicate_input_markers(
+    tmp_path, command_marker, path_marker, skill_marker
+):
     """A command and a mention cannot claim the same input marker."""
     with pytest.raises(ValueError, match="Command and mention markers must be distinct"):
         Loop.create_default(
@@ -196,6 +201,8 @@ def test_default_loop_rejects_duplicate_input_markers(tmp_path, command_marker):
             interaction=output_interaction(),
             working_directory=tmp_path,
             command_marker=command_marker,
+            path_marker=path_marker,
+            skill_marker=skill_marker,
         )
 
 
@@ -213,7 +220,11 @@ def test_default_loop_rejects_conflicts_with_injected_mention_markers(tmp_path):
         )
 
 
-def test_default_loop_validates_input_markers_before_selecting_a_session(tmp_path):
+@pytest.mark.parametrize(
+    ("option", "marker"),
+    [("command_marker", "\x1b"), ("path_marker", "too long"), ("skill_marker", " ")],
+)
+def test_default_loop_validates_input_markers_before_selecting_a_session(tmp_path, option, marker):
     """Invalid input syntax leaves the caller's selected session alone."""
     interaction = output_interaction()
     sessions = SessionManager(interaction=interaction)
@@ -226,7 +237,7 @@ def test_default_loop_validates_input_markers_before_selecting_a_session(tmp_pat
             working_directory=tmp_path,
             session_manager=sessions,
             session=Session(),
-            command_marker="\x1b",
+            **{option: marker},
         )
 
     assert sessions.session is original
@@ -1376,10 +1387,15 @@ def test_resume_command_reports_an_unknown_session_id(tmp_path):
     assert "Session 'missing-id' was not found" in interaction.report.call_args.args[0].detail
 
 
-def test_run_attaches_files_but_treats_skill_mentions_as_non_mutating_hints(tmp_path):
-    """Skill references remain visible without loading their bodies or changing active state."""
+@pytest.mark.parametrize(("path_marker", "skill_marker"), [("@", "$"), ("%", "~")])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_run_attaches_files_but_treats_skill_mentions_as_non_mutating_hints(
+    tmp_path, path_marker, skill_marker, asynchronous
+):
+    """The configured mentions attach files and prioritize skill metadata without activation."""
     source = tmp_path / "my app.py"
     source.write_text("print('hello')\n", encoding="utf-8")
+    (tmp_path / "legacy.txt").write_text("An unmentioned file.", encoding="utf-8")
     location = tmp_path / "skills" / "review" / "SKILL.md"
     location.parent.mkdir(parents=True)
     location.write_text(
@@ -1387,27 +1403,49 @@ def test_run_attaches_files_but_treats_skill_mentions_as_non_mutating_hints(tmp_
         encoding="utf-8",
     )
     instructions = InstructionsManager(
-        skill_manager=SkillManager([Skill("review", "Review code.", location)]),
+        skill_manager=SkillManager(
+            [
+                Skill("lint", "Lint code.", tmp_path / "skills" / "lint" / "SKILL.md"),
+                Skill("review", "Review code.", location),
+            ]
+        ),
         working_directory=tmp_path,
     )
     backend = model_backend(default_model="model", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
     backend.get_response.return_value = [ResponseCompleted()]
+
+    async def respond(**kwargs):
+        """Record the async request and return the same events as the sync backend."""
+        for event in backend.get_response(**kwargs):
+            yield event
+
+    backend.get_response_async = respond
     interaction = output_interaction()
-    interaction.prompt.side_effect = ['Use $review on @"my app.py"', False]
+    prompt = f'Use {skill_marker}review on {path_marker}"my app.py"'
+    if path_marker != "@":
+        prompt = f"Treat $lint and @legacy.txt as text. {prompt}"
 
     loop = Loop.create_default(
         backend=backend,
         interaction=interaction,
         instructions_manager=instructions,
         working_directory=tmp_path,
+        path_marker=path_marker,
+        skill_marker=skill_marker,
     )
-    loop.run()
+    if asynchronous:
+        read_input = AsyncMock(side_effect=[prompt, False])
+        asyncio.run(loop.run_async(input_source=read_input))
+    else:
+        read_input = interaction.prompt
+        read_input.side_effect = [prompt, False]
+        loop.run()
 
     message = backend.get_response.call_args.kwargs["input"][0]
     assert message == Message(
         role="user",
-        content='Use $review on @"my app.py"',
+        content=prompt,
         context=(
             ContextReference(
                 kind="file",
@@ -1424,14 +1462,25 @@ def test_run_attaches_files_but_treats_skill_mentions_as_non_mutating_hints(tmp_
     )
     request_instructions = backend.get_response.call_args.kwargs["instructions"]
     assert "Follow review instructions." not in request_instructions
-    assert "<name>review</name>" in request_instructions
+    effective_catalog = request_instructions.rsplit("<available_skills>", 1)[-1]
+    assert effective_catalog.index("<name>review</name>") < effective_catalog.index(
+        "<name>lint</name>"
+    )
     assert "When a task matches, call activate_skill(name) before work." in request_instructions
+    assert instructions.request_suffix() is None
     assert loop.session.active_skills == []
     assert interaction.info.call_args_list[0] == call("Attached my app.py: 15 bytes.")
-    completer = interaction.prompt.call_args_list[0].kwargs["completer"]
-    assert [item.text for item in completer.get_completions(Document("$rev"), Mock())] == [
-        "$review"
-    ]
+    first_input = read_input.call_args_list[0]
+    completer = first_input.args[0] if asynchronous else first_input.kwargs["completer"]
+    assert [
+        item.text for item in completer.get_completions(Document(f"{skill_marker}rev"), Mock())
+    ] == [f"{skill_marker}review"]
+    assert [
+        item.text for item in completer.get_completions(Document(f'{path_marker}"my'), Mock())
+    ] == [f'{path_marker}"my app.py"']
+    if path_marker != "@":
+        assert not list(completer.get_completions(Document("@leg"), Mock()))
+        assert not list(completer.get_completions(Document("$lin"), Mock()))
 
 
 def test_run_warns_when_a_skill_hint_cannot_fit_the_instruction_budget(tmp_path):
@@ -1743,8 +1792,8 @@ def test_run_async_uses_async_input_and_agent_orchestration(tmp_path):
         backend=loop_backend(),
         interaction=interaction,
         working_directory=tmp_path,
+        mention_manager=MentionManager(),
     )
-    loop._skill_hints_enabled = False
     loop.agent_runner.recover_session_async = AsyncMock(
         return_value=SimpleNamespace(pending=False, result=None)
     )
@@ -1846,8 +1895,8 @@ def test_async_run_resumes_while_automatic_title_generation_is_pending(tmp_path)
         interaction=interaction,
         working_directory=tmp_path,
         session_name_generator=SimpleNamespace(generate_async=generate_async),
+        mention_manager=MentionManager(),
     )
-    loop._skill_hints_enabled = False
     loop.agent_runner.recover_session_async = AsyncMock(
         return_value=SimpleNamespace(pending=False, result=None)
     )
@@ -1960,8 +2009,8 @@ def test_async_loop_cancels_title_task_and_preserves_conversation_error(tmp_path
         interaction=interaction,
         working_directory=tmp_path,
         session_name_generator=SimpleNamespace(generate_async=generate_async),
+        mention_manager=MentionManager(),
     )
-    loop._skill_hints_enabled = False
     loop.agent_runner.recover_session_async = AsyncMock(
         return_value=SimpleNamespace(pending=False, result=None)
     )
@@ -1997,8 +2046,8 @@ def test_async_cold_stop_keeps_recovery_pending_in_session_history(tmp_path):
         backend=loop_backend(),
         interaction=interaction,
         working_directory=tmp_path,
+        mention_manager=MentionManager(),
     )
-    loop._skill_hints_enabled = False
     loop.agent_runner.recover_session_async = AsyncMock(
         return_value=SimpleNamespace(pending=False, result=None)
     )
@@ -2483,8 +2532,8 @@ def test_async_continue_recovers_a_cold_stopped_run_from_its_durable_boundary(tm
         backend=loop_backend(),
         interaction=interaction,
         working_directory=tmp_path,
+        mention_manager=MentionManager(),
     )
-    loop._skill_hints_enabled = False
     loop.register_command_provider(ConversationRecoveryCommands(loop))
 
     async def recover_session(*, confirmed=False):
@@ -2546,8 +2595,8 @@ def test_async_recoverable_run_failure_keeps_the_input_owner_for_retry(tmp_path)
         backend=loop_backend(),
         interaction=interaction,
         working_directory=tmp_path,
+        mention_manager=MentionManager(),
     )
-    loop._skill_hints_enabled = False
     loop.register_command_provider(ConversationRecoveryCommands(loop))
 
     async def recover_session(*, confirmed=False):
@@ -2728,8 +2777,8 @@ def test_commands_resume_startup_recovery_after_the_prompt_was_declined(tmp_path
         interaction=interaction,
         session=Session(messages=[Message(role="user", content="unfinished")]),
         working_directory=tmp_path,
+        mention_manager=MentionManager(),
     )
-    loop._skill_hints_enabled = False
     loop.register_command_provider(ConversationRecoveryCommands(loop))
     if failed:
         loop._session_manager.begin_run()
@@ -3040,8 +3089,8 @@ def test_run_async_keeps_handled_commands_in_the_current_session(tmp_path):
         backend=loop_backend(),
         interaction=interaction,
         working_directory=tmp_path,
+        mention_manager=MentionManager(),
     )
-    loop._skill_hints_enabled = False
     loop.agent_runner.recover_session_async = AsyncMock(
         return_value=SimpleNamespace(pending=False, result=None)
     )
@@ -3141,7 +3190,6 @@ def test_run_async_handles_skill_priorities_and_attached_reference_sizes(tmp_pat
         interaction=interaction,
         working_directory=tmp_path,
     )
-    loop._skill_hints_enabled = True
     instructions = Mock()
     instructions.skill_manager.names = ("guide",)
     instructions.set_skill_catalog_priorities_async = AsyncMock(return_value=True)
@@ -3207,7 +3255,6 @@ def test_run_async_warns_when_skill_metadata_does_not_fit(tmp_path):
         interaction=interaction,
         working_directory=tmp_path,
     )
-    loop._skill_hints_enabled = True
     instructions = Mock()
     instructions.skill_manager.names = ("guide",)
     instructions.set_skill_catalog_priorities_async = AsyncMock(return_value=False)
@@ -3306,7 +3353,6 @@ def test_run_async_reports_skill_hint_cleanup_failure_after_completion(tmp_path)
         interaction=interaction,
         working_directory=tmp_path,
     )
-    loop._skill_hints_enabled = True
     instructions = Mock()
     instructions.skill_manager.names = ("guide",)
 
@@ -3359,8 +3405,8 @@ def test_run_async_reports_message_preparation_failures(tmp_path, failure, skill
         backend=loop_backend(),
         interaction=interaction,
         working_directory=tmp_path,
+        mention_manager=None if skill_hints_enabled else MentionManager(),
     )
-    loop._skill_hints_enabled = skill_hints_enabled
     instructions = Mock()
     instructions.skill_manager.names = ("guide",)
     instructions.set_skill_catalog_priorities_async = AsyncMock(

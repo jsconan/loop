@@ -58,11 +58,11 @@ Live completion sources are available while the conversation is idle. Completion
 
 ### Mention files and skills
 
-Use `@` to include project files or directories and `$` to refer to discovered skills. Loop snapshots mentioned content so the model sees bounded, consistent file contents. Explicit skill mentions help select matching skill metadata; Loop loads the skill instructions only when the model activates that skill.
+By default, use `@` to include project files or directories and `$` to refer to discovered skills. Loop snapshots mentioned content so the model sees bounded, consistent file contents. Explicit skill mentions help select matching skill metadata. Loop loads the skill instructions only when the model activates that skill.
 
-Library authors can inject a `MentionManager` or compose their own handlers. The default manager resolves `@` paths into bounded snapshots and uses `$` references to select from the current skill catalog. Requests include a compact reference manifest. Compatible endpoints receive referenced text files as `input_text` parts by default. The SDK's default OpenAI endpoint uses `input_file` parts with MIME-qualified base64 data URLs.
+When embedding Loop, `Loop.create_default(..., path_marker="%", skill_marker="~")` enables mentions such as `%README.md` and `~review`, including terminal completion. An injected `MentionManager` provides its own handlers, markers, and completion. With `!` as a mention marker, Markdown images stay literal and `![README.md]` is a bracketed mention.
 
-With `!` as a mention marker, Markdown images stay literal and `![README.md]` is a bracketed mention.
+Requests include a compact reference manifest. Compatible endpoints receive referenced text files as `input_text` parts by default. The SDK's default OpenAI endpoint uses `input_file` parts with MIME-qualified base64 data URLs.
 
 ### Sessions
 
@@ -384,7 +384,7 @@ At startup, the loop discovers `SKILL.md` files under `.agents/skills` from the 
 
 Instruction and skill frontmatter use YAML 1.2 by default, so unquoted values such as `yes` and `on` remain strings.
 
-`/use`, `/skills activate`, and the skill tools share the same activation state. Slash commands save successful changes immediately. The next model request receives the effective change. Resume restores an activation when the same skill is still discoverable. A `$skill` mention prioritizes its catalog entry for that request without activating it.
+`/use`, `/skills activate`, and the skill tools share the same activation state. Commands save successful changes immediately. The next model request receives the effective change. Resume restores an activation when the same skill is still discoverable. Mentioning a skill prioritizes its catalog entry for that request without activating it.
 
 Skill files under `references/`, `scripts/`, and `assets/` remain unloaded until requested through `manage_skills`. Resource paths are confined to the activated skill root. Text resources support line-oriented or byte-oriented continuation and return at most 16 KiB per call. Binary assets are returned as smaller base64 pages so their encoded result remains bounded; resource contents do not become permanent instructions.
 
