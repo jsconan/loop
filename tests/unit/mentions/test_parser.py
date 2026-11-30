@@ -84,3 +84,15 @@ def test_parser_marks_ordinary_markdown_links_as_optional_mentions():
     assert parse_mentions(text, {"@": ()}, optional_link_marker="@") == (
         Mention("@", "docs/guide.md", 5, 27, required=False),
     )
+
+
+def test_parser_keeps_markdown_images_literal_with_an_exclamation_marker():
+    """Markdown images stay literal while bracketed mentions and ordinary links still resolve."""
+    text = "![Preview](image.png) ![notes.txt] [Guide](guide.txt)"
+
+    mentions = parse_mentions(text, {"!": ()}, optional_link_marker="!")
+
+    assert [(item.value, item.required) for item in mentions] == [
+        ("notes.txt", True),
+        ("guide.txt", False),
+    ]

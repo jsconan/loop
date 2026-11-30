@@ -60,6 +60,8 @@ Use `@` to include project files or directories and `$` to refer to discovered s
 
 Library authors can inject a `MentionManager` or compose their own handlers. The default manager resolves `@` paths into bounded snapshots and uses `$` references to select from the current skill catalog. Requests include a compact reference manifest. Compatible endpoints receive referenced text files as `input_text` parts by default. The SDK's default OpenAI endpoint uses `input_file` parts with MIME-qualified base64 data URLs.
 
+With `!` as a mention marker, Markdown images stay literal and `![README.md]` is a bracketed mention.
+
 ### Sessions
 
 The CLI stores conversations in the active workspace. A Git worktree is one workspace; outside Git, the launch directory is the workspace. Sessions are tied to their workspace and cannot be resumed from another one. The first user message creates the session and gives it a provisional name. In asynchronous runs, Loop starts a separate title request as soon as it has saved the first non-empty assistant response, while the agent continues handling that response. The title request does not appear in the conversation, and Loop keeps the provisional name if generation fails or the session is renamed before the generated title is saved. Synchronous `Loop.run()` calls start naming after each agent run completes.

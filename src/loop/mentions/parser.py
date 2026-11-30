@@ -12,6 +12,8 @@ def parse_mentions(
 ) -> tuple[Mention, ...]:
     """Return bare, explicit, and optional Markdown-link mentions in source order.
 
+    Markdown image syntax takes precedence over a configured exclamation-mark marker.
+
     Args:
         text (str): Submitted user text.
         candidates (Mapping[str, Sequence[str]]): Exact values accepted for each marker. Bounded
@@ -50,6 +52,9 @@ def parse_mentions(
                     index += 1
                     continue
                 value, end = linked
+                if marker == "!":
+                    index = end
+                    continue
             mentions.append(Mention(marker, value, index, end))
             index = end
             continue
