@@ -652,6 +652,20 @@ def test_call_async_consumes_an_unknown_command_after_reporting_it():
     assert interaction.report.call_args.args[0].code == "command.unknown"
 
 
+def test_handle_user_command_async_reports_a_repeated_marker():
+    """Malformed async input reports an unknown command and leaves the exit command untouched."""
+    interaction = Mock(spec=Interaction)
+    manager = CommandManager(interaction=interaction)
+
+    assert asyncio.run(manager.handle_user_command_async("//exit")) is True
+    assert manager.exit_requested is False
+    interaction.report.assert_called_once()
+    assert interaction.report.call_args.args[0].code == "command.unknown"
+    assert "Unknown command '//exit'." in interaction.report.call_args.args[0].detail
+    with pytest.raises(ValueError, match="must not start"):
+        asyncio.run(manager.call_async("/exit"))
+
+
 def test_async_dispatch_awaits_native_commands_on_the_owner_loop():
     """Async callbacks run and settle on the active command owner loop."""
     manager = CommandManager()
@@ -1134,6 +1148,11 @@ def test_handle_user_command_reports_invalid_and_unknown_commands():
     assert manager.handle_user_command("/") is True
     assert interaction.report.call_args.args[0].detail == (
         "Unknown command '/'. Type /help for available commands."
+    )
+    assert manager.handle_user_command("//exit") is True
+    assert manager.exit_requested is False
+    assert interaction.report.call_args.args[0].detail == (
+        "Unknown command '//exit'. Type /help for available commands."
     )
 
 

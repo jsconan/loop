@@ -140,7 +140,7 @@ class CommandCompletionAdapter(CompletionAdapter):
         before = document.text_before_cursor
         if not before.startswith(self._marker):
             return None
-        body = before[len(self._marker) :]
+        body = before[len(self._marker) :].lstrip()
         commands = tuple(self._commands())
         if not any(character.isspace() for character in body):
             values = tuple(

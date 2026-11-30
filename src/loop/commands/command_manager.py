@@ -372,7 +372,7 @@ class CommandManager:
         if command is None:
             return False
         name, arguments = command
-        self.call(name, arguments, interaction=interaction)
+        self._dispatch(name, arguments, interaction=interaction)
         return True
 
     async def handle_user_command_async(
@@ -405,7 +405,7 @@ class CommandManager:
         if command is None:
             return False
         name, arguments = command
-        await self.call_async(name, arguments, interaction=interaction)
+        await self._dispatch_async(name, arguments, interaction=interaction)
         return True
 
     def is_user_command(self, user_input: str) -> bool:
@@ -464,6 +464,23 @@ class CommandManager:
             ValueError: If a slash-prefixed name is supplied or an interaction required for
                 dispatch is unavailable.
         """
+        self._validate_call_name(name)
+        self._dispatch(
+            name,
+            arguments,
+            interaction=interaction,
+            available_commands=available_commands,
+        )
+
+    def _dispatch(
+        self,
+        name: str,
+        arguments: str,
+        *,
+        interaction: Interaction | None,
+        available_commands: Iterable[Command] | None = None,
+    ) -> None:
+        """Resolve and invoke a command on the synchronous owner."""
         command, active_interaction, context = self._prepare_call(
             name,
             interaction=interaction,
@@ -524,6 +541,23 @@ class CommandManager:
                 it.
             ValueError: If a slash-prefixed name is supplied or required interaction is missing.
         """
+        self._validate_call_name(name)
+        await self._dispatch_async(
+            name,
+            arguments,
+            interaction=interaction,
+            available_commands=available_commands,
+        )
+
+    async def _dispatch_async(
+        self,
+        name: str,
+        arguments: str,
+        *,
+        interaction: Interaction | None,
+        available_commands: Iterable[Command] | None = None,
+    ) -> None:
+        """Resolve and invoke a command through the asynchronous owner."""
         command, active_interaction, context = self._prepare_call(
             name,
             interaction=interaction,
@@ -561,6 +595,11 @@ class CommandManager:
         except (ProblemException, CommandArgumentError, ValidationError) as error:
             self._report_call_failure(name, active_interaction, error)
 
+    def _validate_call_name(self, name: str) -> None:
+        """Reject a marker in a programmatic call name."""
+        if name.startswith("/"):
+            raise ValueError("Command names passed to call() must not start with '/'.")
+
     def _prepare_call(
         self,
         name: str,
@@ -570,8 +609,6 @@ class CommandManager:
         async_dispatch: bool,
     ) -> tuple[Command | None, Interaction | None, CommandContext | None]:
         """Resolve command visibility and build the invocation context on the owner."""
-        if name.startswith("/"):
-            raise ValueError("Command names passed to call() must not start with '/'.")
         active_interaction = interaction if interaction is not None else self._interaction
         capabilities = self.capabilities
         available = self._commands_for(capabilities)

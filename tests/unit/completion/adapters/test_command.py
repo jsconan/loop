@@ -60,16 +60,26 @@ def command_completer(
     return CompletionManager((CommandCompletionAdapter(lambda: commands, providers=(Provider(),)),))
 
 
-def test_command_names_match_fragments_and_replace_the_complete_slash_token():
-    """Command completion matches middle fragments and preserves descriptive metadata."""
+@pytest.mark.parametrize(("marker", "spaces"), [("/", ""), (":", "  ")])
+def test_command_names_match_fragments_and_replace_the_complete_token(marker, spaces):
+    """Name completion accepts spacing after the marker and replaces the whole input prefix."""
 
     def permissions() -> None:
         """Manage permissions."""
 
-    results = complete(command_completer(command_for(permissions)), "/miss")
+    completer = CompletionManager(
+        (CommandCompletionAdapter(lambda: (command_for(permissions),), marker=marker),)
+    )
+    typed = f"{marker}{spaces}miss"
+    results = complete(completer, typed)
 
-    assert [(item.text, item.start_position) for item in results] == [("/permissions", -5)]
+    assert [(item.text, item.start_position) for item in results] == [
+        (f"{marker}permissions", -len(typed))
+    ]
     assert results[0].display_meta_text == "Manage permissions."
+    assert [item.text for item in complete(completer, f"{marker}{spaces}")] == [
+        f"{marker}permissions"
+    ]
 
 
 def test_schema_completion_infers_enum_literal_union_and_boolean_values():
