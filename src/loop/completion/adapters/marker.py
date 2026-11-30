@@ -12,19 +12,19 @@ class MarkerCompletionAdapter(CompletionAdapter):
     """Complete bare, quoted, or bracket-bounded fragments after a configurable marker.
 
     Args:
-        marker (str): Single non-alphanumeric symbol that activates completion.
+        marker (str): Single printable, non-alphanumeric, non-whitespace completion marker.
         provider (CompletionProvider): Lazy source of completion candidates.
 
     Raises:
-        ValueError: If ``marker`` is invalid or a named completion source is invalid or duplicated.
+        ValueError: If the marker is not one printable, non-alphanumeric,
+            non-whitespace character.
     """
 
     _marker: str
     _provider: CompletionProvider
 
     def __init__(self, marker: str, provider: CompletionProvider) -> None:
-        if len(marker) != 1 or marker.isalnum() or marker.isspace():
-            raise ValueError("A completion marker must be one non-alphanumeric character.")
+        self.validate_marker(marker)
         self._marker = marker
         self._provider = provider
 

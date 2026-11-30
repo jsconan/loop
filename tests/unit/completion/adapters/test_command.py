@@ -303,8 +303,8 @@ def test_command_adapter_declarations_expose_markers_and_dynamic_keywords():
     assert adapter.complete(CompletionMatch("", "")) == ()
 
 
-@pytest.mark.parametrize("marker", ["ab", "a", " "])
+@pytest.mark.parametrize("marker", ["ab", "a", " ", "\x1b"])
 def test_command_adapter_rejects_invalid_markers(marker):
-    """Command capabilities reject ambiguous alphanumeric activators."""
+    """Command completion requires a single printable punctuation character or symbol."""
     with pytest.raises(ValueError, match="one non-alphanumeric"):
         CommandCompletionAdapter(lambda: (), marker=marker)

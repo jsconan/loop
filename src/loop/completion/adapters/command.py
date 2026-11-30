@@ -39,7 +39,8 @@ class CommandCompletionAdapter(CompletionAdapter):
             ``get_completion_providers()`` method during construction.
 
     Raises:
-        ValueError: If ``marker`` is not one non-alphanumeric, non-whitespace character.
+        ValueError: If the marker is not one printable, non-alphanumeric,
+            non-whitespace character.
     """
 
     _commands: Callable[[], Iterable[Command]]
@@ -55,8 +56,7 @@ class CommandCompletionAdapter(CompletionAdapter):
         providers: Iterable[object] | None = None,
         capabilities: CommandCapabilityProvider | None = None,
     ) -> None:
-        if len(marker) != 1 or marker.isalnum() or marker.isspace():
-            raise ValueError("A completion marker must be one non-alphanumeric character.")
+        self.validate_marker(marker)
         self._commands = commands
         self._capabilities = capabilities
         self._marker = marker

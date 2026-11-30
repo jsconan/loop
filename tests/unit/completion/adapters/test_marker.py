@@ -56,8 +56,8 @@ def test_marker_completion_quotes_spaces_and_continues_inside_delimiters():
     ]
 
 
-@pytest.mark.parametrize("marker", ["ab", "a", " "])
+@pytest.mark.parametrize("marker", ["ab", "a", " ", "\x1b"])
 def test_marker_adapters_reject_invalid_markers(marker):
-    """Marker capabilities reject ambiguous alphanumeric activators."""
+    """Mention completion requires a single printable punctuation character or symbol."""
     with pytest.raises(ValueError, match="one non-alphanumeric"):
         MarkerCompletionAdapter(marker, lambda: ())
