@@ -112,7 +112,7 @@ def get_command_arguments_model(
 
     Args:
         function (Callable[..., object]): Function whose parameters define the command schema.
-        command_name (str): Slash-free command name used in model and error messages.
+        command_name (str): Unprefixed command name used in model and error messages.
 
     Returns:
         type[BaseModel]: Pydantic model that validates deserialized command arguments.

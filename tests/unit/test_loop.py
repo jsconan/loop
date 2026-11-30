@@ -42,6 +42,7 @@ from loop import (
     PermissionManager,
     PermissionPreset,
     ProblemException,
+    ProjectPathMentionHandler,
     Response,
     ResponseCompleted,
     ResponsePersisted,
@@ -184,6 +185,51 @@ def test_default_loop_routes_async_runner_confirmations_through_yolo(tmp_path):
     permissions.set_yolo(False)
     assert asyncio.run(loop.agent_runner.interaction.confirm_async("Proceed?")) is False
     interaction.confirm_async.assert_awaited_once_with("Proceed?", default=False)
+
+
+@pytest.mark.parametrize("command_marker", ["@", "$"])
+def test_default_loop_rejects_duplicate_input_markers(tmp_path, command_marker):
+    """A command and a mention cannot claim the same input marker."""
+    with pytest.raises(ValueError, match="Command and mention markers must be distinct"):
+        Loop.create_default(
+            loop_backend(),
+            interaction=output_interaction(),
+            working_directory=tmp_path,
+            command_marker=command_marker,
+        )
+
+
+def test_default_loop_rejects_conflicts_with_injected_mention_markers(tmp_path):
+    """An injected handler's marker is reserved for mentions in the conversation."""
+    mentions = MentionManager((ProjectPathMentionHandler(PathHolder(tmp_path), marker="%"),))
+
+    with pytest.raises(ValueError, match="Command and mention markers must be distinct"):
+        Loop.create_default(
+            loop_backend(),
+            interaction=output_interaction(),
+            working_directory=tmp_path,
+            command_marker="%",
+            mention_manager=mentions,
+        )
+
+
+def test_default_loop_validates_input_markers_before_selecting_a_session(tmp_path):
+    """Invalid input syntax leaves the caller's selected session alone."""
+    interaction = output_interaction()
+    sessions = SessionManager(interaction=interaction)
+    original = sessions.session
+
+    with pytest.raises(ValueError, match="one non-alphanumeric"):
+        Loop.create_default(
+            loop_backend(),
+            interaction=interaction,
+            working_directory=tmp_path,
+            session_manager=sessions,
+            session=Session(),
+            command_marker="\x1b",
+        )
+
+    assert sessions.session is original
 
 
 def test_loop_exposes_its_configured_state(tmp_path):
@@ -1047,9 +1093,8 @@ def test_controller_restores_history_once_with_wrapped_interaction(
         session_manager=sessions,
         working_directory=tmp_path,
     )
-    commands = CommandManager(interaction=controller.interaction)
+    commands = CommandManager(interaction=controller.interaction, marker=":")
     controller.bind_command_manager(commands)
-    commands.is_user_command = Mock(side_effect=lambda text: text.startswith(":"))
     if bind_sessions:
         controller.bind_session_manager(sessions)
 
@@ -1511,7 +1556,8 @@ def test_run_reports_each_attached_reference_and_local_remainder(tmp_path):
             truncated=True,
         ),
     )
-    mentions = Mock()
+    mentions = Mock(spec=MentionManager)
+    mentions.markers = frozenset()
     mentions.resolve.return_value = references
     mentions.completion_adapters = ()
     loop = Loop.create_default(
@@ -2591,8 +2637,11 @@ def test_sync_recovery_releases_a_live_pause_without_replaying_history(tmp_path)
     assert loop.session.events == []
 
 
-def test_sync_recovery_commands_report_repeated_failures_without_losing_retry(tmp_path, caplog):
-    """A failed explicit continuation remains retryable after its next authorized attempt fails."""
+@pytest.mark.parametrize("marker", ["/", ":"])
+def test_sync_recovery_commands_report_repeated_failures_without_losing_retry(
+    tmp_path, caplog, marker
+):
+    """Failed recovery remains retryable and displays the configured retry command."""
     interaction = output_interaction()
     interaction.confirm.return_value = False
     sessions = SessionManager(interaction=interaction)
@@ -2609,10 +2658,11 @@ def test_sync_recovery_commands_report_repeated_failures_without_losing_retry(tm
         session_manager=sessions,
         working_directory=tmp_path,
         session_name_generator=LocalSessionNameGenerator(),
+        command_marker=marker,
     )
     loop.agent_runner.compaction.compact_if_needed = Mock(return_value=False)
     loop.register_command_provider(ConversationRecoveryCommands(loop))
-    inputs = iter(("/continue", "/retry", False))
+    inputs = iter((f"{marker}continue", f"{marker}retry", False))
     loop.run(input_source=lambda completer: next(inputs))
     assert sessions.retry_pending
     assert sessions.recovery_pending
@@ -2624,7 +2674,7 @@ def test_sync_recovery_commands_report_repeated_failures_without_losing_retry(tm
     )
     assert (
         interaction.warning.call_args_list.count(
-            call("Recovery remains pending; use /retry to try again.")
+            call(f"Recovery remains pending. Use {marker}retry to try again.")
         )
         == 2
     )
@@ -3519,6 +3569,7 @@ def test_run_can_exit_multi_model_fallback_selection(tmp_path):
 def test_loop_uses_an_injected_mention_registry(tmp_path):
     """Library callers can replace all default mention semantics and completion."""
     mentions = Mock(spec=MentionManager)
+    mentions.markers = frozenset()
     mentions.completion_adapters = ()
     mentions.resolve.return_value = ()
     skill = Skill("review", "Review code.", tmp_path / "skills" / "review" / "SKILL.md")
@@ -3548,6 +3599,7 @@ def test_loop_uses_an_injected_mention_registry(tmp_path):
 def test_loop_leaves_skill_hints_unchanged_after_an_injected_mention_failure(tmp_path):
     """Injected mention failures do not mutate the skill-hint presentation state."""
     mentions = Mock(spec=MentionManager)
+    mentions.markers = frozenset()
     mentions.completion_adapters = ()
     mentions.resolve.side_effect = ValueError("invalid custom reference")
     instructions = InstructionsManager()
@@ -4354,14 +4406,19 @@ def test_run_keeps_handled_commands_out_of_model_history(tmp_path):
     backend.get_response.assert_not_called()
 
 
-@pytest.mark.parametrize("command", ["/exit", "/quit"])
-def test_run_exit_commands_end_the_conversation(command, tmp_path):
-    """Predefined slash exit commands terminate without a backend request."""
+@pytest.mark.parametrize(("marker", "name"), [("/", "exit"), ("/", "quit"), (":", "quit")])
+def test_run_exit_commands_end_the_conversation(marker, name, tmp_path):
+    """Exit commands with the configured marker terminate without a backend request."""
     backend = model_backend(default_model="model", prepare_context=Mock(side_effect=list))
     interaction = MagicMock(spec=Interaction)
-    interaction.prompt.return_value = command
+    interaction.prompt.return_value = f"{marker}{name}"
 
-    loop = Loop.create_default(backend=backend, interaction=interaction, working_directory=tmp_path)
+    loop = Loop.create_default(
+        backend=backend,
+        interaction=interaction,
+        working_directory=tmp_path,
+        command_marker=marker,
+    )
     loop.run()
 
     assert loop.messages == []

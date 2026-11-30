@@ -37,6 +37,15 @@ class MentionManager:
         self._link_marker = link_markers[0] if link_markers else None
 
     @property
+    def markers(self) -> frozenset[str]:
+        """Return the markers reserved by the registered mention handlers.
+
+        Returns:
+            frozenset[str]: Marker characters accepted by this registry.
+        """
+        return frozenset(self._handlers)
+
+    @property
     def completion_adapters(self) -> tuple[CompletionAdapter, ...]:
         """Return completion adapters declared by registered handlers.
 

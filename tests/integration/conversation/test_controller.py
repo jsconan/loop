@@ -255,16 +255,8 @@ def test_async_loop_scopes_prompt_history_to_the_active_conversation(
             tool_registry=registry,
             run_control=controller.control,
             working_directory=tmp_path,
+            command_marker=prefix,
         )
-        if prefix != "/":
-            dispatch = loop.command_manager.handle_user_command_async
-
-            async def dispatch_alternate_command(text, interaction=None):
-                """Dispatch the fixture's alternate syntax through the actual command registry."""
-                return await dispatch("/" + text.removeprefix(prefix), interaction=interaction)
-
-            loop.command_manager.is_user_command = lambda text: text.startswith(prefix)
-            loop.command_manager.handle_user_command_async = dispatch_alternate_command
         if bind_sessions:
             controller.bind_session_manager(sessions)
         controller.bind_command_manager(loop.command_manager)
@@ -341,8 +333,13 @@ def test_async_loop_scopes_prompt_history_to_the_active_conversation(
         assert list(history.load_history_strings()) == [f"{prefix}help"]
 
 
-@pytest.mark.parametrize(("saved", "edit"), [("/help", ""), ("/help", " with details"), ("q", "")])
-def test_native_history_submits_saved_literal_messages_without_dispatch(tmp_path, saved, edit):
+@pytest.mark.parametrize(
+    ("marker", "saved", "edit"),
+    [("/", "/help", ""), ("/", "/help", " with details"), (":", ":help", ""), ("/", "q", "")],
+)
+def test_native_history_submits_saved_literal_messages_without_dispatch(
+    tmp_path, marker, saved, edit
+):
     """Recalled literal messages reach both the model and the supplied history."""
     rendered = StringIO()
     history = FileHistory(tmp_path / "prompt-history")
@@ -392,6 +389,7 @@ def test_native_history_submits_saved_literal_messages_without_dispatch(tmp_path
             tool_registry=registry,
             run_control=controller.control,
             working_directory=tmp_path,
+            command_marker=marker,
         )
         controller.bind_session_manager(sessions)
         controller.bind_command_manager(loop.command_manager)
@@ -406,14 +404,14 @@ def test_native_history_submits_saved_literal_messages_without_dispatch(tmp_path
             try:
                 async with asyncio.timeout(5):
                     await opened.get()
-                    pipe.send_text(f"/resume {session_id}\n")
+                    pipe.send_text(f"{marker}resume {session_id}\n")
                     await opened.get()
-                    pipe.send_text("/help\n")
+                    pipe.send_text(f"{marker}help\n")
                     await opened.get()
                     pipe.send_text(f"\x1b[A\x1b[A{edit}\n")
                     await completed.wait()
                     await opened.get()
-                    pipe.send_text("/help\n")
+                    pipe.send_text(f"{marker}help\n")
                     await opened.get()
                     pipe.send_text("q\n")
                     await asyncio.shield(task)

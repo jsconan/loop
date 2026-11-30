@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, Union, get_args, get_origin
 
 from prompt_toolkit.document import Document
 
+from ...constants import DEFAULT_COMMAND_MARKER
 from ...models import CommandCapabilityProvider
 from ..models import (
     CommandCompletion,
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 
 
 class CommandCompletionAdapter(CompletionAdapter):
-    """Complete registered slash commands and their declarative argument grammars.
+    """Complete registered commands and their declarative argument grammars.
 
     Args:
         commands (Callable[[], Iterable[Command]]): Lazy source of registered commands.
@@ -52,7 +53,7 @@ class CommandCompletionAdapter(CompletionAdapter):
     def __init__(
         self,
         commands: Callable[[], Iterable[Command]],
-        marker: str = "/",
+        marker: str = DEFAULT_COMMAND_MARKER,
         providers: Iterable[object] | None = None,
         capabilities: CommandCapabilityProvider | None = None,
     ) -> None:

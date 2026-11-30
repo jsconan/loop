@@ -107,7 +107,7 @@ def test_recovery_provider_declares_state_gated_async_commands():
     ("continuable", "pending", "warning", "info"),
     [
         (False, False, "There is no run to continue.", None),
-        (True, True, "Recovery remains pending; use /retry to try again.", None),
+        (True, True, "Recovery remains pending. Use /retry to try again.", None),
         (True, False, None, "Run continued."),
     ],
 )
@@ -136,7 +136,7 @@ def test_continue_reports_recovery_results(command_context, continuable, pending
     ("retry_pending", "pending", "warning", "info"),
     [
         (False, False, "There is nothing to retry.", None),
-        (True, True, "Recovery remains pending; use /retry to try again.", None),
+        (True, True, "Recovery remains pending. Use /retry to try again.", None),
         (True, False, None, "Recovery completed."),
     ],
 )
@@ -183,7 +183,7 @@ def test_pause_reports_the_run_control_outcome(command_context, accepted, method
 @pytest.mark.parametrize(
     ("accepted", "method", "message"),
     [
-        (True, "info", "Run stop requested; use /continue to resume it later."),
+        (True, "info", "Run stop requested. Use /continue to resume it later."),
         (False, "warning", "No agent run is active."),
     ],
 )
@@ -197,6 +197,32 @@ def test_stop_reports_the_conversation_outcome(command_context, accepted, method
 
     control.request_stop_run.assert_called_once_with()
     getattr(interaction, method).assert_called_once_with(message)
+
+
+def test_recovery_guidance_uses_the_dispatched_command_marker():
+    """Stop, continue, and retry point users to commands they can submit directly."""
+    interaction = Mock(spec=Interaction)
+    control = Mock(continuable=True, retry_pending=True)
+    control.request_stop_run.return_value = True
+    control.recover_pending_async = AsyncMock(return_value=True)
+    manager = CommandManager(
+        interaction=interaction,
+        providers=(ConversationCommands(control), ConversationRecoveryCommands(control)),
+        marker=":",
+    )
+
+    async def recover():
+        """Exercise both pending recovery notices through actual command dispatch."""
+        assert await manager.handle_user_command_async(":continue")
+        assert await manager.handle_user_command_async(":retry")
+
+    assert manager.handle_user_command(":stop")
+    asyncio.run(recover())
+    interaction.info.assert_called_once_with(
+        "Run stop requested. Use :continue to resume it later."
+    )
+    assert interaction.warning.call_count == 2
+    interaction.warning.assert_called_with("Recovery remains pending. Use :retry to try again.")
 
 
 def test_respond_argument_completes_the_pending_response_values():

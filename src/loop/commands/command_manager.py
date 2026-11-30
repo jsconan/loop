@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..completion import CommandCompletion, CommandCompletionAdapter
+from ..constants import DEFAULT_COMMAND_MARKER
 from ..errors import Problem, ProblemException, log_problem
 from ..interaction import AsyncInteractionInput, Interaction
 from ..models import CommandCapability, CommandCapabilityProvider
@@ -101,13 +102,17 @@ class CommandManager:
             command is always registered.
         providers (Iterable[CommandsProvider] | None): Capability providers registered after
             built-ins and before individual commands, or ``None``.
+        marker (str): Character that starts a user command and activates command completion.
+            Defaults to ``/``.
 
     Raises:
-        ValueError: If a command name is invalid or registered more than once.
+        ValueError: If the marker is not one printable, non-alphanumeric, non-whitespace
+            character, or a command name is invalid or registered more than once.
         CommandRegistrationError: If a function cannot be represented by an argument schema.
     """
 
     _commands: dict[str, Command]
+    _marker: str
     _exit_requested: bool
     _interaction: Interaction | None
     _capability_provider: CommandCapabilityProvider | None
@@ -126,11 +131,19 @@ class CommandManager:
         interaction: Interaction | None = None,
         exit_command_names: tuple[str, ...] | None = ("exit", "quit"),
         providers: Iterable[CommandsProvider] | None = None,
+        *,
+        marker: str = DEFAULT_COMMAND_MARKER,
     ) -> None:
         self._commands = {}
+        self._marker = marker
         self._exit_requested = False
         self._interaction = interaction
         self._capability_provider = None
+        self._completion_adapter = CommandCompletionAdapter(
+            lambda: self.active_commands,
+            marker=marker,
+            capabilities=lambda: self.capabilities,
+        )
         self._async_runner = None
         self._runner_thread = None
         self._runner_lock = Lock()
@@ -141,10 +154,6 @@ class CommandManager:
         )
         self._worker_slots = BoundedSemaphore(_COMMAND_WORKER_COUNT + _COMMAND_WORKER_QUEUE_SIZE)
         self._closed = False
-        self._completion_adapter = CommandCompletionAdapter(
-            lambda: self.active_commands,
-            capabilities=lambda: self.capabilities,
-        )
         self.register(
             CommandRegistration(
                 self.help,
@@ -193,6 +202,15 @@ class CommandManager:
             interaction (Interaction | None): Default interaction to use, or ``None`` to clear it.
         """
         self._interaction = interaction
+
+    @property
+    def marker(self) -> str:
+        """Return the character that introduces a user command.
+
+        Returns:
+            str: Configured command marker.
+        """
+        return self._marker
 
     @property
     def commands(self) -> tuple[Command, ...]:
@@ -272,13 +290,13 @@ class CommandManager:
         description: str | None = None,
         completion: CommandCompletion | None = None,
         capabilities: frozenset[CommandCapability] | None = None,
-    ) -> Callable[..., object]:
-        """Register a command declaration or function, directly or as a decorator.
+    ) -> None:
+        """Register a command declaration or function.
 
         Args:
-            function (CommandRegistration | Callable[..., object] | None): Command,
-                registration, or function to register. Omit it when using options as a decorator.
-            name (str | None): Slash-free command name. Defaults to the function name.
+            function (CommandRegistration | Callable[..., object]): Registration or function to
+                add to the command catalog.
+            name (str | None): Unprefixed command name. Defaults to the function name.
             description (str | None): Display description. Defaults to the docstring summary.
             completion (CommandCompletion | None): Optional shell-like argument completion grammar.
             capabilities (frozenset[CommandCapability] | None): Required runtime capabilities, or
@@ -304,7 +322,7 @@ class CommandManager:
         )
         if (
             not command.name
-            or command.name.startswith("/")
+            or command.name.startswith(self._marker)
             or any(character.isspace() for character in command.name)
         ):
             raise ValueError(f"Invalid command name '{command.name}'.")
@@ -349,7 +367,7 @@ class CommandManager:
         user_input: str,
         interaction: Interaction | None = None,
     ) -> bool:
-        """Classify and dispatch slash-prefixed user input.
+        """Classify and dispatch user input that begins with the configured marker.
 
         Args:
             user_input (str): Stripped user input to classify and dispatch.
@@ -409,7 +427,7 @@ class CommandManager:
         return True
 
     def is_user_command(self, user_input: str) -> bool:
-        """Return whether input uses the registered command syntax.
+        """Return whether input begins with the configured command marker.
 
         Args:
             user_input (str): User input to classify.
@@ -419,19 +437,19 @@ class CommandManager:
         """
         return self.parse_user_command(user_input) is not None
 
-    @staticmethod
-    def parse_user_command(user_input: str) -> tuple[str, str] | None:
-        """Split a slash command into its name and arguments.
+    def parse_user_command(self, user_input: str) -> tuple[str, str] | None:
+        """Split input with the configured command marker into its name and arguments.
 
         Args:
             user_input (str): Input as submitted to the command manager.
 
         Returns:
-            tuple[str, str] | None: Slash-free name and argument text, or None for a message.
+            tuple[str, str] | None: Unprefixed name and argument text, or ``None`` for a message.
+                A marker alone yields an empty name and argument string.
         """
-        if not user_input.startswith("/"):
+        if not user_input.startswith(self._marker):
             return None
-        parts = user_input[1:].split(maxsplit=1)
+        parts = user_input[len(self._marker) :].split(maxsplit=1)
         name = parts[0] if parts else ""
         arguments = parts[1].strip() if len(parts) == 2 else ""
         return name, arguments
@@ -444,10 +462,10 @@ class CommandManager:
         interaction: Interaction | None = None,
         available_commands: Iterable[Command] | None = None,
     ) -> None:
-        """Dispatch a command call by its slash-free registered name.
+        """Dispatch a command call by its unprefixed registered name.
 
         Args:
-            name (str): Slash-free registered command name.
+            name (str): Unprefixed registered command name.
             arguments (str): Shell-like positional and ``name=value`` argument text.
             interaction (Interaction | None): Invocation interaction overriding the default.
             available_commands (Iterable[Command] | None): Context-filtered catalog shown by a help
@@ -461,8 +479,8 @@ class CommandManager:
                 this caller is in an event loop or cannot safely use the owned runner.
             ValidationError: If arguments fail schema validation and no interaction is available
                 to report it.
-            ValueError: If a slash-prefixed name is supplied or an interaction required for
-                dispatch is unavailable.
+            ValueError: If the name starts with the configured marker or an interaction required
+                for dispatch is unavailable.
         """
         self._validate_call_name(name)
         self._dispatch(
@@ -521,7 +539,7 @@ class CommandManager:
         """Dispatch async callbacks on the owner and sync callbacks through bounded workers.
 
         Args:
-            name (str): Slash-free registered command name.
+            name (str): Unprefixed registered command name.
             arguments (str): Shell-like positional and ``name=value`` argument text.
             interaction (Interaction | None): Invocation interaction overriding the default.
             available_commands (Iterable[Command] | None): Context-filtered catalog shown by a
@@ -539,7 +557,8 @@ class CommandManager:
                 through the interaction before callback execution.
             ValidationError: If arguments fail schema validation without an interaction to report
                 it.
-            ValueError: If a slash-prefixed name is supplied or required interaction is missing.
+            ValueError: If the name starts with the configured marker or required interaction is
+                missing.
         """
         self._validate_call_name(name)
         await self._dispatch_async(
@@ -582,9 +601,9 @@ class CommandManager:
                             code="command.loop_mismatch",
                             title="Command event loop mismatch",
                             detail=(
-                                f"Command '/{command.name}' returned a future attached to a "
-                                "different event loop. Return a coroutine that can run on the "
-                                "command manager's loop."
+                                f"Command '{self._marker}{command.name}' returned a future "
+                                "attached to a different event loop. Return a coroutine that can "
+                                "run on the command manager's loop."
                             ),
                             operation=command.name,
                         )
@@ -597,8 +616,10 @@ class CommandManager:
 
     def _validate_call_name(self, name: str) -> None:
         """Reject a marker in a programmatic call name."""
-        if name.startswith("/"):
-            raise ValueError("Command names passed to call() must not start with '/'.")
+        if name.startswith(self._marker):
+            raise ValueError(
+                f"Command names passed to call() must not start with '{self._marker}'."
+            )
 
     def _prepare_call(
         self,
@@ -620,7 +641,10 @@ class CommandManager:
                 Problem(
                     code="command.unknown",
                     title="Unknown command",
-                    detail=f"Unknown command '/{name}'. Type /help for available commands.",
+                    detail=(
+                        f"Unknown command '{self._marker}{name}'. "
+                        f"Type {self._marker}help for available commands."
+                    ),
                     severity="warning",
                     operation=name,
                 )
@@ -641,6 +665,7 @@ class CommandManager:
                 ),
                 capabilities=capabilities,
                 execution_mode="async" if async_dispatch else "sync",
+                marker=self._marker,
                 _blocking_runner=self.run_blocking_async if async_dispatch else None,
             )
         return command, active_interaction, context
@@ -673,7 +698,7 @@ class CommandManager:
                 error,
                 code="command.invalid_arguments",
                 title="Invalid command arguments",
-                detail=f"Invalid arguments for command '/{name}': {error}",
+                detail=f"Invalid arguments for command '{self._marker}{name}': {error}",
                 severity="warning",
                 operation=name,
             )
@@ -700,7 +725,7 @@ class CommandManager:
                 code="command.async_required",
                 title="Asynchronous command invocation required",
                 detail=(
-                    f"Command '/{name}' cannot run through this synchronous call. Use "
+                    f"Command '{self._marker}{name}' cannot run through this synchronous call. Use "
                     "await manager.call_async(...) or "
                     "await manager.handle_user_command_async(...) from the running event loop."
                 ),
@@ -721,9 +746,9 @@ class CommandManager:
                     code="command.context_relay_unavailable",
                     title="Command context relay unavailable",
                     detail=(
-                        f"Synchronous command '/{command.name}' uses an interaction that does not "
-                        "relay worker calls. Dispatch it through SessionController or provide an "
-                        "owner-routed interaction."
+                        f"Synchronous command '{self._marker}{command.name}' uses an interaction "
+                        "that does not relay worker calls. Dispatch it through SessionController "
+                        "or provide an owner-routed interaction."
                     ),
                     operation=command.name,
                 )
@@ -732,7 +757,7 @@ class CommandManager:
             command.invoke,
             arguments,
             context,
-            _operation=f"command '/{command.name}'",
+            _operation=f"command '{self._marker}{command.name}'",
         )
 
     async def run_blocking_async(
@@ -872,12 +897,16 @@ class CommandManager:
         if interaction is None:
             raise ValueError("Command dispatch requires an Interaction.")
         interaction.warning(
-            f"Command '/{name}' is unavailable in the current conversation state. "
-            "Type /help to see commands that can run now."
+            f"Command '{self._marker}{name}' is unavailable in the current conversation state. "
+            f"Type {self._marker}help to see commands that can run now."
         )
 
     def help(self, context: CommandContext) -> None:
-        """Display the command catalog available in the current dispatch context."""
+        """Display available commands with the configured marker.
+
+        Args:
+            context (CommandContext): Current command catalog and interaction.
+        """
         available_commands = (
             context.available_commands if context.available_commands is not None else self.commands
         )
@@ -885,4 +914,4 @@ class CommandManager:
             available_commands,
             key=lambda command: command.name.casefold(),
         )
-        context.interaction.table(commands, title="Available commands:", prefix="  /")
+        context.interaction.table(commands, title="Available commands:", prefix=f"  {self._marker}")

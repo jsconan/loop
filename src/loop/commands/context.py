@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..constants import DEFAULT_COMMAND_MARKER
 from ..errors import Problem, ProblemException
 from ..models import CommandCapability
 
@@ -27,6 +28,7 @@ class CommandContext:
             context. ``None`` means that command availability is unrestricted.
         execution_mode (Literal["sync", "async"]): Dispatch API owning the command invocation.
             Defaults to ``"sync"`` for contexts assembled outside a manager.
+        marker (str): Configured marker for displaying command invocations. Defaults to ``/``.
         _blocking_runner (Callable[..., Awaitable[Any]] | None): Manager-owned bounded worker
             used by async commands for synchronous leaf operations. Set by ``CommandManager``.
     """
@@ -36,6 +38,7 @@ class CommandContext:
     available_commands: tuple[Command, ...] | None = None
     capabilities: frozenset[CommandCapability] | None = None
     execution_mode: Literal["sync", "async"] = "sync"
+    marker: str = DEFAULT_COMMAND_MARKER
     _blocking_runner: Callable[..., Awaitable[Any]] | None = field(
         default=None,
         repr=False,

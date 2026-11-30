@@ -302,7 +302,9 @@ class ConversationCommands:
             context (CommandContext): Interaction used to report the outcome.
         """
         if self._control.request_stop_run():
-            context.interaction.info("Run stop requested; use /continue to resume it later.")
+            context.interaction.info(
+                f"Run stop requested. Use {context.marker}continue to resume it later."
+            )
         else:
             context.interaction.warning("No agent run is active.")
 
@@ -507,7 +509,9 @@ class ConversationRecoveryCommands:
             context.interaction.warning("There is no run to continue.")
             return
         if await self._control.recover_pending_async():
-            context.interaction.warning("Recovery remains pending; use /retry to try again.")
+            context.interaction.warning(
+                f"Recovery remains pending. Use {context.marker}retry to try again."
+            )
         else:
             context.interaction.info("Run continued.")
 
@@ -524,6 +528,8 @@ class ConversationRecoveryCommands:
             context.interaction.warning("There is nothing to retry.")
             return
         if await self._control.recover_pending_async(retry=True):
-            context.interaction.warning("Recovery remains pending; use /retry to try again.")
+            context.interaction.warning(
+                f"Recovery remains pending. Use {context.marker}retry to try again."
+            )
         else:
             context.interaction.info("Recovery completed.")

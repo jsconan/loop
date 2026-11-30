@@ -31,7 +31,7 @@ class Command:
 
     Args:
         function (Callable[..., Any]): Python function invoked for the command.
-        name (str | None): Slash-free public name, or ``None`` to derive it at registration.
+        name (str | None): Unprefixed public name, or ``None`` to derive it at registration.
         description (str | None): Display description, or ``None`` to derive it from the docstring.
         arguments_model (type[BaseModel] | None): Pydantic model used to validate arguments after
             registration, or ``None`` for a passive declaration.
@@ -166,7 +166,7 @@ class Command:
                     code="command.context_relay_unavailable",
                     title="Command context relay unavailable",
                     detail=(
-                        f"Synchronous command '/{self.name}' requires CommandManager's "
+                        f"Synchronous command '{self.name}' requires CommandManager's "
                         "owner-routed context when called asynchronously."
                     ),
                     operation=self.name,
@@ -184,7 +184,7 @@ class Command:
                     code="command.loop_mismatch",
                     title="Command event loop mismatch",
                     detail=(
-                        f"Command '/{self.name}' returned a future attached to a different "
+                        f"Command '{self.name}' returned a future attached to a different "
                         "event loop."
                     ),
                     operation=self.name,

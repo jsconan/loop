@@ -254,8 +254,9 @@ def test_command_sync_call_rejects_async_and_awaitable_results():
     assert captured.value.problem.code == "command.async_required"
 
 
-def test_capabilities_filter_dispatch_and_consume_inactive_slash_commands():
-    """Active commands run immediately while inactive and unknown slash input is consumed."""
+@pytest.mark.parametrize("marker", ["/", ":"])
+def test_capabilities_filter_dispatch_and_consume_inactive_commands(marker):
+    """The configured marker retains capability checks and consumes unavailable commands."""
     interaction = Mock(spec=Interaction)
     calls = []
 
@@ -269,7 +270,7 @@ def test_capabilities_filter_dispatch_and_consume_inactive_slash_commands():
     def idle_only() -> None:
         """Represent a command that requires an idle session owner."""
 
-    manager = CommandManager(interaction=interaction)
+    manager = CommandManager(interaction=interaction, marker=marker)
     manager.register(
         CommandRegistration(
             immediate,
@@ -289,21 +290,22 @@ def test_capabilities_filter_dispatch_and_consume_inactive_slash_commands():
         )
     )
 
-    assert manager.handle_user_command("/idle_only") is True
-    assert manager.handle_user_command("/missing") is True
-    assert manager.handle_user_command("/immediate") is True
+    assert manager.handle_user_command(f"{marker}idle_only") is True
+    assert manager.handle_user_command(f"{marker}missing") is True
+    assert manager.handle_user_command(f"{marker}immediate") is True
     assert calls == ["immediate"]
     interaction.warning.assert_called_once_with(
-        "Command '/idle_only' is unavailable in the current conversation state. "
-        "Type /help to see commands that can run now."
+        f"Command '{marker}idle_only' is unavailable in the current conversation state. "
+        f"Type {marker}help to see commands that can run now."
     )
     assert interaction.report.call_args.args[0].detail == (
-        "Unknown command '/missing'. Type /help for available commands."
+        f"Unknown command '{marker}missing'. Type {marker}help for available commands."
     )
 
 
-def test_help_and_completion_share_context_capability_filtering():
-    """Help and slash completion expose the same capability-filtered command catalog."""
+@pytest.mark.parametrize("marker", ["/", ":"])
+def test_help_and_completion_share_context_capability_filtering(marker):
+    """Help and completion use the same marker and capability-filtered command catalog."""
     interaction = Mock(spec=Interaction)
 
     def hidden() -> None:
@@ -312,7 +314,7 @@ def test_help_and_completion_share_context_capability_filtering():
     def readable() -> None:
         """Remain available to inspect the active context."""
 
-    manager = CommandManager(interaction=interaction)
+    manager = CommandManager(interaction=interaction, marker=marker)
     manager.register(hidden)
     manager.register(
         CommandRegistration(
@@ -326,12 +328,13 @@ def test_help_and_completion_share_context_capability_filtering():
         "help",
         "readable",
     ]
-    assert manager.handle_user_command("/help", interaction) is True
+    assert manager.handle_user_command(f"{marker}help", interaction) is True
     visible = [item.name for item in interaction.table.call_args.args[0]]
     assert visible == ["help", "readable"]
+    assert interaction.table.call_args.kwargs["prefix"] == f"  {marker}"
     completion = CompletionManager((manager.completion_adapter,))
-    suggestions = list(completion.get_completions(Document("/"), CompleteEvent()))
-    assert {item.text for item in suggestions} == {"/help", "/readable"}
+    suggestions = list(completion.get_completions(Document(marker), CompleteEvent()))
+    assert {item.text for item in suggestions} == {f"{marker}help", f"{marker}readable"}
 
 
 def test_manager_registers_provider_completion_sources():
@@ -403,10 +406,13 @@ def test_register_retains_explicit_and_function_declared_completion_metadata():
     assert manager.commands[-1].completion is inherited
 
 
-@pytest.mark.parametrize("name", ["", "/test", "bad name", "bad\tname"])
-def test_register_rejects_invalid_command_names(name):
-    """Declared command names must be useful slash-free tokens without whitespace."""
-    manager = CommandManager()
+@pytest.mark.parametrize(
+    ("marker", "name"),
+    [("/", ""), ("/", "/test"), (":", ":test"), ("/", "bad name"), ("/", "bad\tname")],
+)
+def test_register_rejects_invalid_command_names(marker, name):
+    """Registration rejects empty names, whitespace, and names starting with the active marker."""
+    manager = CommandManager(marker=marker)
 
     with pytest.raises(ValueError, match="Invalid command name"):
         manager.register(
@@ -472,10 +478,11 @@ def test_register_rejects_missing_descriptions_and_invalid_parameters():
         manager.register(untyped)
 
 
-def test_handle_user_command_deserializes_arguments_and_injects_context():
-    """Slash input detects a command while dispatch uses its slash-free name and typed values."""
+@pytest.mark.parametrize(("marker", "other_marker"), [("/", ":"), (":", "/")])
+def test_handle_user_command_deserializes_arguments_and_injects_context(marker, other_marker):
+    """The configured marker selects dispatch by unprefixed name with typed arguments."""
     interaction = Mock(spec=Interaction)
-    manager = CommandManager(interaction=interaction)
+    manager = CommandManager(interaction=interaction, marker=marker)
 
     calls = []
 
@@ -483,15 +490,17 @@ def test_handle_user_command_deserializes_arguments_and_injects_context():
         """Inspect one invocation."""
         assert context.interaction is interaction
         assert context.execution_mode == "sync"
+        assert context.marker == marker
         calls.append((context.name, count))
 
     manager.register(inspect_context)
 
-    assert manager.is_user_command("ordinary /inspect_context") is False
-    assert manager.is_user_command("/inspect_context 3") is True
-    assert manager.is_user_command("/") is True
-    assert manager.handle_user_command("ordinary /inspect_context") is False
-    assert manager.handle_user_command("/inspect_context 3") is True
+    assert manager.is_user_command(f"ordinary {marker}inspect_context") is False
+    assert manager.is_user_command(f"{marker}inspect_context 3") is True
+    assert manager.is_user_command(marker) is True
+    assert manager.handle_user_command(f"ordinary {marker}inspect_context") is False
+    assert manager.handle_user_command(f"{other_marker}inspect_context 3") is False
+    assert manager.handle_user_command(f"{marker}inspect_context 3") is True
     assert manager.call("inspect_context", "count=4") is None
     assert calls == [("inspect_context", 3), ("inspect_context", 4)]
 
@@ -655,15 +664,15 @@ def test_call_async_consumes_an_unknown_command_after_reporting_it():
 def test_handle_user_command_async_reports_a_repeated_marker():
     """Malformed async input reports an unknown command and leaves the exit command untouched."""
     interaction = Mock(spec=Interaction)
-    manager = CommandManager(interaction=interaction)
+    manager = CommandManager(interaction=interaction, marker=":")
 
-    assert asyncio.run(manager.handle_user_command_async("//exit")) is True
+    assert asyncio.run(manager.handle_user_command_async("::exit")) is True
     assert manager.exit_requested is False
     interaction.report.assert_called_once()
     assert interaction.report.call_args.args[0].code == "command.unknown"
-    assert "Unknown command '//exit'." in interaction.report.call_args.args[0].detail
+    assert "Unknown command '::exit'." in interaction.report.call_args.args[0].detail
     with pytest.raises(ValueError, match="must not start"):
-        asyncio.run(manager.call_async("/exit"))
+        asyncio.run(manager.call_async(":exit"))
 
 
 def test_async_dispatch_awaits_native_commands_on_the_owner_loop():
@@ -1125,40 +1134,42 @@ def test_handle_user_command_async_preserves_worker_keyboard_interrupt(monkeypat
     asyncio.run(scenario())
 
 
-def test_handle_user_command_reports_invalid_and_unknown_commands():
-    """Invalid arguments and unknown slash commands, including a bare slash, are reported."""
+@pytest.mark.parametrize("marker", ["/", ":"])
+def test_handle_user_command_reports_invalid_and_unknown_commands(marker):
+    """Invalid arguments and unknown commands show the active marker, including bare input."""
     interaction = Mock(spec=Interaction)
-    manager = CommandManager(interaction=interaction)
+    manager = CommandManager(interaction=interaction, marker=marker)
 
     def pair(first: int, second: int) -> None:
         """Add a pair."""
 
     manager.register(pair)
 
-    assert manager.handle_user_command("/pair invalid") is True
+    assert manager.handle_user_command(f"{marker}pair invalid") is True
     assert interaction.report.call_args.args[0].detail.startswith(
-        "Invalid arguments for command '/pair'"
+        f"Invalid arguments for command '{marker}pair'"
     )
-    assert manager.handle_user_command("/pair unknown=1") is True
+    assert manager.handle_user_command(f"{marker}pair unknown=1") is True
     assert "Unknown parameter 'unknown'" in interaction.report.call_args.args[0].detail
-    assert manager.handle_user_command("/missing argument") is True
+    assert manager.handle_user_command(f"{marker}missing argument") is True
     assert interaction.report.call_args.args[0].detail == (
-        "Unknown command '/missing'. Type /help for available commands."
+        f"Unknown command '{marker}missing'. Type {marker}help for available commands."
     )
-    assert manager.handle_user_command("/") is True
+    assert manager.handle_user_command(marker) is True
     assert interaction.report.call_args.args[0].detail == (
-        "Unknown command '/'. Type /help for available commands."
+        f"Unknown command '{marker}'. Type {marker}help for available commands."
     )
-    assert manager.handle_user_command("//exit") is True
+    assert manager.handle_user_command(f"{marker}{marker}exit") is True
     assert manager.exit_requested is False
     assert interaction.report.call_args.args[0].detail == (
-        "Unknown command '//exit'. Type /help for available commands."
+        f"Unknown command '{marker}{marker}exit'. Type {marker}help for available commands."
     )
 
 
-def test_call_requires_interaction_only_when_dispatch_needs_it():
+@pytest.mark.parametrize("marker", ["/", ":"])
+def test_call_requires_interaction_only_when_dispatch_needs_it(marker):
     """Context-free calls work alone while contextual, unknown, and invalid calls need output."""
-    manager = CommandManager()
+    manager = CommandManager(marker=marker)
 
     plain_called = []
 
@@ -1185,7 +1196,7 @@ def test_call_requires_interaction_only_when_dispatch_needs_it():
     with pytest.raises(ValidationError):
         manager.call("count", "invalid")
     with pytest.raises(ValueError, match="must not start"):
-        manager.call("/plain")
+        manager.call(f"{marker}plain")
 
 
 def test_help_is_mandatory_and_displays_the_complete_sorted_catalog():

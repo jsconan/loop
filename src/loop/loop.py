@@ -15,6 +15,7 @@ from .backend import Backend, GenerationHyperparameters
 from .commands import CommandManager, CommandsProvider
 from .compaction import CompactionCommands, ContextCompaction
 from .completion import (
+    CompletionAdapter,
     CompletionManager,
     CompletionValue,
     MarkerCompletionAdapter,
@@ -139,6 +140,7 @@ class Loop:
         on_model_select: Callable[[str], None] | None = None,
         instructions_manager: InstructionsManager | None = None,
         interaction: Interaction | None = None,
+        command_marker: str = constants.DEFAULT_COMMAND_MARKER,
         permission_manager: PermissionManager | None = None,
         tool_registry: ToolRegistry | None = None,
         mention_manager: MentionManager | None = None,
@@ -173,6 +175,8 @@ class Loop:
                 service, or ``None`` to discover one for the workspace.
             interaction (Interaction | None): User interaction service. Confirmation decisions
                 follow the configured permission manager, including YOLO mode.
+            command_marker (str): Single printable, non-alphanumeric, non-whitespace character
+                for user command dispatch and completion. Defaults to ``/``.
             permission_manager (PermissionManager | None): Tool authorization service.
             tool_registry (ToolRegistry | None): Tools exposed by the default agent.
             mention_manager (MentionManager | None): Mention resolution service.
@@ -198,7 +202,18 @@ class Loop:
 
         Returns:
             Loop: Fully assembled interactive application.
+
+        Raises:
+            ValueError: If the command marker is invalid or collides with a mention marker.
         """
+        CompletionAdapter.validate_marker(command_marker)
+        mention_markers = (
+            (constants.DEFAULT_PATH_MARKER, constants.DEFAULT_SKILL_MARKER)
+            if mention_manager is None
+            else mention_manager.markers
+        )
+        if command_marker in mention_markers:
+            raise ValueError("Command and mention markers must be distinct.")
         if session_manager is not None:
             configured_sessions = session_manager
             if session:
@@ -253,7 +268,10 @@ class Loop:
                 )
             )
             configured_permissions.recorder = configured_sessions
-            configured_commands = CommandManager(interaction=configured_interaction)
+            configured_commands = CommandManager(
+                interaction=configured_interaction,
+                marker=command_marker,
+            )
             configured_sessions.set_async_blocking_runner(configured_commands.run_blocking_async)
             configured_permissions.set_async_blocking_runner(configured_commands.run_blocking_async)
         configured_agent = Agent(
@@ -838,8 +856,9 @@ class Loop:
                     except SyncRecoveryRequested as request:
                         pending = self.recover_pending(retry=request.retry)
                         if pending:
+                            marker = self._command_manager.marker
                             self._interaction.warning(
-                                "Recovery remains pending; use /retry to try again."
+                                f"Recovery remains pending. Use {marker}retry to try again."
                             )
                         else:
                             self._interaction.info(
