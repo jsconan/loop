@@ -352,7 +352,7 @@ class Loop:
         if skill_hints_enabled:
             completion_adapters.append(
                 MarkerCompletionAdapter(
-                    "$",
+                    constants.DEFAULT_SKILL_MARKER,
                     lambda: tuple(
                         CompletionValue(skill.name, skill.description)
                         for skill in configured_instructions.skill_manager.skills
@@ -856,17 +856,9 @@ class Loop:
                     continue
                 if self._skill_hints_enabled:
                     try:
-                        skill_mentions = tuple(
-                            dict.fromkeys(
-                                mention.value
-                                for mention in parse_mentions(
-                                    user_input,
-                                    {"$": self._instructions_manager.skill_manager.names},
-                                )
-                            )
-                        )
                         if not self._instructions_manager.set_skill_catalog_priorities(
-                            skill_mentions, self.agent
+                            self._mentioned_skills(user_input, constants.DEFAULT_SKILL_MARKER),
+                            self.agent,
                         ):
                             self._interaction.warning(
                                 "Referenced skill metadata could not fit in the instruction "
@@ -1004,17 +996,9 @@ class Loop:
                     continue
                 if self._skill_hints_enabled:
                     try:
-                        skill_mentions = tuple(
-                            dict.fromkeys(
-                                mention.value
-                                for mention in parse_mentions(
-                                    user_input,
-                                    {"$": self._instructions_manager.skill_manager.names},
-                                )
-                            )
-                        )
                         if not await self._instructions_manager.set_skill_catalog_priorities_async(
-                            skill_mentions, self.agent
+                            self._mentioned_skills(user_input, constants.DEFAULT_SKILL_MARKER),
+                            self.agent,
                         ):
                             self._interaction.warning(
                                 "Referenced skill metadata could not fit in the instruction "
@@ -1180,6 +1164,12 @@ class Loop:
         if window is None:
             return session.model or preference
         return None if window.follows_default and backend_default else window.model
+
+    def _mentioned_skills(self, user_input: str, marker: str) -> tuple[str, ...]:
+        """Return unique skill names mentioned with the configured hint marker."""
+        candidates = {marker: self._instructions_manager.skill_manager.names}
+        mentions = parse_mentions(user_input, candidates)
+        return tuple(dict.fromkeys(mention.value for mention in mentions))
 
     def _clear_skill_catalog_priorities(self) -> None:
         """Clear request-scoped skill priorities without masking the preceding outcome."""

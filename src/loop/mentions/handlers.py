@@ -165,7 +165,7 @@ class ProjectPathMentionHandler(MentionHandler):
     def __init__(
         self,
         working_directory: PathReference,
-        marker: str = "@",
+        marker: str = constants.DEFAULT_PATH_MARKER,
         *,
         sync_blocking_runner: Callable[..., Any] | None = None,
         async_blocking_runner: Callable[..., Awaitable[Any]] | None = None,
@@ -490,7 +490,11 @@ class SkillMentionHandler(MentionHandler):
     _marker: str
     _completion_adapter: MarkerCompletionAdapter
 
-    def __init__(self, instructions_manager: InstructionsManager, marker: str = "$") -> None:
+    def __init__(
+        self,
+        instructions_manager: InstructionsManager,
+        marker: str = constants.DEFAULT_SKILL_MARKER,
+    ) -> None:
         self._instructions_manager = instructions_manager
         self._marker = marker
         self._completion_adapter = MarkerCompletionAdapter(marker, self._completion_values)
