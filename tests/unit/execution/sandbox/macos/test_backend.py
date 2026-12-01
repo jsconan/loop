@@ -3354,11 +3354,13 @@ def test_backend_deadline_during_granted_tree_walk_prevents_launch(monkeypatch, 
         (tmp_path / f"file-{index}").write_text("ordinary", encoding="utf-8")
     clock = MagicMock(return_value=time.monotonic())
     monkeypatch.setattr("loop.execution.sandbox.macos.backend.time.monotonic", clock)
+    monkeypatch.setattr("loop.permissions.protection.time", SimpleNamespace(monotonic=clock))
     original_scandir = os.scandir
+    workspace_identity = tmp_path.stat()
 
     def slow_scandir(path):
         """Delay entry enumeration only for the granted workspace."""
-        if not isinstance(path, int) and Path(path) == tmp_path:
+        if isinstance(path, int) and os.path.samestat(os.fstat(path), workspace_identity):
             clock.return_value += 0.04
         return original_scandir(path)
 
@@ -4216,9 +4218,8 @@ def test_backend_rejects_symlink_replacement_at_preflight(monkeypatch, tmp_path)
     tmp_path.rename(real)
     tmp_path.symlink_to(real, target_is_directory=True)
     monkeypatch.setattr(SandboxRequest, "paths_are_current", lambda self: True)
-    monkeypatch.setattr(macos_backend, "inspect_hardlink_aliases", lambda *_args, **_kwargs: {})
     result = MacOSSeatbeltBackend().run(value)
-    assert "not a real directory" in result.detail
+    assert "requires canonical absolute roots" in result.detail
 
 
 def test_backend_walks_nested_directories(monkeypatch, tmp_path):
@@ -4236,12 +4237,15 @@ def test_backend_walks_nested_directories(monkeypatch, tmp_path):
 def test_backend_detects_root_replacement_during_walk(monkeypatch, tmp_path):
     """A writable root replaced during its walk fails before launcher validation."""
     original_scandir = os.scandir
+    original_identity = tmp_path.stat()
 
     class ReplacingScan:
         """Replace the workspace pathname when its directory scan closes."""
 
         def __init__(self, path):
-            self.path = Path(path) if not isinstance(path, int) else None
+            self.workspace = isinstance(path, int) and os.path.samestat(
+                os.fstat(path), original_identity
+            )
             self.scan = original_scandir(path)
 
         def __enter__(self):
@@ -4249,7 +4253,7 @@ def test_backend_detects_root_replacement_during_walk(monkeypatch, tmp_path):
 
         def __exit__(self, *args):
             result = self.scan.__exit__(*args)
-            if self.path == tmp_path:
+            if self.workspace:
                 old = tmp_path.with_name(tmp_path.name + "-old")
                 tmp_path.rename(old)
                 tmp_path.mkdir()
@@ -4257,7 +4261,7 @@ def test_backend_detects_root_replacement_during_walk(monkeypatch, tmp_path):
 
     monkeypatch.setattr("loop.execution.sandbox.macos.backend.os.scandir", ReplacingScan)
     result = MacOSSeatbeltBackend().run(request(tmp_path))
-    assert "changed during preflight" in result.detail
+    assert "Alias inventory directory changed" in result.detail
 
 
 @pytest.mark.parametrize("states", [(True, False), (True, True, False), (True, True, True, False)])
@@ -4879,14 +4883,20 @@ def test_backend_refuses_hardlink_published_during_exact_file_admission(tmp_path
     source.write_text("read-only")
     target = tmp_path / ".coverage"
     native = request(tmp_path, read_roots=(outside,), write_roots=(), write_files=(target,))
-    inspect = macos_backend.inspect_hardlink_aliases
+    scandir = os.scandir
+    workspace_identity = tmp_path.stat()
 
-    def publish_link_then_inspect(roots, deadline, *, scratch):
+    def publish_link_then_inspect(directory):
         """Publish an owned fixture alias after the first identity check."""
-        target.hardlink_to(source)
-        return inspect(roots, deadline, scratch=scratch)
+        if (
+            isinstance(directory, int)
+            and os.path.samestat(os.fstat(directory), workspace_identity)
+            and not target.exists()
+        ):
+            target.hardlink_to(source)
+        return scandir(directory)
 
-    monkeypatch.setattr(macos_backend, "inspect_hardlink_aliases", publish_link_then_inspect)
+    monkeypatch.setattr(os, "scandir", publish_link_then_inspect)
     result = MacOSSeatbeltBackend().run(native)
 
     assert result.outcome is SandboxOutcome.INVALID
@@ -4896,10 +4906,10 @@ def test_backend_refuses_hardlink_published_during_exact_file_admission(tmp_path
 
 
 @pytest.mark.parametrize(
-    "link", ["same-runtime", "cross-inventory", "private-link", "private-hardlink"]
+    "link", ["same-runtime", "cross-read-roots", "mixed-scope", "private-link", "private-hardlink"]
 )
 def test_configured_runtime_inventory_accounts_for_every_alias(tmp_path, monkeypatch, link):
-    """Disjoint runtime inventories preserve ordinary links and refuse unsafe aliases."""
+    """Read scopes share one alias view while mixed or protected aliases are refused."""
     runtime = tmp_path.parent / "runtime"
     runtime.mkdir()
     original = runtime / "original"
@@ -4922,16 +4932,17 @@ def test_configured_runtime_inventory_accounts_for_every_alias(tmp_path, monkeyp
             read_roots=(runtime,),
             policy_read_roots=(runtime,),
             permission_revision=0,
+            write_roots=(tmp_path,) if link == "mixed-scope" else (),
         )
     )
-    if link == "same-runtime":
+    if link in {"same-runtime", "cross-read-roots"}:
         assert result.outcome is SandboxOutcome.COMPLETED
         launch.assert_called_once()
     else:
         assert result.outcome is SandboxOutcome.INVALID
         assert not result.possible_effects
         expected = {
-            "cross-inventory": "Incomplete hardlink aliases",
+            "mixed-scope": "read/write scopes",
             "private-link": "hard-protected symlink",
             "private-hardlink": "unsafe hardlinked file",
         }

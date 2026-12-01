@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
+import tempfile
 import time
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from .. import constants
 
@@ -22,8 +25,7 @@ PRIVATE_READ_COMPONENTS = (
 )
 _PRIVATE_READ_FOLDED = frozenset(name.casefold() for name in PRIVATE_READ_COMPONENTS)
 ENVIRONMENT_TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
-_MAX_ALIAS_RECORDS = 100_000
-_MAX_SCRATCH_RESCANS = 2
+_DIRECTORY_SPOOL_MEMORY_BYTES = 1024 * 1024
 
 
 def is_environment_value(name: str) -> bool:
@@ -140,13 +142,24 @@ class IncompleteHardlinkAliases(ValueError):
         super().__init__(f"{message} {detail}" if detail else message)
 
 
+class _AliasInventoryChanged(ValueError):
+    """Signal that a new snapshot is required within the same authority and deadline."""
+
+
 @contextmanager
-def _open_peer_directory(path: Path, flags: int) -> Generator[int, None, None]:
-    """Open each path component without following symlinks, keeping one parent pinned."""
+def _open_alias_directory(
+    path: Path, flags: int, parent: int | None = None
+) -> Generator[int, None, None]:
+    """Open a no-follow path from the filesystem root or a pinned admitted root."""
     search_flags = flags | getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
-    descriptor = os.open(path.anchor, search_flags)
+    if parent is None:
+        descriptor = os.open(path.anchor, search_flags)
+        components = path.parts[1:]
+    else:
+        descriptor = os.dup(parent)
+        components = path.parts
     try:
-        for component in path.parts[1:]:
+        for component in components:
             child = os.open(component, search_flags, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = child
@@ -173,6 +186,25 @@ def _inventory_state(details: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _walk_alias_directories(first: Generator) -> None:
+    """Drive depth-first directory iterators without using Python call stack depth."""
+    pending = [first]
+    child_result = None
+    try:
+        while pending:
+            try:
+                child = pending[-1].send(child_result)
+            except StopIteration as finished:
+                pending.pop()
+                child_result = finished.value
+            else:
+                pending.append(child)
+                child_result = None
+    finally:
+        for directory in reversed(pending):
+            directory.close()
+
+
 @dataclass
 class _LinkGroup:
     """Keep one metadata observation for an inode and its distinct physical names."""
@@ -187,51 +219,97 @@ class HardlinkInventory:
 
     Args:
         deadline (float): Absolute monotonic deadline for traversal and verification.
-        scratch (Path | None): Bound scratch root whose membership alone can trigger a retry.
-        max_records (int): Directory and hardlink record limit shared by scans and retries.
+        scratch (Path | None): Bound scratch root that must retain its initial identity.
+        directories (BinaryIO): Private, seekable storage for directory checkpoints.
     """
 
     _deadline: float
     _scratch: Path | None
     _scratch_identity: tuple[int, ...] | None
-    _remaining: int
-    _rescans: int
-    _directories: dict[Path, os.stat_result]
-    _single_link_directories: set[Path]
+    _directories: BinaryIO
+    _roots: dict[Path, tuple[int, ...]]
+    _saw_scratch: bool
     _groups: dict[tuple[int, int], _LinkGroup]
 
     _FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
-    def __init__(
-        self,
-        deadline: float,
-        scratch: Path | None = None,
-        max_records: int = _MAX_ALIAS_RECORDS,
-    ) -> None:
+    def __init__(self, deadline: float, scratch: Path | None, directories: BinaryIO) -> None:
         self._deadline = deadline
         self._scratch = scratch
-        self._scratch_identity = self._identity(scratch.lstat()) if scratch is not None else None
-        self._remaining = max_records
-        self._rescans = 0
-        self._directories = {}
-        self._single_link_directories = set()
+        self._scratch_identity = (
+            _inventory_state(scratch.lstat())[:5] if scratch is not None else None
+        )
+        self._directories = directories
+        self._roots = {}
+        self._saw_scratch = False
         self._groups = {}
 
-    @staticmethod
-    def _identity(details: os.stat_result) -> tuple[int, ...]:
-        """Pin scratch authority independently of directory membership."""
-        return details.st_dev, details.st_ino, details.st_uid, details.st_gid, details.st_mode
+    @classmethod
+    @contextmanager
+    def open(
+        cls, deadline: float, scratch: Path | None = None
+    ) -> Generator[HardlinkInventory, None, None]:
+        """Own an inventory and its directory journal for one preparation scope.
+
+        Args:
+            deadline (float): Absolute monotonic deadline shared by each capture.
+            scratch (Path | None): Bound scratch directory required in the captured view.
+
+        Yields:
+            HardlinkInventory: A scanner with a private, spillable checkpoint store.
+
+        Raises:
+            OSError: The bound scratch metadata or checkpoint storage is unavailable.
+        """
+        with tempfile.SpooledTemporaryFile(max_size=_DIRECTORY_SPOOL_MEMORY_BYTES) as directories:
+            yield cls(deadline, scratch, directories)
 
     def _check_deadline(self) -> None:
         """Bound both admitted traversal and metadata-only discovery."""
         if time.monotonic() >= self._deadline:
             raise TimeoutError("Alias inventory deadline expired.")
 
-    def _reserve_record(self) -> None:
-        """Bound retained evidence across all scans."""
-        self._remaining -= 1
-        if self._remaining < 0:
-            raise ValueError("Hardlink inventory metadata limit exceeded.")
+    def _record_directory(self, path: Path, state: tuple[int, ...], single_link: bool) -> None:
+        """Append one checkpoint without retaining ordinary directory records in memory."""
+        self._directories.write(json.dumps((str(path), state, single_link)).encode("ascii") + b"\n")
+
+    def _directory_records(self) -> Iterator[tuple[Path, tuple[int, ...], bool]]:
+        """Replay a checkpoint stream, preserving any names representable by the filesystem."""
+        self._directories.seek(0)
+        for line in self._directories:
+            self._check_deadline()
+            name, state, single_link = json.loads(line)
+            yield Path(name), tuple(state), single_link
+
+    def capture(self, snapshot: Callable[[], None]) -> None:
+        """Retry a full capture and its policy observations within the original deadline.
+
+        Args:
+            snapshot (Callable[[], None]): Rebuild the scan and any per-pass classification or
+                approved peer lookup. It must not launch commands or commit external effects.
+
+        Raises:
+            ValueError: A bound directory or physical entry is unsafe or ambiguous.
+            TimeoutError: Preparation reaches the original deadline.
+            OSError: Required filesystem metadata or the private spool is unavailable.
+        """
+        changed = False
+        try:
+            while True:
+                self._check_deadline()
+                try:
+                    snapshot()
+                    self.verify()
+                except (_AliasInventoryChanged, FileNotFoundError):
+                    changed = True
+                else:
+                    return
+        except TimeoutError as error:
+            if changed:
+                raise TimeoutError(
+                    "Alias inventory did not stabilize before the preparation deadline."
+                ) from error
+            raise
 
     def _record(
         self,
@@ -242,13 +320,12 @@ class HardlinkInventory:
         visible: bool,
     ) -> _LinkGroup:
         """Record one physical entry against its inode's common evidence."""
-        self._reserve_record()
         identity = details.st_dev, details.st_ino
         group = self._groups.get(identity)
         if group is None:
             group = self._groups[identity] = _LinkGroup(details, {})
         elif _inventory_state(group.details) != _inventory_state(details):
-            raise ValueError("Alias inventory entry changed.")
+            raise _AliasInventoryChanged("Alias inventory entry changed.")
         key = parent.st_dev, parent.st_ino, path.name
         if key in group.entries:
             raise ValueError("Alias inventory contains duplicate directory entries.")
@@ -269,7 +346,7 @@ class HardlinkInventory:
                 receiving the traversal root, entry path and same no-follow stat used for proof.
 
         Raises:
-            ValueError: A root or physical entry is unsafe, changed, or exceeds the record limit.
+            ValueError: A root or physical entry is unsafe or changed.
             TimeoutError: The shared deadline expires.
             OSError: A required directory or entry cannot be inspected.
         """
@@ -279,46 +356,67 @@ class HardlinkInventory:
                 raise ValueError("Alias inventory requires canonical absolute roots.")
             if not any(root.is_relative_to(parent) for parent in selected):
                 selected.append(root)
-        self._directories.clear()
-        self._single_link_directories.clear()
+        self._directories.seek(0)
+        self._directories.truncate()
+        self._saw_scratch = False
         self._groups.clear()
 
-        def visit(root, directory, descriptor):
-            """Walk pinned directories and share each admitted entry observation."""
-            before = os.fstat(descriptor)
-            if not os.path.samestat(before, directory.lstat()):
-                raise ValueError("Alias inventory directory changed.")
-            self._reserve_record()
-            self._directories[directory] = before
-            with os.scandir(descriptor) as entries:
-                for entry in entries:
-                    self._check_deadline()
-                    details = entry.stat(follow_symlinks=False)
-                    if observe is not None:
-                        observe(root, directory / entry.name, details)
-                    if stat.S_ISDIR(details.st_mode):
-                        child = os.open(entry.name, self._FLAGS, dir_fd=descriptor)
-                        try:
-                            if not os.path.samestat(os.fstat(child), details):
-                                raise ValueError("Alias inventory directory changed.")
-                            visit(root, directory / entry.name, child)
-                        finally:
-                            os.close(child)
-                    elif stat.S_ISREG(details.st_mode):
-                        if details.st_nlink > 1:
-                            if details.st_dev != before.st_dev or details.st_ino != entry.inode():
-                                raise ValueError(
-                                    "Alias inventory requires physical directory entries."
-                                )
-                            self._record(directory / entry.name, details, before, visible=True)
-                        else:
-                            self._single_link_directories.add(directory)
+        def visit(root, directory, base, expected=None):
+            """Checkpoint one directory and close its handle before visiting children."""
+            children = []
+            single_link = False
+            opened = (
+                nullcontext(base)
+                if expected is None
+                else _open_alias_directory(directory.relative_to(root), self._FLAGS, base)
+            )
+            with opened as descriptor:
+                before = os.fstat(descriptor)
+                if expected is not None and not os.path.samestat(before, expected):
+                    raise ValueError("Alias inventory directory changed.")
+                if not os.path.samestat(before, directory.lstat()):
+                    raise ValueError("Alias inventory directory changed.")
+                state = _inventory_state(before)
+                if directory == self._scratch:
+                    if state[:5] != self._scratch_identity:
+                        raise ValueError("Alias inventory scratch identity changed.")
+                    self._saw_scratch = True
+                if directory == root and self._roots.setdefault(root, state[:5]) != state[:5]:
+                    raise ValueError("Alias inventory directory changed.")
+                with os.scandir(descriptor) as entries:
+                    for entry in entries:
+                        self._check_deadline()
+                        details = entry.stat(follow_symlinks=False)
+                        path = directory / entry.name
+                        if stat.S_ISDIR(details.st_mode):
+                            children.append((path, details))
+                            continue
+                        if observe is not None:
+                            observe(root, path, details)
+                        if stat.S_ISREG(details.st_mode):
+                            if details.st_nlink > 1:
+                                if (details.st_dev, details.st_ino) != (
+                                    before.st_dev,
+                                    entry.inode(),
+                                ):
+                                    raise ValueError(
+                                        "Alias inventory requires physical directory entries."
+                                    )
+                                self._record(path, details, before, visible=True)
+                            else:
+                                single_link = True
+            for path, details in children:
+                self._check_deadline()
+                if observe is not None:
+                    observe(root, path, details)
+                yield visit(root, path, base, details)
+            self._record_directory(directory, state, single_link)
 
         for root in selected:
             self._check_deadline()
             descriptor = os.open(root, self._FLAGS)
             try:
-                visit(root, root, descriptor)
+                _walk_alias_directories(visit(root, root, descriptor))
             finally:
                 os.close(descriptor)
 
@@ -339,8 +437,7 @@ class HardlinkInventory:
                 group. Defaults to all visible names.
 
         Raises:
-            ValueError: A source or matching entry changes, is ambiguous, or exceeds the record
-                limit.
+            ValueError: A source or matching entry changes or is ambiguous.
             TimeoutError: The shared deadline expires.
             OSError: A required directory or matching entry cannot be inspected.
         """
@@ -350,51 +447,58 @@ class HardlinkInventory:
             if len(group.entries) != group.details.st_nlink
             and (relevant is None or any(relevant(path) for path in group.entries.values()))
         }
-        seen = {(details.st_dev, details.st_ino) for details in self._directories.values()}
+        seen = {state[:2] for _, state, _ in self._directory_records()}
 
-        def visit(directory, descriptor, expected):
-            """Walk source directories through pinned parents with bounded live state."""
-            before = os.fstat(descriptor)
-            if _inventory_state(before) != _inventory_state(expected):
-                raise ValueError("Alias inventory directory changed.")
-            key = before.st_dev, before.st_ino
-            if key in seen:
-                return False
-            seen.add(key)
+        def visit(root, directory, base, expected):
+            """Walk approved source directories using a fixed number of open handles."""
+            children = []
             matched = False
-            with os.scandir(descriptor) as entries:
-                for entry in entries:
-                    self._check_deadline()
-                    identity = before.st_dev, entry.inode()
-                    candidate = identity in missing
-                    if not candidate and not entry.is_dir(follow_symlinks=False):
-                        continue
-                    path = directory / entry.name
-                    if entry.name.casefold() in _PRIVATE_READ_FOLDED or is_environment_value(
-                        entry.name
-                    ):
-                        continue
-                    details = entry.stat(follow_symlinks=False)
-                    if (details.st_dev, details.st_ino) != identity or (
-                        denied_peer is not None and denied_peer(path, details)
-                    ):
-                        continue
-                    if stat.S_ISDIR(details.st_mode):
-                        child = os.open(entry.name, self._FLAGS, dir_fd=descriptor)
-                        try:
-                            matched |= visit(path, child, details)
-                        finally:
-                            os.close(child)
-                    elif candidate:
-                        group = self._record(path, details, before, visible=False)
-                        matched = True
-                        if len(group.entries) == group.details.st_nlink:
-                            missing.remove(identity)
-                    if not missing:
-                        break
+            opened = (
+                nullcontext(base)
+                if directory == root
+                else _open_alias_directory(directory.relative_to(root), self._FLAGS, base)
+            )
+            with opened as descriptor:
+                before = os.fstat(descriptor)
+                state = _inventory_state(before)
+                if state != _inventory_state(expected):
+                    raise _AliasInventoryChanged("Alias inventory directory changed.")
+                key = before.st_dev, before.st_ino
+                if key in seen:
+                    return False
+                seen.add(key)
+                with os.scandir(descriptor) as entries:
+                    for entry in entries:
+                        self._check_deadline()
+                        identity = before.st_dev, entry.inode()
+                        candidate = identity in missing
+                        if not candidate and not entry.is_dir(follow_symlinks=False):
+                            continue
+                        path = directory / entry.name
+                        if entry.name.casefold() in _PRIVATE_READ_FOLDED or is_environment_value(
+                            entry.name
+                        ):
+                            continue
+                        details = entry.stat(follow_symlinks=False)
+                        if (details.st_dev, details.st_ino) != identity:
+                            continue
+                        if stat.S_ISDIR(details.st_mode):
+                            children.append((path, details))
+                        elif candidate and (denied_peer is None or not denied_peer(path, details)):
+                            group = self._record(path, details, before, visible=False)
+                            matched = True
+                            if len(group.entries) == group.details.st_nlink:
+                                missing.remove(identity)
+                        if not missing:
+                            break
+            for path, details in children:
+                self._check_deadline()
+                if not missing:
+                    break
+                if denied_peer is None or not denied_peer(path, details):
+                    matched |= yield visit(root, path, base, details)
             if matched:
-                self._reserve_record()
-                self._directories[directory] = before
+                self._record_directory(directory, state, False)
             else:
                 seen.remove(key)
             return matched
@@ -410,16 +514,17 @@ class HardlinkInventory:
                 for part in directory.parts
             ):
                 continue
-            with _open_peer_directory(directory, self._FLAGS) as descriptor:
+            with _open_alias_directory(directory, self._FLAGS) as descriptor:
                 details = os.fstat(descriptor)
                 if denied_peer is None or not denied_peer(directory, details):
-                    visit(directory, descriptor, details)
+                    _walk_alias_directories(visit(directory, directory, descriptor, details))
 
-    def _has_new_links(self, directory: Path, before: os.stat_result) -> bool:
+    def _has_new_links(self, directory: Path, identity: tuple[int, ...]) -> bool:
         """Recheck ordinary files without retaining a snapshot of each file."""
         descriptor = os.open(directory, self._FLAGS)
         try:
-            if not os.path.samestat(before, os.fstat(descriptor)):
+            before = os.fstat(descriptor)
+            if (before.st_dev, before.st_ino) != identity:
                 raise ValueError("Alias inventory directory changed.")
             with os.scandir(descriptor) as entries:
                 for entry in entries:
@@ -434,47 +539,34 @@ class HardlinkInventory:
         finally:
             os.close(descriptor)
 
-    def verify(self) -> bool:
-        """Revalidate the evidence, allowing only a bounded scratch membership retry.
-
-        Returns:
-            bool: Whether this inventory is stable. False calls for a fresh scan and classification.
+    def verify(self) -> None:
+        """Revalidate the complete directory and hardlink evidence before it is used.
 
         Raises:
-            ValueError: Directory or hardlink evidence changes outside the allowed scratch retry.
+            ValueError: Directory authority or hardlink evidence changes.
             TimeoutError: The shared deadline expires.
             OSError: A retained directory or linked entry cannot be inspected.
         """
-        changed = False
-        for path, before in self._directories.items():
-            self._check_deadline()
-            after = path.lstat()
+        for path, state, single_link in self._directory_records():
+            after = _inventory_state(path.lstat())
             new_links = False
-            state = _inventory_state(before)
-            if path in self._single_link_directories and state == _inventory_state(after):
-                new_links = self._has_new_links(path, before)
-                after = path.lstat()
-            if path == self._scratch and (
-                self._identity(before) != self._scratch_identity
-                or self._identity(after) != self._scratch_identity
-            ):
+            if single_link and state == after:
+                new_links = self._has_new_links(path, state[:2])
+                after = _inventory_state(path.lstat())
+            if path == self._scratch and after[:5] != self._scratch_identity:
                 raise ValueError("Alias inventory scratch identity changed.")
-            if state != _inventory_state(after):
-                if path != self._scratch or self._rescans == _MAX_SCRATCH_RESCANS:
-                    raise ValueError("Alias inventory entry changed.")
-                changed = True
-            elif new_links:
-                raise ValueError("Alias inventory entry changed.")
+            if state[:5] != after[:5] and path in self._roots:
+                raise ValueError("Alias inventory directory changed.")
+            if state != after or new_links:
+                raise _AliasInventoryChanged("Alias inventory entry changed.")
         for group in self._groups.values():
             state = _inventory_state(group.details)
             for path in group.entries.values():
                 self._check_deadline()
                 if state != _inventory_state(path.lstat()):
-                    raise ValueError("Alias inventory entry changed.")
-        if self._scratch is not None and self._scratch not in self._directories:
+                    raise _AliasInventoryChanged("Alias inventory entry changed.")
+        if self._scratch is not None and not self._saw_scratch:
             raise ValueError("Alias inventory did not traverse the bound scratch directory.")
-        self._rescans += changed
-        return not changed
 
     def groups(self) -> Iterator[tuple[Collection[Path], int, bool]]:
         """Iterate sparse inode groups for the admission policy.
@@ -496,7 +588,6 @@ def inspect_hardlink_aliases(
     roots: tuple[Path, ...],
     deadline: float,
     *,
-    max_records: int = _MAX_ALIAS_RECORDS,
     scratch: Path | None = None,
 ) -> dict[Path, tuple[Path, ...]]:
     """Account for regular-file links within a bounded, stable no-follow root inventory.
@@ -507,29 +598,24 @@ def inspect_hardlink_aliases(
     Args:
         roots (tuple[Path, ...]): Canonical directories constituting the permitted data view.
         deadline (float): Absolute monotonic time at which inspection must stop.
-        max_records (int): Directory and hardlink record limit across scans and retries.
-        scratch (Path | None): Bound private scratch directory eligible for membership retries.
+        scratch (Path | None): Bound private scratch directory which must retain its identity.
 
     Returns:
         dict[Path, tuple[Path, ...]]: Each accounted multiply linked name mapped to its group.
 
     Raises:
-        ValueError: Directory or hardlink evidence changes, aliases are incomplete, or the
-            record limit is exhausted.
+        ValueError: A bound root changes or hardlink aliases are incomplete.
         TimeoutError: The inspection deadline expires.
         OSError: A required directory or entry cannot be inspected without following a link.
     """
-    inventory = HardlinkInventory(deadline, scratch, max_records)
-    while True:
-        inventory.scan(roots)
-        if inventory.verify():
-            break
-    aliases = {}
-    for names, _, complete in inventory.groups():
-        if not complete:
-            raise IncompleteHardlinkAliases()
-        group = tuple(sorted(names))
-        aliases.update(dict.fromkeys(group, group))
+    with HardlinkInventory.open(deadline, scratch) as inventory:
+        inventory.capture(lambda: inventory.scan(roots))
+        aliases = {}
+        for names, _, complete in inventory.groups():
+            if not complete:
+                raise IncompleteHardlinkAliases()
+            group = tuple(sorted(names))
+            aliases.update(dict.fromkeys(group, group))
     return aliases
 
 

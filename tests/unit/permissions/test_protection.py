@@ -146,13 +146,13 @@ def test_alias_inventory_accounts_for_overlapping_roots_and_skips_symlinks(tmp_p
     }
 
 
-def _search_for_peers(view, sources, *, deadline=float("inf"), denied_peer=None, max_records=100):
+def _search_for_peers(view, sources, *, deadline=float("inf"), denied_peer=None):
     """Gather source metadata and return all accounted and incomplete inode groups."""
-    inventory = HardlinkInventory(deadline, max_records=max_records)
-    inventory.scan((view,))
-    inventory.search(sources, denied_peer)
-    assert inventory.verify()
-    return [(set(names), visible, complete) for names, visible, complete in inventory.groups()]
+    with HardlinkInventory.open(deadline) as inventory:
+        inventory.scan((view,))
+        inventory.search(sources, denied_peer)
+        inventory.verify()
+        return [(set(names), visible, complete) for names, visible, complete in inventory.groups()]
 
 
 def test_metadata_sources_complete_only_visible_groups_without_opening_files(tmp_path, monkeypatch):
@@ -325,15 +325,17 @@ def test_metadata_inventory_counts_physical_directory_entries(tmp_path, monkeypa
             _search_for_peers(view, (source,))
 
 
-def test_inventory_refuses_different_observations_of_one_inode(tmp_path, monkeypatch):
-    """A hardlink group is rejected when membership changes between physical name observations."""
+@pytest.mark.parametrize("change", ["inside", "outside", "removed"])
+def test_inventory_rebuilds_changing_link_groups(tmp_path, monkeypatch, change):
+    """Rebuild changing hardlink groups and admit them only when their final names are in scope."""
     root = tmp_path / "scoped"
     root.mkdir()
     first, second = root / "first", root / "second"
     first.write_text("content")
     second.hardlink_to(first)
     actual_scan = os.scandir
-    outside = tmp_path / "late"
+    late = (tmp_path if change == "outside" else root) / "late"
+    published = False
 
     @contextmanager
     def changed_scan(descriptor):
@@ -342,37 +344,76 @@ def test_inventory_refuses_different_observations_of_one_inode(tmp_path, monkeyp
             ordered = sorted(entries, key=lambda entry: entry.name)
 
             def entry_observations():
-                """Add a new name only after the first in-scope observation."""
-                yield ordered[0]
-                outside.hardlink_to(first)
-                yield ordered[1]
+                """Change the link group between two observations exactly once."""
+                nonlocal published
+                for entry in ordered:
+                    yield entry
+                    if not published:
+                        published = True
+                        if change == "removed":
+                            second.unlink()
+                        else:
+                            late.hardlink_to(first)
 
             yield entry_observations()
 
     monkeypatch.setattr(os, "scandir", changed_scan)
-    with pytest.raises(ValueError, match="Alias inventory entry changed"):
-        inspect_hardlink_aliases((root,), float("inf"))
+    if change == "outside":
+        with pytest.raises(ValueError, match="Incomplete hardlink aliases"):
+            inspect_hardlink_aliases((root,), float("inf"))
+    else:
+        names = (first, late, second) if change == "inside" else ()
+        assert inspect_hardlink_aliases((root,), float("inf")) == dict.fromkeys(names, names)
+    assert published
 
 
-def test_metadata_sources_share_the_deadline_and_record_limit(tmp_path, monkeypatch):
-    """Source traversal spends the original inventory budget and stops at its deadline."""
+def test_metadata_sources_share_the_original_deadline(tmp_path, monkeypatch):
+    """Source traversal spends the original inventory time and stops at its deadline."""
     view, source = tmp_path / "workspace", tmp_path / "cache"
     view.mkdir()
     source.mkdir()
     visible = view / "file"
     visible.touch()
     (source / "peer").hardlink_to(visible)
-    with pytest.raises(ValueError, match="metadata limit"):
-        _search_for_peers(view, (source,), max_records=3)
     times = iter((0, 0, 2))
     monkeypatch.setattr("loop.permissions.protection.time.monotonic", lambda: next(times))
     with pytest.raises(TimeoutError, match="deadline"):
         _search_for_peers(view, (source,), deadline=1)
 
 
+def test_metadata_search_stops_before_unneeded_source_subtrees(tmp_path, monkeypatch):
+    """Once all names are proved, pending source directories need no inspection."""
+    view, source = tmp_path / "workspace", tmp_path / "source"
+    view.mkdir()
+    source.mkdir()
+    original = view / "original"
+    original.touch()
+    unneeded = source / "deferred"
+    unneeded.mkdir()
+    peer = source / "peer"
+    peer.hardlink_to(original)
+    source_identity = source.stat()
+    unneeded_identity = unneeded.stat()
+    scandir = os.scandir
+
+    @contextmanager
+    def order_source_entries(descriptor):
+        """Queue the directory before discovering the final peer in its parent."""
+        identity = os.fstat(descriptor)
+        assert not os.path.samestat(identity, unneeded_identity)
+        with scandir(descriptor) as entries:
+            if os.path.samestat(identity, source_identity):
+                yield iter(sorted(entries, key=lambda entry: entry.name))
+            else:
+                yield entries
+
+    monkeypatch.setattr(os, "scandir", order_source_entries)
+    assert _search_for_peers(view, (source,)) == [({original, peer}, 1, True)]
+
+
 @pytest.mark.parametrize("outside_view", [False, True])
-def test_alias_inventory_budget_tracks_link_evidence(tmp_path, outside_view):
-    """Unrelated files and metadata-only branches leave the evidence budget available."""
+def test_alias_inventory_searches_only_relevant_source_entries(tmp_path, outside_view):
+    """Peer lookup keeps unrelated files out of the verified name groups."""
     view, cache = tmp_path / "workspace", tmp_path / "cache"
     view.mkdir()
     cache.mkdir()
@@ -397,12 +438,11 @@ def test_alias_inventory_budget_tracks_link_evidence(tmp_path, outside_view):
     assert _search_for_peers(
         view,
         (cache,) if outside_view else (),
-        max_records=5,
         denied_peer=denied_peer,
     ) == [({visible, peer}, 1 if outside_view else 2, True)]
 
 
-@pytest.mark.parametrize("case", ["outside", "relative", "symlink", "bound", "deadline"])
+@pytest.mark.parametrize("case", ["outside", "relative", "symlink", "deadline"])
 def test_alias_inventory_refuses_uncertain_or_unbounded_views(tmp_path, case):
     """Outside aliases, unsafe roots and exhausted budgets never produce an admitted view."""
     root = tmp_path / "root"
@@ -421,9 +461,6 @@ def test_alias_inventory_refuses_uncertain_or_unbounded_views(tmp_path, case):
         alias.symlink_to(root, target_is_directory=True)
         root = alias
         diagnostic = "canonical absolute"
-    elif case == "bound":
-        options["max_records"] = 0
-        diagnostic = "metadata limit"
     else:
         options["deadline"] = 0
         error, diagnostic = TimeoutError, "deadline"
@@ -455,7 +492,7 @@ def test_alias_inventory_rechecks_pinned_identities_and_complete_snapshot(
         """Replace only the identity observed at the selected pinned boundary."""
         details = original_fstat(descriptor)
         calls["fstat"] += 1
-        if calls["fstat"] == {"root": 1, "child": 2, "recheck": 4}.get(stage):
+        if calls["fstat"] == {"root": 1, "child": 2, "recheck": 3}.get(stage):
             return SimpleNamespace(st_dev=details.st_dev, st_ino=-1)
         return details
 
@@ -473,9 +510,9 @@ def test_alias_inventory_rechecks_pinned_identities_and_complete_snapshot(
             (tmp_path / "injected").hardlink_to(source)
 
     def clock():
-        """Expire after scanning both directory entries, before validating the snapshot."""
+        """Expire during the initial scan or its final verification."""
         calls["clock"] += 1
-        return 2 if calls["clock"] >= (2 if stage == "scan-deadline" else 4) else 0
+        return 2 if calls["clock"] >= (3 if stage == "scan-deadline" else 5) else 0
 
     monkeypatch.setattr("loop.permissions.protection.os.fstat", fstat)
     monkeypatch.setattr(os, "scandir", scandir)
@@ -483,7 +520,13 @@ def test_alias_inventory_rechecks_pinned_identities_and_complete_snapshot(
         monkeypatch.setattr("loop.permissions.protection.time.monotonic", clock)
     with pytest.raises(
         TimeoutError if stage.endswith("deadline") else ValueError,
-        match="deadline" if stage.endswith("deadline") else "changed",
+        match=(
+            "deadline"
+            if stage.endswith("deadline")
+            else "Incomplete hardlink"
+            if stage in ("new-link", "known-link")
+            else "changed"
+        ),
     ):
         inspect_hardlink_aliases((root,), 1 if stage.endswith("deadline") else float("inf"))
 
@@ -493,15 +536,16 @@ def test_alias_inventory_rechecks_pinned_identities_and_complete_snapshot(
     [
         ("completed-output", None),
         ("external-link", "Incomplete hardlink aliases"),
-        ("record-budget", "metadata limit exceeded"),
-        ("persistent-writer", "entry changed"),
+        ("repeated-outputs", None),
+        ("persistent-writer", "did not stabilize before the preparation deadline"),
         ("new-root", "scratch identity changed"),
     ],
 )
-def test_alias_inventory_rechecks_private_scratch_membership(
-    tmp_path, monkeypatch, change, failure
+@pytest.mark.parametrize("bound_scratch", [False, True])
+def test_alias_inventory_rechecks_live_directory_membership(
+    tmp_path, monkeypatch, change, failure, bound_scratch
 ):
-    """Recount new scratch outputs within the original budget and refuse unsafe views."""
+    """Recount live directory membership within the original budget and refuse unsafe views."""
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     (scratch / "existing").touch()
@@ -519,7 +563,7 @@ def test_alias_inventory_rechecks_private_scratch_membership(
         if not os.path.samestat(os.fstat(descriptor), root_identity):
             return
         visits.append(descriptor)
-        if change == "persistent-writer":
+        if change == "persistent-writer" or change == "repeated-outputs" and len(visits) <= 5:
             (scratch / f"output-{len(visits)}").mkdir()
         elif len(visits) == 1:
             if change == "new-root":
@@ -537,10 +581,23 @@ def test_alias_inventory_rechecks_private_scratch_membership(
     source = output / "source"
     alias = output / "alias"
     monkeypatch.setattr(os, "scandir", publish_after_scan)
-    options = {"scratch": scratch, "max_records": 4 if change == "record-budget" else 30}
+    options = {"scratch": scratch if bound_scratch else None}
+    deadline = float("inf")
+    expected_error = ValueError
+    if change == "persistent-writer":
+        deadline = 7
+        expected_error = TimeoutError
+        monkeypatch.setattr(
+            "loop.permissions.protection.time", SimpleNamespace(monotonic=lambda: len(visits))
+        )
+    if change == "new-root" and not bound_scratch:
+        failure = "directory changed"
     if failure:
-        with pytest.raises(ValueError, match=failure):
-            inspect_hardlink_aliases((scratch,), float("inf"), **options)
+        with pytest.raises(expected_error, match=failure):
+            inspect_hardlink_aliases((scratch,), deadline, **options)
+    elif change == "repeated-outputs":
+        assert inspect_hardlink_aliases((scratch,), deadline, **options) == {}
+        assert len(visits) > 5
     else:
         names = tuple(sorted((source, alias)))
         assert inspect_hardlink_aliases((scratch,), float("inf"), **options) == dict.fromkeys(
@@ -566,3 +623,76 @@ def test_alias_inventory_refuses_replaced_or_untraversed_scratch(tmp_path, monke
     monkeypatch.setattr(os, "open", replace_before_open)
     with pytest.raises(ValueError, match="scratch identity changed"):
         inspect_hardlink_aliases((scratch,), float("inf"), scratch=scratch)
+
+
+def test_alias_inventory_holds_bound_root_across_retries(tmp_path, monkeypatch):
+    """A fresh census can incorporate membership updates only for the original bound root."""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    identity = root.stat()
+    scandir = os.scandir
+    open_directory = os.open
+    captures = 0
+
+    @contextmanager
+    def publish_after_scan(descriptor):
+        """Invalidate the first directory checkpoint with an ordinary new file."""
+        with scandir(descriptor) as entries:
+            yield entries
+        if os.path.samestat(identity, os.fstat(descriptor)):
+            (root / "published").touch()
+
+    def open_replacement(path, flags, *args, **kwargs):
+        """Try to substitute the bound root when the capture starts again."""
+        nonlocal captures
+        if path == root:
+            captures += 1
+            if captures == 2:
+                root.rename(tmp_path / "retired")
+                root.mkdir()
+        return open_directory(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", publish_after_scan)
+    monkeypatch.setattr(os, "open", open_replacement)
+    with pytest.raises(ValueError, match="Alias inventory directory changed"):
+        inspect_hardlink_aliases((root,), float("inf"))
+    assert captures == 2
+
+
+@pytest.mark.parametrize("peer_lookup", [False, True])
+def test_alias_inventory_closes_each_directory_stream_before_descending(
+    tmp_path, monkeypatch, peer_lookup
+):
+    """Keep directory stream usage independent of nesting in either metadata walk."""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    original = root / "original"
+    original.touch()
+    source = tmp_path / "sources" if peer_lookup else root
+    directory = source
+    for parts in ("one", "two", "three", "four"):
+        directory /= parts
+    directory.mkdir(parents=True)
+    peer = directory / "peer"
+    peer.hardlink_to(original)
+    scandir = os.scandir
+    scanning = False
+
+    @contextmanager
+    def own_one_stream(descriptor):
+        """Track live directory iteration at the operating-system boundary."""
+        nonlocal scanning
+        assert not scanning
+        scanning = True
+        try:
+            with scandir(descriptor) as entries:
+                yield entries
+        finally:
+            scanning = False
+
+    monkeypatch.setattr(os, "scandir", own_one_stream)
+    if peer_lookup:
+        assert _search_for_peers(root, (source,)) == [({original, peer}, 1, True)]
+    else:
+        group = tuple(sorted((original, peer)))
+        assert inspect_hardlink_aliases((root,), float("inf")) == dict.fromkeys(group, group)

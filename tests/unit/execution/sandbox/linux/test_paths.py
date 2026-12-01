@@ -513,7 +513,7 @@ def test_prepare_paths_rejects_directory_drift_and_closes_scan_descriptors(
 
 
 def test_prepare_paths_rechecks_earlier_directories_after_the_complete_walk(bound, monkeypatch):
-    """A protected ancestor replaced after its own scan cannot become a returned mount source."""
+    """Rebuild mount targets when a protected subtree moves during the first scan."""
     create, workspace, scratch = bound
     nested = workspace / "nested"
     nested.mkdir()
@@ -533,14 +533,18 @@ def test_prepare_paths_rechecks_earlier_directories_after_the_complete_walk(boun
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "lstat", lstat)
-    with pytest.raises(ValueError, match="Alias inventory entry changed"):
-        prepare_paths(request, scratch)
+    moved = workspace / "old-nested"
+    assert prepare_paths(request, scratch) == ((moved / "AGENTS.md",), (), (moved,), ())
 
 
-def test_prepare_paths_classifies_scratch_again_after_live_membership_change(bound, monkeypatch):
-    """A permitted scratch retry also refreshes its protected and private classification."""
-    create, _, scratch = bound
-    directory = scratch.stat()
+@pytest.mark.parametrize("bound_scratch", [False, True])
+def test_prepare_paths_classifies_again_after_live_membership_change(
+    bound, monkeypatch, bound_scratch
+):
+    """A membership retry refreshes the protected and private classification before binding."""
+    create, workspace, scratch = bound
+    changing = scratch if bound_scratch else workspace
+    directory = changing.stat()
     original = os.scandir
     first = True
 
@@ -556,10 +560,11 @@ def test_prepare_paths_classifies_scratch_again_after_live_membership_change(bou
             and first
         ):
             first = False
-            (scratch / ".aws").mkdir()
+            (changing / ".aws").mkdir()
 
     monkeypatch.setattr(os, "scandir", scandir)
-    assert prepare_paths(create(), scratch) == ((), (scratch / ".aws",), (scratch / ".aws",), ())
+    private = changing / ".aws"
+    assert prepare_paths(create(), scratch) == ((), (private,), (private,), ())
 
 
 @pytest.fixture
@@ -777,12 +782,12 @@ def test_bind_paths_enforces_deadline_during_binding_and_before_yield(binding, m
     calls = 0
 
     def clock():
-        """Expire after path scanning at a selected binding boundary."""
+        """Expire after the first real mount descriptor at the selected binding boundary."""
         nonlocal calls
-        calls += 1
-        return request.deadline if calls == {"source": 10, "recheck": 11, "yield": 13}[phase] else 0
+        calls += bool(opened)
+        return request.deadline if calls == {"source": 1, "recheck": 2, "yield": 4}[phase] else 0
 
-    monkeypatch.setattr("loop.execution.sandbox.linux.paths.time.monotonic", clock)
+    monkeypatch.setattr("loop.execution.sandbox.linux.paths.time", SimpleNamespace(monotonic=clock))
     with (
         pytest.raises(TimeoutError, match="exceeded the command deadline"),
         bind_paths(request, scratch),

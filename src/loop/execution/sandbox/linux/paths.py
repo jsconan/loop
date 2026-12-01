@@ -354,7 +354,6 @@ def _inspect_data_view(
     git_granted = request.git_create or request.workspace / GIT_DIRECTORY in request.write_roots
     scratch_data_root = request.scratch_root if request.scratch_data else None
     root_set = set(roots)
-    inventory = HardlinkInventory(request.deadline, scratch)
     protected: set[Path] = set()
     private: dict[Path, bool] = {}
     anchors: set[Path] = set()
@@ -420,36 +419,39 @@ def _inspect_data_view(
         """Check whether missing peer evidence is needed for this name."""
         return not concealed(path)
 
-    while True:
+    def snapshot() -> None:
+        """Rebuild mount classification and any peer evidence for the fresh scan."""
+        protected.clear()
+        private.clear()
+        anchors.clear()
+        sensitive.clear()
+        stack.clear()
         inventory.scan(roots, observe)
         if request.hardlink_sources and any(
             not complete and any(visible(path) for path in names)
             for names, _, complete in inventory.groups()
         ):
             _inspect_external_aliases(request, roots, inventory, visible)
-        if inventory.verify():
-            break
-        protected.clear()
-        private.clear()
-        anchors.clear()
-        sensitive.clear()
-        stack.clear()
 
     writable_roots = (*request.write_roots, scratch)
     hardlinked = []
-    for names, count, complete in inventory.groups():
-        exposed = tuple(path for path in islice(names, count) if visible(path))
-        if not exposed:
-            continue
-        if not complete:
-            raise IncompleteHardlinkAliases(
-                "Some links have names outside the verified scope or in protected data."
+    with HardlinkInventory.open(request.deadline, scratch) as inventory:
+        inventory.capture(snapshot)
+        for names, count, complete in inventory.groups():
+            exposed = tuple(path for path in islice(names, count) if visible(path))
+            if not exposed:
+                continue
+            if not complete:
+                raise IncompleteHardlinkAliases(
+                    "Some links have names outside the verified scope or in protected data."
+                )
+            if any(path in sensitive for path in names):
+                raise ValueError("Linux hardlinked file aliases protected or private data.")
+            hardlinked.extend(
+                path
+                for path in exposed
+                if any(path.is_relative_to(root) for root in writable_roots)
             )
-        if any(path in sensitive for path in names):
-            raise ValueError("Linux hardlinked file aliases protected or private data.")
-        hardlinked.extend(
-            path for path in exposed if any(path.is_relative_to(root) for root in writable_roots)
-        )
     return protected, private, anchors, tuple(sorted(hardlinked))
 
 

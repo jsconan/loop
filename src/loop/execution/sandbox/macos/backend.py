@@ -33,8 +33,8 @@ from .... import constants
 from ....permissions.protection import (
     ENVIRONMENT_TEMPLATE_SUFFIXES,
     PRIVATE_READ_COMPONENTS,
-    ProtectedWorkspacePaths,
-    inspect_hardlink_aliases,
+    HardlinkInventory,
+    IncompleteHardlinkAliases,
     is_environment_value,
     is_protected_external_read,
     protected_environment_suffixes,
@@ -1119,95 +1119,113 @@ def _request_failure(request: SandboxRequest) -> CommandProcessResult | None:
     return None
 
 
-def _walk_granted_root(
-    root: Path,
+def _inspect_granted_roots(
+    roots: tuple[Path, ...],
     deadline: float,
     *,
-    rename_anchors: set[Path] | None = None,
-    protection: ProtectedWorkspacePaths | None = None,
-    ordinary_names: bool = False,
-    aliases: dict[Path, tuple[Path, ...]] | None = None,
-    hard_denial: Callable[[Path], bool] | None = None,
-) -> None:
-    """Reject unsafe aliases and bind ancestors of protected entries against relocation."""
-    original = root.lstat()
-    if not stat.S_ISDIR(original.st_mode) or root.resolve(strict=True) != root:
-        raise ValueError(f"Granted root is not a real directory: {root}")
-    protected_directories = (
-        tuple(Path(name).parts for name in protection.directories) if protection is not None else ()
+    request: SandboxRequest | None = None,
+    scratch: Path | None = None,
+) -> tuple[Path, ...]:
+    """Build the alias view and protected ancestor rules from the same stable observations."""
+    workspace = request.workspace if request is not None else None
+    writable = (
+        (*request.write_roots, scratch) if request is not None and scratch is not None else ()
     )
-    protected_files = (
-        {*protection.instruction_names, *protection.files} if protection is not None else set()
+    guarded = {workspace, *writable}
+    protection = request.protected_paths if request is not None else None
+    control_files = (
+        frozenset((*protection.instruction_names, *protection.files)) if protection else frozenset()
     )
-    protected_directory_names = {parts[-1] for parts in protected_directories}
-    private_names = (
-        set() if ordinary_names else {name.casefold() for name in PRIVATE_READ_COMPONENTS}
+    control_directories = (
+        tuple(Path(name).parts for name in protection.directories) if protection else ()
     )
-    pending = [root]
-    while pending:
-        _check_deadline(deadline)
-        current = pending.pop()
-        with os.scandir(current) as entries:
-            for entry in entries:
-                _check_deadline(deadline)
-                details = entry.stat(follow_symlinks=False)
-                if stat.S_ISDIR(details.st_mode):
-                    pending.append(Path(entry.path))
-                symbolic = stat.S_ISLNK(details.st_mode)
-                linked_file = stat.S_ISREG(details.st_mode) and details.st_nlink > 1
-                if rename_anchors is None and not symbolic and not linked_file:
-                    continue
-                path = Path(entry.path)
-                relative = path.relative_to(root)
-                hard = (
-                    not ordinary_names
-                    and any(
-                        part.casefold() in private_names or is_environment_value(part)
-                        for part in relative.parts
-                    )
-                    or hard_denial is not None
-                    and hard_denial(path)
+    directory_names = {parts[-1] for parts in control_directories}
+    private_names = frozenset(name.casefold() for name in PRIVATE_READ_COMPONENTS)
+    anchors: set[Path] = set()
+    refused: str | None = None
+
+    def observe(_walk_root: Path, path: Path, details: os.stat_result) -> None:
+        """Classify a physical entry in every encompassing grant."""
+        nonlocal refused
+        symbolic = stat.S_ISLNK(details.st_mode)
+        linked = stat.S_ISREG(details.st_mode) and details.st_nlink > 1
+        denied = request is not None and request.denies_path(path)
+        for root in roots:
+            if (
+                (root not in guarded and not symbolic and not linked)
+                or path == root
+                or not path.is_relative_to(root)
+            ):
+                continue
+            relative = path.relative_to(root)
+            ordinary = request is not None and request.scratch_data and root == scratch
+            hard = (
+                denied
+                or not ordinary
+                and any(
+                    part.casefold() in private_names or is_environment_value(part)
+                    for part in relative.parts
                 )
-                if hard and symbolic:
-                    raise ValueError("Granted root contains a hard-protected symlink.")
-                if linked_file:
-                    known = aliases.get(path, ()) if aliases is not None else ()
-                    if (
-                        len(known) != details.st_nlink
-                        or hard
-                        or protection is not None
-                        and (
-                            protection.protects_directory(relative)
-                            or any(part in protected_files for part in relative.parts)
-                        )
-                    ):
-                        raise ValueError(f"Granted root contains an unsafe hardlinked file: {path}")
-                if rename_anchors is not None:
-                    name = entry.name
-                    protected = (
-                        name.casefold() in private_names
-                        or not ordinary_names
-                        and is_environment_value(name)
-                        or name in protected_files
-                        or hard_denial is not None
-                        and hard_denial(path)
-                    )
-                    if not protected and name in protected_directory_names:
-                        relative = Path(entry.path).relative_to(root)
-                        protected = any(
-                            relative.parts[-len(parts) :] == parts
-                            for parts in protected_directories
-                        )
-                    if protected:
-                        anchor = Path(entry.path)
-                        if not stat.S_ISDIR(details.st_mode):
-                            anchor = anchor.parent
-                        while anchor != root:
-                            rename_anchors.add(anchor)
-                            anchor = anchor.parent
-    latest = root.lstat()
-    if (original.st_dev, original.st_ino) != (latest.st_dev, latest.st_ino):
-        raise ValueError(f"Granted root changed during preflight: {root}")
+            )
+            if linked and (
+                request is None
+                or hard
+                or root == workspace
+                and protection is not None
+                and (
+                    protection.protects_directory(relative)
+                    or not control_files.isdisjoint(relative.parts)
+                )
+            ):
+                refused = refused or f"Granted root contains an unsafe hardlinked file: {path}"
+            if symbolic and hard:
+                refused = refused or "Granted root contains a hard-protected symlink."
+            if root not in guarded:
+                continue
+            name = path.name
+            protected = (
+                denied
+                or not ordinary
+                and (name.casefold() in private_names or is_environment_value(name))
+            )
+            if root == workspace:
+                protected |= name in control_files or (
+                    name in directory_names
+                    and any(relative.parts[-len(parts) :] == parts for parts in control_directories)
+                )
+            if protected:
+                anchor = path if stat.S_ISDIR(details.st_mode) else path.parent
+                while anchor != root:
+                    anchors.add(anchor)
+                    anchor = anchor.parent
+
+    def snapshot() -> None:
+        """Discard the native classifications whenever the alias evidence must be rebuilt."""
+        nonlocal refused
+        anchors.clear()
+        refused = None
+        inventory.scan(roots, observe)
+
+    with HardlinkInventory.open(deadline, scratch) as inventory:
+        inventory.capture(snapshot)
+        for names, _, complete in inventory.groups():
+            if not complete:
+                raise IncompleteHardlinkAliases()
+            if (
+                request is not None
+                and len(
+                    {
+                        path in request.write_files
+                        or any(path.is_relative_to(root) for root in writable)
+                        for path in names
+                    }
+                )
+                > 1
+            ):
+                raise ValueError("Hardlink aliases cross approved read/write scopes.")
+        if refused is not None:
+            raise ValueError(refused)
+    return tuple(sorted(anchors))
 
 
 def _trusted_home() -> Path:
@@ -2572,8 +2590,7 @@ class MacOSSeatbeltBackend:
                     scratch_root=scratch,
                     scratch_data=True,
                 )
-                for root in (workspace, *tool_roots):
-                    _walk_granted_root(root, deadline)
+                _inspect_granted_roots((workspace, *tool_roots), deadline)
                 if not request.paths_are_current():
                     return None
                 _check_deadline(deadline)
@@ -2743,7 +2760,6 @@ class MacOSSeatbeltBackend:
                 ):
                     raise ValueError("Unsafe command scratch directory.")
                 _search_roots(request)
-                rename_anchors = set()
                 roots = tuple(
                     dict.fromkeys(
                         (
@@ -2754,49 +2770,9 @@ class MacOSSeatbeltBackend:
                         )
                     )
                 )
-                data_roots = tuple(
-                    root
-                    for root in roots
-                    if root not in request.policy_read_roots
-                    or root in (request.workspace, scratch, *request.write_roots)
+                guarded_anchors = _inspect_granted_roots(
+                    roots, request.deadline, request=request, scratch=scratch
                 )
-                if request.policy_read_roots and not any(
-                    path.is_relative_to(root) or root.is_relative_to(path)
-                    for path in request.policy_read_roots
-                    for root in data_roots
-                ):
-                    # Each inventory accounts for every link, so a cross-inventory link fails.
-                    aliases = inspect_hardlink_aliases(
-                        data_roots, request.deadline, scratch=scratch
-                    )
-                    aliases.update(
-                        inspect_hardlink_aliases(request.policy_read_roots, request.deadline)
-                    )
-                else:
-                    aliases = inspect_hardlink_aliases(roots, request.deadline, scratch=scratch)
-                for names in set(aliases.values()):
-                    writable = {
-                        path in request.write_files
-                        or any(
-                            path.is_relative_to(root) for root in (*request.write_roots, scratch)
-                        )
-                        for path in names
-                    }
-                    if len(writable) > 1:
-                        raise ValueError("Hardlink aliases cross approved read/write scopes.")
-                for root in roots:
-                    _walk_granted_root(
-                        root,
-                        request.deadline,
-                        rename_anchors=rename_anchors
-                        if root in (request.workspace, scratch, *request.write_roots)
-                        else None,
-                        protection=request.protected_paths if root == request.workspace else None,
-                        ordinary_names=request.scratch_data and root == scratch,
-                        aliases=aliases,
-                        hard_denial=request.denies_path,
-                    )
-                guarded_anchors = tuple(sorted(rename_anchors))
                 environment = request.shell_environment()
                 environment[TMPDIR_ENVIRONMENT_VARIABLE] = str(scratch)
                 environment[OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE] = str(
@@ -2813,7 +2789,7 @@ class MacOSSeatbeltBackend:
                     )
                     if not qualification and not self._qualify_local_network(request):
                         raise OSError("Attempt-local Unix socket qualification failed.")
-                    _walk_granted_root(local_socket_directory, request.deadline)
+                    _inspect_granted_roots((local_socket_directory,), request.deadline)
                     environment[_LOCAL_SOCKET_DIRECTORY_ENVIRONMENT_VARIABLE] = str(
                         local_socket_directory
                     )
