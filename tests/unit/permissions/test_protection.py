@@ -191,6 +191,21 @@ def test_metadata_sources_complete_only_visible_groups_without_opening_files(tmp
     }
 
 
+def test_metadata_source_cannot_complete_a_group_from_a_different_inode_state(tmp_path):
+    """Require a fresh admission proof if an external peer disagrees with visible evidence."""
+    view, cache = tmp_path / "workspace", tmp_path / "cache"
+    view.mkdir()
+    cache.mkdir()
+    visible = view / "installed"
+    visible.touch()
+    (cache / "peer").hardlink_to(visible)
+    with HardlinkInventory.open(float("inf")) as inventory:
+        inventory.scan((view,))
+        visible.write_text("updated inode")
+        with pytest.raises(ValueError, match="Alias inventory entry changed"):
+            inventory.search((cache,))
+
+
 @pytest.mark.parametrize(
     "case", ["missing", "private-file", "private-source", "policy", "denied-root", "symlink"]
 )
@@ -666,21 +681,285 @@ def test_alias_inventory_reconciles_ordinary_output_changes_without_rescanning(
     assert output.read_text() == "2"
 
 
-def test_alias_inventory_refuses_replaced_or_untraversed_scratch(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "topology",
+    [
+        "directory",
+        "move-before-descent",
+        "replace-before-descent",
+        "hardlink",
+        "cross-directory-hardlink",
+        "split-observation",
+    ],
+)
+def test_alias_inventory_repairs_topology_without_rescanning_unrelated_roots(
+    tmp_path, monkeypatch, topology
+):
+    """Repair the changed names and their known alias dependencies after a complete census."""
+    workspace, unrelated = tmp_path / "a-workspace", tmp_path / "z-unrelated"
+    busy, other = workspace / "busy", workspace / "peer-owner"
+    busy.mkdir(parents=True)
+    other.mkdir()
+    unrelated.mkdir()
+    roots = (workspace, unrelated)
+    if topology == "split-observation":
+        other = tmp_path / "zz-approved-peer"
+        other.mkdir()
+        roots += (other,)
+    name = busy / "generation-0"
+    directory = topology in {"directory", "move-before-descent", "replace-before-descent"}
+    if directory:
+        name.mkdir()
+        (name / "output").touch()
+    else:
+        source = other if topology in {"cross-directory-hardlink", "split-observation"} else busy
+        source /= "source"
+        source.touch()
+        name.hardlink_to(source)
+
+    identity, writer = unrelated.stat(), busy.stat()
+    scandir = os.scandir
+    visits = 0
+
+    @contextmanager
+    def publish_after_census(descriptor):
+        """Retire the current name whenever the scanner revisits the unrelated root."""
+        nonlocal name, visits
+        with scandir(descriptor) as entries:
+            yield entries
+        observed = os.fstat(descriptor)
+        if os.path.samestat(identity, observed):
+            visits += 1
+            if topology not in {"move-before-descent", "replace-before-descent"}:
+                name = name.rename(busy / f"generation-{visits}")
+                if topology == "split-observation":
+                    source.write_text(f"generation-{visits}")
+        elif not visits and os.path.samestat(writer, observed):
+            if topology == "move-before-descent":
+                name = name.rename(busy / "generation-1")
+            elif topology == "replace-before-descent":
+                name.rename(tmp_path / "retired")
+                name.mkdir()
+                (name / "output").touch()
+
+    monkeypatch.setattr(os, "scandir", publish_after_census)
+    monkeypatch.setattr(
+        "loop.permissions.protection.time", SimpleNamespace(monotonic=lambda: visits)
+    )
+    observed = inspect_hardlink_aliases(roots, 4)
+    assert visits == 1
+    if directory:
+        assert observed == {}
+        assert (name / "output").is_file()
+    else:
+        names = tuple(sorted((name, source)))
+        assert observed == dict.fromkeys(names, names)
+
+
+@pytest.mark.parametrize("change", ["unchanged", "unlinked", "new-name"])
+def test_alias_inventory_reuses_only_current_peers_outside_the_repair(
+    tmp_path, monkeypatch, change
+):
+    """Retain complete peers across a repair only when their shared inode evidence agrees."""
+    view, later = tmp_path / "a-workspace", tmp_path / "z-unrelated"
+    busy = view / "busy"
+    busy.mkdir(parents=True)
+    later.mkdir()
+    source, peer = view / "source", busy / "peer"
+    source.touch()
+    peer.hardlink_to(source)
+    original_directory = busy / "output"
+    original_directory.mkdir()
+    busy_identity, later_identity = busy.stat(), later.stat()
+    scandir = os.scandir
+    visits = scans = 0
+    additional = busy / "extra-peer"
+
+    @contextmanager
+    def publish_during_repair(descriptor):
+        """Change a link after the original census has checked its outside name."""
+        nonlocal visits, scans
+        details = os.fstat(descriptor)
+        if os.path.samestat(busy_identity, details):
+            scans += 1
+            if scans == 3 and change == "unlinked":
+                peer.unlink()
+            elif scans == 3 and change == "new-name":
+                additional.hardlink_to(source)
+        with scandir(descriptor) as entries:
+            yield entries
+        if os.path.samestat(later_identity, details):
+            visits += 1
+            if visits == 1:
+                original_directory.rename(busy / "published")
+
+    monkeypatch.setattr(os, "scandir", publish_during_repair)
+    observed = inspect_hardlink_aliases((view, later), float("inf"))
+    if change == "unchanged":
+        names = tuple(sorted((source, peer)))
+        assert observed == dict.fromkeys(names, names)
+        assert visits == 1
+    elif change == "unlinked":
+        assert observed == {}
+        assert visits == 2
+    else:
+        names = tuple(sorted((source, peer, additional)))
+        assert observed == dict.fromkeys(names, names)
+        assert visits == 2
+
+
+@pytest.mark.parametrize(
+    "change", ["rename-peer", "incomplete-peer", "inode-write", "remove-repair-root"]
+)
+def test_alias_inventory_rechecks_changes_during_scoped_repair(tmp_path, monkeypatch, change):
+    """Close reused names after a repair and restart if its scope itself disappears."""
+    view, later = tmp_path / "a-workspace", tmp_path / "z-unrelated"
+    busy = view / "busy"
+    busy.mkdir(parents=True)
+    later.mkdir()
+    ordinary = later / "ordinary"
+    ordinary.touch()
+    source, peer = busy / "source", busy / "peer"
+    source.touch()
+    peer.hardlink_to(source)
+    directory = busy / "output"
+    directory.mkdir()
+    busy_identity, later_identity = busy.stat(), later.stat()
+    scandir, open_directory = os.scandir, os.open
+    observations = scans = 0
+    changed_peer = busy / "renamed-peer"
+
+    def write_during_alias_read(entries):
+        """Change the inode stamp between two names of the same regular file."""
+        written = False
+        for entry in entries:
+            yield entry
+            if not written and entry.name in {source.name, peer.name}:
+                source.write_text("updated inode")
+                written = True
+
+    @contextmanager
+    def publish_at_closing_check(descriptor):
+        """Publish again only after repair and before the global aliases close."""
+        nonlocal observations, scans
+        details = os.fstat(descriptor)
+        if os.path.samestat(busy_identity, details):
+            scans += 1
+        if os.path.samestat(later_identity, details):
+            observations += 1
+            if observations == 3 and change == "rename-peer":
+                peer.rename(changed_peer)
+            if observations == 3 and change == "incomplete-peer":
+                (tmp_path / "external-peer").hardlink_to(ordinary)
+        with scandir(descriptor) as entries:
+            if os.path.samestat(busy_identity, details) and scans == 3 and change == "inode-write":
+                yield write_during_alias_read(entries)
+            else:
+                yield entries
+        if os.path.samestat(later_identity, details) and observations == 1:
+            directory.rename(busy / "published")
+
+    def remove_on_reopen(path, flags, *args, **kwargs):
+        """Retire the nested repair root after Loop selects it for a repair."""
+        if (
+            change == "remove-repair-root"
+            and observations == 2
+            and path == busy.name
+            and os.path.samestat(busy_identity, busy.lstat())
+        ):
+            busy.rename(view / "retired")
+        return open_directory(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", publish_at_closing_check)
+    monkeypatch.setattr(os, "open", remove_on_reopen)
+    if change == "incomplete-peer":
+        with pytest.raises(ValueError, match="Incomplete hardlink aliases"):
+            inspect_hardlink_aliases((view, later), float("inf"))
+    else:
+        names = {
+            "remove-repair-root": (view / "retired/peer", view / "retired/source"),
+            "rename-peer": (changed_peer, source),
+            "inode-write": (peer, source),
+        }[change]
+        assert inspect_hardlink_aliases((view, later), float("inf")) == dict.fromkeys(names, names)
+
+
+def test_alias_inventory_refreshes_metadata_only_peers_when_their_group_is_split(
+    tmp_path, monkeypatch
+):
+    """Preserve the separate authority required for approved metadata-only peer discovery."""
+    view, later, metadata = (tmp_path / name for name in ("a-view", "z-unrelated", "metadata"))
+    busy = view / "busy"
+    output = busy / "output"
+    output.mkdir(parents=True)
+    later.mkdir()
+    metadata.mkdir()
+    source, peer = busy / "source", metadata / "peer"
+    source.touch()
+    peer.hardlink_to(source)
+    identity = later.stat()
+    scandir = os.scandir
+    visits = 0
+
+    @contextmanager
+    def publish_after_scan(descriptor):
+        """Make the first checked subtree contain a metadata-only alias dependency."""
+        nonlocal visits
+        with scandir(descriptor) as entries:
+            yield entries
+        if os.path.samestat(identity, os.fstat(descriptor)):
+            visits += 1
+            if visits == 1:
+                output.rename(busy / "published")
+
+    monkeypatch.setattr(os, "scandir", publish_after_scan)
+    with HardlinkInventory.open(float("inf")) as inventory:
+
+        def snapshot():
+            """Rebuild the approved view and scope-limited peer proof together."""
+            inventory.scan((view, later))
+            inventory.search((metadata,))
+
+        inventory.capture(snapshot)
+        assert [(tuple(names), count, done) for names, count, done in inventory.groups()] == [
+            ((source, peer), 1, True)
+        ]
+    assert visits == 2
+
+
+@pytest.mark.parametrize("rename", ["before-open", "after-open"])
+def test_alias_inventory_refuses_replaced_or_untraversed_scratch(tmp_path, monkeypatch, rename):
     """The bound private directory must keep its identity and take part in every complete walk."""
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     with pytest.raises(ValueError, match="did not traverse"):
         inspect_hardlink_aliases((), float("inf"), scratch=scratch)
-    original_open = os.open
+    original_open, original_close = os.open, os.close
+    retired = tmp_path / "retired"
+    missing_descriptor = None
 
-    def replace_before_open(path, flags):
+    def replace_around_open(path, flags):
         """Replace the scratch path between initial binding and opening the root."""
-        scratch.rename(tmp_path / "retired")
-        scratch.mkdir()
-        return original_open(path, flags)
+        nonlocal missing_descriptor
+        if not retired.exists() and rename == "before-open":
+            scratch.rename(retired)
+            scratch.mkdir()
+        descriptor = original_open(path, flags)
+        if not retired.exists() and rename == "after-open":
+            scratch.rename(retired)
+            missing_descriptor = descriptor
+        return descriptor
 
-    monkeypatch.setattr(os, "open", replace_before_open)
+    def restore_on_close(descriptor):
+        """Publish a replacement directory after the old bound path was temporarily absent."""
+        nonlocal missing_descriptor
+        original_close(descriptor)
+        if descriptor == missing_descriptor:
+            missing_descriptor = None
+            scratch.mkdir()
+
+    monkeypatch.setattr(os, "open", replace_around_open)
+    monkeypatch.setattr(os, "close", restore_on_close)
     with pytest.raises(ValueError, match="scratch identity changed"):
         inspect_hardlink_aliases((scratch,), float("inf"), scratch=scratch)
 

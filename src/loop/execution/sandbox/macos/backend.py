@@ -1166,8 +1166,7 @@ def _inspect_granted_roots(
                 and any(is_private_component(part) for part in relative.parts)
             )
             if linked and (
-                request is None
-                or hard
+                hard
                 or root == workspace
                 and protection is not None
                 and (
@@ -1206,9 +1205,13 @@ def _inspect_granted_roots(
         for names, _, complete in inventory.groups():
             if not complete:
                 raise IncompleteHardlinkAliases()
-            if (
-                request is not None
-                and len(
+            if request is None:
+                refused = (
+                    refused
+                    or f"Granted root contains an unsafe hardlinked file: {next(iter(names))}"
+                )
+            elif (
+                len(
                     {
                         path in request.write_files
                         or any(path.is_relative_to(root) for root in writable)

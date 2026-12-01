@@ -3244,13 +3244,20 @@ def test_trusted_argv_search_passes_only_selected_descriptors_under_read_only_po
         assert Path(popen.call_args.kwargs["cwd"]).parent == safe
 
 
-def test_trusted_argv_search_binds_verified_package_dependencies(monkeypatch, tmp_path):
+@pytest.mark.parametrize("linked_dependency", [False, True])
+def test_trusted_argv_search_binds_verified_package_dependencies(
+    monkeypatch, tmp_path, linked_dependency
+):
     """Qualified helper runtime libraries remain readable without exposing selected source roots."""
     cellar = tmp_path / "Cellar"
     package = cellar / "ripgrep/1"
     dependency = cellar / "pcre2/2"
     (package / "bin").mkdir(parents=True)
     (dependency / "lib").mkdir(parents=True)
+    if linked_dependency:
+        library = dependency / "lib/library"
+        library.touch()
+        (dependency / "lib/alias").hardlink_to(library)
     (package / "INSTALL_RECEIPT.json").write_text(
         json.dumps({"runtime_dependencies": [{"full_name": "pcre2"}]})
     )
@@ -3269,10 +3276,12 @@ def test_trusted_argv_search_binds_verified_package_dependencies(monkeypatch, tm
     monkeypatch.setattr(
         "loop.execution.sandbox.macos.backend.supervise_process", lambda *args, **kwargs: capture
     )
-    assert (
-        MacOSSeatbeltBackend().run_read_only_argv(executable, (), (), time.monotonic() + 5)
-        is capture
-    )
+    result = MacOSSeatbeltBackend().run_read_only_argv(executable, (), (), time.monotonic() + 5)
+    if linked_dependency:
+        assert result is None
+        popen.assert_not_called()
+        return
+    assert result is capture
     profile = popen.call_args.args[0][2]
     assert f'(subpath "{dependency}")' in profile
     assert f'(subpath "{package}")' in profile
