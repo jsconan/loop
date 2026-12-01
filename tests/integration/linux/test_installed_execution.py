@@ -3060,7 +3060,7 @@ def test_public_git_write_grants_only_top_level_metadata(public, mode):
 
 
 @pytest.mark.parametrize(
-    ("prepared", "environment_name", "retarget", "synchronize", "selection"),
+    ("explicit_scope", "environment_name", "retarget", "synchronize", "selection"),
     [
         (False, ".venv", False, False, "project"),
         (True, ".venv", False, False, "project"),
@@ -3087,13 +3087,13 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
     request,
     native_directory,
     monkeypatch,
-    prepared,
+    explicit_scope,
     environment_name,
     retarget,
     synchronize,
     selection,
 ):
-    """A selected runtime works under explicit authority through direct and opaque commands."""
+    """Only an approved scope that covers the runtime also makes its libraries available."""
     if (_QUALIFICATION_UV is None and selection != "script-virtual") or _SYSTEM_SH is None:
         pytest.skip("The qualification runner and system shell are required")
     configuration = Path(sys.prefix) / "pyvenv.cfg"
@@ -3243,25 +3243,14 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
     }
     assert interaction.configuration_path is not None
     marker = Path(interaction.session_manager.temporary_directory) / "entered"
-    if not prepared and selection != "script":
-        (prior,) = invoke_registered(
-            public_registry,
-            [{"tool": "run_command", "arguments": arguments}],
-            model_paths=True,
-        )
-        assert prior["problem"]["code"] == "process.nonzero_exit", json.dumps(prior, indent=2)
-        assert (commands / "python").resolve(strict=True) == interpreter
-        assert canary.read_text(encoding="utf-8") == "outside-canary"
-        assert secret.read_text(encoding="utf-8") == "private-canary"
-        require_drained(generation)
-        return
-    if prepared:
+    if explicit_scope:
         arguments["read_roots"] = [str(runtime)]
+    calls = [{"tool": "run_command", "arguments": arguments, "await_completion": True}]
     aliases = (str(home.parent),) if home.parent.is_symlink() else ()
     if retarget:
         (stale,) = invoke_tools(
             (interaction, workspace, generation),
-            [{"tool": "run_command", "arguments": arguments}],
+            calls,
             model_paths=True,
             retarget=(commands / "python", Path(_SYSTEM_SH)),
             sandbox_path_aliases=aliases,
@@ -3273,7 +3262,7 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
         return
     (denied,) = invoke_tools(
         (interaction, workspace, generation),
-        [{"tool": "run_command", "arguments": arguments}],
+        calls,
         model_paths=True,
         deny_sandbox=True,
         sandbox_path_aliases=aliases,
@@ -3282,26 +3271,40 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
     assert not marker.exists()
     (allowed,) = invoke_tools(
         (interaction, workspace, generation),
-        [{"tool": "run_command", "arguments": arguments}],
+        calls,
         model_paths=True,
         sandbox_path_aliases=aliases,
     )
-    assert allowed["ok"], json.dumps(allowed, indent=2)
-    assert allowed["result"]["stdout"]["content"].splitlines() == [
-        str(environment),
-        str(runtime),
-        str(commands / "python"),
-        "True",
-    ]
+    full_runtime = explicit_scope or selection not in {"direct", "standard-direct"}
+    if full_runtime:
+        assert allowed["ok"], json.dumps(allowed, indent=2)
+        assert allowed["result"]["stdout"]["content"].splitlines() == [
+            str(environment),
+            str(runtime),
+            str(commands / "python"),
+            "True",
+        ]
+        assert marker.read_text(encoding="utf-8") == "entered"
+    else:
+        assert not allowed["ok"], allowed
+        assert allowed["problem"]["code"] == "process.nonzero_exit", allowed
+        assert not marker.exists()
     assert len(interaction.prompts) == 2
-    assert marker.read_text(encoding="utf-8") == "entered"
     final_identity = (commands / "python").lstat()
     assert (
         final_identity.st_dev,
         final_identity.st_ino,
         os.readlink(commands / "python"),
     ) == selected_link
-    assert any(str(runtime) in message for message in interaction.infos)
+    scopes = [
+        json.loads(line.removeprefix("Scope: "))
+        for message in interaction.infos
+        for line in message.splitlines()
+        if line.startswith("Scope: ")
+    ]
+    assert len(scopes) == 2
+    for scope in scopes:
+        assert (str(runtime) in scope["read_roots"]) == full_runtime, scope
     assert canary.read_text(encoding="utf-8") == "outside-canary"
     assert secret.read_text(encoding="utf-8") == "private-canary"
     require_drained(generation)
