@@ -1,6 +1,7 @@
 """Verify the permission-owned protected workspace path specification."""
 
 import os
+import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -626,7 +627,7 @@ def test_alias_inventory_rechecks_live_directory_membership(
         assert inspect_hardlink_aliases((scratch,), float("inf"), **options) == dict.fromkeys(
             names, names
         )
-        assert len(visits) == 4
+        assert len(visits) == (4 if bound_scratch else 5)
 
 
 @pytest.mark.parametrize("vanishes_on", [None, 1, 2])
@@ -756,6 +757,220 @@ def test_alias_inventory_repairs_topology_without_rescanning_unrelated_roots(
         assert observed == dict.fromkeys(names, names)
 
 
+@pytest.mark.parametrize("topology", ["directory", "hardlink", "cross-directory-hardlink"])
+def test_alias_inventory_reuses_verified_children_during_root_topology_churn(
+    tmp_path, monkeypatch, topology
+):
+    """Reopen the approved root's entries and any known peers without relisting a quiet child."""
+    workspace = tmp_path / "workspace"
+    quiet = workspace / "quiet/child"
+    quiet.mkdir(parents=True)
+    name = workspace / "generation-0"
+    if topology == "directory":
+        name.mkdir()
+        (name / "output").touch()
+    else:
+        owner = workspace if topology == "hardlink" else workspace / "peer-owner"
+        owner.mkdir(exist_ok=True)
+        source = owner / "source"
+        source.touch()
+        name.hardlink_to(source)
+
+    quiet_identity = quiet.stat()
+    scandir = os.scandir
+    visits = 0
+
+    @contextmanager
+    def publish_during_census(descriptor):
+        """Keep the root changing whenever an unnecessary full walk reaches quiet data."""
+        nonlocal name, visits
+        with scandir(descriptor) as entries:
+            yield entries
+        if os.path.samestat(quiet_identity, os.fstat(descriptor)):
+            visits += 1
+            name = name.rename(workspace / f"generation-{visits}")
+
+    monkeypatch.setattr(os, "scandir", publish_during_census)
+    monkeypatch.setattr(
+        "loop.permissions.protection.time", SimpleNamespace(monotonic=lambda: visits)
+    )
+    observed = inspect_hardlink_aliases((workspace,), 4)
+    assert visits == 1
+    if topology == "directory":
+        assert observed == {}
+        assert (name / "output").is_file()
+    else:
+        names = tuple(sorted((name, source)))
+        assert observed == dict.fromkeys(names, names)
+
+
+def test_alias_inventory_reuses_newly_verified_children_on_a_second_repair(tmp_path, monkeypatch):
+    """Keep a new child's evidence when the approved root changes again during closing checks."""
+    workspace = tmp_path / "workspace"
+    quiet = workspace / "quiet"
+    quiet.mkdir(parents=True)
+    (quiet / "single").touch()
+    new_branch = workspace / "new/leaf"
+    renamed = workspace / "renamed"
+    quiet_identity = quiet.stat()
+    scandir = os.scandir
+    quiet_visits = branch_visits = 0
+
+    @contextmanager
+    def publish_during_closing_check(descriptor):
+        """Publish a child during capture and rename a different entry during closing."""
+        nonlocal quiet_visits, branch_visits
+        current = os.fstat(descriptor)
+        if os.path.samestat(quiet_identity, current):
+            quiet_visits += 1
+        elif new_branch.exists() and os.path.samestat(new_branch.stat(), current):
+            branch_visits += 1
+        with scandir(descriptor) as entries:
+            yield entries
+        if os.path.samestat(quiet_identity, current):
+            if quiet_visits == 1:
+                new_branch.mkdir(parents=True)
+                (workspace / "output").mkdir()
+            elif quiet_visits == 3:
+                (workspace / "output").rename(renamed)
+
+    monkeypatch.setattr(os, "scandir", publish_during_closing_check)
+    assert inspect_hardlink_aliases((workspace,), float("inf")) == {}
+    assert renamed.is_dir()
+    assert branch_visits == 1
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_alias_inventory_closes_new_child_evidence_before_reusing_it(tmp_path, monkeypatch, detach):
+    """Re-read provisional children or forget them when a staged branch disappears."""
+    workspace = tmp_path / "workspace"
+    quiet = workspace / "quiet"
+    quiet.mkdir(parents=True)
+    incoming = workspace / "incoming"
+    leaf = incoming / "nested/leaf"
+    names = (leaf / "first", leaf / "second")
+    quiet_identity = quiet.stat()
+    scandir, lstat = os.scandir, Path.lstat
+    published = revised = False
+
+    @contextmanager
+    def publish_during_capture(descriptor):
+        """Publish a nested tree, then change it between collection and verification."""
+        nonlocal published, revised
+        current = os.fstat(descriptor)
+        with scandir(descriptor) as entries:
+            yield entries
+        if os.path.samestat(quiet_identity, current) and not published:
+            published = True
+            leaf.mkdir(parents=True)
+            if detach:
+                names[0].touch()
+                names[1].hardlink_to(names[0])
+        if not detach and leaf.exists() and not revised and os.path.samestat(leaf.stat(), current):
+            revised = True
+            names[0].touch()
+            names[1].hardlink_to(names[0])
+
+    def detach_at_alias_check(path):
+        """Remove a provisional tree after its directory checks have already passed."""
+        nonlocal revised
+        if detach and not revised and path in names:
+            revised = True
+            incoming.rename(tmp_path / "retired")
+        return lstat(path)
+
+    monkeypatch.setattr(os, "scandir", publish_during_capture)
+    monkeypatch.setattr(Path, "lstat", detach_at_alias_check)
+    observed = inspect_hardlink_aliases((workspace,), float("inf"))
+    assert revised
+    if detach:
+        assert not incoming.exists()
+        assert observed == {}
+    else:
+        assert observed == dict.fromkeys(names, names)
+
+
+@pytest.mark.parametrize(
+    "change", ["stable", "replace-protected", "move-protected", "new-protected"]
+)
+def test_root_repair_reuses_only_current_policy_evidence(tmp_path, monkeypatch, change):
+    """Reuse a stable protected child and rebuild policy when a protected branch changes."""
+    workspace, later = tmp_path / "a-workspace", tmp_path / "z-later"
+    branch = workspace / "branch"
+    branch.mkdir(parents=True)
+    later.mkdir()
+    policy = branch / "owner-policy"
+    if change != "new-protected":
+        policy.touch()
+    settled = later.stat()
+    scandir = os.scandir
+    observed = set()
+    captures = visits = 0
+
+    @contextmanager
+    def publish_after_scan(descriptor):
+        """Change root membership after policy has seen the original child."""
+        nonlocal visits
+        with scandir(descriptor) as entries:
+            yield entries
+        if os.path.samestat(settled, os.fstat(descriptor)):
+            visits += 1
+            if visits == 1:
+                (workspace / "output").mkdir()
+                if change in {"replace-protected", "move-protected"}:
+                    branch.rename(tmp_path / "retired")
+                    if change == "replace-protected":
+                        branch.mkdir()
+                elif change == "new-protected":
+                    new = workspace / "new"
+                    new.mkdir()
+                    (new / policy.name).touch()
+
+    def guard(path):
+        """Select the fixture's policy name at any depth."""
+        return path.name == policy.name
+
+    def observe(_root, path, _details):
+        """Record the protected paths that a native policy would have to bind."""
+        if guard(path):
+            observed.add(path)
+
+    monkeypatch.setattr(os, "scandir", publish_after_scan)
+    with HardlinkInventory.open(float("inf"), guarded_entry=guard) as inventory:
+
+        def capture():
+            """Rebuild the caller's policy only for a complete new census."""
+            nonlocal captures
+            captures += 1
+            observed.clear()
+            inventory.scan((workspace, later), observe)
+
+        inventory.capture(capture)
+        assert list(inventory.groups()) == []
+    assert (
+        observed
+        == {
+            "stable": {policy},
+            "replace-protected": set(),
+            "move-protected": set(),
+            "new-protected": {workspace / "new" / policy.name},
+        }[change]
+    )
+    assert visits == captures == (1 if change == "stable" else 2)
+
+
+def test_alias_inventory_reports_unavailable_checkpoint_storage(monkeypatch, tmp_path):
+    """Fail closed when the private checkpoint index cannot be opened."""
+
+    def unavailable(*_args, **_kwargs):
+        """Inject a SQLite open failure at the storage boundary."""
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(sqlite3, "connect", unavailable)
+    with pytest.raises(OSError, match="Alias inventory checkpoint storage is unavailable"):
+        inspect_hardlink_aliases((tmp_path,), float("inf"))
+
+
 @pytest.mark.parametrize("change", ["unchanged", "unlinked", "new-name"])
 def test_alias_inventory_reuses_only_current_peers_outside_the_repair(
     tmp_path, monkeypatch, change
@@ -801,15 +1016,16 @@ def test_alias_inventory_reuses_only_current_peers_outside_the_repair(
         assert visits == 1
     elif change == "unlinked":
         assert observed == {}
-        assert visits == 2
+        assert visits == 1
     else:
         names = tuple(sorted((source, peer, additional)))
         assert observed == dict.fromkeys(names, names)
-        assert visits == 2
+        assert visits == 1
 
 
 @pytest.mark.parametrize(
-    "change", ["rename-peer", "incomplete-peer", "inode-write", "remove-repair-root"]
+    "change",
+    ["rename-peer", "incomplete-peer", "inode-write", "remove-repair-root", "replace-repair-root"],
 )
 def test_alias_inventory_rechecks_changes_during_scoped_repair(tmp_path, monkeypatch, change):
     """Close reused names after a repair and restart if its scope itself disappears."""
@@ -862,12 +1078,14 @@ def test_alias_inventory_rechecks_changes_during_scoped_repair(tmp_path, monkeyp
     def remove_on_reopen(path, flags, *args, **kwargs):
         """Retire the nested repair root after Loop selects it for a repair."""
         if (
-            change == "remove-repair-root"
+            change in {"remove-repair-root", "replace-repair-root"}
             and observations == 2
             and path == busy.name
             and os.path.samestat(busy_identity, busy.lstat())
         ):
             busy.rename(view / "retired")
+            if change == "replace-repair-root":
+                busy.mkdir()
         return open_directory(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "scandir", publish_at_closing_check)
@@ -878,14 +1096,16 @@ def test_alias_inventory_rechecks_changes_during_scoped_repair(tmp_path, monkeyp
     else:
         names = {
             "remove-repair-root": (view / "retired/peer", view / "retired/source"),
+            "replace-repair-root": (view / "retired/peer", view / "retired/source"),
             "rename-peer": (changed_peer, source),
             "inode-write": (peer, source),
         }[change]
         assert inspect_hardlink_aliases((view, later), float("inf")) == dict.fromkeys(names, names)
 
 
-def test_alias_inventory_refreshes_metadata_only_peers_when_their_group_is_split(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("change", ["split", "added"])
+def test_alias_inventory_refreshes_metadata_only_peers_when_their_group_changes(
+    tmp_path, monkeypatch, change
 ):
     """Preserve the separate authority required for approved metadata-only peer discovery."""
     view, later, metadata = (tmp_path / name for name in ("a-view", "z-unrelated", "metadata"))
@@ -894,20 +1114,28 @@ def test_alias_inventory_refreshes_metadata_only_peers_when_their_group_is_split
     output.mkdir(parents=True)
     later.mkdir()
     metadata.mkdir()
-    source, peer = busy / "source", metadata / "peer"
+    owner = busy if change == "split" else view / "owner"
+    owner.mkdir(exist_ok=True)
+    source, peer = owner / "source", metadata / "peer"
     source.touch()
     peer.hardlink_to(source)
-    identity = later.stat()
+    identity, busy_identity = later.stat(), busy.stat()
     scandir = os.scandir
-    visits = 0
+    visits = scans = 0
+    new_name = busy / "new-peer"
 
     @contextmanager
     def publish_after_scan(descriptor):
         """Make the first checked subtree contain a metadata-only alias dependency."""
-        nonlocal visits
+        nonlocal visits, scans
+        details = os.fstat(descriptor)
+        if os.path.samestat(busy_identity, details):
+            scans += 1
+            if scans == 3 and change == "added":
+                new_name.hardlink_to(source)
         with scandir(descriptor) as entries:
             yield entries
-        if os.path.samestat(identity, os.fstat(descriptor)):
+        if os.path.samestat(identity, details):
             visits += 1
             if visits == 1:
                 output.rename(busy / "published")
@@ -921,9 +1149,11 @@ def test_alias_inventory_refreshes_metadata_only_peers_when_their_group_is_split
             inventory.search((metadata,))
 
         inventory.capture(snapshot)
-        assert [(tuple(names), count, done) for names, count, done in inventory.groups()] == [
-            ((source, peer), 1, True)
-        ]
+        [(names, count, complete)] = inventory.groups()
+        visible = {source, new_name} if change == "added" else {source}
+        assert complete and count == len(visible)
+        assert set(tuple(names)[:count]) == visible
+        assert tuple(names)[count:] == (peer,)
     assert visits == 2
 
 
@@ -964,7 +1194,8 @@ def test_alias_inventory_refuses_replaced_or_untraversed_scratch(tmp_path, monke
         inspect_hardlink_aliases((scratch,), float("inf"), scratch=scratch)
 
 
-def test_alias_inventory_holds_bound_root_across_retries(tmp_path, monkeypatch):
+@pytest.mark.parametrize("during_open", [False, True])
+def test_alias_inventory_holds_bound_root_across_retries(tmp_path, monkeypatch, during_open):
     """A fresh census can incorporate membership updates only for the original bound root."""
     root = tmp_path / "workspace"
     root.mkdir()
@@ -988,6 +1219,11 @@ def test_alias_inventory_holds_bound_root_across_retries(tmp_path, monkeypatch):
             captures += 1
             if captures == 3:
                 root.rename(tmp_path / "retired")
+                if during_open:
+                    try:
+                        return open_directory(path, flags, *args, **kwargs)
+                    finally:
+                        root.mkdir()
                 root.mkdir()
         return open_directory(path, flags, *args, **kwargs)
 
@@ -995,7 +1231,7 @@ def test_alias_inventory_holds_bound_root_across_retries(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "open", open_replacement)
     with pytest.raises(ValueError, match="Alias inventory directory changed"):
         inspect_hardlink_aliases((root,), float("inf"))
-    assert captures == 3
+    assert captures == (4 if during_open else 3)
 
 
 @pytest.mark.parametrize("peer_lookup", [False, True])
