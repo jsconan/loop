@@ -537,20 +537,31 @@ def test_prepare_paths_rechecks_earlier_directories_after_the_complete_walk(boun
     assert prepare_paths(request, scratch) == ((moved / "AGENTS.md",), (), (moved,), ())
 
 
-@pytest.mark.parametrize("bound_scratch", [False, True])
+@pytest.mark.parametrize(
+    ("name", "location", "kind"),
+    [
+        (".aws", "workspace", "directory"),
+        (".aws", "scratch", "directory"),
+        (".Env.Production", "workspace", "private"),
+        ("sensitive", "workspace", "exact-denial"),
+        ("WORKSPACE-POLICY.md", "workspace", "control"),
+        (".agents/skills", "workspace", "control"),
+    ],
+)
 def test_prepare_paths_classifies_again_after_live_membership_change(
-    bound, monkeypatch, bound_scratch
+    bound, monkeypatch, name, location, kind
 ):
     """A membership retry refreshes the protected and private classification before binding."""
     create, workspace, scratch = bound
-    changing = scratch if bound_scratch else workspace
-    directory = changing.stat()
+    path = (scratch if location == "scratch" else workspace) / "nested" / name
+    path.parent.mkdir(parents=True)
+    directory = path.parent.stat()
     original = os.scandir
     first = True
 
     @contextmanager
     def scandir(descriptor):
-        """Publish a new scratch policy entry just after its initial scan."""
+        """Publish a new policy entry just after its initial scan."""
         nonlocal first
         with original(descriptor) as entries:
             yield entries
@@ -560,11 +571,25 @@ def test_prepare_paths_classifies_again_after_live_membership_change(
             and first
         ):
             first = False
-            (changing / ".aws").mkdir()
+            if kind == "directory":
+                path.mkdir()
+            else:
+                path.touch()
 
     monkeypatch.setattr(os, "scandir", scandir)
-    private = changing / ".aws"
-    assert prepare_paths(create(), scratch) == ((), (private,), (private,), ())
+    request = create(
+        protected_instruction_names=("WORKSPACE-POLICY.md",),
+        hard_denied_paths=(path,) if kind == "exact-denial" else (),
+    )
+    anchor = path if kind == "directory" else path.parent
+    root = scratch if location == "scratch" else workspace
+    anchors = (anchor, *(parent for parent in anchor.parents if parent.is_relative_to(root)))
+    assert prepare_paths(request, scratch) == (
+        (path,) if kind == "control" else (),
+        () if kind == "control" else (path,),
+        tuple(sorted(set(anchors) - {root})),
+        (),
+    )
 
 
 @pytest.fixture

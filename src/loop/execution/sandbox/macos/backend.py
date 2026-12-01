@@ -36,6 +36,7 @@ from ....permissions.protection import (
     HardlinkInventory,
     IncompleteHardlinkAliases,
     is_environment_value,
+    is_private_component,
     is_protected_external_read,
     protected_environment_suffixes,
 )
@@ -1136,11 +1137,11 @@ def _inspect_granted_roots(
     control_files = (
         frozenset((*protection.instruction_names, *protection.files)) if protection else frozenset()
     )
-    control_directories = (
-        tuple(Path(name).parts for name in protection.directories) if protection else ()
+    control_entry = (
+        protection.named_entry_guard(workspace)
+        if protection is not None and workspace is not None
+        else None
     )
-    directory_names = {parts[-1] for parts in control_directories}
-    private_names = frozenset(name.casefold() for name in PRIVATE_READ_COMPONENTS)
     anchors: set[Path] = set()
     refused: str | None = None
 
@@ -1162,10 +1163,7 @@ def _inspect_granted_roots(
             hard = (
                 denied
                 or not ordinary
-                and any(
-                    part.casefold() in private_names or is_environment_value(part)
-                    for part in relative.parts
-                )
+                and any(is_private_component(part) for part in relative.parts)
             )
             if linked and (
                 request is None
@@ -1182,17 +1180,9 @@ def _inspect_granted_roots(
                 refused = refused or "Granted root contains a hard-protected symlink."
             if root not in guarded:
                 continue
-            name = path.name
-            protected = (
-                denied
-                or not ordinary
-                and (name.casefold() in private_names or is_environment_value(name))
-            )
-            if root == workspace:
-                protected |= name in control_files or (
-                    name in directory_names
-                    and any(relative.parts[-len(parts) :] == parts for parts in control_directories)
-                )
+            protected = denied or not ordinary and is_private_component(path.name)
+            if root == workspace and control_entry is not None:
+                protected |= control_entry(path)
             if protected:
                 anchor = path if stat.S_ISDIR(details.st_mode) else path.parent
                 while anchor != root:
@@ -1206,7 +1196,12 @@ def _inspect_granted_roots(
         refused = None
         inventory.scan(roots, observe)
 
-    with HardlinkInventory.open(deadline, scratch) as inventory:
+    entry_guard = (
+        request.inventory_entry_guard(tuple(root for root in roots if root in guarded))
+        if request is not None
+        else None
+    )
+    with HardlinkInventory.open(deadline, scratch, guarded_entry=entry_guard) as inventory:
         inventory.capture(snapshot)
         for names, _, complete in inventory.groups():
             if not complete:
@@ -2771,7 +2766,10 @@ class MacOSSeatbeltBackend:
                     )
                 )
                 guarded_anchors = _inspect_granted_roots(
-                    roots, request.deadline, request=request, scratch=scratch
+                    roots,
+                    request.deadline,
+                    request=request,
+                    scratch=scratch,
                 )
                 environment = request.shell_environment()
                 environment[TMPDIR_ENVIRONMENT_VARIABLE] = str(scratch)

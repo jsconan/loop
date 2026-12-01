@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 from ... import constants
 from ...permissions.protection import (
     ProtectedWorkspacePaths,
+    is_private_component,
     protected_workspace_paths,
     validate_hard_denied_paths,
     write_file_state,
@@ -635,6 +636,33 @@ class SandboxRequest:
             ProtectedWorkspacePaths: Active instruction and control path names.
         """
         return protected_workspace_paths(self.protected_instruction_names)
+
+    def inventory_entry_guard(self, roots: tuple[Path, ...]) -> Callable[[Path], bool]:
+        """Bind the native policy's named entry evidence for the alias inventory.
+
+        Args:
+            roots (tuple[Path, ...]): Data roots where the backend classifies private entries.
+
+        Returns:
+            Callable[[Path], bool]: A pure predicate for single-link entry names that may
+                introduce protected mounts, masks or ancestor rules.
+        """
+        controls = self.protected_paths.named_entry_guard(self.workspace)
+        denied = frozenset((*self.hard_denied_paths, *self.protected_host_roots))
+        private_roots = tuple(
+            root for root in roots if not self.scratch_data or root != self.scratch_root
+        )
+
+        def guards(path: Path) -> bool:
+            """Retain named policy boundaries independently of their entry types."""
+            return (
+                path in denied
+                or controls(path)
+                or is_private_component(path.name)
+                and any(path.is_relative_to(root) for root in private_roots)
+            )
+
+        return guards
 
     @classmethod
     def create(

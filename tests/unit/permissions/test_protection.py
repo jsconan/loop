@@ -222,7 +222,7 @@ def test_metadata_sources_return_only_visible_unaccounted_names(tmp_path, case):
     assert groups == [(expected_names, 1, False)]
 
 
-@pytest.mark.parametrize("phase", ["before-open", "after-scan"])
+@pytest.mark.parametrize("phase", ["before-open", "after-scan", "source-membership"])
 def test_metadata_sources_require_canonical_stable_directories(tmp_path, monkeypatch, phase):
     """Refuse ambiguous roots, symlink ancestors and unstable source directories."""
     view, source = tmp_path / "workspace", tmp_path / "cache"
@@ -254,8 +254,11 @@ def test_metadata_sources_require_canonical_stable_directories(tmp_path, monkeyp
         """Invalidate source evidence after its parent has been scanned."""
         with scandir(descriptor) as entries:
             yield entries
-        if phase == "after-scan" and os.path.samestat(root_identity, os.fstat(descriptor)):
-            replace_child()
+        if os.path.samestat(root_identity, os.fstat(descriptor)):
+            if phase == "after-scan":
+                replace_child()
+            elif phase == "source-membership":
+                (source / "other").write_text("ordinary")
 
     def replace_opened_directory(path, flags, **kwargs):
         """Replace a child between observing and opening its directory entry."""
@@ -538,6 +541,7 @@ def test_alias_inventory_rechecks_pinned_identities_and_complete_snapshot(
         ("external-link", "Incomplete hardlink aliases"),
         ("repeated-outputs", None),
         ("persistent-writer", "did not stabilize before the preparation deadline"),
+        ("persistent-topology", "did not stabilize before the preparation deadline"),
         ("new-root", "scratch identity changed"),
     ],
 )
@@ -563,7 +567,11 @@ def test_alias_inventory_rechecks_live_directory_membership(
         if not os.path.samestat(os.fstat(descriptor), root_identity):
             return
         visits.append(descriptor)
-        if change == "persistent-writer" or change == "repeated-outputs" and len(visits) <= 5:
+        if (
+            change == "persistent-writer"
+            or (change == "persistent-topology" and len(visits) % 2)
+            or (change == "repeated-outputs" and len(visits) <= 5)
+        ):
             (scratch / f"output-{len(visits)}").mkdir()
         elif len(visits) == 1:
             if change == "new-root":
@@ -584,7 +592,7 @@ def test_alias_inventory_rechecks_live_directory_membership(
     options = {"scratch": scratch if bound_scratch else None}
     deadline = float("inf")
     expected_error = ValueError
-    if change == "persistent-writer":
+    if change.startswith("persistent-"):
         deadline = 7
         expected_error = TimeoutError
         monkeypatch.setattr(
@@ -603,7 +611,59 @@ def test_alias_inventory_rechecks_live_directory_membership(
         assert inspect_hardlink_aliases((scratch,), float("inf"), **options) == dict.fromkeys(
             names, names
         )
-        assert len(visits) == 3
+        assert len(visits) == 4
+
+
+@pytest.mark.parametrize("vanishes_on", [None, 1, 2])
+def test_alias_inventory_reconciles_ordinary_output_changes_without_rescanning(
+    tmp_path, monkeypatch, vanishes_on
+):
+    """Ordinary file replacement can outlast an attempt without starving the admitted view."""
+    workspace = tmp_path / "workspace"
+    writer = workspace / "writer"
+    writer.mkdir(parents=True)
+    output = writer / "output"
+    output.touch()
+    staging = writer / "staging"
+    transient = writer / "transient"
+    root_identity, writer_identity = workspace.stat(), writer.stat()
+    scandir = os.scandir
+    captures = updates = writer_visits = 0
+
+    def remove_before_stat(entries):
+        """Simulate a temporary file removed between readdir and stat."""
+        for entry in entries:
+            if entry.name == transient.name:
+                transient.unlink()
+            yield entry
+
+    @contextmanager
+    def publish_during_capture(descriptor):
+        """Keep the writer active across whole captures and the first local recheck."""
+        nonlocal captures, updates, writer_visits
+        current = os.fstat(descriptor)
+        if os.path.samestat(current, root_identity):
+            captures += 1
+        writing = os.path.samestat(current, writer_identity)
+        if writing:
+            writer_visits += 1
+        vanishing = writing and writer_visits == vanishes_on
+        if vanishing:
+            transient.touch()
+        with scandir(descriptor) as entries:
+            yield remove_before_stat(entries) if vanishing else entries
+        if writing and updates < captures + 1:
+            updates += 1
+            staging.write_text(str(updates))
+            staging.replace(output)
+
+    monkeypatch.setattr(os, "scandir", publish_during_capture)
+    monkeypatch.setattr(
+        "loop.permissions.protection.time", SimpleNamespace(monotonic=lambda: captures)
+    )
+    assert inspect_hardlink_aliases((workspace,), 4) == {}
+    assert captures == 1
+    assert output.read_text() == "2"
 
 
 def test_alias_inventory_refuses_replaced_or_untraversed_scratch(tmp_path, monkeypatch):
@@ -636,18 +696,18 @@ def test_alias_inventory_holds_bound_root_across_retries(tmp_path, monkeypatch):
 
     @contextmanager
     def publish_after_scan(descriptor):
-        """Invalidate the first directory checkpoint with an ordinary new file."""
+        """Invalidate the first directory checkpoint with a new directory."""
         with scandir(descriptor) as entries:
             yield entries
-        if os.path.samestat(identity, os.fstat(descriptor)):
-            (root / "published").touch()
+        if captures == 1 and os.path.samestat(identity, os.fstat(descriptor)):
+            (root / "published").mkdir()
 
     def open_replacement(path, flags, *args, **kwargs):
         """Try to substitute the bound root when the capture starts again."""
         nonlocal captures
         if path == root:
             captures += 1
-            if captures == 2:
+            if captures == 3:
                 root.rename(tmp_path / "retired")
                 root.mkdir()
         return open_directory(path, flags, *args, **kwargs)
@@ -656,7 +716,7 @@ def test_alias_inventory_holds_bound_root_across_retries(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "open", open_replacement)
     with pytest.raises(ValueError, match="Alias inventory directory changed"):
         inspect_hardlink_aliases((root,), float("inf"))
-    assert captures == 2
+    assert captures == 3
 
 
 @pytest.mark.parametrize("peer_lookup", [False, True])

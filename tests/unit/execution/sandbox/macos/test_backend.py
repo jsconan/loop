@@ -13,7 +13,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
@@ -2879,11 +2879,33 @@ def test_backend_denies_private_reads_inside_every_granted_root(monkeypatch, tmp
     assert profile.index("(deny file-write* ") > profile.index("(allow file-write* ")
 
 
-def test_backend_guards_protected_entries_and_their_ancestors_against_rename(monkeypatch, tmp_path):
+@pytest.mark.parametrize("publish_during_scan", [False, True])
+def test_backend_guards_protected_entries_and_their_ancestors_against_rename(
+    monkeypatch, tmp_path, publish_during_scan
+):
     """Protected entries cannot be moved out of their pathname policy by renaming a parent."""
     nested = tmp_path / "nested"
     nested.mkdir()
-    (nested / "AGENTS.md").write_text("instructions")
+    instructions = nested / "AGENTS.md"
+    if publish_during_scan:
+        identity = nested.stat()
+        original_scandir = os.scandir
+
+        @contextmanager
+        def publish_after_scan(path):
+            """Add a protected regular file while the profile is being prepared."""
+            with original_scandir(path) as entries:
+                yield entries
+            if (
+                isinstance(path, int)
+                and os.path.samestat(os.fstat(path), identity)
+                and not instructions.exists()
+            ):
+                instructions.write_text("instructions")
+
+        monkeypatch.setattr(os, "scandir", publish_after_scan)
+    else:
+        instructions.write_text("instructions")
     private_parent = tmp_path / "private-parent"
     private = private_parent / ".ssh"
     private.mkdir(parents=True)

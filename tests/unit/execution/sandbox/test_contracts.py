@@ -66,6 +66,30 @@ def test_application_protection_exempts_only_bound_agent_data(tmp_path, agent_da
     assert unbound.denies_path(scratch / "ordinary")
 
 
+def test_native_inventory_guard_respects_workspace_and_scratch_scopes(tmp_path):
+    """Guard named boundaries only where the corresponding protection applies."""
+    workspace, scratch = tmp_path / "workspace", tmp_path / "scratch"
+    workspace.mkdir()
+    scratch.mkdir(mode=0o700)
+    withheld = scratch / "withheld"
+    approved = request(
+        workspace,
+        environment={"TMPDIR": str(scratch)},
+        scratch_root=scratch,
+        scratch_data=True,
+        protected_instruction_names=("WORKSPACE-POLICY.md",),
+        hard_denied_paths=(withheld,),
+    )
+    guards = approved.inventory_entry_guard((workspace, scratch))
+    assert guards(workspace / "WORKSPACE-POLICY.md")
+    assert guards(workspace / "nested/.agents/skills")
+    assert guards(workspace / ".env.production")
+    assert guards(withheld)
+    assert not guards(workspace / "nested/skills")
+    assert not guards(scratch / "WORKSPACE-POLICY.md")
+    assert not guards(scratch / ".env.production")
+
+
 def test_native_wire_field_declaration_matches_request():
     """Protocol capability discovery describes every serialized request field exactly once."""
     assert len(NATIVE_REQUEST_FIELDS) == len(set(NATIVE_REQUEST_FIELDS))

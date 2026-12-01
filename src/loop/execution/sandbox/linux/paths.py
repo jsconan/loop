@@ -26,10 +26,10 @@ from typing import TYPE_CHECKING
 from .... import constants
 from ....constants import GIT_DIRECTORY
 from ....permissions.protection import (
-    PRIVATE_READ_COMPONENTS,
     HardlinkInventory,
     IncompleteHardlinkAliases,
     is_environment_value,
+    is_private_component,
     is_protected_external_read,
 )
 from ....sandbox_catalog import hardlink_source_paths, hardlink_sources_within_roots
@@ -46,7 +46,6 @@ if TYPE_CHECKING:
     from ..contracts import SandboxRequest
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_PRIVATE_NAMES = frozenset(name.casefold() for name in PRIVATE_READ_COMPONENTS)
 _POINTER_BYTES = struct.calcsize("P")
 
 
@@ -373,7 +372,7 @@ def _inspect_data_view(
         if shared and scratch_data_root is not None and path.is_relative_to(scratch_data_root):
             raise ValueError("Session scratch contains a shared inode.")
         denied = request.denies_path(path)
-        private_name = path.name.casefold() in _PRIVATE_NAMES or is_environment_value(path.name)
+        private_name = is_private_component(path.name)
         for root, protected_parent, private_parent in scopes:
             is_protected = protected_parent
             if not is_protected and root == request.workspace:
@@ -435,7 +434,9 @@ def _inspect_data_view(
 
     writable_roots = (*request.write_roots, scratch)
     hardlinked = []
-    with HardlinkInventory.open(request.deadline, scratch) as inventory:
+    with HardlinkInventory.open(
+        request.deadline, scratch, guarded_entry=request.inventory_entry_guard(roots)
+    ) as inventory:
         inventory.capture(snapshot)
         for names, count, complete in inventory.groups():
             exposed = tuple(path for path in islice(names, count) if visible(path))
