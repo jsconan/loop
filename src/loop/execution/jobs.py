@@ -413,6 +413,16 @@ class CommandJob:
                 result = self.inspect()
                 result["stdout"] = self._output_page("stdout", stdout_cursor, max_bytes)
                 result["stderr"] = self._output_page("stderr", stderr_cursor, max_bytes)
+                if not self.finished.is_set():
+                    result["next_tool_call"] = {
+                        "name": "poll_command_job",
+                        "arguments": {
+                            "handle": self.handle,
+                            "wait_seconds": None,
+                            "stdout_cursor": None,
+                            "stderr_cursor": None,
+                        },
+                    }
                 encoded = json.dumps({"ok": True, "result": result}).encode("utf-8")
                 if len(encoded) <= constants.MAX_TOOL_RESULT_BYTES - 512 or max_bytes == 0:
                     return result
@@ -846,7 +856,8 @@ class CommandJobs:
                 and time.monotonic() - job.completed_at >= JOB_RETENTION_SECONDS
             ):
                 return self._problem(
-                    "Command job handle is unknown, expired, or belongs to another session."
+                    "Command job handle is unknown, expired, or belongs to another session. "
+                    "Call inspect_command_jobs to recover an exact handle for a retained job."
                 )
             return job
 

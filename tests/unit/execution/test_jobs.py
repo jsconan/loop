@@ -646,8 +646,12 @@ def test_command_jobs_create_distinct_workers_and_bind_handles_to_one_session(wo
     assert isinstance(second, jobs.CommandJob)
     assert second.handle != job.handle
     assert len(workers) == 2
-    assert isinstance(registry.get("session-b", job.handle), Problem)
-    assert isinstance(registry.get("session-a", "unknown"), Problem)
+    foreign = registry.get("session-b", job.handle)
+    invalid = registry.get("session-a", job.handle + "bad")
+    assert isinstance(foreign, Problem) and isinstance(invalid, Problem)
+    assert foreign.detail == invalid.detail
+    assert "inspect_command_jobs" in invalid.detail
+    assert job.handle not in invalid.detail
     assert registry.inspect("session-b") == []
 
     job.admitted()

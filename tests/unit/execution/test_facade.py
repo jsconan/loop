@@ -141,9 +141,18 @@ def test_completed_pipeline_poll_retains_shell_status_evidence(tmp_path, command
     finally:
         finish.set()
 
-    result = service.poll_command_job(context, initial["handle"], wait_seconds=5)
+    next_call = initial["next_tool_call"]
+    assert next_call["name"] == "poll_command_job"
+    assert next_call["arguments"] == {
+        "handle": initial["handle"],
+        "wait_seconds": None,
+        "stdout_cursor": None,
+        "stderr_cursor": None,
+    }
+    result = service.poll_command_job(context, **(next_call["arguments"] | {"wait_seconds": 5}))
 
     assert result["status"] == "complete"
+    assert "next_tool_call" not in result
     assert result["exit_code"] == 0
     assert result["result"]["metadata"]["exit_status"]["pipeline_stages"] == "unobserved"
 

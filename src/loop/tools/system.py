@@ -176,7 +176,9 @@ def _run_command_definition(
         "Loop returns a bounded preview and retains output for paging. "
         "When the operation needs a pipeline, verify the relevant stage from its own result. "
         "The shell's exit code can reflect only the final stage. "
-        "Label any reported pipeline exit code as the shell's exit code."
+        "Label any reported pipeline exit code as the shell's exit code. "
+        "Resolve a rejected job handle with inspect_command_jobs before considering "
+        "a rerun."
     )
     properties = definition.parameters["properties"]
     if services:
@@ -531,7 +533,14 @@ def inspect_command_jobs(context: ToolContext) -> dict | Problem:
 )
 def poll_command_job(
     context: ToolContext,
-    handle: Annotated[str, Field(description="Opaque handle from run_command.", min_length=32)],
+    handle: Annotated[
+        str,
+        Field(
+            description="Copy the top-level job handle exactly. Use the handle from the "
+            "returned next_tool_call or inspect_command_jobs.",
+            min_length=32,
+        ),
+    ],
     wait_seconds: Annotated[
         float | None,
         Field(

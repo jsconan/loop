@@ -2378,9 +2378,10 @@ class CommandExecutionService:
                         return result
                     response = {
                         **reserved.status_with_output(),
-                        "continuation": "Poll this handle with null cursors until it is complete. "
-                        "Read the exit code and retained output tail. For sequential pages, "
-                        "use read_command_output with the returned cursor.",
+                        "continuation": "While the job is running, use next_tool_call to check "
+                        "for completion. Read the exit code and retained output tail. For "
+                        "sequential pages, use the stream's next_tool_call. If a handle is "
+                        "rejected, inspect_command_jobs can find the job without rerunning it.",
                     }
                     return response
             except (OSError, ValueError, SessionExecutionConflictError):
