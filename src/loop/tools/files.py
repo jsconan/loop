@@ -1054,7 +1054,7 @@ def search_text(
     ] = None,
     context_lines: Annotated[
         int,
-        Field(description="Neighboring lines to return around every match.", ge=0, le=10),
+        Field(description="Return 0 to 10 neighboring lines around each match.", ge=0, le=10),
     ] = 0,
     max_results: Annotated[
         int,
