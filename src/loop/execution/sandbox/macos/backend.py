@@ -2027,20 +2027,31 @@ class MacOSSeatbeltBackend:
                 "connect($client, pack_sockaddr_un($path)) or die $!; "
                 "defined accept(my $peer, $server) or die $!;"
             )
-            probe = replace(
-                request,
-                source=source,
-                execution_source=source,
-                network=False,
-                egress_origins=(),
-                ingress_port=None,
-                terminal=False,
-                cleanup_proof=False,
-                runtime_timeout=None,
-                local_network=True,
-                deadline=time.monotonic() + _LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS,
-            )
-            result = self.qualification_probe(probe)
+            # Only the payload needs the checkout and installed runtime grants.
+            with tempfile.TemporaryDirectory(dir=self.qualification_layout().probe_parent) as root:
+                workspace = Path(root).resolve(strict=True)
+                probe = SandboxRequest.create(
+                    source=source,
+                    cwd=workspace,
+                    workspace=workspace,
+                    read_roots=(),
+                    write_roots=(),
+                    network=False,
+                    environment={
+                        PATH_ENVIRONMENT_VARIABLE: MINIMAL_SYSTEM_PATH,
+                        LANG_ENVIRONMENT_VARIABLE: SYSTEM_LOCALE,
+                    },
+                    policy_version=request.policy_version,
+                    deadline=min(
+                        request.deadline,
+                        time.monotonic() + _LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS,
+                    ),
+                    workspace_id=request.workspace_id,
+                    local_network=True,
+                    hard_denied_paths=request.hard_denied_paths,
+                    protected_host_roots=request.protected_host_roots,
+                )
+                result = self.qualification_probe(replace(probe, attempt_id=request.attempt_id))
             if result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 0:
                 self.capabilities = self.capabilities | {SandboxCapability.LOCAL_NETWORK}
                 return True

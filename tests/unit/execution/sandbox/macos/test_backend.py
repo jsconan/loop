@@ -1133,11 +1133,21 @@ def test_local_socket_volume_missing_after_detach_needs_no_eject(local_volume_si
 
 
 def test_optional_local_socket_qualification_runs_its_own_command(monkeypatch, tmp_path):
-    """The optional native probe executes the Unix exchange instead of replaying the core probe."""
+    """The Unix exchange uses its own private workspace and just the trusted system runtime."""
     backend = MacOSSeatbeltBackend(MagicMock())
     qualified = MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
     monkeypatch.setattr(backend, "qualification_probe", qualified)
-    core = request(tmp_path, local_network=False, source="printf core")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    core = request(
+        tmp_path,
+        local_network=False,
+        source="printf core",
+        read_roots=(runtime,),
+        environment={"PATH": str(runtime)},
+        hard_denied_paths=(tmp_path / "private",),
+        deadline=time.monotonic() + 10,
+    )
 
     backend._qualify_local_network(core)
 
@@ -1148,6 +1158,12 @@ def test_optional_local_socket_qualification_runs_its_own_command(monkeypatch, t
     assert probe.source == probe.execution_source
     assert "pack_sockaddr_un" in probe.execution_source
     assert probe.source != core.source
+    assert probe.workspace != core.workspace and not probe.workspace.exists()
+    assert probe.cwd == probe.workspace
+    assert not probe.read_roots and not probe.write_roots
+    assert probe.shell_environment()["PATH"] == macos_backend.MINIMAL_SYSTEM_PATH
+    assert probe.hard_denied_paths == core.hard_denied_paths
+    assert probe.attempt_id == core.attempt_id and probe.deadline == core.deadline
     backend.close()
 
 
