@@ -4860,7 +4860,7 @@ def test_backend_refuses_unaccountable_hard_scope_before_launch(tmp_path, monkey
 
 
 def test_backend_admits_complete_benign_links_and_keeps_final_hard_rules(tmp_path, monkeypatch):
-    """A fully accounted benign inode reaches native launch with environment denial last."""
+    """A fully accounted benign inode launches with final environment and exact path denials."""
     source = tmp_path / "ordinary"
     source.write_text("safe")
     os.link(source, tmp_path / "alias")
@@ -4868,11 +4868,15 @@ def test_backend_admits_complete_benign_links_and_keeps_final_hard_rules(tmp_pat
     launch = MagicMock(return_value=Process())
     monkeypatch.setattr(macos_backend.subprocess, "run", MagicMock(return_value=probe))
     monkeypatch.setattr(macos_backend.subprocess, "Popen", launch)
-    result = MacOSSeatbeltBackend().run(request(tmp_path))
+    protected = tmp_path / ".env.managed"
+    result = MacOSSeatbeltBackend().run(request(tmp_path, hard_denied_paths=(protected,)))
     assert result.outcome is SandboxOutcome.COMPLETED
     profile = launch.call_args.args[0][2]
     assert "[^.-/]" in profile
     assert profile.rfind("(deny file-read* file-write*") > profile.rfind("(allow ")
+    assert profile.index(f'(deny file-read-metadata (subpath "{protected}")') > profile.index(
+        "(deny file-read-metadata loop-environment-value (with errno ENOENT)"
+    )
 
 
 @pytest.mark.parametrize("write_scope", ["none", "workspace", "both"])

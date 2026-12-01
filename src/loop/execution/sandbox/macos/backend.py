@@ -1484,25 +1484,39 @@ def _profile(
 
     private_reads = private_rules(system_reads=False)
     private_data_reads = private_rules(system_reads=True)
-    hard_rules = []
     environment_roots = tuple(private_roots)
     if confined_scratch and not owned_scratch and not request.scratch_data:
         environment_roots += (scratch,)
+    environment_names = environment_value_patterns()
+    environment_filters = []
     for root in environment_roots:
-        for pattern in environment_value_patterns():
-            expression = _regex(f"^{re.escape(str(root).rstrip('/'))}/([^/]*/)*{pattern}(/[^/]*)*$")
-            if confined_scratch and root != scratch:
-                expression = (
-                    f"(require-all {expression} (require-not (subpath {_literal(scratch)})))"
-                )
-            hard_rules.append(
-                f'(deny file-read* file-write* process-exec {expression} (with message "{tag}"))'
+        prefix = re.escape(str(root).rstrip("/"))
+        match = " ".join(
+            _regex(f"^{prefix}/([^/]*/)*{pattern}(/[^/]*)*$") for pattern in environment_names
+        )
+        if confined_scratch and root != scratch:
+            excluded = f"(require-not (subpath {_literal(scratch)}))"
+            match = f"(require-all (require-any {match}) {excluded})"
+        environment_filters.append(match)
+    environment_values = " ".join(environment_filters)
+    # Discovery can skip private entries without receiving their metadata or aborting the walk.
+    hard_rules = [
+        f"(define loop-environment-value (require-any {environment_values}))",
+        f'(deny file-read* file-write* process-exec loop-environment-value (with message "{tag}"))',
+        (
+            "(deny file-read-metadata loop-environment-value (with errno ENOENT) "
+            f'(with message "{tag}"))'
+        ),
+    ]
+    for path in request.hard_denied_paths:
+        subtree = f"(subpath {_literal(path)})"
+        # Exact metadata rules take precedence over operation groups in Seatbelt.
+        hard_rules.extend(
+            (
+                f'(deny file-read* file-write* process-exec {subtree} (with message "{tag}"))',
+                f'(deny file-read-metadata {subtree} (with message "{tag}"))',
             )
-    hard_rules.extend(
-        f"(deny file-read* file-write* process-exec (subpath {_literal(path)}) "
-        f'(with message "{tag}"))'
-        for path in request.hard_denied_paths
-    )
+        )
     for path in request.protected_host_roots:
         expression = f"(subpath {_literal(path)})"
         if request.session_scratch:
@@ -1608,7 +1622,7 @@ def _profile(
 {system_directory_rule}
 {search_metadata_rule}
 (deny file-read-data process-exec {private_data_reads} (with message "{tag}"))
-(deny file-read-metadata {private_metadata} (with message "{tag}"))
+(deny file-read-metadata {private_metadata} (with errno ENOENT) (with message "{tag}"))
 (allow file-write* {write_rules})
 (allow file-write-data (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))
 (deny file-write* {protected} (with message "{tag}"))

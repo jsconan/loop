@@ -524,6 +524,37 @@ def test_native_reads_cannot_disclose_private_or_external_files(backend, native_
     assert "fake-outside-canary" not in result.stdout
 
 
+def test_native_metadata_walk_skips_private_entries(native_command, native_workspace):
+    """Metadata probes skip built-in private entries while reads and explicit denies stay enforced."""
+    for path in (".env", ".ENV.local", ".env.template", ".env.managed"):
+        (native_workspace / path).write_text("fixture data", encoding="utf-8")
+    (native_workspace / ".env.d").mkdir()
+    (native_workspace / ".env.d" / "value").write_text("fixture data", encoding="utf-8")
+    probe = r"""
+use Errno qw(ENOENT EPERM);
+for my $path (qw(.env .ENV.local .env.d .env.d/value .ssh .ssh/id_ed25519)) {
+    die "$path: stat did not report absence ($!)" if stat($path) || $! != ENOENT;
+    die "$path: lstat did not report absence ($!)" if lstat($path) || $! != ENOENT;
+}
+for my $path (qw(.env .ENV.local .env.d/value .ssh/id_ed25519 .env.managed)) {
+    die "$path: read unexpectedly allowed" if open(my $file, '<', $path);
+}
+die "explicit deny changed ($!)" if stat('.env.managed') || $! != EPERM;
+die "public template unavailable ($!)" unless -f '.env.template';
+print "metadata checked\n";
+"""
+
+    result = native_command(
+        f"/usr/bin/perl -e {shlex.quote(probe)}",
+        hard_denied_paths=(native_workspace / ".env.managed",),
+        write_roots=(),
+    )
+
+    assert result.outcome is SandboxOutcome.COMPLETED
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == "metadata checked\n"
+
+
 @pytest.mark.parametrize("target", ["AGENTS.md", ".git/config", "../outside/write"])
 def test_native_writes_preserve_control_and_external_files(backend, native_workspace, target):
     """Native attempts cannot overwrite protected controls or files outside the workspace."""
