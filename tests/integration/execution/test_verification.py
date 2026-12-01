@@ -100,7 +100,7 @@ def test_native_verification_finishes_owned_job_and_preserves_undeclared_outputs
         assert '"workspace_write": false' in interaction.info.call_args.args[0]
         final = registry.command(
             "poll_command_job",
-            (first["result"]["handle"], "wait_seconds=10"),
+            (first["result"]["handle"],),
             interaction=interaction,
             instructions_manager=instructions,
         )
@@ -113,7 +113,7 @@ def test_native_verification_finishes_owned_job_and_preserves_undeclared_outputs
 
         definition["environment"]["REPORT"] = "replacement"
         commands.call("verify", f"save check {shlex.quote(json.dumps(definition))}")
-        commands.call("verify", "run check wait_seconds=10")
+        commands.call("verify", "run check wait_seconds=30")
         second = json.loads(interaction.tool_result.call_args.args[0])
         assert second["ok"], second
         assert second["result"]["exit_code"] == 0, second

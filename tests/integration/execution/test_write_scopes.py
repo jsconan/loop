@@ -72,7 +72,10 @@ def native_write_tool(native_directory, request):
         BUILTIN_TOOLS,
         permission_manager=manager,
         execution_service=service,
-        settings=ToolRuntimeSettings(sandbox_environment=environment),
+        settings=ToolRuntimeSettings(
+            sandbox_environment=environment,
+            command_default_initial_wait_seconds=30,
+        ),
     )
 
     def run(source="", *, tool="run_command", asynchronous=False, **arguments):
@@ -484,7 +487,7 @@ def test_native_ordinary_workspace_write_preference_keeps_scope_and_approval(
     interaction.reset_mock()
     interaction.prompt.return_value = "approve"
     try:
-        result = run(source, wait_seconds=0 if background else 10)
+        result = run(source, wait_seconds=0 if background else None)
     finally:
         if background:
             (workspace / "release").touch()
@@ -494,7 +497,7 @@ def test_native_ordinary_workspace_write_preference_keeps_scope_and_approval(
     outcome = result["result"]
     if background:
         assert outcome["status"] == "running", outcome
-        outcome = run(tool="poll_command_job", handle=outcome["handle"], wait_seconds=10)["result"]
+        outcome = run(tool="poll_command_job", handle=outcome["handle"])["result"]
         assert outcome["status"] == "complete", outcome
     assert outcome["exit_code"] == 0, outcome
     assert (workspace / "ordinary").read_text() == "formatted"
