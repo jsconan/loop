@@ -182,7 +182,11 @@ def _run_command_definition(
         field = properties["runtime_services"]
         field["anyOf"][0]["items"]["enum"] = list(services)
         field["description"] += " " + " ".join(
-            f"{name}: {SANDBOX_OPTIONS[name]['label']}." for name in services
+            (
+                f"{name}: {SANDBOX_OPTIONS[name]['label']}. "
+                f"{SANDBOX_OPTIONS[name].get('tool_guidance', '')}"
+            ).rstrip()
+            for name in services
         )
     else:
         properties.pop("runtime_services")

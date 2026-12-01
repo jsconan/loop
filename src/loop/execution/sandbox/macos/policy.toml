@@ -40,5 +40,5 @@ paths = [
 ]
 
 [options]
-account_lookup = { label = "Look up system users and groups", notice = "The directory service may return account and group metadata and directory password fields. It may contact network directories even with command networking off." }
-process_pools = { label = "Use process pools for parallel work", notice = "Stock process pools share host semaphore capacity and can encounter name collisions. After forced termination, another same-user attempt may access or unlink leftover semaphores. Automatic cleanup cannot safely reclaim those names." }
+account_lookup = { label = "Look up system users and groups", notice = "The directory service may return account and group metadata and directory password fields. It may contact network directories even with command networking off.", tool_guidance = "Request this service when a program needs system account records. Preserve the private HOME for subprocesses." }
+process_pools = { label = "Use process pools for parallel work", notice = "Stock process pools share host semaphore capacity and can encounter name collisions. After forced termination, another same-user attempt may access or unlink leftover semaphores. Automatic cleanup cannot safely reclaim those names.", tool_guidance = "Request this service when a program needs POSIX named semaphores for interprocess synchronization." }
