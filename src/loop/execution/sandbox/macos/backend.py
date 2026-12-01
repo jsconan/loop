@@ -77,6 +77,11 @@ if TYPE_CHECKING:
     from ....permissions.manager import PermissionManager
 
 _LAUNCHER = "/usr/bin/sandbox-exec"
+_SERVICE_DENIAL_OPERATIONS = frozenset(
+    option["denial_operation"]
+    for option in sandbox_options("darwin").values()
+    if "denial_operation" in option
+)
 # The bundled Dash feeds here-documents through a pipe inside the sandbox.
 _PAYLOAD_SHELL = "/bin/dash"
 _SHELL_STARTED_TAG = "LOOP_SHELL_STARTED"
@@ -1668,7 +1673,7 @@ def _denial_priority(record: str) -> int | None:
     if len(matches) != 1:
         return 1
     operation = matches[0].group(1)
-    if operation.startswith("network-"):
+    if operation.startswith("network-") or operation in _SERVICE_DENIAL_OPERATIONS:
         return 3
     if operation.startswith("file-write"):
         return 2

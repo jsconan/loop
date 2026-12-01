@@ -1512,6 +1512,75 @@ def test_network_denial_recovery_matches_current_boundary(
     host.run_host_command.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["available", "unavailable", "requested", "failure", "closed"])
+def test_named_service_denial_reports_reviewable_service_even_after_fallback(
+    enrolled_command_permissions, monkeypatch, mode
+):
+    """A handled denial can explain a missing service without granting or retrying it."""
+    workspace, manager = enrolled_command_permissions
+    manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
+    backend = Mock(backend_options=("process_pools",), system_read_roots=())
+    interaction = Mock()
+    interaction.prompt.return_value = "approve"
+    if mode == "unavailable":
+        monkeypatch.setattr(manager, "requestable_sandbox_options", lambda _options: ())
+    elif mode == "closed":
+        monkeypatch.setattr(
+            manager,
+            "requestable_sandbox_options",
+            Mock(side_effect=RuntimeError("Policy owner is unavailable.")),
+        )
+    denial = "3 duplicate reports for Sandbox: child(12) deny(1) ipc-posix-sem-create <external>"
+    backend.run.return_value = CommandProcessResult(
+        SandboxOutcome.COMPLETED,
+        exit_code=73 if mode == "failure" else 0,
+        stdout="serial fallback",
+        stderr="sem_open: Operation not permitted" if mode == "failure" else "",
+        observed_denial=denial,
+        diagnostic_status="available",
+        diagnostic_source="macos-kernel-log",
+    )
+    context = ToolContext(
+        interaction,
+        "run_command",
+        operations=(
+            Operation(
+                tool_id="run_command",
+                action=Action.PROCESS_EXECUTE,
+                target=ProcessTarget(
+                    argv=("/bin/sh", "-c", "worker"),
+                    cwd=str(workspace),
+                    boundary=ProcessBoundary.SANDBOXED,
+                ),
+            ),
+        ),
+        permission_manager=manager,
+    )
+    with closing(CommandExecutionService(backend, Mock())) as service:
+        result = service.run_command(
+            context,
+            "worker",
+            write_roots=[],
+            backend_options=("process_pools",) if mode == "requested" else (),
+        )
+
+    output = result.metadata if mode == "failure" else result
+    assert output["stdout"]["content"] == "serial fallback"
+    diagnostics = output["sandbox_diagnostics"]
+    assert diagnostics["denial_candidates"][0]["operation"] == "ipc-posix-sem-create"
+    assert diagnostics["cause"] == "unknown"
+    if mode in {"available", "failure"}:
+        assert diagnostics["recovery"]["runtime_services"]["available"] == ["process_pools"]
+        assert "network" not in diagnostics["recovery"]
+        assert "retry" not in output["write_scope"]
+    else:
+        assert "recovery" not in diagnostics
+    backend.run.assert_called_once()
+    assert backend.run.call_args.args[0].backend_options == (
+        ("process_pools",) if mode == "requested" else ()
+    )
+
+
 def test_unsupported_denial_collection_is_reported_as_unavailable(tmp_path, monkeypatch):
     """A backend without denial observation does not imply that no denial happened."""
     backend = Mock()
@@ -1633,6 +1702,7 @@ def test_completed_command_keeps_unattributed_denial_in_trace(tmp_path, output_m
         "directory",
         "success",
         "unrelated",
+        "external_probe",
         "permission_text",
         "read_denial",
     ],
@@ -1688,6 +1758,8 @@ def test_write_denial_guides_same_command_retry(tmp_path, monkeypatch, case):
         if case in {"unrelated", "permission_text"}
         else f"Sandbox: tool(1) deny(1) {operation} {target}"
     )
+    if case == "external_probe":
+        denial = "Sandbox: tool(1) deny(1) file-write-data /dev/dtracehelper"
     if generated_name:
         if possible_sidecar:
             write_files = [".coverage"]
@@ -1747,7 +1819,7 @@ def test_write_denial_guides_same_command_retry(tmp_path, monkeypatch, case):
     if case == "success":
         assert "retry" not in result["write_scope"]
         return
-    if case == "unrelated":
+    if case in {"unrelated", "external_probe"}:
         assert "retry" not in result.metadata["write_scope"]
         return
     retry = result.metadata["write_scope"]["retry"]

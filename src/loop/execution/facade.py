@@ -26,6 +26,7 @@ from ..errors import Problem, log_problem
 from ..models import SandboxOutputPath
 from ..permissions import Action, ProcessBoundary, ProcessTarget, match_git_mutation
 from ..permissions.protection import is_protected_external_read, write_file_state
+from ..sandbox_catalog import SANDBOX_OPTIONS
 from ..session.models import SessionExecutionConflictError
 from ..telemetry import telemetry_trace_event
 from ..utils import (
@@ -207,7 +208,11 @@ def _redact_denial_observation(
 
 def _denial_operation_target(observation: str) -> tuple[str | None, str | None]:
     """Extract only a bounded native denial operation and resource from rendered evidence."""
-    match = re.fullmatch(r"Sandbox: [^\r\n]*? deny\(\d+\) ([A-Za-z0-9_-]{1,64}) (.+)", observation)
+    match = re.fullmatch(
+        r"(?:[0-9]+ duplicate reports? for )?"
+        r"Sandbox: [^\r\n]*? deny\(\d+\) ([A-Za-z0-9_-]{1,64}) (.+)",
+        observation,
+    )
     if match is None:
         match = re.fullmatch(r"apparmor-([A-Za-z0-9_-]{1,64}) (.+)", observation)
     if match is None:
@@ -1483,10 +1488,12 @@ class CommandExecutionService:
 
     def _denial_recovery(
         self,
+        context: ToolContext,
         request: SandboxRequest,
+        operations: set[str],
         result: CommandProcessResult,
     ) -> dict[str, object]:
-        """Explain reviewable options based on command output."""
+        """Explain reviewable options based on command output and native observations."""
         recovery: dict[str, object] = {}
         if (
             result.outcome is SandboxOutcome.COMPLETED
@@ -1511,6 +1518,28 @@ class CommandExecutionService:
                         "A new request goes through normal approval."
                     )
                 recovery["network"] = guidance
+        matching = tuple(
+            name
+            for name in self.backend_options
+            if name not in request.backend_options
+            and SANDBOX_OPTIONS.get(name, {}).get("denial_operation") in operations
+        )
+        try:
+            services = (
+                context.permission_manager.requestable_sandbox_options(matching) if matching else ()
+            )
+        except (OSError, RuntimeError, ValueError):
+            # The live policy owner may have closed while a detached command was settling.
+            services = ()
+        if services:
+            recovery["runtime_services"] = {
+                "available": list(services),
+                "guidance": (
+                    "Check whether the operation requires this service or used a fallback. "
+                    "If needed and safe to retry, request the required runtime_services "
+                    "in a new command review."
+                ),
+            }
         return recovery
 
     def _run_command_attempt(
@@ -1733,16 +1762,33 @@ class CommandExecutionService:
         }
         if request.terminal:
             output["terminal_output"] = "escaped-controls"
-        recovery = self._denial_recovery(request, result)
+        operations = {
+            item["operation"]
+            for item in denial_candidates
+            if item["classification"] == "unclassified"
+            and not item["truncated"]
+            and "operation" in item
+        }
+        recovery = self._denial_recovery(context, request, operations, result)
         if recovery:
             output["sandbox_diagnostics"]["recovery"] = recovery
         if (
             result.outcome is SandboxOutcome.COMPLETED
             and result.exit_code != 0
             and (
-                any(item.get("operation") in _WRITE_DENIAL_OPERATIONS for item in denial_candidates)
-                or _PERMISSION_FAILURE.search(result.stderr)
-                or _PERMISSION_FAILURE.search(result.stdout)
+                any(
+                    item.get("operation") in _WRITE_DENIAL_OPERATIONS
+                    and item["classification"] == "unclassified"
+                    and item.get("target", "").startswith(
+                        (f"{VirtualPath.WORKSPACE}/", f"{VirtualPath.TEMPORARY}/", "<protected>")
+                    )
+                    for item in denial_candidates
+                )
+                or not recovery
+                and (
+                    _PERMISSION_FAILURE.search(result.stderr)
+                    or _PERMISSION_FAILURE.search(result.stdout)
+                )
             )
         ):
             candidates = (
