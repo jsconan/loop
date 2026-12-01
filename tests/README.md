@@ -120,7 +120,7 @@ Use a disposable test environment and a sandbox installation matching the packag
 
 | Variable | Required setup |
 | --- | --- |
-| `LOOP_NATIVE_BWRAP` | Explicitly selected, root-protected Bubblewrap helper for `linux/test_namespace.py`. |
+| `LOOP_NATIVE_BWRAP` | Explicitly selected, root-protected Bubblewrap helper for `linux/test_namespace.py`. Host policy must already permit the test account to create and configure namespaces with this executable. |
 | `LOOP_NATIVE_INNER_ADVERSARIAL_TEST` | Set to `disposable-linux-host` only on a disposable Linux machine to probe inner namespace, mount, Bubblewrap, profile and cgroup attempts and detached-child cleanup. The ordinary inner-seccomp child and outer-boundary checks run without this flag. |
 | `LOOP_NATIVE_RUNTIME_FIXTURE` | Administrator-provisioned, root-owned, read-only fake-data directory under `/usr/local/share/`, named `loop-native-private-fixture-*`. |
 | `LOOP_NATIVE_SOCKET_ALIAS_DIRECTORY` | Directory owned by the test user, with mode `0700`, on the sandbox listener’s filesystem for socket-alias checks. |
