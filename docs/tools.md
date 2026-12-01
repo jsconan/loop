@@ -114,6 +114,8 @@ Tools can create sidecars, caches or temporary files beside their named outputs.
 
 Ask Loop to run a project's tests in chat. It uses the project's documented commands through the ordinary sandbox and asks for permission as required. A fresh workspace can run checks immediately.
 
+Use the prepared project environment for verification that requires no dependency changes. For example, `uv run --no-sync pytest …` reuses the installed environment, while plain `uv run` may rebuild dependencies and need network and filesystem approval. Test collectors on macOS may receive a permission error when they inspect a protected path. Exclude that path from discovery, for example with pytest’s `--ignore=.env`, while keeping the requested suites and coverage options. [uv project commands](https://docs.astral.sh/uv/concepts/projects/run/) · [pytest collection exclusions](https://docs.pytest.org/en/stable/example/pythoncollection.html).
+
 For an owner-operated shortcut, save the exact command under a name and run it when needed. The saved command uses private session scratch and leaves the checkout read-only by default, including in a workspace that permits ordinary commands to write.
 
 ```text

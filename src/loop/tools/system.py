@@ -162,6 +162,9 @@ def _run_command_definition(
         'Use `"write_roots": []` when the checkout must stay read-only. '
         "Use the program's supported output settings to put "
         f'generated files under "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}". '
+        'Use "$TMPDIR" for temporary files. Reuse an installed environment for verification '
+        "when dependency changes are unnecessary. If discovery hits a protected path, use the "
+        "program's own path exclusions. "
         "Git hooks use the same sandbox. Include any checkout files or directories they need "
         "to write in the command's write scope and keep the hooks enabled. "
         "For a missing Git identity, use an owner-configured repository identity or supply "
