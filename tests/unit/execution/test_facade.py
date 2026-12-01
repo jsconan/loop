@@ -1421,6 +1421,97 @@ def test_successful_command_reports_buffered_candidate_without_implying_failure(
     host.run_host_command.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("offline", "egress_origins"),
+        ("offline_without_observation", "egress_origins"),
+        ("no_mediator", "supported offline operation"),
+        ("scoped", "configured proxy"),
+        ("general", None),
+        ("startup", None),
+        ("truncated", None),
+        ("success", None),
+    ],
+)
+def test_network_denial_recovery_matches_current_boundary(
+    enrolled_command_permissions, monkeypatch, mode, expected
+):
+    """Network evidence suggests only a compatible, independently approved recovery path."""
+    workspace, manager = enrolled_command_permissions
+    manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
+    manager.set_default(Action.NETWORK_REQUEST, Decision.ALLOW)
+    if mode == "general":
+        manager.set_limit("deny_private_networks", False)
+        manager.set_default(Action.NETWORK_BROAD, Decision.ALLOW)
+    backend = Mock(
+        capabilities=frozenset()
+        if mode == "no_mediator"
+        else frozenset({SandboxCapability.MEDIATED_EGRESS})
+    )
+    denial = (
+        ""
+        if mode == "offline_without_observation"
+        else "Sandbox: tool(12) deny(1) network-outbound <external>"
+    )
+    if mode == "truncated":
+        denial += "…"
+    monkeypatch.setattr(
+        type(backend),
+        "classify_denial_candidates",
+        lambda _self, observation: (((observation, mode == "startup"),), "observed"),
+        raising=False,
+    )
+    backend.run.return_value = CommandProcessResult(
+        SandboxOutcome.COMPLETED,
+        exit_code=0 if mode == "success" else 7,
+        stderr="Could not resolve host"
+        if mode in {"offline", "offline_without_observation", "scoped", "general", "success"}
+        else "",
+        stdout="Temporary failure in name resolution" if mode == "no_mediator" else "",
+        observed_denial=denial,
+        diagnostic_status="available" if denial else "unavailable",
+        diagnostic_source="macos-kernel-log" if denial else "unknown",
+    )
+    context = ToolContext(
+        None,
+        "run_command",
+        operations=(
+            Operation(
+                tool_id="run_command",
+                action=Action.PROCESS_EXECUTE,
+                target=ProcessTarget(
+                    argv=("/bin/sh", "-c", "fetch"),
+                    cwd=str(workspace),
+                    boundary=ProcessBoundary.SANDBOXED,
+                ),
+            ),
+        ),
+        permission_manager=manager,
+    )
+    host = Mock()
+    with closing(CommandExecutionService(backend, host)) as service:
+        result = service.run_command(
+            context,
+            "fetch",
+            write_roots=[],
+            network=mode == "general",
+            egress_origins=["https://artifacts.example"] if mode == "scoped" else None,
+        )
+
+    outcome = result if mode == "success" else result.metadata
+    diagnostics = outcome["sandbox_diagnostics"]
+    assert diagnostics["cause"] == "unknown"
+    if expected is None:
+        assert "recovery" not in diagnostics
+    else:
+        assert expected in diagnostics["recovery"]["network"]
+        if mode == "no_mediator":
+            assert "egress_origins" not in diagnostics["recovery"]["network"]
+    backend.run.assert_called_once()
+    host.run_host_command.assert_not_called()
+
+
 def test_unsupported_denial_collection_is_reported_as_unavailable(tmp_path, monkeypatch):
     """A backend without denial observation does not imply that no denial happened."""
     backend = Mock()

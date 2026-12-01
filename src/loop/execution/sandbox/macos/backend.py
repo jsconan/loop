@@ -1925,8 +1925,8 @@ class MacOSSeatbeltBackend:
             ),
             SandboxCapability.MEDIATED_EGRESS: (
                 "Proxy environment variables select the private Unix SOCKS endpoint "
-                "automatically. Use curl or Git for HTTP(S). For uv dependencies, download "
-                "approved wheels with curl and install them with uv --offline."
+                "automatically. Clients must support SOCKS over a Unix socket. Otherwise, "
+                "stage approved inputs with a compatible client and consume the files offline."
             ),
         }
 

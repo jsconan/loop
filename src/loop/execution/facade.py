@@ -122,6 +122,12 @@ _WRITE_DENIAL_OPERATIONS = frozenset(
 _PERMISSION_FAILURE = re.compile(
     r"\b(?:permission denied|operation not permitted|read-only file system)\b", re.IGNORECASE
 )
+_NETWORK_FAILURE = re.compile(
+    r"\b(?:could not resolve (?:host|proxy)|error resolving DNS|"
+    r"name or service not known|nodename nor servname provided|"
+    r"temporary failure in name resolution|network is unreachable)\b",
+    re.IGNORECASE,
+)
 _HOST_AUTHORITY_NOTICE = (
     "The sandbox restrictions did not apply. The command ran with the host user's "
     "authority, subject to independent OS and outer-environment restrictions. "
@@ -1475,6 +1481,38 @@ class CommandExecutionService:
                 return None
             return runner(executable, arguments, descriptors, deadline)
 
+    def _denial_recovery(
+        self,
+        request: SandboxRequest,
+        result: CommandProcessResult,
+    ) -> dict[str, object]:
+        """Explain reviewable options based on command output."""
+        recovery: dict[str, object] = {}
+        if (
+            result.outcome is SandboxOutcome.COMPLETED
+            and result.exit_code != 0
+            and not request.network
+            and (_NETWORK_FAILURE.search(result.stderr) or _NETWORK_FAILURE.search(result.stdout))
+        ):
+            if request.egress_origins:
+                recovery["network"] = (
+                    "The command had scoped egress. Check that the program uses the configured "
+                    "proxy and that every required destination was approved."
+                )
+            else:
+                guidance = (
+                    "The command ran without an outbound grant. For verification with prepared "
+                    "inputs, use the project's supported offline operation."
+                )
+                if SandboxCapability.MEDIATED_EGRESS in self.requestable_backend_capabilities:
+                    guidance += (
+                        " If retrieval is required and the program supports the available proxy, "
+                        "request only the required HTTP(S) origins in egress_origins. "
+                        "A new request goes through normal approval."
+                    )
+                recovery["network"] = guidance
+        return recovery
+
     def _run_command_attempt(
         self,
         context: ToolContext,
@@ -1695,6 +1733,9 @@ class CommandExecutionService:
         }
         if request.terminal:
             output["terminal_output"] = "escaped-controls"
+        recovery = self._denial_recovery(request, result)
+        if recovery:
+            output["sandbox_diagnostics"]["recovery"] = recovery
         if (
             result.outcome is SandboxOutcome.COMPLETED
             and result.exit_code != 0

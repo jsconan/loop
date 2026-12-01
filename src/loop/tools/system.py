@@ -156,16 +156,17 @@ def _run_command_definition(
     services: tuple[str, ...],
 ) -> ToolDefinition:
     """Include command usage, active wait durations, and available runtime services."""
+    properties = definition.parameters["properties"]
     definition.instructions = (
-        "Run the requested command with its normal options and configuration. "
+        "Check the project's documented command and configuration before substituting options. "
         'Use `"write_roots": null` for ordinary commands so Loop can apply the workspace policy '
         "and include any eligible write scope in the command review. "
         'Use `"write_roots": []` when the checkout must stay read-only. '
         "Use the program's supported output settings to put "
         f'generated files under "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}". '
-        'Use "$TMPDIR" for temporary files. Reuse an installed environment for verification '
-        "when dependency changes are unnecessary. If discovery hits a protected path, use the "
-        "program's own path exclusions. "
+        'Use "$TMPDIR" for temporary files. If a wrapper synchronizes dependencies before a '
+        "check, look for its supported offline or reuse-installed mode before running it. "
+        "If discovery hits a protected path, use the program's own path exclusions. "
         "Git hooks use the same sandbox. Include any checkout files or directories they need "
         "to write in the command's write scope and keep the hooks enabled. "
         "For a missing Git identity, use an owner-configured repository identity or supply "
@@ -177,10 +178,14 @@ def _run_command_definition(
         "When the operation needs a pipeline, verify the relevant stage from its own result. "
         "The shell's exit code can reflect only the final stage. "
         "Label any reported pipeline exit code as the shell's exit code. "
-        "Resolve a rejected job handle with inspect_command_jobs before considering "
-        "a rerun."
+        "Check sandbox_diagnostics.recovery when available. Resolve a rejected job handle "
+        "with inspect_command_jobs before considering a rerun."
     )
-    properties = definition.parameters["properties"]
+    if "egress_origins" in properties:
+        definition.instructions += (
+            " When retrieval is required, request only the required HTTP(S) origins in "
+            "egress_origins and follow the advertised proxy requirements."
+        )
     if services:
         field = properties["runtime_services"]
         field["anyOf"][0]["items"]["enum"] = list(services)
