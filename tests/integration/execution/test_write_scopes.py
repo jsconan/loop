@@ -348,7 +348,7 @@ def test_native_command_review_prepares_checkout_writes(native_write_tool, argum
     workspace, manager, interaction, run = native_write_tool
     manager.reset_default(Action.PROCESS_EXECUTE, scope=PolicyScope.WORKSPACE)
     interaction.supports_fresh_host_approval = True
-    selected_writes = arguments.get("write_roots") != "scratch"
+    selected_writes = "write_roots" not in arguments
 
     def approve(*_args, choices, **_kwargs):
         """Approve the scope Loop disclosed for this invocation."""
