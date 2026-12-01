@@ -42,7 +42,8 @@ def resolve_executable(
         Field(
             description=f"One executable name or up to {constants.MAX_COMMAND_PATH_COUNT} "
             "names to check on the host PATH without running them. A default_read result "
-            "is ready to use. An external installation may return a grant_reference."
+            "is ready to use. Pass a returned grant_reference to run_command to bind the "
+            "selected system alias or external installation."
         ),
     ],
     cwd: Annotated[

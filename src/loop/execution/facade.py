@@ -837,7 +837,10 @@ class CommandExecutionService:
         return cls(select_sandbox_backend(), LocalHostCommandExecutor())
 
     def resolve_executable(
-        self, context: ToolContext, name: str | list[str], cwd: str = "."
+        self,
+        context: ToolContext,
+        name: str | list[str],
+        cwd: str = ".",
     ) -> dict:
         """Look up host tools and offer bound sandbox read references.
 
@@ -921,12 +924,16 @@ class CommandExecutionService:
             if context.instructions_manager is None:
                 result["candidate_read_roots"] = [str(item.path) for item in grant.roots]
             result["grant_note"] = (
-                "Pass grant_reference as executable_grant to run_command. Verified installed "
-                "package roots are available without a separate prompt; other tool folders "
-                "require an additional-read approval. Manual read roots and other expanded "
-                "capabilities also require approval. "
-                "If this tool starts another external executable, look up that executable "
-                "and pass both references as a list; keep the command inside the sandbox."
+                "Pass grant_reference as executable_grant to run_command to bind this system alias."
+                if not grant.roots
+                else (
+                    "Pass grant_reference as executable_grant to run_command. Verified installed "
+                    "package roots are available without a separate prompt; other tool folders "
+                    "require an additional-read approval. Manual read roots and other expanded "
+                    "capabilities also require approval. "
+                    "If this tool starts another external executable, look up that executable "
+                    "and pass both references as a list; keep the command inside the sandbox."
+                )
             )
             return result
 
@@ -964,17 +971,36 @@ class CommandExecutionService:
             "sandbox_access": "default_read" if readable else "external_read_grant_required",
         }
         if readable:
-            result["grant_note"] = (
-                "This executable is already readable. Run the command with executable_grant "
-                "omitted or null."
-            )
-            return result, None
+            alias_checker = _backend_method(self._backend, "system_executable_requires_alias")
+            try:
+                needs_alias = (
+                    not optional_metadata
+                    and spelling != resolved
+                    and alias_checker is not None
+                    and all(
+                        any(path.is_relative_to(root) for root in system_roots)
+                        for path in (spelling, resolved)
+                    )
+                    and alias_checker(spelling, resolved, workspace or lookup_cwd, policy_reads)
+                )
+            except (OSError, ValueError):
+                result["sandbox_access"] = "external_grant_unavailable"
+                return result, None
+            if not needs_alias:
+                result["grant_note"] = (
+                    "This executable is already readable. Run the command with executable_grant "
+                    "omitted or null."
+                )
+                return result, None
+            result["sandbox_access"] = "executable_grant_required"
         if is_protected_external_read(resolved):
             result["sandbox_access"] = "protected_external_path"
             return result, None
         resolver = getattr(self._backend, "installed_tool_roots", None)
         optional_resolver = _backend_method(self._backend, "installed_runtime_roots")
-        if optional_metadata and callable(optional_resolver):
+        if readable:
+            installation = ((), ())
+        elif optional_metadata and callable(optional_resolver):
             installation = optional_resolver(resolved)
         else:
             installation = resolver(resolved) if callable(resolver) else ((resolved.parent,), ())
@@ -1006,9 +1032,9 @@ class CommandExecutionService:
             roots=identities,
             identity=(details.st_dev, details.st_ino),
             opt_aliases=opt_aliases,
-            managed_package=all(self._backend.managed_tool_root(item) is True for item in roots)
-            if callable(getattr(self._backend, "managed_tool_root", None))
-            else False,
+            managed_package=bool(roots)
+            and callable(getattr(self._backend, "managed_tool_root", None))
+            and all(self._backend.managed_tool_root(item) is True for item in roots),
         )
         return result, grant
 

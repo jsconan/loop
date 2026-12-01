@@ -4748,6 +4748,55 @@ def test_public_make_runs_unrelated_system_tools_in_one_call(public, absolute_aw
     require_drained(generation)
 
 
+def test_public_lookup_binds_indirect_system_alternative(public_registry):
+    """A selected system alias needs only its bound reference inside an opaque wrapper."""
+    alternate = Path("/usr/bin/awk")
+    if (
+        _SYSTEM_MAKE is None
+        or not alternate.is_symlink()
+        or alternate.readlink().parent != Path("/etc/alternatives")
+        or not alternate.is_file()
+    ):
+        pytest.skip("System make and an administrator-managed awk alternative are required")
+    interaction, workspace, generation, _ = public_registry
+    launcher = workspace / "check"
+    launcher.write_text(f"#!/bin/sh\nexec {shlex.quote(_SYSTEM_MAKE)} check\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    (workspace / "Makefile").write_text(
+        ".PHONY: check\ncheck:\n\t@awk 'BEGIN { print 23 }'\n", encoding="utf-8"
+    )
+    command = {
+        "tool": "run_command",
+        "await_completion": True,
+        "arguments": {"command": "./check", "cwd": VirtualPath.WORKSPACE, "write_roots": []},
+    }
+    lookup = {
+        "tool": "resolve_executable",
+        "arguments": {"name": alternate.name, "cwd": VirtualPath.WORKSPACE},
+    }
+    unbound, found = invoke_registered(public_registry, [command, lookup], model_paths=True)
+    assert unbound["problem"]["code"] == "process.nonzero_exit", unbound
+    assert found["ok"] and found["result"].get("grant_reference"), found
+
+    _, allowed = invoke_registered(
+        public_registry,
+        [
+            lookup,
+            {
+                **command,
+                "argument_sources": {
+                    "executable_grant": {"result_index": 0, "result_key": "grant_reference"}
+                },
+            },
+        ],
+        model_paths=True,
+    )
+    assert allowed["ok"], allowed
+    assert allowed["result"]["stdout"]["content"] == "23\n"
+    assert not interaction.prompts
+    require_drained(generation)
+
+
 def test_absolute_system_link_within_runtime_does_not_require_path_entry(public, monkeypatch):
     """A system symlink that stays inside the runtime works with an unrelated PATH."""
     python = Path("/usr/bin/python3")

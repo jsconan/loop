@@ -462,6 +462,42 @@ def test_executable_lookup_reuses_distinct_system_runtime_roots(tmp_path, monkey
     backend.run.assert_not_called()
 
 
+@pytest.mark.parametrize("case", ["mounted", "binding", "unsafe"])
+def test_executable_lookup_binds_only_required_system_aliases(tmp_path, monkeypatch, case):
+    """A missing native alias receives an executable identity without additional read roots."""
+    system = tmp_path / "system"
+    system.mkdir()
+    target = system / "tool"
+    target.write_text("fixture", encoding="utf-8")
+    target.chmod(0o755)
+    spelling = system / "alias"
+    spelling.symlink_to(target)
+    monkeypatch.setenv("PATH", str(system))
+    backend = Mock()
+    backend.system_read_roots = (system,)
+    checker = Mock(return_value=case == "binding")
+    if case == "unsafe":
+        checker.side_effect = ValueError("Unsafe system alias.")
+    monkeypatch.setattr(type(backend), "system_executable_requires_alias", checker, raising=False)
+
+    result = CommandExecutionService(backend, Mock()).resolve_executable(
+        ToolContext(None, "resolve_executable"), "alias", str(tmp_path)
+    )
+
+    checker.assert_called_once_with(spelling, target, tmp_path, ())
+    expected_access = {
+        "mounted": "default_read",
+        "binding": "executable_grant_required",
+        "unsafe": "external_grant_unavailable",
+    }[case]
+    assert result["sandbox_access"] == expected_access
+    assert ("grant_reference" in result) is (case == "binding")
+    if case == "binding":
+        assert result["candidate_read_roots"] == []
+    backend.installed_tool_roots.assert_not_called()
+    backend.run.assert_not_called()
+
+
 @pytest.mark.parametrize("case", ["unavailable", "protected"])
 def test_executable_lookup_rejects_unavailable_or_protected_package_roots(
     tmp_path, monkeypatch, case
