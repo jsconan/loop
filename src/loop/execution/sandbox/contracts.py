@@ -623,8 +623,10 @@ class SandboxRequest:
             bool: Whether native access must be denied. Only the bound agent-data scratch
                 subtree is exempt from application-state protection, never from explicit policy.
         """
-        return any(path.is_relative_to(root) for root in self.hard_denied_paths) or (
-            any(path.is_relative_to(root) for root in self.protected_host_roots)
+        parts = path.parts
+        # Native paths are canonical POSIX paths. Compare components without constructing parents.
+        return any(parts[: len(root.parts)] == root.parts for root in self.hard_denied_paths) or (
+            any(parts[: len(root.parts)] == root.parts for root in self.protected_host_roots)
             and not (self.scratch_root is not None and path.is_relative_to(self.scratch_root))
         )
 

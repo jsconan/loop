@@ -1133,6 +1133,15 @@ def _inspect_granted_roots(
         (*request.write_roots, scratch) if request is not None and scratch is not None else ()
     )
     guarded = {workspace, *writable}
+    scopes = tuple(
+        (
+            root,
+            root.parts,
+            root in guarded,
+            request is not None and request.scratch_data and root == scratch,
+        )
+        for root in roots
+    )
     protection = request.protected_paths if request is not None else None
     control_files = (
         frozenset((*protection.instruction_names, *protection.files)) if protection else frozenset()
@@ -1150,36 +1159,38 @@ def _inspect_granted_roots(
         nonlocal refused
         symbolic = stat.S_ISLNK(details.st_mode)
         linked = stat.S_ISREG(details.st_mode) and details.st_nlink > 1
+        alias = symbolic or linked
+        parts = path.parts
+        private_name = is_private_component(parts[-1])
         denied = request is not None and request.denies_path(path)
-        for root in roots:
+        for root, prefix, guard, ordinary in scopes:
             if (
-                (root not in guarded and not symbolic and not linked)
-                or path == root
-                or not path.is_relative_to(root)
+                (not guard and not alias)
+                or len(parts) <= len(prefix)
+                or parts[: len(prefix)] != prefix
             ):
                 continue
-            relative = path.relative_to(root)
-            ordinary = request is not None and request.scratch_data and root == scratch
-            hard = (
-                denied
+            private_entry = denied or (private_name and not ordinary)
+            hard_alias = alias and (
+                private_entry
                 or not ordinary
-                and any(is_private_component(part) for part in relative.parts)
+                and any(is_private_component(part) for part in parts[len(prefix) : -1])
             )
             if linked and (
-                hard
+                hard_alias
                 or root == workspace
                 and protection is not None
                 and (
-                    protection.protects_directory(relative)
-                    or not control_files.isdisjoint(relative.parts)
+                    not control_files.isdisjoint(parts[len(prefix) :])
+                    or protection.protects_directory(path.relative_to(root))
                 )
             ):
                 refused = refused or f"Granted root contains an unsafe hardlinked file: {path}"
-            if symbolic and hard:
+            if symbolic and hard_alias:
                 refused = refused or "Granted root contains a hard-protected symlink."
-            if root not in guarded:
+            if not guard:
                 continue
-            protected = denied or not ordinary and is_private_component(path.name)
+            protected = private_entry
             if root == workspace and control_entry is not None:
                 protected |= control_entry(path)
             if protected:
