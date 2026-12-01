@@ -1634,25 +1634,20 @@ class CommandExecutionService:
             and getattr(type(self._backend), "denial_observation_supported", None) is False
         ):
             collection = "unavailable"
+        exit_status = {"scope": "shell"}
+        if has_pipeline:
+            exit_status.update(
+                pipeline_stages="unobserved",
+                guidance=(
+                    "The shell can return zero after an earlier pipeline stage failed. "
+                    "To verify that stage, run it directly if replay is safe and use Loop's "
+                    "retained output to limit display."
+                ),
+            )
         output = {
             "boundary": boundary,
             "exit_code": result.exit_code,
-            **(
-                {
-                    "exit_status": {
-                        "scope": "shell",
-                        "pipeline_stages": "unobserved",
-                        "guidance": (
-                            "A pipeline can return zero even when an earlier stage failed. "
-                            "Verify the relevant stage from its own result. If its exit code "
-                            "is needed and a retry is safe, run that command directly and use "
-                            "Loop's retained output to limit display."
-                        ),
-                    },
-                }
-                if has_pipeline and result.outcome is SandboxOutcome.COMPLETED
-                else {}
-            ),
+            **({"exit_status": exit_status} if result.outcome is SandboxOutcome.COMPLETED else {}),
             "write_scope": {
                 "roots": [redact(str(root)) for root in request.write_roots],
                 "files": [redact(str(path)) for path in request.write_files],

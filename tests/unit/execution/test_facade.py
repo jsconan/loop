@@ -60,6 +60,7 @@ def automatic_process_policy(root, *, allow_direct_host_execution=False):
         ("producer | consumer", False, 0, True),
         ("producer | consumer", True, 7, True),
         ("producer | consumer", True, None, True),
+        ("(exit 7) | consumer", True, 0, False),
         ("sh -c 'producer | consumer'", True, 0, False),
         ("printf '%s' '|'", True, 0, False),
         ("cat <<'EOF'\ntext | data\nEOF", True, 0, False),
@@ -112,7 +113,7 @@ def test_pipeline_reports_shell_status_without_changing_execution(
         assert status["pipeline_stages"] == "unobserved"
         assert "retained output" in status["guidance"]
     else:
-        assert "exit_status" not in output
+        assert output["exit_status"] == {"scope": "shell"}
 
 
 def test_completed_pipeline_poll_retains_shell_status_evidence(tmp_path, command_operation):
