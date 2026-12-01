@@ -1195,12 +1195,14 @@ def _inspect_granted_roots(
         refused = None
         inventory.scan(roots, observe)
 
-    entry_guard = (
-        request.inventory_entry_guard(tuple(root for root in roots if root in guarded))
-        if request is not None
-        else None
-    )
-    with HardlinkInventory.open(deadline, scratch, guarded_entry=entry_guard) as inventory:
+    entry_guard = request.inventory_entry_guard(roots) if request is not None else None
+    reusable_rename = request.inventory_rename_guard(roots) if request is not None else None
+    with HardlinkInventory.open(
+        deadline,
+        scratch,
+        guarded_entry=entry_guard,
+        reusable_rename=reusable_rename,
+    ) as inventory:
         inventory.capture(snapshot)
         for names, _, complete in inventory.groups():
             if not complete:

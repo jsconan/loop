@@ -152,6 +152,44 @@ def test_prepare_paths_records_read_only_hardlinks_for_granted_roots(bound, tmp_
     assert outside.read_text() == "original"
 
 
+def test_prepare_paths_reclassifies_renamed_subtree_at_protected_destination(
+    bound, tmp_path, monkeypatch
+):
+    """Apply the native control policy when a renamed directory becomes its ancestor."""
+    create, workspace, scratch = bound
+    origin = workspace / "published"
+    (origin / "skills").mkdir(parents=True)
+    peer = workspace / "data"
+    peer.touch()
+    (origin / "skills/link").hardlink_to(peer)
+    witness = tmp_path / "z-witness"
+    witness.mkdir()
+    approved = create(read_roots=(witness,))
+    witness_identity = witness.stat()
+    destination = workspace / ".agents"
+    scandir = os.scandir
+    moved = False
+
+    @contextmanager
+    def publish_after_scan(target):
+        """Move the verified branch when the walk reaches a later approved root."""
+        nonlocal moved
+        with scandir(target) as entries:
+            yield entries
+        if (
+            not moved
+            and isinstance(target, int)
+            and os.path.samestat(os.fstat(target), witness_identity)
+        ):
+            origin.rename(destination)
+            moved = True
+
+    monkeypatch.setattr(os, "scandir", publish_after_scan)
+    with pytest.raises(ValueError, match="aliases protected or private data"):
+        prepare_paths(approved, scratch)
+    assert moved and (destination / "skills/link").samefile(peer)
+
+
 @pytest.mark.parametrize(
     "case,refusal",
     [

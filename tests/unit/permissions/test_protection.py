@@ -804,6 +804,188 @@ def test_alias_inventory_reuses_verified_children_during_root_topology_churn(
         assert observed == dict.fromkeys(names, names)
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "rename",
+        "before-open",
+        "before-open-replacement",
+        "during-close",
+        "during-close-replacement",
+        "changed-replacement",
+        "inspect-single",
+        "peer-change",
+    ],
+)
+def test_alias_inventory_reuses_renamed_subtree_and_rechecks_peers(tmp_path, monkeypatch, change):
+    """Keep the verified child evidence and expose the hardlink group at its current names."""
+    workspace, later = tmp_path / "a-workspace", tmp_path / "z-later"
+    branch = workspace / "generation-0"
+    suffix = Path("outputs/empty")
+    (branch / suffix).mkdir(parents=True)
+    (branch / "linked").mkdir()
+    later.mkdir()
+    stable = workspace / "stable-peer"
+    stable.touch()
+    (branch / "linked/peer").hardlink_to(stable)
+    if change == "inspect-single":
+        (branch / "linked/single").touch()
+    quiet_identity, later_identity = (branch / suffix).stat(), later.stat()
+    scandir, open_directory, lstat = os.scandir, os.open, Path.lstat
+    visits = moves = 0
+    candidate_opens = 0
+    linked_changed = False
+    replacement = None
+
+    def rename():
+        """Publish the same directory at a distinct sibling spelling."""
+        nonlocal branch, moves
+        moves += 1
+        branch = branch.rename(workspace / f"published-output-generation-{moves}")
+
+    @contextmanager
+    def publish_during_census(descriptor):
+        """Keep moving the same tree whenever its quiet directory has to be walked again."""
+        nonlocal replacement, visits
+        current = os.fstat(descriptor)
+        with scandir(descriptor) as entries:
+            yield entries
+        if replacement is not None and os.path.samestat(replacement.stat(), current):
+            (replacement / "new-output").mkdir(exist_ok=True)
+        quiet = os.path.samestat(quiet_identity, current)
+        if quiet:
+            visits += 1
+        if os.path.samestat(later_identity, current) or quiet and visits > 1:
+            previous = branch
+            rename()
+            if change == "changed-replacement" and moves == 1:
+                replacement = previous / suffix
+                replacement.mkdir(parents=True)
+
+    def open_after_rename(path, flags, *args, **kwargs):
+        """Change the candidate before its first or closing directory open."""
+        nonlocal candidate_opens
+        if moves == 1 and path == branch.name:
+            candidate_opens += 1
+            if (
+                candidate_opens == 1
+                and change.startswith("before-open")
+                or candidate_opens == 2
+                and change.startswith("during-close")
+            ):
+                previous = branch
+                rename()
+                if change.endswith("replacement"):
+                    previous.mkdir()
+        return open_directory(path, flags, *args, **kwargs)
+
+    def update_link_at_current_path(path):
+        """Change a known shared inode when Loop rechecks the relocated names."""
+        nonlocal linked_changed
+        if (
+            change == "peer-change"
+            and moves
+            and path == branch / "linked/peer"
+            and not linked_changed
+        ):
+            linked_changed = True
+            stable.write_text("updated shared inode")
+        return lstat(path)
+
+    monkeypatch.setattr(os, "scandir", publish_during_census)
+    monkeypatch.setattr(os, "open", open_after_rename)
+    monkeypatch.setattr(Path, "lstat", update_link_at_current_path)
+    monkeypatch.setattr(
+        "loop.permissions.protection.time", SimpleNamespace(monotonic=lambda: moves)
+    )
+    observed = inspect_hardlink_aliases((workspace, later), 4)
+    names = (branch / "linked/peer", stable)
+    assert observed == dict.fromkeys(names, names)
+    assert visits == 1
+    assert moves == (2 if "open" in change or "close" in change else 1)
+    assert linked_changed == (change == "peer-change")
+
+
+@pytest.mark.parametrize(
+    "change", ["add", "remove", "replace", "late-add", "guarded-root", "guarded-child"]
+)
+def test_alias_inventory_rescans_renamed_subtree_when_its_evidence_changes(
+    tmp_path, monkeypatch, change
+):
+    """Reclassify the moved names when contents or protected entries need a new observation."""
+    workspace, later = tmp_path / "a-workspace", tmp_path / "z-later"
+    before, after = workspace / "initial", workspace / "published"
+    (before / "quiet").mkdir(parents=True)
+    (before / "contents").mkdir()
+    later.mkdir()
+    stable = workspace / "stable"
+    stable.touch()
+    (before / "peer").hardlink_to(stable)
+    if change == "late-add":
+        (before / "contents/single").touch()
+    if change == "guarded-root":
+        (before / "control").touch()
+    if change == "guarded-child":
+        (before / "contents/control").touch()
+    quiet_identity, later_identity = (before / "quiet").stat(), later.stat()
+    scandir, lstat = os.scandir, Path.lstat
+    visits = closing_checks = 0
+    published = False
+
+    def add_peer():
+        """Add a new alias under an existing descendant of the moved directory."""
+        (after / "contents/new-peer").hardlink_to(stable)
+
+    @contextmanager
+    def publish_during_census(descriptor):
+        """Publish the tree after the initial walk and optionally change its descendants."""
+        nonlocal visits, published
+        current = os.fstat(descriptor)
+        with scandir(descriptor) as entries:
+            yield entries
+        if os.path.samestat(quiet_identity, current):
+            visits += 1
+        if not published and os.path.samestat(later_identity, current):
+            before.rename(after)
+            published = True
+            if change == "add":
+                add_peer()
+            if change in {"remove", "replace"}:
+                (after / "contents").rename(later / "old-contents")
+                if change == "replace":
+                    (after / "contents").mkdir()
+
+    def update_during_closing_check(path):
+        """Change a descendant after the first anchored proof, while closing other roots."""
+        nonlocal closing_checks
+        if published and path == later:
+            closing_checks += 1
+            if closing_checks == 2 and change == "late-add":
+                (tmp_path / "outside-peer").hardlink_to(after / "contents/single")
+        return lstat(path)
+
+    monkeypatch.setattr(os, "scandir", publish_during_census)
+    monkeypatch.setattr(Path, "lstat", update_during_closing_check)
+
+    def is_control(path):
+        """Name the guarded entry whose evidence must be rebuilt at its new path."""
+        return path.name == "control"
+
+    with HardlinkInventory.open(
+        float("inf"), guarded_entry=is_control, reusable_rename=lambda *_: True
+    ) as inventory:
+        inventory.capture(lambda: inventory.scan((workspace, later)))
+        groups = {frozenset(names): complete for names, _, complete in inventory.groups()}
+        peers = {stable, after / "peer"}
+        if change == "add":
+            peers.add(after / "contents/new-peer")
+        expected = {frozenset(peers): True}
+        if change == "late-add":
+            expected[frozenset({after / "contents/single"})] = False
+        assert groups == expected
+    assert visits >= 2
+
+
 def test_alias_inventory_reuses_newly_verified_children_on_a_second_repair(tmp_path, monkeypatch):
     """Keep a new child's evidence when the approved root changes again during closing checks."""
     workspace = tmp_path / "workspace"
@@ -1192,6 +1374,30 @@ def test_alias_inventory_refuses_replaced_or_untraversed_scratch(tmp_path, monke
     monkeypatch.setattr(os, "close", restore_on_close)
     with pytest.raises(ValueError, match="scratch identity changed"):
         inspect_hardlink_aliases((scratch,), float("inf"), scratch=scratch)
+
+
+def test_alias_inventory_does_not_move_bound_scratch_with_its_parent(tmp_path, monkeypatch):
+    """Keep the scratch binding at its approved path when an enclosing subtree moves."""
+    workspace, later = tmp_path / "a-workspace", tmp_path / "z-later"
+    original, moved = workspace / "original", workspace / "moved"
+    scratch = original / "scratch"
+    scratch.mkdir(parents=True)
+    later.mkdir()
+    witness = later.stat()
+    scandir = os.scandir
+
+    @contextmanager
+    def publish_after_scan(descriptor):
+        """Move the scratch ancestor after its checkpoint was captured."""
+        with scandir(descriptor) as entries:
+            yield entries
+        if not moved.exists() and os.path.samestat(witness, os.fstat(descriptor)):
+            original.rename(moved)
+
+    monkeypatch.setattr(os, "scandir", publish_after_scan)
+    with pytest.raises(ValueError, match="did not traverse the bound scratch directory"):
+        inspect_hardlink_aliases((workspace, later), float("inf"), scratch=scratch)
+    assert (moved / "scratch").is_dir()
 
 
 @pytest.mark.parametrize("during_open", [False, True])

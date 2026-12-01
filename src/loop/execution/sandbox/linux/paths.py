@@ -435,7 +435,10 @@ def _inspect_data_view(
     writable_roots = (*request.write_roots, scratch)
     hardlinked = []
     with HardlinkInventory.open(
-        request.deadline, scratch, guarded_entry=request.inventory_entry_guard(roots)
+        request.deadline,
+        scratch,
+        guarded_entry=request.inventory_entry_guard(roots),
+        reusable_rename=request.inventory_rename_guard(roots),
     ) as inventory:
         inventory.capture(snapshot)
         for names, count, complete in inventory.groups():

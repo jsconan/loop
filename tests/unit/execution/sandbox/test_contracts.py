@@ -90,6 +90,33 @@ def test_native_inventory_guard_respects_workspace_and_scratch_scopes(tmp_path):
     assert not guards(scratch / ".env.production")
 
 
+def test_native_inventory_rename_guard_preserves_path_policy_and_bound_scopes(tmp_path):
+    """Only reuse names whose descendants retain ordinary policy and the same scope."""
+    workspace, extra = tmp_path / "workspace", tmp_path / "extra"
+    bound_child = workspace / "bound/child"
+    bound_child.mkdir(parents=True)
+    extra.mkdir()
+    protected = workspace / "application-data"
+    approved = request(
+        workspace,
+        read_roots=(extra, bound_child),
+        hard_denied_paths=(workspace / "destination/future/secret",),
+        protected_host_roots=(protected,),
+    )
+    permits = approved.inventory_rename_guard((workspace, extra, bound_child))
+    origin = workspace / "source"
+    assert permits(origin, workspace / "build-artifact")
+    assert permits(extra / "old", extra / "new")
+    assert not permits(origin, workspace / ".agents")
+    assert not permits(origin, workspace / ".git")
+    assert not permits(origin, workspace / ".ssh")
+    assert not permits(extra / "old", extra / ".ssh")
+    assert not permits(origin, workspace / "destination")
+    assert not permits(origin, workspace / "bound")
+    assert not permits(protected / "old", protected / "new")
+    assert not permits(origin, extra / "new")
+
+
 def test_native_wire_field_declaration_matches_request():
     """Protocol capability discovery describes every serialized request field exactly once."""
     assert len(NATIVE_REQUEST_FIELDS) == len(set(NATIVE_REQUEST_FIELDS))

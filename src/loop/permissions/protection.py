@@ -7,6 +7,7 @@ import os
 import sqlite3
 import stat
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -246,6 +247,7 @@ class _DirectoryJournal:
     """Index attempt-local checkpoints on disk by directory and by parent."""
 
     _connection: sqlite3.Connection
+    _SELECT = "SELECT path, state, fingerprint, policy, recheck, generation FROM directories"
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
@@ -253,7 +255,7 @@ class _DirectoryJournal:
             CREATE TABLE directories (
                 path BLOB PRIMARY KEY, parent BLOB NOT NULL, state TEXT NOT NULL,
                 fingerprint TEXT, policy TEXT NOT NULL, recheck INTEGER NOT NULL,
-                generation INTEGER NOT NULL
+                generation INTEGER NOT NULL, verified_move INTEGER NOT NULL
             )
         """)
         connection.execute("CREATE INDEX directory_parents ON directories(parent)")
@@ -284,10 +286,10 @@ class _DirectoryJournal:
     def save(self, checkpoint: _DirectoryCheckpoint) -> None:
         """Store the latest observation of one directory."""
         self._connection.execute(
-            """INSERT INTO directories VALUES (?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO directories VALUES (?, ?, ?, ?, ?, ?, ?, 0)
                ON CONFLICT(path) DO UPDATE SET state=excluded.state,
                fingerprint=excluded.fingerprint, policy=excluded.policy,
-               recheck=excluded.recheck, generation=excluded.generation""",
+               recheck=excluded.recheck, generation=excluded.generation, verified_move=0""",
             (
                 self._key(checkpoint.path),
                 self._key(checkpoint.path.parent),
@@ -302,8 +304,7 @@ class _DirectoryJournal:
     def get(self, path: Path) -> _DirectoryCheckpoint | None:
         """Retrieve the current proof of an exact directory."""
         row = self._connection.execute(
-            "SELECT path, state, fingerprint, policy, recheck, generation "
-            "FROM directories WHERE path=?",
+            f"{self._SELECT} WHERE path=?",
             (self._key(path),),
         ).fetchone()
         return self._decode(row) if row is not None else None
@@ -318,34 +319,95 @@ class _DirectoryJournal:
         )
         return {Path(os.fsdecode(name)): tuple(json.loads(state))[:5] for name, state in rows}
 
-    def records(self, generation: int | None = None) -> Iterator[_DirectoryCheckpoint]:
-        """Replay all checkpoints, or only those collected by a particular repair."""
-        columns = "SELECT path, state, fingerprint, policy, recheck, generation FROM directories"
-        rows = (
-            self._connection.execute(f"{columns} ORDER BY rowid")
-            if generation is None
-            else self._connection.execute(
-                f"{columns} WHERE generation=? ORDER BY rowid", (generation,)
+    def records(
+        self,
+        generation: int | None = None,
+        *,
+        skip_generation: int | None = None,
+    ) -> Iterator[_DirectoryCheckpoint]:
+        """Replay the current checkpoints that still need this verification pass."""
+        if generation is not None:
+            rows = self._connection.execute(
+                f"{self._SELECT} WHERE generation=? AND verified_move=0 ORDER BY path",
+                (generation,),
             )
-        )
+        elif skip_generation is not None:
+            rows = self._connection.execute(
+                f"{self._SELECT} WHERE generation!=? ORDER BY path", (skip_generation,)
+            )
+        else:
+            rows = self._connection.execute(f"{self._SELECT} ORDER BY path")
         for row in rows:
             yield self._decode(row)
 
-    def discard(self, path: Path) -> bool:
-        """Remove a subtree only when it has no policy or metadata-only evidence."""
-        key = self._key(path)
+    @classmethod
+    def _range(cls, path: Path) -> tuple[bytes, bytes]:
+        """Bound the directory and all descendants in the bytewise path index."""
+        key = cls._key(path)
         # A following ASCII digit bounds all keys starting with this trailing slash.
-        limits = key, key[:-1] + b"0"
-        if (
+        return key, key[:-1] + b"0"
+
+    def _has_policy_evidence(self, limits: tuple[bytes, bytes]) -> bool:
+        """Keep path-sensitive policy and metadata-only evidence in its original scope."""
+        return (
             self._connection.execute(
                 "SELECT 1 FROM directories WHERE path>=? AND path<? "
                 "AND (policy!='' OR fingerprint IS NULL) LIMIT 1",
                 limits,
             ).fetchone()
             is not None
+        )
+
+    def descendants(self, path: Path) -> Iterator[_DirectoryCheckpoint]:
+        """Read the subtree's stored descendants in parent-first order."""
+        for row in self._connection.execute(
+            f"{self._SELECT} WHERE path>? AND path<? ORDER BY path", self._range(path)
         ):
+            yield self._decode(row)
+
+    def discard(self, path: Path) -> bool:
+        """Remove a subtree only when it has no policy or metadata-only evidence."""
+        limits = self._range(path)
+        if self._has_policy_evidence(limits):
             return False
         self._connection.execute("DELETE FROM directories WHERE path>=? AND path<?", limits)
+        return True
+
+    def relocate(self, path: Path, target: Path, state: tuple[int, ...], generation: int) -> bool:
+        """Stage a policy-neutral subtree at a previously unrecorded sibling name."""
+        limits = self._range(path)
+        if (
+            self._has_policy_evidence(limits)
+            or self._connection.execute(
+                "SELECT 1 FROM directories WHERE path>=? AND path<? LIMIT 1", self._range(target)
+            ).fetchone()
+            is not None
+        ):
+            return False
+        old_key, new_key = limits[0], self._key(target)
+        suffix_start = len(old_key) + 1
+        self._connection.execute(
+            """UPDATE directories SET
+                   path=CAST(? || substr(path, ?) AS BLOB),
+                   parent=CASE WHEN path=? THEN parent ELSE
+                       CAST(? || substr(parent, ?) AS BLOB) END,
+                   state=CASE WHEN path=? THEN ? ELSE state END,
+                   recheck=recheck OR path=?, verified_move=path!=?, generation=?
+               WHERE path>=? AND path<?""",
+            (
+                new_key,
+                suffix_start,
+                old_key,
+                new_key,
+                suffix_start,
+                old_key,
+                json.dumps(state),
+                old_key,
+                old_key,
+                generation,
+                *limits,
+            ),
+        )
         return True
 
     @contextmanager
@@ -379,12 +441,31 @@ class _Census:
     unwitnessed: set[Path] = field(default_factory=set)
     refreshed: set[Path] = field(default_factory=set)
     retired: set[Path] = field(default_factory=set)
+    renamed: dict[Path, Path] = field(default_factory=dict)
+    verified_moves: set[tuple[Path, tuple[int, ...]]] = field(default_factory=set)
 
     def covers(self, path: Path) -> bool:
         """Check whether an old file observation was replaced by the repair."""
         return path.parent in self.refreshed or any(
             path.is_relative_to(root) for root in self.retired
         )
+
+    def current_path(self, path: Path) -> Path:
+        """Translate a path through the staged same-parent relocations."""
+        for source, target in self.renamed.items():
+            if path.is_relative_to(source):
+                path = target / path.relative_to(source)
+        return path
+
+    def original_path(self, path: Path) -> Path:
+        """Address a retry against the original index after rollback."""
+        for source, target in reversed(self.renamed.items()):
+            if path.is_relative_to(target):
+                path = source / path.relative_to(target)
+            elif path.is_relative_to(source):
+                # The old name now denotes a replacement with no checkpoint to roll back to.
+                path = source.parent
+        return path
 
 
 class _RepairPending(Exception):
@@ -406,6 +487,8 @@ class HardlinkInventory:
         directories (_DirectoryJournal): Private index of directory checkpoints.
         guarded_entry (Callable[[Path], bool] | None): Pure predicate for names that introduce
             native policy boundaries for an entry or its descendants.
+        reusable_rename (Callable[[Path, Path], bool] | None): Policy approval for relocating
+            an ordinary subtree between two sibling names.
     """
 
     _deadline: float
@@ -413,6 +496,7 @@ class HardlinkInventory:
     _scratch_identity: tuple[int, ...] | None
     _directories: _DirectoryJournal
     _guarded_entry: Callable[[Path], bool] | None
+    _reusable_rename: Callable[[Path, Path], bool] | None
     _roots: dict[Path, tuple[int, ...]]
     _saw_scratch: bool
     _census: _Census
@@ -426,6 +510,7 @@ class HardlinkInventory:
         scratch: Path | None,
         directories: _DirectoryJournal,
         guarded_entry: Callable[[Path], bool] | None,
+        reusable_rename: Callable[[Path, Path], bool] | None,
     ) -> None:
         self._deadline = deadline
         self._scratch = scratch
@@ -434,6 +519,7 @@ class HardlinkInventory:
         )
         self._directories = directories
         self._guarded_entry = guarded_entry
+        self._reusable_rename = reusable_rename
         self._roots = {}
         self._saw_scratch = False
         self._census = _Census()
@@ -447,6 +533,7 @@ class HardlinkInventory:
         scratch: Path | None = None,
         *,
         guarded_entry: Callable[[Path], bool] | None = None,
+        reusable_rename: Callable[[Path, Path], bool] | None = None,
     ) -> Generator[HardlinkInventory, None, None]:
         """Own an inventory and its directory journal for one preparation scope.
 
@@ -455,6 +542,9 @@ class HardlinkInventory:
             scratch (Path | None): Bound scratch directory required in the captured view.
             guarded_entry (Callable[[Path], bool] | None): Pure predicate for names that introduce
                 native policy boundaries for an entry or its descendants.
+            reusable_rename (Callable[[Path, Path], bool] | None): Policy approval for relocating
+                an ordinary subtree between two sibling names. With a name guard and no rename
+                predicate, a new spelling requires a fresh walk.
 
         Yields:
             HardlinkInventory: A scanner with a private temporary checkpoint index.
@@ -465,7 +555,13 @@ class HardlinkInventory:
         try:
             # An empty SQLite filename gives this connection a private, spillable database.
             with closing(sqlite3.connect("", autocommit=False)) as connection:
-                yield cls(deadline, scratch, _DirectoryJournal(connection), guarded_entry)
+                yield cls(
+                    deadline,
+                    scratch,
+                    _DirectoryJournal(connection),
+                    guarded_entry,
+                    reusable_rename,
+                )
         except sqlite3.Error as error:
             raise OSError("Alias inventory checkpoint storage is unavailable.") from error
 
@@ -673,8 +769,8 @@ class HardlinkInventory:
                 if directory in self._roots and self._roots[directory] != authority:
                     raise ValueError("Alias inventory directory changed.")
                 contents = self._read_directory(directory, descriptor, before, census, observe)
-            if census.generation:
-                self._retain_children(census, contents)
+                if census.generation:
+                    self._retain_children(census, contents, descriptor)
             for path, details in contents.children.items():
                 self._check_deadline()
                 if observe is not None:
@@ -686,8 +782,13 @@ class HardlinkInventory:
         with self._open_scan_root(root) as descriptor:
             _walk_alias_directories(visit(root, descriptor))
 
-    def _retain_children(self, census: _Census, contents: _DirectoryContents) -> None:
-        """Retain same-name, same-authority children and invalidate changed child branches."""
+    def _retain_children(
+        self,
+        census: _Census,
+        contents: _DirectoryContents,
+        descriptor: int,
+    ) -> None:
+        """Retain witnessed children and stage new names only for unambiguous directory moves."""
         current = contents.checkpoint
         previous = self._directories.get(current.path)
         if previous is not None and previous.state[:5] != current.state[:5]:
@@ -696,11 +797,34 @@ class HardlinkInventory:
             raise _AliasInventoryChanged("Alias inventory requires fresh path classification.")
         if previous is not None:
             census.refreshed.add(current.path)
-        for child, authority in self._directories.children(current.path).items():
+        previous_children = self._directories.children(current.path)
+        previous_count = Counter(previous_children.values())
+        current_count = Counter(
+            _inventory_state(details)[:5] for details in contents.children.values()
+        )
+        destinations = {
+            _inventory_state(details)[:5]: path
+            for path, details in contents.children.items()
+            if path not in previous_children
+        }
+        for child, authority in previous_children.items():
             self._check_deadline()
             details = contents.children.get(child)
             if details is not None and _inventory_state(details)[:5] == authority:
                 del contents.children[child]
+                continue
+            target = destinations.get(authority)
+            if (
+                target is not None
+                and previous_count[authority] == current_count[authority] == 1
+                and self._rename_allowed(child, target)
+                and self._verify_moved(census, child, target, descriptor, authority)
+                and self._directories.relocate(
+                    child, target, _inventory_state(contents.children[target]), census.generation
+                )
+            ):
+                census.renamed[child] = target
+                del contents.children[target]
                 continue
             if (
                 self._scratch is not None
@@ -709,6 +833,81 @@ class HardlinkInventory:
             ):
                 raise _AliasInventoryChanged("Alias inventory requires fresh path classification.")
             census.retired.add(child)
+
+    def _verify_moved(
+        self,
+        census: _Census,
+        source: Path,
+        target: Path,
+        parent: int,
+        authority: tuple[int, ...],
+    ) -> bool:
+        """Verify the descendants through an inode handle while the sibling name can move."""
+        witness = census.original_path(source), authority
+        if witness in census.verified_moves:
+            return True
+        try:
+            descriptor = os.open(target.name, self._FLAGS, dir_fd=parent)
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise _RepairPending({target.parent}) from error
+        try:
+            if _inventory_state(os.fstat(descriptor))[:5] != authority:
+                raise _RepairPending({target.parent})
+            if not self._verify_descendants(source, descriptor):
+                return False
+        finally:
+            os.close(descriptor)
+        census.verified_moves.add(witness)
+        return True
+
+    def _verify_descendants(self, root: Path, descriptor: int) -> bool:
+        """Recheck ordinary descendant evidence without reopening the moving root by name."""
+        anchor = root, descriptor
+        try:
+            for checkpoint in self._directories.descendants(root):
+                self._check_deadline()
+                path, state = checkpoint.path, checkpoint.state
+                current = _inventory_state(self._checkpoint_stat(path, anchor))
+                if checkpoint.fingerprint is None or checkpoint.policy or state[:5] != current[:5]:
+                    return False
+                if (state != current or checkpoint.recheck) and not self._verify_directory_entries(
+                    path, state, checkpoint.fingerprint, anchor=anchor
+                ):
+                    return False
+        except (FileNotFoundError, NotADirectoryError, _AliasInventoryChanged):
+            return False
+        return True
+
+    def _close_renames(self, census: _Census) -> set[Path]:
+        """Recheck relocated evidence after closing unrelated directories in the view."""
+        changed = set()
+        for target in census.renamed.values():
+            self._check_deadline()
+            checkpoint = self._directories.get(target)
+            assert checkpoint is not None
+            try:
+                with self._open_scan_root(target) as descriptor:
+                    if _inventory_state(os.fstat(descriptor))[:5] != checkpoint.state[:5]:
+                        changed.add(target.parent)
+                    elif not self._verify_descendants(target, descriptor):
+                        raise _AliasInventoryChanged(
+                            "Alias inventory requires fresh path classification."
+                        )
+            except (FileNotFoundError, NotADirectoryError):
+                changed.add(target.parent)
+        return changed
+
+    def _rename_allowed(self, source: Path, target: Path) -> bool:
+        """Keep bound directories fixed and require approval for a different policy spelling."""
+        if self._scratch is not None and any(
+            self._scratch.is_relative_to(path) for path in (source, target)
+        ):
+            return False
+        return (
+            self._reusable_rename(source, target)
+            if self._reusable_rename is not None
+            else self._guarded_entry is None
+        )
 
     def search(
         self,
@@ -809,7 +1008,10 @@ class HardlinkInventory:
                     _walk_alias_directories(visit(directory, directory, descriptor, details))
 
     def _check_directory_authority(
-        self, path: Path, state: tuple[int, ...], current: tuple[int, ...]
+        self,
+        path: Path,
+        state: tuple[int, ...],
+        current: tuple[int, ...],
     ) -> None:
         """Keep bound identities fixed and rebuild observations for changed nested authority."""
         if path == self._scratch and current[:5] != self._scratch_identity:
@@ -820,12 +1022,24 @@ class HardlinkInventory:
             raise _AliasInventoryChanged("Alias inventory directory changed.")
 
     def _verify_directory_entries(
-        self, path: Path, state: tuple[int, ...], fingerprint: str
+        self,
+        path: Path,
+        state: tuple[int, ...],
+        fingerprint: str,
+        *,
+        anchor: tuple[Path, int] | None = None,
     ) -> bool:
         """Compare relevant membership once the directory can be read locally without drift."""
         while time.monotonic() < self._deadline:
-            descriptor = os.open(path, self._FLAGS)
-            try:
+            with ExitStack() as owner:
+                if anchor is None:
+                    descriptor = os.open(path, self._FLAGS)
+                    owner.callback(os.close, descriptor)
+                else:
+                    origin, parent = anchor
+                    descriptor = owner.enter_context(
+                        _open_alias_directory(path.relative_to(origin), self._FLAGS, parent)
+                    )
                 details = os.fstat(descriptor)
                 if (details.st_dev, details.st_ino) != state[:2]:
                     raise ValueError("Alias inventory directory changed.")
@@ -833,28 +1047,35 @@ class HardlinkInventory:
                 self._check_directory_authority(path, state, before)
                 contents = self._read_directory(path, descriptor, details)
                 if not contents.missing:
-                    after = _inventory_state(path.lstat())
+                    after = _inventory_state(self._checkpoint_stat(path, anchor))
                     self._check_directory_authority(path, state, after)
                     if before == after:
                         self._check_deadline()
                         return contents.checkpoint.fingerprint == fingerprint
-            finally:
-                os.close(descriptor)
         raise TimeoutError(_UNSTABLE_INVENTORY)
+
+    @staticmethod
+    def _checkpoint_stat(path: Path, anchor: tuple[Path, int] | None) -> os.stat_result:
+        """Read pathname metadata relative to a held subtree during rename verification."""
+        if anchor is None:
+            return path.lstat()
+        origin, descriptor = anchor
+        return os.stat(path.relative_to(origin), dir_fd=descriptor, follow_symlinks=False)
 
     def _changed_directories(
         self,
         checkpoints: Iterable[_DirectoryCheckpoint],
         *,
-        skip_generation: int | None = None,
+        unavailable: set[Path] | None = None,
     ) -> set[Path]:
         """Find stale directory names and membership within the supplied evidence."""
         changed = set()
+        unavailable = set() if unavailable is None else unavailable
         for checkpoint in checkpoints:
             self._check_deadline()
-            if checkpoint.generation == skip_generation:
-                continue
             path, state, fingerprint = checkpoint.path, checkpoint.state, checkpoint.fingerprint
+            if not unavailable.isdisjoint(path.parents):
+                continue
             try:
                 after = _inventory_state(path.lstat())
                 self._check_directory_authority(path, state, after)
@@ -867,26 +1088,35 @@ class HardlinkInventory:
             except (_AliasInventoryChanged, FileNotFoundError, NotADirectoryError):
                 if fingerprint is None or path in self._roots or path == self._scratch:
                     raise
+                unavailable.add(path)
                 changed.add(path.parent)
         return changed
 
-    def _changed_links(self, groups: Iterable[_LinkGroup]) -> set[Path]:
+    def _changed_links(
+        self,
+        groups: Iterable[_LinkGroup],
+        unavailable: set[Path] | None = None,
+    ) -> set[Path]:
         """Check every known name of the given inodes and report their affected parents."""
         changed = set()
+        unavailable = set() if unavailable is None else unavailable
         for group in groups:
             self._check_deadline()
+            names = tuple(
+                path for path in group.entries.values() if unavailable.isdisjoint(path.parents)
+            )
             if group.mixed:
-                changed.update(name.parent for name in group.entries.values())
+                changed.update(name.parent for name in names)
                 continue
             state = _inventory_state(group.details)
-            for path in group.entries.values():
+            for path in names:
                 self._check_deadline()
                 try:
                     if state == _inventory_state(path.lstat()):
                         continue
                 except (FileNotFoundError, NotADirectoryError):
                     pass
-                changed.update(name.parent for name in group.entries.values())
+                changed.update(name.parent for name in names)
                 break
         return changed
 
@@ -896,16 +1126,20 @@ class HardlinkInventory:
         pending = set()
         for identity, group in self._census.groups.items():
             self._check_deadline()
-            remaining = {
-                key: path for key, path in group.entries.items() if not census.covers(path)
-            }
-            if len(remaining) == len(group.entries):
+            remaining = {}
+            for key, path in group.entries.items():
+                current = census.current_path(path)
+                if not census.covers(current):
+                    remaining[key] = current
+            if remaining == group.entries:
                 retained[identity] = group
             elif remaining:
                 if group.visible != len(group.entries):
                     raise _AliasInventoryChanged("Alias inventory requires fresh peer evidence.")
-                retained[identity] = _LinkGroup(group.details, remaining, len(remaining))
-                if identity not in census.groups:
+                retained[identity] = _LinkGroup(
+                    group.details, remaining, len(remaining), group.mixed
+                )
+                if len(remaining) != len(group.entries) and identity not in census.groups:
                     pending.update(path.parent for path in remaining.values())
         for identity, group in census.groups.items():
             self._check_deadline()
@@ -929,8 +1163,9 @@ class HardlinkInventory:
 
     def _stage_repair(self, census: _Census, changed: set[Path]) -> None:
         """Read changed directories and only descend into new or replaced child branches."""
-        for path in sorted(changed, key=lambda path: (len(path.parts), path)):
+        for original in sorted(changed, key=lambda path: (len(path.parts), path)):
             self._check_deadline()
+            path = census.current_path(original)
             if any(path.is_relative_to(retired) for retired in census.retired):
                 continue
             if (
@@ -948,7 +1183,9 @@ class HardlinkInventory:
                     raise _RepairPending({path.parent})
                 census.retired.add(path)
                 continue
-            if previous.generation == census.generation:
+            if previous.generation == census.generation and (
+                path == original or path in census.refreshed
+            ):
                 continue
             try:
                 self._walk(path, census)
@@ -957,32 +1194,48 @@ class HardlinkInventory:
                     raise
                 raise _RepairPending({path.parent}) from error
 
-    def _repair(self, changed: set[Path]) -> tuple[int, tuple[_LinkGroup, ...]]:
+    def _repair(self, changed: set[Path]) -> tuple[_Census, tuple[_LinkGroup, ...]]:
         """Close a local repair before making its directory and inode evidence available."""
         try:
+            verified_moves: set[tuple[Path, tuple[int, ...]]] = set()
             while True:
                 self._check_deadline()
                 self._generation += 1
-                census = _Census(generation=self._generation)
+                census = _Census(generation=self._generation, verified_moves=verified_moves)
                 try:
                     with self._directories.edit():
                         self._stage_repair(census, changed)
+                        unavailable: set[Path] = set()
                         stale = (
                             census.unwitnessed
                             | self._changed_directories(
-                                self._directories.records(census.generation)
+                                self._directories.records(census.generation),
+                                unavailable=unavailable,
                             )
-                            | self._changed_links(census.groups.values())
+                            | self._changed_links(census.groups.values(), unavailable)
                         )
                         if stale:
                             raise _RepairPending(stale)
                         groups = self._merge_groups(census)
+                        affected = tuple(
+                            group
+                            for identity, group in groups.items()
+                            if group is not self._census.groups.get(identity)
+                        )
+                        if census.renamed and (stale := self._changed_links(affected)):
+                            raise _RepairPending(stale)
                 except _RepairPending as retry:
-                    changed.update(retry.paths)
+                    pending = {census.original_path(path) for path in retry.paths}
+                    verified_moves.difference_update(
+                        (source, authority)
+                        for source, authority in verified_moves.copy()
+                        if any(path.is_relative_to(source) for path in pending)
+                    )
+                    changed.update(pending)
                     continue
                 self._census.groups = groups
                 self._census.unwitnessed.clear()
-                return census.generation, tuple(census.groups.values())
+                return census, affected
         except TimeoutError as error:
             raise TimeoutError(_UNSTABLE_INVENTORY) from error
 
@@ -994,21 +1247,29 @@ class HardlinkInventory:
             TimeoutError: The shared deadline expires.
             OSError: A retained directory or linked entry cannot be inspected.
         """
+        unavailable: set[Path] = set()
         changed = (
             self._census.unwitnessed
-            | self._changed_directories(self._directories.records())
-            | self._changed_links(self._census.groups.values())
+            | self._changed_directories(self._directories.records(), unavailable=unavailable)
+            | self._changed_links(self._census.groups.values(), unavailable)
         )
         if self._scratch is not None and not self._saw_scratch:
             raise ValueError("Alias inventory did not traverse the bound scratch directory.")
         if changed:
-            generation, _ = self._repair(changed)
+            census, _ = self._repair(changed)
             # Close retained evidence once more after the repair. Further repairs touch only
             # the subtrees and alias groups whose closing checks actually found a change.
+            unavailable.clear()
             changed = (
-                self._changed_directories(self._directories.records(), skip_generation=generation)
-                | self._changed_links(self._census.groups.values())
-                | self._changed_directories(self._directories.records(generation))
+                self._changed_directories(
+                    self._directories.records(skip_generation=census.generation),
+                    unavailable=unavailable,
+                )
+                | self._close_renames(census)
+                | self._changed_directories(
+                    self._directories.records(census.generation), unavailable=unavailable
+                )
+                | self._changed_links(self._census.groups.values(), unavailable)
             )
             while changed:
                 _, affected = self._repair(changed)
@@ -1183,6 +1444,22 @@ class ProtectedWorkspacePaths:
                 parts[index : index + len(protected)] == protected
                 for index in range(len(parts) - len(protected) + 1)
             ):
+                return True
+        return False
+
+    def ends_with_directory_prefix(self, relative: Path) -> bool:
+        """Check whether a protected directory pattern could continue below this path.
+
+        Args:
+            relative (Path): Path relative to the selected workspace.
+
+        Returns:
+            bool: Whether the path ends with a proper prefix of a protected directory pattern.
+        """
+        parts = relative.parts
+        for directory in self.directories:
+            protected = Path(directory).parts
+            if any(parts[-length:] == protected[:length] for length in range(1, len(protected))):
                 return True
         return False
 

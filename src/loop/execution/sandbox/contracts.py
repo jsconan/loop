@@ -664,6 +664,47 @@ class SandboxRequest:
 
         return guards
 
+    def inventory_rename_guard(self, roots: tuple[Path, ...]) -> Callable[[Path, Path], bool]:
+        """Bind which same-parent moves can retain an ordinary subtree's path policy.
+
+        Args:
+            roots (tuple[Path, ...]): All data roots whose policy applies to the inventory.
+
+        Returns:
+            Callable[[Path, Path], bool]: Whether the same relative entries keep their path
+                classification at the old and new spelling.
+        """
+        guards = self.inventory_entry_guard(roots)
+        protection = self.protected_paths
+        bindings = frozenset(
+            (
+                *roots,
+                *self.hard_denied_paths,
+                *self.protected_host_roots,
+                *self.write_files,
+                *(
+                    identity.path
+                    for identity in (*self._identities, *self.hardlink_source_identities)
+                ),
+            )
+        )
+
+        def ordinary(path: Path) -> bool:
+            """Check whether a renamed prefix can change a descendant's classification."""
+            if self.denies_path(path) or any(root.is_relative_to(path) for root in bindings):
+                return False
+            if any(guards(parent) for parent in (path, *path.parents)):
+                return False
+            return not path.is_relative_to(
+                self.workspace
+            ) or not protection.ends_with_directory_prefix(path.relative_to(self.workspace))
+
+        def permits(source: Path, target: Path) -> bool:
+            """Retain neutral subtree policy only within the same containing scopes."""
+            return source.parent == target.parent and ordinary(source) and ordinary(target)
+
+        return permits
+
     @classmethod
     def create(
         cls,
