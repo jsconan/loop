@@ -5040,16 +5040,17 @@ def test_fresh_command_finding_overrides_matching_remembered_rule(tmp_path):
     assert interaction.prompt.call_count == 2
 
 
-def test_injected_inspection_controls_command_review_and_git_grant_intent(tmp_path):
+@pytest.mark.parametrize("status", [CommandReviewStatus.REVIEW, CommandReviewStatus.FRESH])
+def test_injected_inspection_controls_command_review_and_git_grant_intent(tmp_path, status):
     """A composed matcher changes this manager's review and Git authority classification."""
 
     def match_special(command: list[str]) -> CommandFinding | None:
-        """Request reusable review and Git authority for a special command."""
+        """Request the selected kind of review and Git authority for a special command."""
         if command != ["special", "command"]:
             return None
         return CommandFinding(
             policy_id="special",
-            status=CommandReviewStatus.REVIEW,
+            status=status,
             context="Review a special command",
             reason="run a special command",
             requests_git_write=True,
@@ -5061,8 +5062,10 @@ def test_injected_inspection_controls_command_review_and_git_grant_intent(tmp_pa
     manager = PermissionManager(tmp_path, interaction=interaction, command_inspection=inspection)
     # Configure automatic process approval to isolate resource-grant behavior.
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
-    assert manager.command_needs_git_write("special command")
-    assert not manager.command_needs_git_write("git add file")
+    assert manager.command_needs_git_write(manager.analyze_command("special command")) is (
+        status is CommandReviewStatus.FRESH
+    )
+    assert not manager.command_needs_git_write(manager.analyze_command("git add file"))
     assert not manager.authorize_sandboxed_command(
         native_request(tmp_path, "special command", read_roots=()),
         tool_id="run_command",

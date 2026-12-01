@@ -295,6 +295,75 @@ def test_native_developer_workflows_need_no_live_write_approval(native_write_too
     interaction.prompt.assert_not_called()
 
 
+def test_native_git_review_covers_metadata_and_separate_hook_writes(native_write_tool):
+    """Run approved Git changes and hooks with distinct metadata and checkout write scopes."""
+    if _GIT is None:
+        pytest.skip("Git is required for native repository operations")
+    workspace, _manager, interaction, run = native_write_tool
+    environment = {"HOME": str(workspace), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def git(*args):
+        """Create and inspect only the synthetic repository with a private Git environment."""
+        return subprocess.run(
+            [_GIT, *args],
+            cwd=workspace,
+            env=environment,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "--initial-branch=main")
+    git("add", "ordinary", "neighbor")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "seed")
+    neighbor = workspace / "neighbor"
+    neighbor.write_text("unstaged work")
+    hook = workspace / ".git/hooks/pre-commit"
+    hook.write_text(
+        "#!/bin/sh\nset -e\n"
+        'cat neighbor > "$TMPDIR/unstaged"\n'
+        "git -c submodule.recurse=0 checkout -- neighbor\n"
+        'cat "$TMPDIR/unstaged" > neighbor\n'
+        'printf "hook-ran\\n"\n'
+    )
+    hook.chmod(0o700)
+
+    interaction.prompt.return_value = "deny"
+    denied = run("git checkout -b fix/native-scope", write_roots=[])
+    assert denied["problem"]["code"] == "tool.denied", denied
+    assert git("branch", "--show-current") == "main"
+    interaction.prompt.return_value = "approve"
+
+    for source in (
+        "git checkout -b fix/native-scope",
+        "git config --local user.name 'Fixture User'",
+        "git config --local user.email fixture@example.test",
+        "git config --local core.abbrev 9",
+    ):
+        result = run(source, write_roots=[])
+        assert result["ok"] and result["result"]["exit_code"] == 0, result
+        assert result["result"]["write_scope"]["roots"] == ["$WORKSPACE_ROOT/.git"]
+    assert git("branch", "--show-current") == "fix/native-scope"
+    assert git("config", "--local", "--get", "user.name") == "Fixture User"
+    assert git("config", "--local", "--get", "core.abbrev") == "9"
+
+    (workspace / "ordinary").write_text("staged work")
+    staged = run("git add ordinary", write_roots=[])
+    assert staged["ok"] and staged["result"]["exit_code"] == 0, staged
+    denied = run("git commit -m scoped", write_roots=[])
+    assert denied["problem"]["code"] == "process.nonzero_exit", denied
+    assert git("log", "-1", "--format=%s") == "seed"
+    assert neighbor.read_text() == "unstaged work"
+
+    committed = run("git commit -m scoped", write_roots=[], write_files=["neighbor"])
+    assert committed["ok"] and committed["result"]["exit_code"] == 0, committed
+    assert "hook-ran" in committed["result"]["stderr"]["content"]
+    assert git("log", "-1", "--format=%s") == "scoped"
+    assert git("diff", "--name-only") == "neighbor"
+    assert neighbor.read_text() == "unstaged work"
+    assert (workspace / ".env").read_text() == "hard-canary"
+
+
 def test_native_runtime_baseline_deny_refuses_before_command_effects(native_write_tool):
     """A runtime file rule applies even when its native read root is implicit."""
     workspace, manager, interaction, run = native_write_tool

@@ -2539,17 +2539,6 @@ class PermissionManager:
                 return True
         return False
 
-    def inspect_command(self, source: str) -> tuple[CommandFinding, ...]:
-        """Collect command findings from this manager's registry.
-
-        Args:
-            source (str): Opaque shell source to inspect heuristically.
-
-        Returns:
-            tuple[CommandFinding, ...]: Applicable findings; absence does not prove safety.
-        """
-        return self._command_inspection.inspect(source)
-
     def analyze_command(self, source: str) -> CommandAnalysis:
         """Collect advisory findings and executable names in one inspection.
 
@@ -2595,13 +2584,15 @@ class PermissionManager:
         *,
         read: bool,
         write: bool,
+        infer_write: bool = False,
     ) -> tuple[tuple[Path, ...], tuple[Path, ...], bool]:
         """Bind Git metadata reads, writes, and creation for one workspace.
 
         Args:
             workspace (Path): Canonical workspace root.
             read (bool): Whether the command inspects Git metadata.
-            write (bool): Whether Git metadata mutation was requested.
+            write (bool): Whether Git metadata mutation or creation was explicitly requested.
+            infer_write (bool): Whether to present writes to existing metadata for fresh review.
 
         Returns:
             tuple[tuple[Path, ...], tuple[Path, ...], bool]: Linked metadata read roots,
@@ -2610,7 +2601,7 @@ class PermissionManager:
         Raises:
             ValueError: If a linked worktree pointer or creation target is unsafe.
         """
-        if not (read or write):
+        if not (read or write or infer_write):
             return (), (), False
         git_directory = workspace / constants.GIT_DIRECTORY
         if git_directory.is_file():
@@ -2635,7 +2626,9 @@ class PermissionManager:
                 if not common_directory.is_dir() or not (common_directory / "HEAD").is_file():
                     raise ValueError("Invalid linked worktree common Git directory.")
                 reads = (*reads, common_directory)
-            return reads, reads if write else (), False
+            return reads, reads if write or infer_write else (), False
+        if infer_write and git_directory.exists():
+            write = True
         if write:
             if git_directory.is_symlink():
                 raise ValueError("Unsafe Git metadata creation target.")
@@ -2787,17 +2780,20 @@ class PermissionManager:
         index["details"] = "F"
         return choices, index
 
-    def command_needs_git_write(self, source: str) -> bool:
-        """Report whether this registry requests Git metadata write authority.
+    @staticmethod
+    def command_needs_git_write(analysis: CommandAnalysis) -> bool:
+        """Check whether a command finding proposes Git metadata writes for fresh review.
 
         Args:
-            source (str): Opaque shell source to inspect conservatively.
+            analysis (CommandAnalysis): Findings from this command's source inspection.
 
         Returns:
-            bool: Whether any inspector requests Git write authority. Unrecognized shell
-                indirection remains subject to the OS protection on Git metadata.
+            bool: Whether a fresh finding proposes Git write authority.
         """
-        return any(finding.requests_git_write for finding in self.inspect_command(source))
+        return any(
+            finding.requests_git_write and finding.status is CommandReviewStatus.FRESH
+            for finding in analysis.findings
+        )
 
     def authorize_sandboxed_command(
         self,

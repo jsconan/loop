@@ -2039,7 +2039,7 @@ class CommandExecutionService:
         write_roots: list[str] | None = None,
         executable_grant: str | list[str] | None = None,
         network: bool = False,
-        git_write: bool = False,
+        git_write: bool | None = None,
         reason: str | None = None,
         egress_origins: list[str] | None = None,
         interactive: bool = False,
@@ -2063,7 +2063,8 @@ class CommandExecutionService:
             executable_grant (str | list[str] | None): Bound references from executable lookups.
             network (bool): Request general network egress.
             egress_origins (list[str] | None): Canonical HTTP(S) origins for a qualified mediator.
-            git_write (bool): Request Git metadata write authority.
+            git_write (bool | None): Request or suppress Git writes. None prepares recognized
+                metadata changes for fresh approval in ordinary commands.
             reason (str | None): Explanation shown to the user for additional sandbox authority.
             interactive (bool): Return an owned terminal handle after approval where qualified.
             local_ipc (bool): Request the backend's optional attempt-local communication scope.
@@ -2119,7 +2120,7 @@ class CommandExecutionService:
         write_roots: list[str] | None = None,
         executable_grant: str | list[str] | None = None,
         network: bool = False,
-        git_write: bool = False,
+        git_write: bool | None = None,
         reason: str | None = None,
         egress_origins: list[str] | None = None,
         interactive: bool = False,
@@ -2760,11 +2761,20 @@ class CommandExecutionService:
                         "than the sandbox can bind."
                     ),
                 )
+            infer_git_write = (
+                git_write is None
+                and not context.sandbox_output_only
+                and bool(analysis.findings)
+                and context.permission_manager.command_needs_git_write(analysis)
+            )
             git_reads, git_roots, git_create = (
                 context.permission_manager.git_sandbox_roots(
-                    workspace, read=analysis.git_read, write=git_write
+                    workspace,
+                    read=analysis.git_read,
+                    write=git_write is True,
+                    infer_write=infer_git_write,
                 )
-                if git_write or analysis.git_read
+                if git_write is True or infer_git_write or analysis.git_read
                 else ((), (), False)
             )
             if isinstance(executable_grant, str):
@@ -3391,7 +3401,7 @@ class CommandExecutionService:
                         launcher_tools.setdefault(root, []).append(identity)
 
             request = bind_request()
-            prepared_access = False
+            prepared_access = infer_git_write and bool(git_roots)
             if ordinary and project and context.interaction is not None:
                 additional: tuple[Path, ...] = ()
                 for root in (*launcher_tools, *project_tools):

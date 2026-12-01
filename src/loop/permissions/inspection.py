@@ -313,18 +313,43 @@ def match_git_mutation(command: list[str]) -> CommandFinding | None:
         "merge-base",
         "for-each-ref",
     }
+    verb, *options = arguments
+    if verb == "branch" and options in ([], ["--show-current"], ["--list"]):
+        return None
     effect_options = {"--output", "--ext-diff", "--open-files-in-pager"}
-    if arguments[0] not in read_only or any(
+    if verb not in read_only or any(
         argument in effect_options
         or any(argument.startswith(f"{option}=") for option in effect_options)
-        for argument in arguments[1:]
+        for argument in options
     ):
+        # Ambiguous Git invocations still get review without proposing a metadata grant.
+        needs_metadata = verb in {"add", "checkout", "commit", "restore", "reset", "switch"}
+        if verb == "branch":
+            needs_metadata = not options[0].startswith("-") or options[0] in {
+                "-d",
+                "-D",
+                "-m",
+                "-M",
+                "-c",
+                "-C",
+                "--delete",
+                "--move",
+                "--copy",
+            }
+        elif verb == "config":
+            config = options[1:] if options[:1] == ["set"] else options
+            config = config[1:] if config[:1] == ["--local"] else config
+            needs_metadata = (
+                len(config) == 2
+                and "." in config[0]
+                and not any(argument.startswith("-") for argument in config)
+            )
         return CommandFinding(
             policy_id="git_change",
             status=CommandReviewStatus.FRESH,
             context="Review a Git state-changing command",
             reason="change repository state",
-            requests_git_write=True,
+            requests_git_write=needs_metadata,
         )
     return None
 

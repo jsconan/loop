@@ -162,6 +162,10 @@ def _run_command_definition(
         'Use `"write_roots": []` when the checkout must stay read-only. '
         "Use the program's supported output settings to put "
         f'generated files under "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}". '
+        "Git hooks use the same sandbox. Include any checkout files or directories they need "
+        "to write in the command's write scope and keep the hooks enabled. "
+        "For a missing Git identity, use an owner-configured repository identity or supply "
+        "both author and committer fields for that invocation with the user's authorization. "
         f"Set wait_seconds to {settings.command_max_wait_seconds:g} when you need the completed "
         "result, or to 0 when you need a job handle immediately. "
         "Run the command directly when you only need to limit displayed output. "
@@ -407,12 +411,14 @@ def run_command(
         BeforeValidator(normalize_optional_null),
     ] = None,
     git_write: Annotated[
-        bool,
+        bool | None,
         Field(
-            description="Request a separate sandboxed Git write grant for opaque Git invocations. "
-            "Recognized Git state-changing commands request approval automatically."
+            description="Control Git metadata write scope. Use JSON null (unquoted) to present "
+            "recognized metadata changes for fresh approval. Use true for opaque Git "
+            "invocations or repository creation. Use false to suppress the metadata grant."
         ),
-    ] = False,
+        BeforeValidator(normalize_optional_null),
+    ] = None,
     reason: Annotated[
         str | None,
         Field(

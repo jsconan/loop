@@ -2150,7 +2150,8 @@ def test_git_creation_requires_an_explicit_workspace_write_root(tmp_path):
     assert problem["code"] == "sandbox.unavailable"
 
 
-def test_public_git_write_asks_before_launch_with_explicit_flag(monkeypatch, registry, tmp_path):
+@pytest.mark.parametrize("options", [{}, {"git_write": True}])
+def test_public_git_write_asks_before_launch(monkeypatch, registry, tmp_path, options):
     """A direct Git mutation requests its metadata grant before any sandbox child starts."""
     (tmp_path / ".git").mkdir()
     backend = MagicMock()
@@ -2159,7 +2160,7 @@ def test_public_git_write_asks_before_launch_with_explicit_flag(monkeypatch, reg
     interaction.prompt.return_value = "deny"
 
     _, problem = call(
-        registry, "git add file", cwd=str(tmp_path), interaction=interaction, git_write=True
+        registry, "git add file", cwd=str(tmp_path), interaction=interaction, **options
     )
 
     assert problem["code"] == "tool.denied"
@@ -2199,7 +2200,6 @@ def test_public_command_uses_composed_inspection_for_grant_and_review(monkeypatc
         cwd=str(tmp_path),
         interaction=interaction,
         write_roots=["$WORKSPACE_ROOT"],
-        git_write=True,
     )
 
     assert problem["code"] == "tool.denied"
@@ -2393,7 +2393,10 @@ def test_linked_worktree_grant_rejects_invalid_common_metadata(tmp_path, common_
     assert problem["code"] == "sandbox.unavailable"
 
 
-def test_git_write_grant_uses_regular_metadata_directory(monkeypatch, registry, tmp_path):
+@pytest.mark.parametrize("git_write", [None, True, False])
+def test_git_write_grant_uses_regular_metadata_directory(
+    monkeypatch, registry, tmp_path, git_write
+):
     """A conventional repository keeps its Git grant under the workspace."""
     gitdir = tmp_path / ".git"
     gitdir.mkdir()
@@ -2401,9 +2404,9 @@ def test_git_write_grant_uses_regular_metadata_directory(monkeypatch, registry, 
         run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
-    _, problem = call(registry, "git add file", cwd=str(tmp_path), git_write=True)
+    _, problem = call(registry, "git add file", cwd=str(tmp_path), git_write=git_write)
     assert problem is None
-    assert backend.run.call_args.args[0].write_roots == (gitdir,)
+    assert backend.run.call_args.args[0].write_roots == (() if git_write is False else (gitdir,))
 
 
 def test_run_command_preserves_nonzero_exit(monkeypatch, registry):

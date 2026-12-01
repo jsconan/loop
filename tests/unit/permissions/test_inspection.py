@@ -501,25 +501,43 @@ def test_analysis_carries_git_reads_and_tool_names_from_nested_commands():
         ("cd $WORKSPACE_ROOT && git diff --cached", False),
         ("git --version", False),
         ("git", False),
+        ("git branch", False),
+        ("git branch --show-current", False),
+        ("git branch --list", False),
+        ("git branch -v", False),
+        ("git branch fixes/tests", True),
+        ("git branch -d fixes/tests", True),
+        ("git checkout -b fixes/tests", True),
         ("git -C repository add file", True),
         ("git --no-optional-locks add file", True),
-        ("git --no-optional-locks diff --output=changes.patch", True),
-        ("git --no-pager diff --ext-diff", True),
-        ("git --no-optional-locks -c alias.status=!touch status", True),
+        ("git --no-optional-locks diff --output=changes.patch", False),
+        ("git --no-pager diff --ext-diff", False),
+        ("git --no-optional-locks -c alias.status=!touch status", False),
         ("git add file", True),
         ("command git add file", True),
         ("cd $WORKSPACE_ROOT && env git add file", True),
         ("env GIT_CONFIG_NOSYSTEM=1 git add file", True),
         ("git commit -m change", True),
-        ("git clean -fd", True),
-        ("env -i /usr/bin/git clean -fd", True),
-        ("env -u HOME -- /usr/bin/git clean -fd", True),
-        ("env --unset=HOME /usr/bin/git clean -fd", True),
+        ("git config --local user.name 'Fixture User'", True),
+        ("git config user.email fixture@example.test", True),
+        ("git config set --local core.abbrev 9", True),
+        ("git config --local checkout.defaultRemote upstream", True),
+        ("git config --global user.name 'Fixture User'", False),
+        ("git config set --global core.abbrev 9", False),
+        ("git config set --file alternate.config checkout.defaultRemote upstream", False),
+        ("git config user.name", False),
+        ("git config --get checkout.defaultRemote", False),
+        ("git config section value", False),
+        ("git config user.name --global", False),
+        ("git clean -fd", False),
+        ("env -i /usr/bin/git add file", True),
+        ("env -u HOME -- /usr/bin/git add file", True),
+        ("env --unset=HOME /usr/bin/git add file", True),
         ("env --unknown /usr/bin/git clean -fd", False),
-        ("git diff --output=changes.patch", True),
-        ("git diff --output changes.patch", True),
-        ("git diff --ext-diff", True),
-        ("git grep --open-files-in-pager=vim needle", True),
+        ("git diff --output=changes.patch", False),
+        ("git diff --output changes.patch", False),
+        ("git diff --ext-diff", False),
+        ("git grep --open-files-in-pager=vim needle", False),
         ("sh -c 'git add file'", True),
         ("bash -c 'cd $WORKSPACE_ROOT && git commit -m change'", True),
         ("echo 'git add file'", False),
@@ -527,9 +545,20 @@ def test_analysis_carries_git_reads_and_tool_names_from_nested_commands():
     ],
 )
 def test_git_write_intent_preserves_reads_and_flags_repository_changes(source, expected):
-    """Direct Git changes request the write boundary while reads remain advisory."""
+    """Only recognized repository mutations propose Git metadata authority."""
     analysis = CommandInspection().analyze(source)
     assert any(finding.requests_git_write for finding in analysis.findings) is expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["git clean -fd", "git diff --ext-diff", "git -c alias.status=!touch status"],
+)
+def test_ambiguous_git_effects_still_require_fresh_review(source):
+    """Git side effects can require fresh review without proposing metadata writes."""
+    (finding,) = CommandInspection().inspect(source)
+    assert finding.status is CommandReviewStatus.FRESH
+    assert not finding.requests_git_write
 
 
 def test_public_matchers_return_findings_for_their_respective_command_types():

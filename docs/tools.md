@@ -104,6 +104,10 @@ Use `write_files: ["$WORKSPACE_ROOT/report.json"]` to create, update, or remove 
 
 Use scratch or an approved output directory when a program creates temporary siblings or database sidecars. For test coverage with a scratch-only write scope, set `COVERAGE_FILE="$TMPDIR/.coverage"` on the command so coverage and its sidecars share the writable directory.
 
+With `git_write: null`, Loop proposes metadata writes in the fresh approval for recognized operations on an existing repository, including changes to branches, staging, commits and repository-local configuration changes. Read-only commands such as `git branch --show-current` need no Git write grant. Use `git_write: false` to suppress the proposal or `git_write: true` for Git invocations Loop cannot identify. Repository creation needs `git_write: true` and an explicit workspace directory write scope. Saved verification commands use their declared scope.
+
+Git reads the repository’s configured identity and uses the sandbox’s private home for per-user configuration. If identity is missing, use an owner-approved repository-local `user.name` and `user.email`, or supply `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` just for the commit. The commit and its hooks share the same sandbox. Git metadata approval covers the index and refs. Hooks that temporarily restore unstaged files or write reports need separate checkout write scope for those paths. When the filenames are fixed, include them in `write_files`. Use a directory scope when the hook also creates temporary siblings. [Git commit identity and hooks](https://git-scm.com/docs/git-commit).
+
 Tools can create sidecars, caches or temporary files beside their named outputs. Configure them to use the fresh per-attempt `$LOOP_OUTPUT_DIR` for private output, or use the private session `$TMPDIR` for files shared across commands. Request a dedicated existing directory in `write_roots` for outputs that belong in the checkout. Each of these scopes lets the checkout remain read-only elsewhere.
 
 ### Saved verification tasks
