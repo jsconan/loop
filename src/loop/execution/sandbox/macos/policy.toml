@@ -30,6 +30,7 @@ paths = [
     "/opt/homebrew/lib",
     "/opt/homebrew/opt",
     "/opt/homebrew/share",
+    "/opt/homebrew/etc/fonts",
 ]
 
 [[installed]]
@@ -37,6 +38,7 @@ store = "/usr/local/Cellar"
 paths = [
     "/usr/local/opt",
     "/usr/local/share",
+    "/usr/local/etc/fonts",
 ]
 
 [options]

@@ -55,10 +55,15 @@ def test_hardlink_sources_use_account_home_for_selected_native_options(tmp_path,
         hardlink_source_paths(("shared_dependencies",), "linux")
 
 
+@pytest.mark.parametrize(
+    ("prefix", "support"), [("/opt/homebrew", ("bin", "lib")), ("/usr/local", ("opt", "share"))]
+)
 @pytest.mark.parametrize("state", ["installed", "missing", "redirected"])
-def test_installed_preset_requires_a_real_store(monkeypatch, state):
+def test_installed_preset_requires_a_real_store(monkeypatch, prefix, support, state):
     """Only conventional present stores enable the corresponding layout."""
-    store = Path("/opt/homebrew/Cellar")
+    root = Path(prefix)
+    store = root / "Cellar"
+    expected = {store, root / "etc/fonts", *(root / directory for directory in support)}
     monkeypatch.setattr(Path, "is_dir", lambda path: path == store and state != "missing")
     monkeypatch.setattr(
         Path, "resolve", lambda path: Path("/elsewhere") if state == "redirected" else path
@@ -68,9 +73,10 @@ def test_installed_preset_requires_a_real_store(monkeypatch, state):
 
     assert Path("/usr/local/bin") in roots
     if state == "installed":
-        assert {store, Path("/opt/homebrew/bin"), Path("/opt/homebrew/lib")} <= set(roots)
+        assert expected <= set(roots)
+        assert root / "etc" not in roots
     else:
-        assert store not in roots and Path("/opt/homebrew/bin") not in roots
+        assert expected.isdisjoint(roots)
     assert not installed_paths("linux")
 
 
