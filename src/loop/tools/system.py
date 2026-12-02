@@ -116,6 +116,16 @@ def _host_command_plan(arguments: dict[str, object]) -> OperationPlan:
     )
 
 
+def _command_optional_scope(value: Any) -> Any:
+    """Treat an empty top-level capability argument as no requested capability."""
+    return None if value == "" else normalize_optional_null(value)
+
+
+def _command_path_roots(value: Any) -> Any:
+    """Treat an empty root declaration as an explicit empty list."""
+    return [] if value == "" else normalize_optional_null(value)
+
+
 def _wait_value(value: Any) -> Any:
     """Accept optional numeric duration spellings while refusing boolean scheduling values."""
     if value is True or value is False:
@@ -346,7 +356,7 @@ def run_command(
             "may receive access to that exact file without its neighbors. "
             "When no extra read roots are needed, use JSON null (unquoted)."
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(_command_path_roots),
     ] = None,
     write_roots: Annotated[
         list[str] | None | SkipJsonSchema[Literal["scratch"]],
@@ -358,7 +368,7 @@ def run_command(
             f'Configure generated outputs under "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}". '
             "A nonempty list names existing directories subject to filesystem policy.",
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(_command_path_roots),
     ] = None,
     write_files: Annotated[
         Annotated[list[str], Field(json_schema_extra={"minItems": 1})] | None,
@@ -370,7 +380,7 @@ def run_command(
             "generated names, siblings, temporary files or caches. Use JSON null (unquoted) "
             "for no exact file writes."
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(_command_optional_scope),
     ] = None,
     executable_grant: Annotated[
         str | list[str] | None,
@@ -379,7 +389,7 @@ def run_command(
             "tool lookup can return a grant_reference. Copy its exact value here only when "
             "the requested installation needs it."
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(_command_optional_scope),
     ] = None,
     network: Annotated[
         bool,
@@ -395,7 +405,7 @@ def run_command(
             description="Include known runtime dependencies in the initial command review "
             "when the command needs them. Use JSON null (unquoted) for ordinary execution."
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(_command_optional_scope),
     ] = None,
     ingress_port: Annotated[
         int | None,
@@ -408,7 +418,7 @@ def run_command(
             ge=1,
             le=65535,
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(_command_optional_scope),
     ] = None,
     local_ipc: Annotated[
         bool,
@@ -426,7 +436,7 @@ def run_command(
             "unsupported clients fail closed without a host retry. "
             "Pass a list of origins when needed; otherwise use JSON null (unquoted)."
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(_command_optional_scope),
     ] = None,
     git_write: Annotated[
         bool | None,

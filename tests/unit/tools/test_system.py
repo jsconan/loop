@@ -1826,7 +1826,7 @@ def test_saved_command_preserves_a_literal_scratch_directory():
     assert service.run_command.call_args.args[4] == ["scratch"]
 
 
-@pytest.mark.parametrize("spelling", ["None", "nOnE", "null", "NULL"])
+@pytest.mark.parametrize("spelling", ["", "None", "nOnE", "null", "NULL"])
 def test_command_optional_capability_null_spelling_keeps_narrow_sandbox_authority(
     tmp_path, monkeypatch, spelling
 ):
@@ -1849,20 +1849,25 @@ def test_command_optional_capability_null_spelling_keeps_narrow_sandbox_authorit
         interaction=interaction,
         read_roots=spelling,
         write_roots=spelling,
+        write_files=spelling,
         executable_grant=spelling,
         egress_origins=spelling,
+        runtime_services=spelling,
+        ingress_port=spelling,
     )
     assert problem is None
     assert result["boundary"] == "sandbox"
     request = backend.run.call_args.args[0]
     assert request.read_roots == request.write_roots == request.egress_origins == ()
+    assert request.write_files == request.backend_options == ()
+    assert request.ingress_port is None
     assert request.network is False
     interaction.prompt.assert_not_called()
     host.run_host_command.assert_not_called()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("spelling", ["None", "nOnE", "null", "NULL"])
+@pytest.mark.parametrize("spelling", ["", "None", "nOnE", "null", "NULL"])
 def test_command_null_spelling_does_not_override_a_process_deny(tmp_path, asynchronous, spelling):
     """A process denial remains binding for both synchronous and asynchronous dispatch."""
     permissions = PermissionManager(tmp_path)
@@ -2062,6 +2067,7 @@ def test_known_read_command_defaults_to_read_only(monkeypatch, registry):
         {"write_roots": None},
         {"write_roots": []},
         {"write_roots": "scratch"},
+        {"write_roots": "", "write_files": ""},
         {"write_roots": None, "write_files": []},
     ],
 )
