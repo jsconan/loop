@@ -1707,9 +1707,14 @@ class CommandExecutionService:
                 pipeline_stages="unobserved",
                 guidance=(
                     "The shell can return zero after an earlier pipeline stage failed. "
-                    "To verify that stage, run it directly if replay is safe and use Loop's "
-                    "retained output to limit display."
+                    "Read the retained output and report any failure. For checks, run the "
+                    "producer directly or explicitly use a shell with pipeline failure detection."
                 ),
+            )
+        elif result.exit_code in (126, 127):
+            exit_status["guidance"] = (
+                "If the shell could not find or start a program, use resolve_executable with "
+                "the program name to check availability and required read access before retrying."
             )
         output = {
             "boundary": boundary,

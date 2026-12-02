@@ -65,6 +65,7 @@ def automatic_process_policy(root, *, allow_direct_host_execution=False):
         ("printf '%s' '|'", True, 0, False),
         ("cat <<'EOF'\ntext | data\nEOF", True, 0, False),
         ("case word in one|word) printf result;; esac", True, 0, False),
+        ("missing-command", True, 127, False),
     ],
 )
 def test_pipeline_reports_shell_status_without_changing_execution(
@@ -112,6 +113,9 @@ def test_pipeline_reports_shell_status_without_changing_execution(
         assert status["scope"] == "shell"
         assert status["pipeline_stages"] == "unobserved"
         assert "retained output" in status["guidance"]
+    elif exit_code == 127:
+        assert output["exit_status"]["scope"] == "shell"
+        assert "resolve_executable" in output["exit_status"]["guidance"]
     else:
         assert output["exit_status"] == {"scope": "shell"}
 

@@ -175,9 +175,9 @@ def _run_command_definition(
         "result, or to 0 when you need a job handle immediately. "
         "Run the command directly when you only need to limit displayed output. "
         "Loop returns a bounded preview and retains output for paging. "
-        "When the operation needs a pipeline, verify the relevant stage from its own result. "
-        "The shell's exit code can reflect only the final stage. "
-        "Label any reported pipeline exit code as the shell's exit code. "
+        "A pipeline's exit code can reflect only the final stage. "
+        "When a pipeline is necessary for verification, use a shell with pipeline failure "
+        "detection or check the relevant stage separately. "
         "Check sandbox_diagnostics.recovery when available. Resolve a rejected job handle "
         "with inspect_command_jobs before considering a rerun."
     )
