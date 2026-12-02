@@ -28,6 +28,7 @@ PRIVATE_READ_COMPONENTS = (
 _PRIVATE_READ_FOLDED = frozenset(name.casefold() for name in PRIVATE_READ_COMPONENTS)
 ENVIRONMENT_TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
 _UNSTABLE_INVENTORY = "Alias inventory did not stabilize before the preparation deadline."
+_DIRECTORY_CHECKPOINTS_IN_MEMORY = 16_384
 
 
 def is_environment_value(name: str) -> bool:
@@ -244,13 +245,15 @@ class _DirectoryCheckpoint:
 
 
 class _DirectoryJournal:
-    """Index attempt-local checkpoints on disk by directory and by parent."""
+    """Keep stable checkpoints in memory and spill large or changing inventories."""
 
     _connection: sqlite3.Connection
+    _pending: list[_DirectoryCheckpoint] | None
     _SELECT = "SELECT path, state, fingerprint, policy, recheck, generation FROM directories"
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
+        self._pending = []
         connection.execute("""
             CREATE TABLE directories (
                 path BLOB PRIMARY KEY, parent BLOB NOT NULL, state TEXT NOT NULL,
@@ -281,10 +284,27 @@ class _DirectoryJournal:
 
     def clear(self) -> None:
         """Discard all checkpoints before a complete fresh capture."""
-        self._connection.execute("DELETE FROM directories")
+        if self._pending is None:
+            self._connection.execute("DELETE FROM directories")
+        self._pending = []
 
     def save(self, checkpoint: _DirectoryCheckpoint) -> None:
         """Store the latest observation of one directory."""
+        if self._pending is not None and len(self._pending) < _DIRECTORY_CHECKPOINTS_IN_MEMORY:
+            self._pending.append(checkpoint)
+            return
+        self._spill()
+        self._store(checkpoint)
+
+    def _spill(self) -> None:
+        """Publish the buffered census to its private, indexed journal."""
+        if self._pending is not None:
+            for checkpoint in self._pending:
+                self._store(checkpoint)
+            self._pending = None
+
+    def _store(self, checkpoint: _DirectoryCheckpoint) -> None:
+        """Write one checkpoint to the indexed journal."""
         self._connection.execute(
             """INSERT INTO directories VALUES (?, ?, ?, ?, ?, ?, ?, 0)
                ON CONFLICT(path) DO UPDATE SET state=excluded.state,
@@ -326,6 +346,10 @@ class _DirectoryJournal:
         skip_generation: int | None = None,
     ) -> Iterator[_DirectoryCheckpoint]:
         """Replay the current checkpoints that still need this verification pass."""
+        if self._pending is not None:
+            # The first full verification requires parents before any child can be skipped.
+            yield from sorted(self._pending, key=lambda checkpoint: os.fsencode(checkpoint.path))
+            return
         if generation is not None:
             rows = self._connection.execute(
                 f"{self._SELECT} WHERE generation=? AND verified_move=0 ORDER BY path",
@@ -413,6 +437,7 @@ class _DirectoryJournal:
     @contextmanager
     def edit(self) -> Generator[None, None, None]:
         """Publish replacement checkpoints only when the repair accepts all evidence."""
+        self._spill()
         self._connection.execute("SAVEPOINT repair")
         try:
             yield

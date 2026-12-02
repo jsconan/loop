@@ -1441,10 +1441,13 @@ def test_alias_inventory_holds_bound_root_across_retries(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("peer_lookup", [False, True])
+@pytest.mark.parametrize("spill", [False, True])
 def test_alias_inventory_closes_each_directory_stream_before_descending(
-    tmp_path, monkeypatch, peer_lookup
+    tmp_path, monkeypatch, peer_lookup, spill
 ):
-    """Keep directory stream usage independent of nesting in either metadata walk."""
+    """Keep one open stream and account for nested peers with buffered or spilled checkpoints."""
+    if spill:
+        monkeypatch.setattr("loop.permissions.protection._DIRECTORY_CHECKPOINTS_IN_MEMORY", 2)
     root = tmp_path / "workspace"
     root.mkdir()
     original = root / "original"
