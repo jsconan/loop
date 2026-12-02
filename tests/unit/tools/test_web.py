@@ -417,17 +417,15 @@ def test_fetch_content_is_bounded_and_cached_for_continuation(monkeypatch):
     monkeypatch.setattr("loop.tools.web.httpx.stream", MagicMock(return_value=response))
 
     first = json.loads(fetch_content("https://my-host.local/large.txt"))
-    second = json.loads(
-        read_cached_content(
-            first["handle"],
-            cursor=first["next_cursor"],
-        )
-    )
+    next_call = first["next_tool_call"]
+    assert next_call["name"] == "read_cached_content"
+    second = json.loads(read_cached_content(**next_call["arguments"]))
 
     assert first["included_bytes"] <= 16 * 1024
     assert first["truncated"] is True
     assert second["start_byte"] == first["end_byte"]
     assert second["source"] == "https://my-host.local/large.txt"
+    assert "next_tool_call" not in second
     assert "next_start_byte" not in first
     fields = next(
         definition

@@ -163,6 +163,17 @@ def test_tool_results_remain_unchanged_or_become_bounded_artifacts():
     assert len(bounded.encode()) <= constants.MAX_TOOL_RESULT_BYTES
     assert payload["truncated"] is True
     assert decode_content_cursor(payload["next_cursor"], handle) == payload["included_bytes"]
+    continuation = payload["next_tool_call"]
+    assert continuation == {
+        "name": "read_cached_content",
+        "arguments": {
+            "handle": handle,
+            "cursor": payload["next_cursor"],
+            "start_line": None,
+            "max_lines": None,
+            "max_bytes": constants.MAX_TOOL_CONTENT_BYTES,
+        },
+    }
 
 
 @pytest.mark.parametrize(("multiline", "byte_mode"), [(False, False), (True, False), (False, True)])
@@ -225,7 +236,7 @@ def test_oversized_file_result_keeps_a_direct_resumable_page_and_cached_snapshot
 def test_oversized_command_result_keeps_status_and_resumable_streams(
     failed, existing_stream_cache, large_metadata
 ):
-    """Escaped command streams stay structured and recoverable within the result limit."""
+    """Keep both streams resumable even when the first preview must start empty."""
     text = '"' * (constants.MAX_TOOL_CONTENT_BYTES // 2)
     stream = {
         "content": text,
@@ -282,7 +293,8 @@ def test_oversized_command_result_keeps_status_and_resumable_streams(
             assert item["next_tool_call"]["arguments"]["handle"] == item["handle"]
             assert cached_path(item["handle"])[0].read_text(encoding="utf-8").startswith(text)
     if large_metadata:
-        assert all(len(actual[name]["content"]) < len(text) for name in ("stdout", "stderr"))
+        assert actual["stdout"]["content"] == "" and actual["stdout"]["included_bytes"] == 0
+        assert 0 < len(actual["stderr"]["content"]) < len(text)
 
 
 @pytest.mark.parametrize(

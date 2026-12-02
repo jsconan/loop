@@ -31,3 +31,4 @@ class CachedContentResult(BoundedTextContent):
     handle: str
     source: str
     next_cursor: NotRequired[str]
+    next_tool_call: NotRequired[dict]

@@ -135,8 +135,16 @@ def decode_content_cursor(cursor: str, handle: str) -> int:
     return start_byte
 
 
-def _cached_command_continuation(handle: str, start_byte: int) -> dict:
-    """Keep a command preview's cache cursor and next tool call at the same byte offset."""
+def cached_content_continuation(handle: str, start_byte: int) -> dict:
+    """Build a cache cursor and its complete next tool call at the same byte offset.
+
+    Args:
+        handle (str): Opaque handle for the cached content.
+        start_byte (int): First byte to read on the next page.
+
+    Returns:
+        dict: Content handle, opaque cursor, and ready-to-use tool arguments.
+    """
     cursor = encode_content_cursor(handle, start_byte)
     return {
         "handle": handle,
@@ -345,8 +353,8 @@ class _ContentSpool:
         }
         if included < captured or not capture_complete:
             result.update(
-                continuation="Use read_cached_content with this handle and cursor.",
-                **_cached_command_continuation(self.handle, included),
+                continuation="Use next_tool_call for the remaining output.",
+                **cached_content_continuation(self.handle, included),
             )
             if capture_complete and captured > included:
                 result["tail"] = self.read_tail(_COMMAND_TAIL_BYTES)
@@ -684,7 +692,7 @@ def _bound_command_result(output: str, source: str) -> tuple[str, str] | None:
             page.update(
                 content=prefix,
                 included_bytes=included,
-                **_cached_command_continuation(handle, included),
+                **cached_content_continuation(handle, included),
             )
             try:
                 candidate = json.dumps(bounded, ensure_ascii=False)
@@ -701,7 +709,7 @@ def _bound_command_result(output: str, source: str) -> tuple[str, str] | None:
                 store_content(content, f"{source} {stream_name}", handle=content_handle)
             store_content(output, source, handle=snapshot)
             return best, snapshot
-        page.update(content="", included_bytes=0, **_cached_command_continuation(handle, 0))
+        page.update(content="", included_bytes=0, **cached_content_continuation(handle, 0))
     return None
 
 
@@ -739,9 +747,8 @@ def bound_tool_result(
                 "included_bytes": len(preview.encode("utf-8")),
                 "truncated": True,
                 "truncation_reason": "tool_result_limit",
-                "handle": handle,
-                "next_cursor": encode_content_cursor(handle, len(preview.encode("utf-8"))),
-                "message": "Use read_cached_content with this handle and cursor to continue.",
+                "message": "Use next_tool_call to continue.",
+                **cached_content_continuation(handle, len(preview.encode("utf-8"))),
             }
         )
         if len(result.encode("utf-8")) <= constants.MAX_TOOL_RESULT_BYTES:

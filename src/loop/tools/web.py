@@ -18,10 +18,10 @@ from ..permissions import Action, FileTarget, NetworkTarget, Operation, Operatio
 from ..tooling import ToolContext, normalize_optional_null, tool
 from ..utils import (
     BoundedTextContent,
+    cached_content_continuation,
     cached_metadata,
     cached_path,
     decode_content_cursor,
-    encode_content_cursor,
     open_selected_file,
     read_bounded_text,
     read_bounded_text_stream,
@@ -107,7 +107,7 @@ def _cached_result(
     content.pop("next_start_line", None)
     result = CachedContentResult(handle=handle, source=source, **content)
     if next_start_byte is not None:
-        result["next_cursor"] = encode_content_cursor(handle, next_start_byte)
+        result.update(cached_content_continuation(handle, next_start_byte))
     return result
 
 
