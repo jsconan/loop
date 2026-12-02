@@ -18,6 +18,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .. import constants
@@ -85,6 +86,7 @@ from .sandbox.constants import (
     WORKSPACE_ROOT_ENVIRONMENT_VARIABLE,
     XDG_CACHE_HOME_ENVIRONMENT_VARIABLE,
 )
+from .sandbox.contracts import normalize_egress_origin
 from .sandbox.contracts import resolve_selected_executable as _selected_executable
 
 _LOGGER = logging.getLogger(__name__)
@@ -129,6 +131,17 @@ _NETWORK_FAILURE = re.compile(
     r"temporary failure in name resolution|network is unreachable)\b",
     re.IGNORECASE,
 )
+_PROXY_FAILURE = re.compile(
+    r"\b(?:proxy connect(?:ion)? (?:error|failed)|error connecting to (?:\w+ )?proxy|"
+    r"could not connect to (?:the )?proxy)\b",
+    re.IGNORECASE,
+)
+_TEMPORARY_FILE_FAILURE = re.compile(
+    r"\b(?:cannot|could not|failed to) create (?:a )?(?:temp|temporary) (?:file|directory)\b",
+    re.IGNORECASE,
+)
+_HTTP_URL = re.compile(r"""https?://[^\s<>"'`(),]+""", re.IGNORECASE)
+_MAX_REPORTED_ORIGINS = 4
 _HOST_AUTHORITY_NOTICE = (
     "The sandbox restrictions did not apply. The command ran with the host user's "
     "authority, subject to independent OS and outer-environment restrictions. "
@@ -154,6 +167,29 @@ _ENV_SHEBANG = re.compile(
     rb"[ \t]*/usr/bin/env[ \t]+(?:([A-Za-z0-9_./][A-Za-z0-9_./+-]*)"
     rb"|-S[ \t]+([A-Za-z0-9_./][A-Za-z0-9_./+-]*)(?:[ \t]+[A-Za-z0-9_./+=:-]+)*)"
 )
+
+
+def _reported_egress_origins(result: CommandProcessResult) -> list[str]:
+    """Extract bounded HTTP(S) origin hints without retaining request paths or credentials."""
+    origins: dict[str, None] = {}
+    for output in (result.stderr, result.stdout):
+        for match in _HTTP_URL.finditer(output):
+            try:
+                url = urlsplit(match[0])
+                host = url.hostname
+                if host is None or url.username is not None or url.password is not None:
+                    continue
+                if ":" in host:
+                    host = f"[{host}]"
+                port = url.port
+                suffix = "" if port in (None, 443 if url.scheme == "https" else 80) else f":{port}"
+                origin = normalize_egress_origin(f"{url.scheme}://{host}{suffix}")
+            except ValueError:
+                continue
+            origins[origin] = None
+            if len(origins) == _MAX_REPORTED_ORIGINS:
+                return list(origins)
+    return list(origins)
 
 
 @dataclass(frozen=True)
@@ -1495,17 +1531,26 @@ class CommandExecutionService:
     ) -> dict[str, object]:
         """Explain reviewable options based on command output and native observations."""
         recovery: dict[str, object] = {}
+        output_streams = (result.stderr, result.stdout)
         if (
             result.outcome is SandboxOutcome.COMPLETED
             and result.exit_code != 0
             and not request.network
-            and (_NETWORK_FAILURE.search(result.stderr) or _NETWORK_FAILURE.search(result.stdout))
+            and any(
+                _NETWORK_FAILURE.search(output)
+                or request.egress_origins
+                and _PROXY_FAILURE.search(output)
+                for output in output_streams
+            )
         ):
             if request.egress_origins:
-                recovery["network"] = (
+                guidance = (
                     "The command had scoped egress. Check that the program uses the configured "
                     "proxy and that every required destination was approved."
                 )
+                transport = self.backend_capability_guidance.get(SandboxCapability.MEDIATED_EGRESS)
+                if transport:
+                    guidance += " " + transport
             else:
                 guidance = (
                     "The command ran without an outbound grant. For verification with prepared "
@@ -1513,11 +1558,23 @@ class CommandExecutionService:
                 )
                 if SandboxCapability.MEDIATED_EGRESS in self.requestable_backend_capabilities:
                     guidance += (
-                        " If retrieval is required and the program supports the available proxy, "
-                        "request only the required HTTP(S) origins in egress_origins. "
-                        "A new request goes through normal approval."
+                        " If retrieval is required, use a client compatible with the advertised "
+                        "proxy and request the required HTTP(S) origins in egress_origins. Verify "
+                        "origins reported by the command against the task or project configuration "
+                        "before requesting approval."
                     )
-                recovery["network"] = guidance
+            recovery["network"] = guidance
+            if SandboxCapability.MEDIATED_EGRESS in self.requestable_backend_capabilities and (
+                origins := _reported_egress_origins(result)
+            ):
+                recovery["reported_origins"] = origins
+        if any(_TEMPORARY_FILE_FAILURE.search(output) for output in output_streams):
+            recovery["temporary_storage"] = (
+                "The command reported a temporary file or directory error. The attempt already "
+                "provides private temporary storage through TMPDIR. Check that the selected "
+                "runtime honors its temporary-directory setting. If it requires a fixed shared "
+                "directory, use an approved compatible runtime."
+            )
         matching = tuple(
             name
             for name in self.backend_options
@@ -1534,10 +1591,13 @@ class CommandExecutionService:
         if services:
             recovery["runtime_services"] = {
                 "available": list(services),
+                "arguments_to_merge": {
+                    "runtime_services": [*request.backend_options, *services],
+                },
                 "guidance": (
-                    "Check whether the operation requires this service or used a fallback. "
-                    "If needed and safe to retry, request the required runtime_services "
-                    "in a new command review."
+                    "A zero exit can accompany degraded execution. Report any observed fallback. "
+                    "If the service is required and replay is safe, merge the relevant "
+                    "runtime_services into the original request for approval."
                 ),
             }
         return recovery

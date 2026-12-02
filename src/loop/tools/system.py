@@ -178,13 +178,16 @@ def _run_command_definition(
         "A pipeline's exit code can reflect only the final stage. "
         "When a pipeline is necessary for verification, use a shell with pipeline failure "
         "detection or check the relevant stage separately. "
+        "For local verification with prepared inputs, start with the project's supported "
+        "offline or no-install mode when available. "
         "Check sandbox_diagnostics.recovery when available. Resolve a rejected job handle "
         "with inspect_command_jobs before considering a rerun."
     )
     if "egress_origins" in properties:
         definition.instructions += (
-            " When retrieval is required, request only the required HTTP(S) origins in "
-            "egress_origins and follow the advertised proxy requirements."
+            " When retrieval is required and the destinations are known, include their exact "
+            "HTTP(S) origins in the initial egress_origins request. Use a client compatible with "
+            "the advertised transport."
         )
     if services:
         field = properties["runtime_services"]
@@ -389,8 +392,8 @@ def run_command(
     runtime_services: Annotated[
         list[str] | None,
         Field(
-            description="Request additional runtime services only when the command or its "
-            "dependencies need them. Use JSON null (unquoted) for ordinary execution."
+            description="Include known runtime dependencies in the initial command review "
+            "when the command needs them. Use JSON null (unquoted) for ordinary execution."
         ),
         BeforeValidator(normalize_optional_null),
     ] = None,

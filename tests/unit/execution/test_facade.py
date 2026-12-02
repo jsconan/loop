@@ -1432,6 +1432,9 @@ def test_successful_command_reports_buffered_candidate_without_implying_failure(
         ("offline_without_observation", "egress_origins"),
         ("no_mediator", "supported offline operation"),
         ("scoped", "configured proxy"),
+        ("scoped_proxy_error", "Unix socket"),
+        ("no_url", "egress_origins"),
+        ("temporary_file", None),
         ("general", None),
         ("startup", None),
         ("truncated", None),
@@ -1451,7 +1454,12 @@ def test_network_denial_recovery_matches_current_boundary(
     backend = Mock(
         capabilities=frozenset()
         if mode == "no_mediator"
-        else frozenset({SandboxCapability.MEDIATED_EGRESS})
+        else frozenset({SandboxCapability.MEDIATED_EGRESS}),
+        capability_guidance=(
+            {SandboxCapability.MEDIATED_EGRESS: "This endpoint uses a Unix socket."}
+            if mode == "scoped_proxy_error"
+            else {}
+        ),
     )
     denial = (
         ""
@@ -1469,8 +1477,20 @@ def test_network_denial_recovery_matches_current_boundary(
     backend.run.return_value = CommandProcessResult(
         SandboxOutcome.COMPLETED,
         exit_code=0 if mode == "success" else 7,
-        stderr="Could not resolve host"
+        stderr=(
+            "Could not resolve host for https://Artifacts.Example/path?token=redacted\n"
+            "https://user:password@credentials.example/file\n"
+            "https://[::1]:bad/invalid https://mirror.example:443/package "
+            "https://Artifacts.Example/duplicate https://[::1]:8443/file "
+            "http://fourth.example:8080/ http://unreported.example/\n"
+        )
         if mode in {"offline", "offline_without_observation", "scoped", "general", "success"}
+        else "error connecting to socks proxy for https://artifacts.example/one"
+        if mode == "scoped_proxy_error"
+        else "Could not resolve host mirror.example"
+        if mode == "no_url"
+        else "cannot create temp file for here document: Operation not permitted"
+        if mode == "temporary_file"
         else "",
         stdout="Temporary failure in name resolution" if mode == "no_mediator" else "",
         observed_denial=denial,
@@ -1500,18 +1520,33 @@ def test_network_denial_recovery_matches_current_boundary(
             "fetch",
             write_roots=[],
             network=mode == "general",
-            egress_origins=["https://artifacts.example"] if mode == "scoped" else None,
+            egress_origins=["https://artifacts.example"]
+            if mode in {"scoped", "scoped_proxy_error"}
+            else None,
         )
 
     outcome = result if mode == "success" else result.metadata
     diagnostics = outcome["sandbox_diagnostics"]
     assert diagnostics["cause"] == "unknown"
-    if expected is None:
+    if mode == "temporary_file":
+        assert "TMPDIR" in diagnostics["recovery"]["temporary_storage"]
+        assert "network" not in diagnostics["recovery"]
+    elif expected is None:
         assert "recovery" not in diagnostics
     else:
         assert expected in diagnostics["recovery"]["network"]
-        if mode == "no_mediator":
-            assert "egress_origins" not in diagnostics["recovery"]["network"]
+        if mode == "scoped_proxy_error":
+            assert diagnostics["recovery"]["reported_origins"] == ["https://artifacts.example"]
+        elif mode in {"no_mediator", "no_url"}:
+            assert ("egress_origins" in diagnostics["recovery"]["network"]) == (mode == "no_url")
+            assert "reported_origins" not in diagnostics["recovery"]
+        else:
+            assert diagnostics["recovery"]["reported_origins"] == [
+                "https://artifacts.example",
+                "https://mirror.example",
+                "https://[::1]:8443",
+                "http://fourth.example:8080",
+            ]
     backend.run.assert_called_once()
     host.run_host_command.assert_not_called()
 
@@ -1574,7 +1609,9 @@ def test_named_service_denial_reports_reviewable_service_even_after_fallback(
     assert diagnostics["denial_candidates"][0]["operation"] == "ipc-posix-sem-create"
     assert diagnostics["cause"] == "unknown"
     if mode in {"available", "failure"}:
-        assert diagnostics["recovery"]["runtime_services"]["available"] == ["process_pools"]
+        recovery = diagnostics["recovery"]["runtime_services"]
+        assert recovery["available"] == ["process_pools"]
+        assert recovery["arguments_to_merge"] == {"runtime_services": ["process_pools"]}
         assert "network" not in diagnostics["recovery"]
         assert "retry" not in output["write_scope"]
     else:
