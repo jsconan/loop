@@ -639,29 +639,31 @@ class SandboxRequest:
         """
         return protected_workspace_paths(self.protected_instruction_names)
 
-    def inventory_entry_guard(self, roots: tuple[Path, ...]) -> Callable[[Path], bool]:
+    def inventory_entry_guard(self, roots: tuple[Path, ...]) -> Callable[[Path, str], bool]:
         """Bind the native policy's named entry evidence for the alias inventory.
 
         Args:
             roots (tuple[Path, ...]): Data roots where the backend classifies private entries.
 
         Returns:
-            Callable[[Path], bool]: A pure predicate for single-link entry names that may
-                introduce protected mounts, masks or ancestor rules.
+            Callable[[Path, str], bool]: A pure predicate taking a parent and entry name
+                that may introduce protected mounts, masks or ancestor rules.
         """
         controls = self.protected_paths.named_entry_guard(self.workspace)
-        denied = frozenset((*self.hard_denied_paths, *self.protected_host_roots))
+        denied: dict[str, set[Path]] = {}
+        for path in (*self.hard_denied_paths, *self.protected_host_roots):
+            denied.setdefault(path.name, set()).add(path.parent)
         private_roots = tuple(
             root for root in roots if not self.scratch_data or root != self.scratch_root
         )
 
-        def guards(path: Path) -> bool:
+        def guards(parent: Path, name: str) -> bool:
             """Retain named policy boundaries independently of their entry types."""
             return (
-                path in denied
-                or controls(path)
-                or is_private_component(path.name)
-                and any(path.is_relative_to(root) for root in private_roots)
+                parent in denied.get(name, ())
+                or controls(parent, name)
+                or is_private_component(name)
+                and any(parent.is_relative_to(root) for root in private_roots)
             )
 
         return guards
@@ -695,7 +697,7 @@ class SandboxRequest:
             """Check whether a renamed prefix can change a descendant's classification."""
             if self.denies_path(path) or any(root.is_relative_to(path) for root in bindings):
                 return False
-            if any(guards(parent) for parent in (path, *path.parents)):
+            if any(guards(entry.parent, entry.name) for entry in (path, *path.parents)):
                 return False
             return not path.is_relative_to(
                 self.workspace

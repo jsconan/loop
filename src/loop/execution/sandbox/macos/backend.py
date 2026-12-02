@@ -1197,7 +1197,7 @@ def _inspect_granted_roots(
                 continue
             protected = private_entry
             if root == workspace and control_entry is not None:
-                protected |= control_entry(path)
+                protected |= control_entry(path.parent, parts[-1])
             if protected:
                 anchor = path if stat.S_ISDIR(details.st_mode) else path.parent
                 while anchor != root:

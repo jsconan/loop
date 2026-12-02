@@ -967,9 +967,9 @@ def test_alias_inventory_rescans_renamed_subtree_when_its_evidence_changes(
     monkeypatch.setattr(os, "scandir", publish_during_census)
     monkeypatch.setattr(Path, "lstat", update_during_closing_check)
 
-    def is_control(path):
+    def is_control(_parent, name):
         """Name the guarded entry whose evidence must be rebuilt at its new path."""
-        return path.name == "control"
+        return name == "control"
 
     with HardlinkInventory.open(
         float("inf"), guarded_entry=is_control, reusable_rename=lambda *_: True
@@ -1108,13 +1108,13 @@ def test_root_repair_reuses_only_current_policy_evidence(tmp_path, monkeypatch, 
                     new.mkdir()
                     (new / policy.name).touch()
 
-    def guard(path):
+    def guard(_parent, name):
         """Select the fixture's policy name at any depth."""
-        return path.name == policy.name
+        return name == policy.name
 
     def observe(_root, path, _details):
         """Record the protected paths that a native policy would have to bind."""
-        if guard(path):
+        if guard(path.parent, path.name):
             observed.add(path)
 
     monkeypatch.setattr(os, "scandir", publish_after_scan)
@@ -1446,6 +1446,7 @@ def test_alias_inventory_closes_each_directory_stream_before_descending(
     tmp_path, monkeypatch, peer_lookup, spill
 ):
     """Keep one open stream and account for nested peers with buffered or spilled checkpoints."""
+    monkeypatch.setattr("loop.permissions.protection._ALIAS_WALK_OPEN_DEPTH", 2)
     if spill:
         monkeypatch.setattr("loop.permissions.protection._DIRECTORY_CHECKPOINTS_IN_MEMORY", 2)
     root = tmp_path / "workspace"

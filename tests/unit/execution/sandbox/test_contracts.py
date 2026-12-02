@@ -81,13 +81,13 @@ def test_native_inventory_guard_respects_workspace_and_scratch_scopes(tmp_path):
         hard_denied_paths=(withheld,),
     )
     guards = approved.inventory_entry_guard((workspace, scratch))
-    assert guards(workspace / "WORKSPACE-POLICY.md")
-    assert guards(workspace / "nested/.agents/skills")
-    assert guards(workspace / ".env.production")
-    assert guards(withheld)
-    assert not guards(workspace / "nested/skills")
-    assert not guards(scratch / "WORKSPACE-POLICY.md")
-    assert not guards(scratch / ".env.production")
+    assert guards(workspace, "WORKSPACE-POLICY.md")
+    assert guards(workspace / "nested/.agents", "skills")
+    assert guards(workspace, ".env.production")
+    assert guards(scratch, withheld.name)
+    assert not guards(workspace / "nested", "skills")
+    assert not guards(scratch, "WORKSPACE-POLICY.md")
+    assert not guards(scratch, ".env.production")
 
 
 def test_native_inventory_rename_guard_preserves_path_policy_and_bound_scopes(tmp_path):
