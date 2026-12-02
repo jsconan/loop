@@ -109,9 +109,9 @@ _MAX_DENIAL_RECORDS = 32
 _DENIAL_STREAM_STARTUP_SECONDS = 2.0
 _DENIAL_RECORD_WAIT_SECONDS = 0.15
 _DENIAL_STREAM_SHUTDOWN_SECONDS = 1.0
-_DENIAL_LOG_WAIT_SECONDS = 2.0
+_DENIAL_LOG_WAIT_SECONDS = 0.15
 _DENIAL_LOG_ATTEMPTS = 3
-_DENIAL_LOG_RETRY_SECONDS = 0.05
+_DENIAL_LOG_RETRY_SECONDS = 0.025
 _MAX_DIAGNOSTIC_CHARS = 500
 _MAX_DIAGNOSTIC_RESULT_CHARS = 2000
 _MAX_DIAGNOSTIC_CANDIDATES = 4
@@ -3326,9 +3326,14 @@ class MacOSSeatbeltBackend:
             )
         observed_denial = None
         if monitor is not None:
+            now = time.monotonic()
+            diagnostic_deadline = min(
+                request.deadline,
+                now + _DENIAL_LOG_WAIT_SECONDS if capture.exit_code else now,
+            )
             live = monitor.denial(
                 tag,
-                request.deadline if capture.exit_code else time.monotonic(),
+                diagnostic_deadline,
                 all_records=True,
                 startup_denials=startup_denials,
             )
@@ -3336,18 +3341,18 @@ class MacOSSeatbeltBackend:
             if not capture.exit_code:
                 snapshot = None
             else:
-                remaining = max(0.0, request.deadline - time.monotonic())
+                remaining = max(0.0, diagnostic_deadline - time.monotonic())
                 # log show snapshots records already published when the query starts.
                 time.sleep(min(_DENIAL_LOG_RETRY_SECONDS, remaining))
                 if _has_nonstartup_denial(live, startup_denials):
                     snapshot = _read_denial_from_log(
                         tag,
                         started,
-                        min(request.deadline, time.monotonic() + _DENIAL_LOG_WAIT_SECONDS),
+                        diagnostic_deadline,
                         startup_denials,
                     )
                 else:
-                    snapshot = _denial_from_log(tag, started, request.deadline, startup_denials)
+                    snapshot = _denial_from_log(tag, started, diagnostic_deadline, startup_denials)
             records = [
                 (priority, record)
                 for record in (
