@@ -130,7 +130,7 @@ def _render_markdown(session: Session) -> str:
     unpresented = defaultdict(list)
     for item_index, slot in sorted(item_slots.items()):
         unpresented[slot].append(item_index)
-    requested_kinds = {}
+    interactions: dict[str, InteractionRequestedEvent] = {}
     for index, event in enumerate(chain(session.events, (None,))):
         for metrics in placed_requests.get(index, ()):
             _append_model_request(lines, metrics)
@@ -164,7 +164,7 @@ def _render_markdown(session: Session) -> str:
                 )
             )
         elif isinstance(event, InteractionRequestedEvent):
-            requested_kinds[event.request_id] = event.kind
+            interactions[event.request_id] = event
             if event.kind != "terminal":
                 lines.extend(
                     (
@@ -181,7 +181,8 @@ def _render_markdown(session: Session) -> str:
                     lines.append("Question: not recorded")
                 lines.append("")
         elif isinstance(event, InteractionSettledEvent):
-            if requested_kinds.get(event.request_id) != "terminal":
+            requested = interactions.get(event.request_id)
+            if requested is None or requested.kind != "terminal":
                 lines.extend(
                     (
                         "### Interactive response",
@@ -190,6 +191,9 @@ def _render_markdown(session: Session) -> str:
                         f"Outcome: {event.outcome}",
                     )
                 )
+                if requested is not None and event.created_at >= requested.created_at:
+                    seconds = (event.created_at - requested.created_at).total_seconds()
+                    lines.append(f"Interactive wait: {seconds:.3f}s")
                 if event.selection is not None:
                     lines.extend(("Selected:", "", _code_block(event.selection)))
                 elif event.outcome == "answered":

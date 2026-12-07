@@ -154,7 +154,7 @@ Examples:
 /sessions export <session-id> ./saved-session.md format=archive
 ```
 
-Markdown exports include ordered tool calls, results, permission outcomes, and nonsecret interactive decisions with their displayed question, selected choice, and request identity. Free-text and secret prompt answers are omitted. Older sessions may show an interaction without its question or selection because those details were not recorded. Archive exports retain the structured events; neither format turns an exported approval into reusable authority.
+Markdown exports include ordered tool calls, results, permission outcomes, and nonsecret interactive decisions with their displayed question, selected choice, and request identity. An interactive response shows the elapsed wait when both event timestamps are available. The tool's wall time includes this wait. Free-text and secret prompt answers are omitted. Older sessions may show an interaction without its question or selection because those details were not recorded. Archive exports retain the structured events; neither format turns an exported approval into reusable authority.
 
 Other useful commands: `/use` loads a skill for later requests; `/tools` lists tools or `/tools call <tool> [arguments]` invokes one; `/skills` shows active and discoverable skills; `/call <tool> [arguments]` invokes a tool directly; `/check` checks backend and model availability. Use `/help` for command help, `/stop` to leave a recoverable run in the current conversation, and `/exit` or `/quit` to leave Loop.
 

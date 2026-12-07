@@ -2,7 +2,7 @@
 
 import json
 import stat
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from zipfile import ZipFile
 
@@ -681,7 +681,7 @@ def test_export_preserves_ordered_decisions_without_secret_answers(tmp_path):
         ),
         InteractionSettledEvent(
             id="settled-event",
-            created_at=created_at,
+            created_at=created_at + timedelta(seconds=42.125),
             request_id="approval-1",
             outcome="answered",
             selection="(Y) Allow once",
@@ -737,6 +737,7 @@ def test_export_preserves_ordered_decisions_without_secret_answers(tmp_path):
 
     transcript = markdown.read_text(encoding="utf-8")
     assert "Allow this command?\nScope: read /opt/runtime" in transcript
+    assert "Outcome: answered\nInteractive wait: 42.125s" in transcript
     assert "Selected:\n\n```text\n(Y) Allow once\n```" in transcript
     assert "Operation ID: `call-1`" in transcript
     assert "Policy: ask" in transcript
@@ -756,6 +757,35 @@ def test_export_preserves_ordered_decisions_without_secret_answers(tmp_path):
     assert any(event.get("selection") == "(Y) Allow once" for event in stored["events"])
     restored = Session.deserialize(json.dumps(stored))
     assert restored.events == session.events
+
+
+@pytest.mark.parametrize("request_offset", [None, 1])
+def test_export_omits_interactive_wait_without_ordered_timestamps(tmp_path, request_offset):
+    """An incomplete history or a clock adjustment cannot produce a misleading wait."""
+    created_at = datetime(2026, 8, 20, tzinfo=UTC)
+    session = Session()
+    if request_offset is not None:
+        session.events.append(
+            InteractionRequestedEvent(
+                id="request-event",
+                created_at=created_at + timedelta(seconds=request_offset),
+                request_id="request",
+                session_id=session.id,
+                kind="prompt",
+            )
+        )
+    session.events.append(
+        InteractionSettledEvent(
+            id="response-event", created_at=created_at, request_id="request", outcome="failed"
+        )
+    )
+    target = tmp_path / "transcript.md"
+
+    export_session(session, MemorySessionStore(), target)
+
+    transcript = target.read_text(encoding="utf-8")
+    assert "Outcome: failed" in transcript
+    assert "Interactive wait:" not in transcript
 
 
 def test_markdown_export_omits_empty_reasoning_and_marks_unplaced_calls(tmp_path):
