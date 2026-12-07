@@ -99,6 +99,7 @@ def test_namespace_fixed_boundary_and_original_grants(preparation, network):
         runtime_roots=(),
         observe_ignore_guards=None,
         projected_workspace=False,
+        closing_links=None,
     )
     stream.write.assert_called_once_with(b"filter")
     stream.seek.assert_called_once_with(0)
@@ -352,6 +353,7 @@ def test_runtime_path_alias_is_recreated_when_request_mount_is_skipped(
         skip_executable_roots=(canonical,),
         observe_ignore_guards=None,
         projected_workspace=False,
+        closing_links=None,
         runtime_roots=(spelling, canonical),
     )
 

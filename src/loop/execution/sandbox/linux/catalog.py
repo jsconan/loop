@@ -22,6 +22,7 @@ from .constants import (
     UNINSTALLER_FILENAME,
 )
 from .installation import validate_generation_catalog
+from .link_check import LINK_CHECK_FILENAME
 from .managed_bubblewrap import selected_bubblewrap_bytes
 from .policy import runtime_policy_sources
 
@@ -41,6 +42,7 @@ _PACKAGE_FILES = (
     "execution/sandbox/linux/constants.py",
     "execution/sandbox/linux/host.py",
     "execution/sandbox/linux/installation.py",
+    "execution/sandbox/linux/link_check.py",
     "execution/sandbox/linux/mountinfo.py",
     "execution/sandbox/linux/admission.py",
     "execution/sandbox/linux/alias_hints.py",
@@ -91,6 +93,7 @@ def runtime_member_names() -> tuple[str, ...]:
         CACHE_LOCK_FILENAME,
         OUTPUT_LOCK_FILENAME,
         OUTPUT_VIEW_FILENAME,
+        LINK_CHECK_FILENAME,
     )
 
 
@@ -153,6 +156,9 @@ def runtime_catalog(
         architecture = "arm64" if machine in {"arm64", "aarch64"} else "amd64"
         catalog[OUTPUT_VIEW_FILENAME] = resources.joinpath(
             "workspace_view", f"view-{architecture}"
+        ).read_bytes()
+        catalog[LINK_CHECK_FILENAME] = resources.joinpath(
+            "link_check", f"link-check-{architecture}.so"
         ).read_bytes()
         catalog[OUTPUT_LOCK_FILENAME] = b""
 

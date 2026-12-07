@@ -20,6 +20,7 @@ from .host import protected_path, runtime_read_files, runtime_read_roots
 from .paths import MountBudget, mount_arguments
 
 if TYPE_CHECKING:
+    from ....permissions.protection import LinkBatchVerifier
     from ..contracts import SandboxRequest
     from .paths import OutputIgnoreGuards
 
@@ -239,6 +240,7 @@ def namespace_arguments(
     settle_preparation: Callable[[], object] | None = None,
     observe_ignore_guards: Callable[[OutputIgnoreGuards | None], None] | None = None,
     projected_workspace: bool = False,
+    closing_links: LinkBatchVerifier | None = None,
 ) -> Generator[tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int], None, None]:
     """Keep fixed isolated setup arguments and inherited source/filter descriptors owned.
 
@@ -269,6 +271,7 @@ def namespace_arguments(
         observe_ignore_guards (Callable[[OutputIgnoreGuards | None], None] | None): Receive
             filename protection from the verified view for final profile binding.
         projected_workspace (bool): Bind verified workspace hardlinks to the native view worker.
+        closing_links (LinkBatchVerifier | None): Original installed exact link batch verifier.
 
     Yields:
         tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int]: Fixed Bubblewrap arguments,
@@ -378,6 +381,7 @@ def namespace_arguments(
             runtime_roots=tuple(dict.fromkeys(path for pair in runtime_bindings for path in pair)),
             observe_ignore_guards=observe_ignore_guards,
             projected_workspace=projected_workspace,
+            closing_links=closing_links,
         ) as (mounts, sources, mounted_request, grouped):
             data = descriptor_program()
             if stream.write(data) != len(data):

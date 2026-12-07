@@ -80,6 +80,7 @@ from .host import (
     require_fixed_bubblewrap,
     runtime_read_roots,
 )
+from .link_check import LINK_CHECK_FILENAME, link_batch_verifier
 from .namespace import namespace_arguments
 from .outputs import (
     OutputRole,
@@ -899,6 +900,14 @@ def execute_installed_request(
             )
             preparation = compiler.submit(prepare_policy, original_request)
             try:
+                closing_links = prepared_paths.enter_context(
+                    link_batch_verifier(
+                        installed.artifacts.get(LINK_CHECK_FILENAME)
+                        if request.hardlink_sources
+                        else None,
+                        request.deadline,
+                    )
+                )
                 arguments, inherited, mounted_request, read_only_groups = (
                     prepared_paths.enter_context(
                         namespace_arguments(
@@ -913,6 +922,7 @@ def execute_installed_request(
                             settle_preparation=preparation.exception,
                             observe_ignore_guards=record_ignore_guards,
                             projected_workspace=guarded,
+                            closing_links=closing_links,
                         )
                     )
                 )

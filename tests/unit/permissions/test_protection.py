@@ -1859,6 +1859,65 @@ def test_alias_inventory_reuses_only_current_peers_outside_the_repair(
         assert visits == 1
 
 
+@pytest.mark.parametrize("mode", ["all", "fallback", "visible-at-binding", "all-at-binding"])
+def test_alias_inventory_batches_only_required_no_follow_checks(tmp_path, monkeypatch, mode):
+    """An exact batch keeps all external names and preserves the scalar fallback."""
+    workspace, metadata = tmp_path / "workspace", tmp_path / "metadata"
+    workspace.mkdir()
+    metadata.mkdir()
+    source = workspace / "source"
+    location = workspace if mode == "all-at-binding" else metadata
+    peer = location / "peer"
+    source.touch()
+    peer.hardlink_to(source)
+    monkeypatch.setattr(protection, "_LINK_BATCH_MINIMUM_GROUPS", 1)
+    original = os.lstat
+    scalar = []
+
+    def observe_lstat(name, *args, **kwargs):
+        """Track the scalar verification of the known paths."""
+        if name in {str(source), str(peer)}:
+            scalar.append(name)
+        return original(name, *args, **kwargs)
+
+    checked = []
+
+    def verify_batch(batch, deadline):
+        """Record exact metadata and simulate an unsuccessful native batch when asked."""
+        assert deadline == float("inf")
+        for state, names in batch:
+            for name in names:
+                result = original(name)
+                assert state == (
+                    result.st_dev,
+                    result.st_ino,
+                    result.st_mode,
+                    result.st_uid,
+                    result.st_gid,
+                    result.st_nlink,
+                    result.st_mtime_ns,
+                    result.st_ctime_ns,
+                )
+                checked.append(name)
+        return mode != "fallback"
+
+    monkeypatch.setattr(os, "lstat", observe_lstat)
+    binding_verifier = (lambda _name: True) if mode.endswith("at-binding") else None
+    with HardlinkInventory.open(float("inf"), closing_links=verify_batch) as inventory:
+
+        def capture():
+            """Open the data view and look for the peer in the approved metadata directory."""
+            inventory.scan((workspace,))
+            inventory.search((metadata,))
+
+        inventory.capture(capture, verify_at_binding=binding_verifier)
+        [(names, _, complete, _)] = inventory.groups()
+        assert complete and set(names) == {str(source), str(peer)}
+    expected = {"all-at-binding": set(), "visible-at-binding": {str(peer)}}
+    assert set(checked) == expected.get(mode, {str(source), str(peer)})
+    assert set(scalar) == ({str(source), str(peer)} if mode == "fallback" else set())
+
+
 @pytest.mark.parametrize(
     "change",
     ["rename-peer", "incomplete-peer", "inode-write", "remove-repair-root", "replace-repair-root"],

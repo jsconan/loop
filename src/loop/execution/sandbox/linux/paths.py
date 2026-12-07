@@ -30,6 +30,7 @@ from ....permissions.protection import (
     DirectoryTopology,
     HardlinkInventory,
     IncompleteHardlinkAliases,
+    LinkBatchVerifier,
     is_environment_value,
     is_private_component,
     is_protected_external_read,
@@ -527,6 +528,7 @@ def _inspect_data_view(
     advisory: bool,
     defer_writable_aliases: bool,
     projected_workspace: bool,
+    closing_links: LinkBatchVerifier | None,
 ) -> tuple[
     set[Path],
     dict[Path, bool],
@@ -746,6 +748,7 @@ def _inspect_data_view(
         scratch,
         guarded_entry=request.inventory_entry_guard(roots),
         reusable_rename=request.inventory_rename_guard(roots),
+        closing_links=closing_links,
     ) as inventory:
         inventory.capture(
             snapshot,
@@ -942,6 +945,7 @@ def prepare_paths(
     advisory: bool = False,
     defer_writable_aliases: bool = False,
     projected_workspace: bool = False,
+    closing_links: LinkBatchVerifier | None = None,
 ) -> PathInspection:
     """Inspect all approved roots and return deterministic protected mount preparation inputs.
 
@@ -971,6 +975,7 @@ def prepare_paths(
             visible aliases with read-only mounts. All external, private and scratch evidence
             is still checked here.
         projected_workspace (bool): Verify workspace aliases in the closing census for projection.
+        closing_links (LinkBatchVerifier | None): Original installed exact link batch verifier.
 
     Returns:
         PathInspection: Sorted protected entries, private mask targets, ancestor mountpoints,
@@ -1023,6 +1028,7 @@ def prepare_paths(
         advisory=advisory,
         defer_writable_aliases=defer_writable_aliases,
         projected_workspace=projected_workspace,
+        closing_links=closing_links,
     )
     directory_masks = {path for path, directory in private.items() if directory}
 
@@ -1193,6 +1199,7 @@ def bind_paths(
     *,
     runtime_roots: tuple[Path, ...] = (),
     projected_workspace: bool = False,
+    closing_links: LinkBatchVerifier | None = None,
 ) -> Generator[tuple[PathInspection, dict[Path, int]], None, None]:
     """Inspect approved paths and pin the fixed mount sources for native setup.
 
@@ -1205,6 +1212,7 @@ def bind_paths(
         runtime_roots (tuple[Path, ...]): Already authenticated read-only runtime roots passed
             to data-root inspection without exempting workspace or write authority.
         projected_workspace (bool): Verify projected workspace aliases before retaining mounts.
+        closing_links (LinkBatchVerifier | None): Original installed exact link batch verifier.
 
     Yields:
         tuple[PathInspection, dict[Path, int]]: Protected paths, masks and hardlink candidates,
@@ -1228,6 +1236,7 @@ def bind_paths(
             alias_hints=alias_hints,
             defer_writable_aliases=True,
             projected_workspace=projected_workspace,
+            closing_links=closing_links,
         )
     sources = dict.fromkeys(
         (
@@ -1261,6 +1270,7 @@ def mount_arguments(
     runtime_roots: tuple[Path, ...] = (),
     observe_ignore_guards: Callable[[OutputIgnoreGuards | None], None] | None = None,
     projected_workspace: bool = False,
+    closing_links: LinkBatchVerifier | None = None,
 ) -> Generator[tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int], None, None]:
     """Prepare descriptor-backed request mounts without granting native launch authority.
 
@@ -1303,6 +1313,7 @@ def mount_arguments(
         observe_ignore_guards (Callable[[OutputIgnoreGuards | None], None] | None): Receive
             the verified ignore-file protection before the prepared profile can be used.
         projected_workspace (bool): Protect verified workspace inodes through the view worker.
+        closing_links (LinkBatchVerifier | None): Original installed exact link batch verifier.
 
     Yields:
         tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int]: Bubblewrap mount arguments,
@@ -1363,6 +1374,7 @@ def mount_arguments(
                 scratch,
                 runtime_roots=runtime_roots,
                 projected_workspace=projected_workspace,
+                closing_links=closing_links,
             )
         )
         if observe_ignore_guards is not None:

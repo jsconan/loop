@@ -33,6 +33,7 @@ _UNSTABLE_INVENTORY = "Alias inventory did not stabilize before the preparation 
 _ALIAS_WALK_OPEN_DEPTH = 16
 _DIRECTORY_CHECKPOINTS_IN_MEMORY = 16_384
 _PARALLEL_MEMBERSHIP_MINIMUM_DIRECTORIES = 1024
+_LINK_BATCH_MINIMUM_GROUPS = 512
 
 
 def is_environment_value(name: str) -> bool:
@@ -660,6 +661,8 @@ class _RepairPending(Exception):
 type DirectoryEntries = list[tuple[str, int, bool]]
 type DirectoryMembership = list[tuple[str, tuple[int, ...]]]
 type DirectoryMembershipReader = Callable[[Path, int, os.stat_result], DirectoryMembership | None]
+type LinkWitnessBatch = list[tuple[tuple[int, ...], tuple[str, ...]]]
+type LinkBatchVerifier = Callable[[LinkWitnessBatch, float], bool]
 
 
 class HardlinkInventory:
@@ -681,6 +684,8 @@ class HardlinkInventory:
             requires a complete opening capture.
         closing_membership (DirectoryMembershipReader | None): Complete retained entry evidence
             from a thread-safe native batch reader. None selects the ordinary closing walk.
+        closing_links (LinkBatchVerifier | None): Native verifier for large sets of exact link
+            names and metadata. An inconclusive batch requires the ordinary closing walk.
     """
 
     _deadline: float
@@ -692,6 +697,7 @@ class HardlinkInventory:
     _directory_entries: Callable[[int, os.stat_result], DirectoryEntries | None] | None
     _defer_regular_metadata: bool
     _closing_membership: DirectoryMembershipReader | None
+    _closing_links: LinkBatchVerifier | None
     _roots: dict[Path, tuple[int, ...]]
     _saw_scratch: bool
     _census: _Census
@@ -710,6 +716,7 @@ class HardlinkInventory:
         directory_entries: Callable[[int, os.stat_result], DirectoryEntries | None] | None = None,
         defer_regular_metadata: bool = False,
         closing_membership: DirectoryMembershipReader | None = None,
+        closing_links: LinkBatchVerifier | None = None,
     ) -> None:
         self._deadline = deadline
         self._scratch = scratch
@@ -722,6 +729,7 @@ class HardlinkInventory:
         self._directory_entries = directory_entries
         self._defer_regular_metadata = defer_regular_metadata
         self._closing_membership = closing_membership
+        self._closing_links = closing_links
         self._roots = {}
         self._saw_scratch = False
         self._census = _Census()
@@ -740,6 +748,7 @@ class HardlinkInventory:
         directory_entries: Callable[[int, os.stat_result], DirectoryEntries | None] | None = None,
         defer_regular_metadata: bool = False,
         closing_membership: DirectoryMembershipReader | None = None,
+        closing_links: LinkBatchVerifier | None = None,
     ) -> Generator[HardlinkInventory, None, None]:
         """Own an inventory and its directory journal for one preparation scope.
 
@@ -759,6 +768,8 @@ class HardlinkInventory:
                 evidence differs.
             closing_membership (DirectoryMembershipReader | None): Complete native entry evidence
                 from a thread-safe reader, with None requiring the ordinary reader.
+            closing_links (LinkBatchVerifier | None): Exact native verification of large link
+                sets. The verifier may return False to request ordinary closing and repair.
 
         Yields:
             HardlinkInventory: A scanner with a private temporary checkpoint index.
@@ -778,6 +789,7 @@ class HardlinkInventory:
                     directory_entries,
                     defer_regular_metadata,
                     closing_membership,
+                    closing_links,
                 )
         except sqlite3.Error as error:
             raise OSError("Alias inventory checkpoint storage is unavailable.") from error
@@ -1575,12 +1587,32 @@ class HardlinkInventory:
 
     def _changed_links(
         self,
-        groups: Iterable[_LinkGroup],
+        groups: Collection[_LinkGroup],
         unavailable: set[Path] | None = None,
         *,
         verify_at_binding: Callable[[str], bool] | None = None,
     ) -> set[Path]:
         """Check every known name of the given inodes and report their affected parents."""
+        if (
+            self._closing_links is not None
+            and len(groups) >= _LINK_BATCH_MINIMUM_GROUPS
+            and not unavailable
+            and not any(group.mixed for group in groups)
+        ):
+            batch = []
+            for group in groups:
+                self._check_deadline()
+                names = tuple(group.entries.values())
+                if verify_at_binding is not None:
+                    names = (
+                        *(name for name in names[: group.visible] if not verify_at_binding(name)),
+                        *names[group.visible :],
+                    )
+                if names:
+                    batch.append((_inventory_state(group.details), names))
+            if self._closing_links(batch, self._deadline):
+                self._check_deadline()
+                return set()
         changed = set()
         unavailable_names = {str(path) for path in unavailable} if unavailable else set()
         for group in groups:

@@ -8,6 +8,6 @@ Kernel FUSE passthrough keeps shared mappings of ordinary source files on their 
 
 ## Rebuild
 
-Run `./rebuild.sh` with Python 3.11 or later, Meson, Ninja, `patch` and Zig 0.15.2 on the build machine. The script verifies the bundled upstream archive, applies the included per-entry cache hook, builds libfuse for the two Linux architectures, and links the C sources into the packaged executables. The hook uses the kernel's lookup and attribute cache for private generated entries. Ordinary source lookups go to the live backing on each request. Zig supplies the cross-compiler and musl build environment.
+Run `make -C src/loop/execution/sandbox/linux/resources rebuild-workspace-view` from the repository root. See the [native Linux build instructions](../README.md) for toolchain and verification commands. The build verifies the bundled upstream archive, applies the included per-entry cache hook, and links the workspace view with static libfuse for both Linux architectures. The hook uses the kernel's lookup and attribute cache for private generated entries. Ordinary source lookups go to the live backing on each request.
 
-The archive contains the corresponding libfuse source and its LGPL 2.1 license and notices. This directory also contains the complete Loop sources and build script needed to rebuild or relink the executables. [libfuse 3.18.3 release](https://github.com/libfuse/libfuse/releases/tag/fuse-3.18.3).
+The archive contains the corresponding libfuse source and its LGPL 2.1 license and notices. This directory contains the complete Loop sources for the workspace view. The build recipe lives in the [parent Makefile](../Makefile). [libfuse 3.18.3 release](https://github.com/libfuse/libfuse/releases/tag/fuse-3.18.3).

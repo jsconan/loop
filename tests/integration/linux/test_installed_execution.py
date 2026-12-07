@@ -2549,8 +2549,13 @@ os.unlink('remove')
 @pytest.mark.parametrize("layout", ["dense", "scattered"])
 def test_public_ls_runs_with_large_hardlinked_virtualenv(public, native_directory, layout):
     """Keep the public list command usable when Bubblewrap needs grouped hardlink mounts."""
-    library = public[1] / ".venv/site-packages/linked-package"
+    workspace = public[1]
+    library = workspace / ".venv/site-packages/linked-package"
     library.mkdir(parents=True)
+    outputs = workspace / "outputs"
+    outputs.mkdir()
+    # Scoped directory grants exercise Bubblewrap mounts without a projected workspace.
+    scopes = [str(workspace / ".venv"), str(outputs)]
     cache = native_directory(Path("/tmp"))
     for index in range(2_001):
         source = cache / f"module-{index}.py"
@@ -2559,13 +2564,15 @@ def test_public_ls_runs_with_large_hardlinked_virtualenv(public, native_director
         directory.mkdir(exist_ok=True)
         (directory / source.name).hardlink_to(source)
 
-    listed = invoke(public, "ls .", read_roots=[str(cache)], write_roots=[str(public[1])])
+    listed = invoke(public, "ls .", read_roots=[str(cache)], write_roots=scopes)
+    assert listed["ok"], listed
     assert listed["result"]["exit_code"] == 0, listed
     written = invoke(
-        public, "printf allowed > ordinary", read_roots=[str(cache)], write_roots=[str(public[1])]
+        public, "printf allowed > outputs/ordinary", read_roots=[str(cache)], write_roots=scopes
     )
+    assert written["ok"], written
     assert written["result"]["exit_code"] == 0, written
-    assert (public[1] / "ordinary").read_text() == "allowed"
+    assert (outputs / "ordinary").read_text() == "allowed"
     linked = library / ("0/" if layout == "scattered" else "") / "module-0.py"
     code = (
         "from pathlib import Path; import errno,runpy; p=Path("
@@ -2577,9 +2584,9 @@ def test_public_ls_runs_with_large_hardlinked_virtualenv(public, native_director
         public,
         "/usr/bin/python3 -I -c " + shlex.quote(code),
         read_roots=[str(cache)],
-        write_roots=[str(public[1])],
+        write_roots=scopes,
     )
-    assert verified["ok"], verified
+    assert verified["ok"], json.dumps(verified, indent=2)
     assert (cache / "module-0.py").read_text() == "value = 1\n"
     if layout == "scattered":
         started = time.monotonic()

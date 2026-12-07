@@ -6,6 +6,7 @@ __pycache__/
 .eggs/
 build/
 dist/
+src/loop/execution/sandbox/linux/resources/.loop-native.*/
 
 # Virtualenvs
 .venv/
