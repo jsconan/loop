@@ -119,11 +119,13 @@ class CommandJob:
         owner (str): Stable session scratch identity allowed to inspect this job.
         runtime_limit_seconds (float): Hard execution limit captured when the job starts.
         terminal (bool): Whether this job owns a native interactive terminal.
+        user_only (bool): Restrict this job and its output to the direct user surface.
     """
 
     owner: str
     runtime_limit_seconds: float
     terminal: bool
+    user_only: bool
     handle: str
     cancellation_event: threading.Event
     ready: threading.Event
@@ -150,10 +152,18 @@ class CommandJob:
     _handoff_complete: threading.Event
     _cancellation_lock: threading.Lock
 
-    def __init__(self, owner: str, runtime_limit_seconds: float, terminal: bool = False) -> None:
+    def __init__(
+        self,
+        owner: str,
+        runtime_limit_seconds: float,
+        terminal: bool = False,
+        *,
+        user_only: bool = False,
+    ) -> None:
         self.owner = owner
         self.runtime_limit_seconds = runtime_limit_seconds
         self.terminal = terminal
+        self.user_only = user_only
         self.handle = uuid4().hex
         self.cancellation_event = threading.Event()
         self.ready = threading.Event()
@@ -163,7 +173,8 @@ class CommandJob:
         self.admitted_at = None
         self._condition = threading.Condition()
         self._outputs = {
-            stream: _ContentSpool(f"command {stream}") for stream in ("stdout", "stderr")
+            stream: _ContentSpool(f"command {stream}", user_only=user_only)
+            for stream in ("stdout", "stderr")
         }
         self._observed = {stream: False for stream in self._outputs}
         self._capture_complete = {stream: False for stream in self._outputs}
@@ -957,6 +968,7 @@ class CommandJobs:
         runtime_limit_seconds: float,
         terminal: bool = False,
         on_settled: Callable[[], None] | None = None,
+        user_only: bool = False,
     ) -> CommandJob | Problem:
         """Start one bounded, independently owned job.
 
@@ -966,6 +978,7 @@ class CommandJobs:
             runtime_limit_seconds (float): Hard execution limit captured for the job.
             terminal (bool): Whether the worker owns one interactive terminal.
             on_settled (Callable[[], None] | None): Release worker-owned resources once settled.
+            user_only (bool): Keep this job and its output on the user command surface.
 
         Returns:
             CommandJob | Problem: Owned job or a capacity or shutdown refusal.
@@ -1005,7 +1018,7 @@ class CommandJobs:
             while len(self._jobs) >= MAX_RETAINED_JOBS and completed:
                 old = completed.pop(0)
                 del self._jobs[old.handle]
-            job = CommandJob(owner, runtime_limit_seconds, terminal)
+            job = CommandJob(owner, runtime_limit_seconds, terminal, user_only=user_only)
             self._jobs[job.handle] = job
             execution_context = copy_context()
             thread = threading.Thread(target=lambda: execution_context.run(execute), daemon=True)
@@ -1019,12 +1032,13 @@ class CommandJobs:
                 return problem
             return job
 
-    def get(self, owner: str, handle: str) -> CommandJob | Problem:
+    def get(self, owner: str, handle: str, *, user_command: bool = False) -> CommandJob | Problem:
         """Resolve only a live process-local job owned by the selected session.
 
         Args:
             owner (str): Current session scratch identity.
             handle (str): Opaque handle returned when the job began.
+            user_command (bool): Include jobs started by direct user commands.
 
         Returns:
             CommandJob | Problem: Owned job or a safe unavailable-handle error.
@@ -1034,6 +1048,8 @@ class CommandJobs:
             if (
                 job is None
                 or job.owner != owner
+                or job.user_only
+                and not user_command
                 or job.completed_at is not None
                 and time.monotonic() - job.completed_at >= JOB_RETENTION_SECONDS
             ):
@@ -1043,17 +1059,20 @@ class CommandJobs:
                 )
             return job
 
-    def close_terminal(self, owner: str, handle: str) -> dict | Problem:
+    def close_terminal(
+        self, owner: str, handle: str, *, user_command: bool = False
+    ) -> dict | Problem:
         """Cancel and forget a settled owned terminal without losing an unsettled handle.
 
         Args:
             owner (str): Current session scratch identity.
             handle (str): Opaque terminal handle to close.
+            user_command (bool): Include terminals started by direct user commands.
 
         Returns:
             dict | Problem: Closed state or an inspectable pending cleanup state.
         """
-        job = self.get(owner, handle)
+        job = self.get(owner, handle, user_command=user_command)
         if isinstance(job, Problem):
             return job
         if not job.terminal:
@@ -1065,11 +1084,12 @@ class CommandJobs:
             self._jobs.pop(handle, None)
         return {**job.inspect(), "closed": True}
 
-    def inspect(self, owner: str) -> list[dict]:
+    def inspect(self, owner: str, *, user_command: bool = False) -> list[dict]:
         """List current-session jobs without revealing other sessions' handles.
 
         Args:
             owner (str): Current session scratch identity.
+            user_command (bool): Include jobs started by direct user commands.
 
         Returns:
             list[dict]: Retained owned job states, including completed jobs.
@@ -1079,6 +1099,7 @@ class CommandJobs:
                 job.inspect(include_observations=True)
                 for job in self._jobs.values()
                 if job.owner == owner
+                and (user_command or not job.user_only)
                 and (
                     job.completed_at is None
                     or time.monotonic() - job.completed_at < JOB_RETENTION_SECONDS

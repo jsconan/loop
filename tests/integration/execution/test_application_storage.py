@@ -95,8 +95,15 @@ def application_command(native_directory, request, monkeypatch):
         session_manager=sessions,
     )
 
-    def call(name, **arguments):
+    def call(name, *, user_command=False, **arguments):
         """Dispatch through the real virtual-path and command permission boundaries."""
+        if user_command:
+            tokens = tuple(f"{key}={json.dumps(value)}" for key, value in arguments.items())
+            return json.loads(
+                registry.command(
+                    name, tokens, interaction=interaction, instructions_manager=instructions
+                ).output
+            )
         return json.loads(
             registry.call(
                 name,
@@ -126,6 +133,40 @@ def test_native_enrolled_workspace_runs_ordinary_commands_without_unneeded_appro
     assert result["result"]["boundary"] == "sandbox"
     assert result["result"]["stdout"]["content"] == "ordinary"
     interaction.prompt.assert_not_called()
+
+
+def test_native_user_command_output_stays_on_the_direct_user_surface(application_command):
+    """Keep direct user output private while retaining ordinary agent and user continuations."""
+    _, manager, _, call = application_command
+    manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
+    private = call(
+        "run_command",
+        command="printf 'user fixture\\n%30000s' ''",
+        write_roots=[],
+        user_command=True,
+    )
+    assert private["ok"], private
+    assert private["result"]["stdout"]["content"].startswith("user fixture\n")
+    artifact = private["result"]["stdout"]["handle"]
+    (user_job,) = call("inspect_command_jobs", user_command=True)["result"]["jobs"]
+    assert user_job["output_handles"]["stdout"] == artifact
+
+    public = call("run_command", command="printf agent-fixture", write_roots=[])
+    assert public["ok"], public
+    (agent_job,) = call("inspect_command_jobs")["result"]["jobs"]
+    assert agent_job["handle"] != user_job["handle"]
+    assert len(call("inspect_command_jobs", user_command=True)["result"]["jobs"]) == 2
+    assert (
+        call("poll_command_job", handle=user_job["handle"], wait_seconds=0)["problem"]["code"]
+        == "command_job.unavailable"
+    )
+
+    cached = call("read_cached_content", handle=artifact, max_bytes=64, user_command=True)
+    assert cached["ok"], cached
+    assert cached["result"]["content"].startswith("user fixture\n")
+    assert (
+        call("read_cached_content", handle=artifact)["problem"]["code"] == "content.handle_expired"
+    )
 
 
 def test_native_session_scratch_is_writable_but_control_state_is_not(application_command):

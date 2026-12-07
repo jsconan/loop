@@ -179,9 +179,11 @@ def test_web_response_errors_do_not_echo_the_exact_redirect(monkeypatch, failure
     stream = MagicMock(side_effect=[redirect_response(target), response])
     monkeypatch.setattr(web_module.httpx.Client, "stream", stream)
     if failure == "reload":
-        monkeypatch.setattr(web_module, "cached_path", lambda _handle: None)
+        monkeypatch.setattr(web_module, "cached_path", lambda _handle, *, user_command=False: None)
         monkeypatch.setattr(
-            web_module, "cached_metadata", lambda _handle: {"source": initial, "reloadable": True}
+            web_module,
+            "cached_metadata",
+            lambda _handle, *, user_command=False: {"source": initial, "reloadable": True},
         )
         result = problem(read_cached_content("expired"))
         assert result["code"] == "content.read_failed"
@@ -525,10 +527,13 @@ def test_pinned_address_backend_delegates_retry_sleep():
 def test_web_tools_fail_closed_without_an_authorized_network_operation(monkeypatch):
     """Direct execution cannot fetch or reload content without a planned network target."""
     context = ToolContext(ConsoleInteraction(), "fetch_content")
-    monkeypatch.setattr("loop.tools.web.cached_path", lambda _handle: None)
+    monkeypatch.setattr("loop.tools.web.cached_path", lambda _handle, *, user_command=False: None)
     monkeypatch.setattr(
         "loop.tools.web.cached_metadata",
-        lambda _handle: {"source": "https://my-host.local", "reloadable": True},
+        lambda _handle, *, user_command=False: {
+            "source": "https://my-host.local",
+            "reloadable": True,
+        },
     )
 
     assert (
@@ -1066,11 +1071,11 @@ def test_read_cached_content_reloads_an_expired_web_artifact_with_authorization(
     fetched = json.loads(fetch_content("https://my-host.local/source.txt"))
     lookups = 0
 
-    def expired_then_repopulated(handle):
+    def expired_then_repopulated(handle, *, user_command=False):
         """Hide the old artifact until the reload writes the same handle."""
         nonlocal lookups
         lookups += 1
-        return None if lookups <= 2 else resolve_cached_path(handle)
+        return None if lookups <= 2 else resolve_cached_path(handle, user_command=user_command)
 
     monkeypatch.setattr("loop.tools.web.cached_path", expired_then_repopulated)
 
@@ -1089,10 +1094,13 @@ def test_read_cached_content_reports_a_denied_redirect_during_reload(monkeypatch
     redirected = redirect_response("https://other.example/target")
     confirm = MagicMock(side_effect=[True, False])
     monkeypatch.setattr(PermissionManager, "request_permission", confirm)
-    monkeypatch.setattr("loop.tools.web.cached_path", lambda _handle: None)
+    monkeypatch.setattr("loop.tools.web.cached_path", lambda _handle, *, user_command=False: None)
     monkeypatch.setattr(
         "loop.tools.web.cached_metadata",
-        lambda _handle: {"source": "https://my-host.local/source.txt", "reloadable": True},
+        lambda _handle, *, user_command=False: {
+            "source": "https://my-host.local/source.txt",
+            "reloadable": True,
+        },
     )
     monkeypatch.setattr("loop.tools.web.httpx.Client.stream", MagicMock(return_value=redirected))
 

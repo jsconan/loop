@@ -732,7 +732,7 @@ def read_cached_content(
     """Read a bounded, resumable portion of cached or explicitly referenced text."""
     try:
         handle = _cache_read_handle(handle, cursor)
-        metadata = cached_metadata(handle)
+        metadata = cached_metadata(handle, user_command=context.user_command)
         if metadata and metadata.get("file_sources"):
             operations = tuple(
                 Operation(
@@ -753,7 +753,7 @@ def read_cached_content(
                     detail=denial.reason,
                     operation=context.tool_name,
                 )
-        resolved = cached_path(handle)
+        resolved = cached_path(handle, user_command=context.user_command)
         if resolved is None:
             if metadata is None or not metadata["reloadable"]:
                 return Problem(

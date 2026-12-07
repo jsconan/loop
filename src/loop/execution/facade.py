@@ -1402,7 +1402,7 @@ class CommandExecutionService:
                 operation=context.tool_name,
             )
         return {
-            "jobs": self._jobs.inspect(owner),
+            "jobs": self._jobs.inspect(owner, user_command=context.user_command),
             "limits": {
                 "active_jobs": MAX_ACTIVE_JOBS,
                 "retained_jobs": MAX_RETAINED_JOBS,
@@ -1443,7 +1443,7 @@ class CommandExecutionService:
                 detail="Session scratch identity is unavailable.",
                 operation=context.tool_name,
             )
-        job = self._jobs.get(owner, handle)
+        job = self._jobs.get(owner, handle, user_command=context.user_command)
         if isinstance(job, Problem):
             return job
         if wait_seconds is None:
@@ -1499,9 +1499,9 @@ class CommandExecutionService:
                 detail="Session scratch identity is unavailable.",
                 operation=context.tool_name,
             )
-        job = self._jobs.get(owner, handle)
+        job = self._jobs.get(owner, handle, user_command=context.user_command)
         if isinstance(job, Problem):
-            cached = cached_path(handle)
+            cached = cached_path(handle, user_command=context.user_command)
             if cached is not None and cached[1] in (f"command {stream}", f"host command {stream}"):
                 try:
                     offset = decode_content_cursor(cursor, handle) if cursor is not None else 0
@@ -1557,7 +1557,7 @@ class CommandExecutionService:
                 detail="Session scratch identity is unavailable.",
                 operation=context.tool_name,
             )
-        job = self._jobs.get(owner, handle)
+        job = self._jobs.get(owner, handle, user_command=context.user_command)
         if isinstance(job, Problem):
             return job
         job.cancel()
@@ -1594,7 +1594,7 @@ class CommandExecutionService:
                 detail="Session scratch identity is unavailable.",
                 operation=context.tool_name,
             )
-        job = self._jobs.get(owner, handle)
+        job = self._jobs.get(owner, handle, user_command=context.user_command)
         if isinstance(job, Problem):
             return job
         if not job.terminal:
@@ -1616,7 +1616,7 @@ class CommandExecutionService:
             elif action == "interrupt" and content is None and rows is None and columns is None:
                 job.terminal_interrupt()
             elif action == "close" and content is None and rows is None and columns is None:
-                return self._jobs.close_terminal(owner, handle)
+                return self._jobs.close_terminal(owner, handle, user_command=context.user_command)
             else:
                 raise ValueError("Interactive terminal action arguments are invalid.")
         except (TypeError, ValueError) as error:
@@ -2721,6 +2721,7 @@ class CommandExecutionService:
                                 runtime_settings.command_job_runtime_limit_seconds
                             ),
                             on_settled=authority_lease.release,
+                            user_only=context.user_command,
                             **({"terminal": True} if interactive else {}),
                         )
                     if isinstance(reserved, Problem):

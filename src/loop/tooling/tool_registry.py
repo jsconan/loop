@@ -1645,6 +1645,7 @@ class ToolRegistry:
             prerequisite_operations=plan.prerequisite_operations,
             permission_manager=self._permission_manager,
             command_paths=command_paths,
+            user_command=True,
         )
         if not tool.execution_authorization:
             context = replace(context, additional_authorizer=None, additional_authorizer_async=None)
@@ -2113,6 +2114,7 @@ class ToolRegistry:
                 if context.permission_manager is not None
                 else None
             ),
+            user_command=context.user_command,
         )
 
     def _authorize(
@@ -2366,6 +2368,7 @@ class ToolRegistry:
         cancellation_event: Event | None = None,
         file_observations: FileObservations | None = None,
         command_paths: VirtualPath | None = None,
+        user_command: bool = False,
     ) -> ToolContext | None:
         """Build a tool context from the invocation override or registry default."""
         selected_session = self._session_manager
@@ -2434,6 +2437,7 @@ class ToolRegistry:
                 authorize_additional_async if permission_manager is not None else None
             ),
             execution_mode="async" if is_async_callable(tool.function) else "sync",
+            user_command=user_command,
         )
 
 

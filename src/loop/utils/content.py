@@ -23,6 +23,8 @@ _CACHE = TemporaryDirectory(prefix=constants.TEMPORARY_CONTENT_DIRECTORY_PREFIX)
 register(_CACHE.cleanup)
 _SOURCES: dict[str, str] = {}
 _METADATA: dict[str, CachedContentMetadata] = {}
+# Stream creation binds visibility independently of metadata restored from a session.
+_USER_ONLY_HANDLES: set[str] = set()
 _LOCK = RLock()
 _SCAN_CHUNK_BYTES = 8 * 1024
 _COMMAND_PREVIEW_BYTES = constants.MAX_TOOL_CONTENT_BYTES // 2
@@ -243,7 +245,12 @@ def register_cached_metadata(
 
 
 class _ContentSpool:
-    """Append decoded output to a process-local artifact and page it without a size ceiling."""
+    """Append decoded output to a process-local artifact and page it without a size ceiling.
+
+    Args:
+        source (str): Human-readable source of the captured stream.
+        user_only (bool): Restrict cache access to the direct user command surface.
+    """
 
     handle: str
     source: str
@@ -253,7 +260,7 @@ class _ContentSpool:
     _has_replacement: bool
     _discarded: bool
 
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, *, user_only: bool = False) -> None:
         self.handle = uuid4().hex
         self.source = source
         self.path = Path(_CACHE.name, self.handle)
@@ -265,6 +272,8 @@ class _ContentSpool:
         os.close(descriptor)
         with _LOCK:
             _SOURCES[self.handle] = source
+            if user_only:
+                _USER_ONLY_HANDLES.add(self.handle)
             register_cached_metadata(self.handle, source, False, allow_nul=True)
 
     @property
@@ -395,6 +404,7 @@ class _ContentSpool:
             with _LOCK:
                 _SOURCES.pop(self.handle, None)
                 _METADATA.pop(self.handle, None)
+                _USER_ONLY_HANDLES.discard(self.handle)
             self._discarded = True
 
 
@@ -493,27 +503,29 @@ def store_text_stream(
     return handle, size
 
 
-def cached_path(handle: str) -> tuple[Path, str] | None:
+def cached_path(handle: str, *, user_command: bool = False) -> tuple[Path, str] | None:
     """Resolve an opaque content handle to its cache path and source.
 
     Args:
         handle (str): Handle previously returned by :func:`store_content`.
+        user_command (bool): Permit output retained by a direct user command.
 
     Returns:
-        tuple[Path, str] | None: Cache path and source, or ``None`` for an unknown handle.
+        tuple[Path, str] | None: Cache path and source for an available handle.
     """
     with _LOCK:
         source = _SOURCES.get(handle)
-        if source is None:
+        if source is None or handle in _USER_ONLY_HANDLES and not user_command:
             return None
         return Path(_CACHE.name, handle), source
 
 
-def cached_metadata(handle: str) -> CachedContentMetadata | None:
+def cached_metadata(handle: str, *, user_command: bool = False) -> CachedContentMetadata | None:
     """Return session-restored source metadata for a current or expired handle.
 
     Args:
         handle (str): Opaque canonical content handle.
+        user_command (bool): Permit metadata retained by a direct user command.
 
     Returns:
         CachedContentMetadata | None: Registered metadata, or ``None`` when unavailable.
@@ -523,6 +535,8 @@ def cached_metadata(handle: str) -> CachedContentMetadata | None:
     except ValueError:
         return None
     with _LOCK:
+        if handle in _USER_ONLY_HANDLES and not user_command:
+            return None
         return _METADATA.get(handle)
 
 

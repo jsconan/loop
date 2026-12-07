@@ -195,6 +195,7 @@ class ToolContext:
             returning a refusal detail after approval or None if current.
         sandbox_output_only (bool): Refuse directory write scopes that include the whole checkout.
         sandbox_backend_options (tuple[str, ...]): Optional native resources selected by the owner.
+        user_command (bool): Dispatch came from the direct user command surface.
     """
 
     interaction: Interaction | None
@@ -229,6 +230,7 @@ class ToolContext:
     sandbox_admission_check: Callable[[], str | None] | None = None
     sandbox_output_only: bool = False
     sandbox_backend_options: tuple[str, ...] = ()
+    user_command: bool = False
 
     def record_file_read(self, path: Path, version: str | None) -> None:
         """Attest to the source version actually inspected by a file reader.

@@ -8,7 +8,7 @@ import pytest
 
 from loop.errors import Problem
 from loop.execution import jobs
-from loop.utils.content import encode_content_cursor
+from loop.utils.content import cached_metadata, cached_path, encode_content_cursor
 
 
 @pytest.fixture
@@ -805,6 +805,27 @@ def test_command_jobs_create_distinct_workers_and_bind_handles_to_one_session(wo
     assert registry.close()
     assert workers[0].joined
     assert isinstance(registry.start("session-a", runner, runtime_limit_seconds=3600.0), Problem)
+
+
+def test_user_command_job_and_cache_handles_require_direct_user_dispatch(workers):
+    """Preserve user continuations while withholding their handles and output from the agent."""
+    registry = jobs.CommandJobs()
+    job = registry.start("owner", lambda _job: {}, runtime_limit_seconds=10, user_only=True)
+    workers[0].target()
+
+    (private,) = registry.inspect("owner", user_command=True)
+    assert private["handle"] == job.handle
+    assert registry.get("owner", job.handle, user_command=True) is job
+    assert isinstance(registry.get("other", job.handle, user_command=True), Problem)
+    assert registry.inspect("owner") == []
+    assert isinstance(registry.get("owner", job.handle), Problem)
+
+    handle = private["output_handles"]["stdout"]
+    assert cached_path(handle, user_command=True) is not None
+    assert cached_metadata(handle, user_command=True)["allow_nul"]
+    assert cached_path(handle) is None
+    assert cached_metadata(handle) is None
+    assert registry.close()
 
 
 def test_close_terminal_keeps_pending_cleanup_and_forgets_only_settled_owner(workers, monkeypatch):
