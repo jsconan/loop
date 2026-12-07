@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote
 from uuid import uuid4
-from weakref import WeakSet
+from weakref import WeakSet, finalize
 
 import pytest
 
@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 from loop.commands import CommandManager
 from loop.permissions import PermissionManager
 from loop.permissions import manager as permission_module
+from loop.session.store import memory as memory_session_module
 from loop.telemetry import get_telemetry, set_telemetry
 from loop.utils import content as content_module
 from loop.utils.path import ensure_private_directory
@@ -63,7 +64,7 @@ def _check_output(path, *, follow=True, directory=None, exact_file=None):
 
 def _isolated_open(path, flags, mode=0o777, *, dir_fd=None):
     """Check os.open's directory descriptor, which Python's open audit event omits."""
-    if _OUTPUT_ROOT is not None and flags & _WRITE_FLAGS:
+    if _OUTPUT_ROOT is not None and dir_fd is not None and flags & _WRITE_FLAGS:
         _check_output(path, directory=dir_fd)
     return _OPEN(path, flags, mode, dir_fd=dir_fd)
 
@@ -127,13 +128,18 @@ def pytest_sessionstart():
 
 
 @pytest.fixture(scope="session")
-def scratch_root():
+def temporary_scratch():
+    """Allocate owned scratch in the interpreter's temporary directory."""
+    return tempfile.TemporaryDirectory(prefix="l")
+
+
+@pytest.fixture(scope="session")
+def scratch_root(request):
     """Select owned private scratch without constraining its physical spelling."""
     selected = os.environ.get("LOOP_TEST_SCRATCH_ROOT")
     if selected is None:
-        parent = Path(tempfile.gettempdir()).resolve()
         try:
-            temporary = tempfile.TemporaryDirectory(prefix="l", dir=parent)
+            temporary = request.getfixturevalue("temporary_scratch")
         except OSError as error:
             pytest.fail(f"Cannot create test scratch; set LOOP_TEST_SCRATCH_ROOT: {error}")
         with temporary as directory:
@@ -181,20 +187,26 @@ def _validate_scratch_root(root):
 
 
 @pytest.fixture
-def tmp_path(scratch_root):
-    """Provide fresh scratch and remove it, including sibling fixtures, after each test."""
+def case_root(scratch_root):
+    """Own each case's disposable directories, including paths outside its workspace."""
     try:
         temporary = tempfile.TemporaryDirectory(prefix="", dir=scratch_root)
     except OSError as error:
         pytest.fail(f"Cannot create test scratch in LOOP_TEST_SCRATCH_ROOT: {error}")
     with temporary as directory:
-        workspace = Path(directory).resolve() / "workspace"
-        workspace.mkdir(mode=0o700)
-        yield workspace
+        yield Path(directory)
 
 
 @pytest.fixture
-def environment_patch(tmp_path):
+def tmp_path(case_root):
+    """Create a fresh workspace for tests that exercise the filesystem."""
+    workspace = case_root / "workspace"
+    workspace.mkdir(mode=0o700)
+    return workspace
+
+
+@pytest.fixture
+def environment_patch(case_root):
     """Keep fixture environment ownership independent of case-specific mocks."""
     with pytest.MonkeyPatch.context() as patch:
         yield patch
@@ -208,19 +220,17 @@ def monkeypatch(environment_patch):
 
 
 @pytest.fixture(autouse=True)
-def isolated_environment(environment_patch, tmp_path):
+def isolated_environment(environment_patch, case_root):
     """Replace ambient inputs and redirect every application and temporary output root."""
     monkeypatch = environment_patch
-    root = tmp_path.parent
+    root = case_root
     home = root / "home"
     temporary = root / "temporary"
     working = root / "cwd"
     working.mkdir(mode=0o700)
     home.mkdir(mode=0o700)
     temporary.mkdir(mode=0o700)
-    for name in tuple(os.environ):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in {
+    environment = {
         "HOME": str(home),
         "USERPROFILE": str(home),
         "PATH": "/usr/bin:/bin",
@@ -236,17 +246,19 @@ def isolated_environment(environment_patch, tmp_path):
         "LOOP_CONFIG_HOME": str(home / "loop-config"),
         "LOOP_DATA_HOME": str(home / "loop-data"),
         "LOOP_STATE_HOME": str(home / "loop-state"),
-    }.items():
+    }
+    for name in os.environ.keys() - environment.keys():
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(tempfile, "tempdir", str(temporary))
     monkeypatch.chdir(working)
     monkeypatch.setattr(sys.modules[__name__], "_OUTPUT_ROOT", str(root))
     monkeypatch.setattr(sys.modules[__name__], "_NATIVE_OUTPUT_ROOTS", [])
-    cache = root / "content-cache"
-    cache.mkdir()
-    monkeypatch.setattr(content_module, "_CACHE", SimpleNamespace(name=str(cache)))
+    monkeypatch.setattr(content_module, "_CACHE", SimpleNamespace(name=str(temporary)))
     monkeypatch.setattr(content_module, "_SOURCES", {})
     monkeypatch.setattr(content_module, "_METADATA", {})
+    monkeypatch.setattr(content_module, "_USER_ONLY_HANDLES", set())
     monkeypatch.setattr(permission_module, "_LIVE_MANAGERS", WeakSet())
     monkeypatch.setattr(os, "open", _isolated_open)
     previous = get_telemetry()
@@ -341,6 +353,23 @@ def close_command_managers(monkeypatch, isolated_environment):
     yield
     for manager in reversed(managers):
         manager.close()
+
+
+@pytest.fixture(autouse=True)
+def close_memory_session_directories(environment_patch, isolated_environment):
+    """Settle in-memory stores' working-directory finalizers in the case that owns them."""
+    releases = []
+
+    def track(store, cleanup):
+        """Keep the real finalizer available without retaining the store itself."""
+        release = finalize(store, cleanup)
+        releases.append(release)
+        return release
+
+    environment_patch.setattr(memory_session_module, "finalize", track)
+    yield
+    for release in reversed(releases):
+        release()
 
 
 @pytest.fixture

@@ -59,7 +59,7 @@ make test-integration     # portable integration; native qualification is opt-in
 make test-all             # architecture, unit and integration tests with strict coverage
 ```
 
-`make test` and `make test-all` write `.coverage` in the checkout by default.
+`make test` and `make test-all` write `.coverage` in the checkout by default. Each case owns its fixtures and filesystem output. On Linux unit tests can use an available private `XDG_RUNTIME_DIR` when no temporary location was selected. Set `LOOP_TEST_SCRATCH_ROOT` to an existing private directory to select fixture storage explicitly.
 
 For a read-only checkout, set `COVERAGE_FILE` to a writable path. In Loop this can be a private output-path binding in `tools.sandbox_environment`. For ordinary checkout writes, use an owner-approved workspace write scope. The Make test targets use the prepared environment through `uv --no-cache run --no-sync` and import Loop from `src/`.
 

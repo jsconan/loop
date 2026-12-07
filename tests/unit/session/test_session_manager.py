@@ -4370,9 +4370,13 @@ def test_working_retirement_cleanup_failure_preserves_new_binding(monkeypatch):
     manager = SessionManager()
     reference = manager.temporary_directory
     original = reference.get()
-    monkeypatch.setattr(session_manager_module.shutil, "rmtree", Mock(side_effect=OSError("busy")))
+    removal = Mock(side_effect=OSError("busy"))
+    monkeypatch.setattr(session_manager_module, "shutil", SimpleNamespace(rmtree=removal))
+
     with pytest.raises(OSError, match="busy"):
         manager.discard_working_directory()
+
+    removal.assert_called_once_with(original)
     assert reference.get() != original
     assert original.is_dir()
 

@@ -7,8 +7,10 @@ import getpass
 import os
 import pwd
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Lock
@@ -43,6 +45,32 @@ _EXTERNAL_EVENTS = frozenset(
 )
 _BOUNDARIES_GUARDED = False
 _ASYNC_SLEEP = asyncio.sleep
+
+
+@pytest.fixture(scope="session")
+def temporary_scratch():
+    """Prefer the private Linux runtime filesystem for fast, disposable unit scratch."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if (
+        sys.platform == "linux"
+        and runtime
+        and not any(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP"))
+    ):
+        parent = Path(runtime)
+        try:
+            details = parent.stat()
+            if (
+                parent.is_absolute()
+                and parent.resolve(strict=True) == parent
+                and stat.S_ISDIR(details.st_mode)
+                and stat.S_IMODE(details.st_mode) == 0o700
+                and details.st_uid == os.getuid()
+                and not (os.statvfs(parent).f_flag & os.ST_NOEXEC)
+            ):
+                return tempfile.TemporaryDirectory(prefix="l", dir=parent)
+        except OSError:
+            pass
+    return tempfile.TemporaryDirectory(prefix="l")
 
 
 @pytest.fixture
@@ -502,18 +530,31 @@ def telemetry_writer(unit_patch):
     return SimpleNamespace(run=run, empty_reads=empty_reads)
 
 
+@pytest.fixture(scope="session")
+def private_path_bindings():
+    """Locate the loaded path classifiers and their imported aliases after collection."""
+    from loop.permissions.protection import is_hard_resource, is_protected_external_read
+
+    return tuple(
+        (module, alias, value)
+        for name, module in tuple(sys.modules.items())
+        if module is not None and name.startswith(("loop.", "tests.unit."))
+        for alias, value in tuple(vars(module).items())
+        if value is is_hard_resource or value is is_protected_external_read
+    )
+
+
 @pytest.fixture(autouse=True)
-def isolated_private_path_classifier(unit_patch, tmp_path):
+def isolated_private_path_classifier(unit_patch, case_root, private_path_bindings):
     """Apply real private-name rules below the synthetic case, independent of host ancestry."""
     from loop.permissions.protection import is_hard_resource, is_protected_external_read
 
     original = is_protected_external_read
-    root = tmp_path.parent
 
     def logical(path):
         """Map an owned case path without changing outside identities or private children."""
-        if path.is_relative_to(root):
-            return Path("/test-fixture") / path.relative_to(root)
+        if path.is_relative_to(case_root):
+            return Path("/test-fixture") / path.relative_to(case_root)
         return path
 
     def classify(path):
@@ -529,10 +570,5 @@ def isolated_private_path_classifier(unit_patch, tmp_path):
             scratch_data=scratch_data,
         )
 
-    for name, module in tuple(sys.modules.items()):
-        if module is not None and name.startswith(("loop.", "tests.unit.")):
-            for alias, value in tuple(vars(module).items()):
-                if value is original:
-                    unit_patch.setattr(module, alias, classify)
-                elif value is is_hard_resource:
-                    unit_patch.setattr(module, alias, hard_resource)
+    for module, alias, value in private_path_bindings:
+        unit_patch.setattr(module, alias, classify if value is original else hard_resource)

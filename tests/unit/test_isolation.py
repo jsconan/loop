@@ -66,13 +66,17 @@ def test_private_names_are_classified_relative_to_the_owned_case(tmp_path):
     assert is_hard_resource(Path("/outside/Library/value"), **scope)
 
 
-def test_unowned_output_is_blocked_before_creation(tmp_path):
-    """Writes and directory creation outside test ownership leave no output behind."""
+@pytest.mark.parametrize("operation", ["write_text", "open", "mkdir"])
+def test_unowned_output_is_blocked_before_creation(tmp_path, operation):
+    """An absolute filesystem mutation outside the case is rejected before creating output."""
     target = tmp_path.parent.parent / f"loop-forbidden-{uuid4().hex}"
     with pytest.raises(AssertionError, match="escapes disposable scratch"):
-        target.write_text("must not be written", encoding="utf-8")
-    with pytest.raises(AssertionError, match="escapes disposable scratch"):
-        target.mkdir()
+        if operation == "write_text":
+            target.write_text("must not be written", encoding="utf-8")
+        elif operation == "open":
+            os.close(os.open(target, os.O_WRONLY | os.O_CREAT, 0o600))
+        else:
+            target.mkdir()
     assert not target.exists()
 
 
