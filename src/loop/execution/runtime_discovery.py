@@ -15,6 +15,11 @@ from .. import constants
 from ..permissions import CommandInspection, literal_shell_word, shell_tokens
 from ..permissions.protection import is_protected_external_read
 from ..utils import open_selected_file, open_selected_parent
+from .sandbox.constants import (
+    OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE,
+    TMPDIR_ENVIRONMENT_VARIABLE,
+    WORKSPACE_ROOT_ENVIRONMENT_VARIABLE,
+)
 from .sandbox.contracts import resolve_selected_executable
 
 if TYPE_CHECKING:
@@ -24,6 +29,13 @@ _MAX_METADATA_BYTES = 64 * 1024
 _MAX_INSTALLATION_ENTRIES = 1024
 _MAKE_WORD = re.compile(r"[A-Za-z0-9_.-]+")
 _MAKE_CONTROL_ENVIRONMENT = frozenset({"MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES"})
+_REQUEST_PATH_NAMES = (
+    f"{OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}|{TMPDIR_ENVIRONMENT_VARIABLE}|"
+    f"{WORKSPACE_ROOT_ENVIRONMENT_VARIABLE}"
+)
+_REQUEST_PATH_REFERENCE = re.compile(
+    rf"\$(?:\{{(?:{_REQUEST_PATH_NAMES})\}}|(?:{_REQUEST_PATH_NAMES})(?![A-Za-z0-9_]))"
+)
 
 
 class WorkspaceExecutableLink(NamedTuple):
@@ -504,6 +516,18 @@ def _makefile_shadowed(cwd: Path) -> bool:
         return True
 
 
+def _make_assignment_is_static(raw: str) -> bool:
+    """Keep Loop-owned path references inside a quoted assignment during discovery."""
+    if literal_shell_word(raw):
+        return True
+    _, _, value = raw.partition("=")
+    if value[:1] != '"' or value[-1:] != '"':
+        return False
+    if '"' in value[1:-1]:
+        return False
+    return literal_shell_word(_REQUEST_PATH_REFERENCE.sub("path", raw))
+
+
 def discover_makefile_commands(
     source: str,
     workspace: Path,
@@ -606,7 +630,7 @@ def discover_makefile_commands(
         or len(words) < 2
         or words[-2].value != analysis.executables[0]
         or words[-1].value != arguments[0]
-        or any(not literal_shell_word(word.raw) for word in words[:-2])
+        or any(not _make_assignment_is_static(word.raw) for word in words[:-2])
         or any(word.value.partition("=")[0] in _MAKE_CONTROL_ENVIRONMENT for word in words[:-2])
         or arguments[0].startswith("-")
         or _MAKE_WORD.fullmatch(arguments[0]) is None
