@@ -1042,6 +1042,9 @@ def test_native_checkpoint_survives_the_sdk_wire_round_trip(monkeypatch, asynchr
 
     def record(request):
         """Return a real wire response with the provider's original output mapping."""
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json={"object": "list", "data": []})
+        assert request.method == "POST"
         payload = json.loads(request.content)
         recorded.append((request.url.path, payload))
         if request.url.path.endswith("/compact"):
@@ -1083,7 +1086,10 @@ def test_native_checkpoint_survives_the_sdk_wire_round_trip(monkeypatch, asynchr
     transport = httpx.MockTransport(record)
     if asynchronous:
         sdk = SDKAsyncOpenAI(
-            api_key="fixture", base_url=endpoint, http_client=httpx.AsyncClient(transport=transport)
+            api_key="fixture",
+            base_url=endpoint,
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=transport),
         )
         monkeypatch.setattr("loop.backend.openai.AsyncOpenAI", lambda **kwargs: sdk)
 
@@ -1108,7 +1114,10 @@ def test_native_checkpoint_survives_the_sdk_wire_round_trip(monkeypatch, asynchr
         result, events = asyncio.run(round_trip())
     else:
         with SDKOpenAI(
-            api_key="fixture", base_url=endpoint, http_client=httpx.Client(transport=transport)
+            api_key="fixture",
+            base_url=endpoint,
+            max_retries=0,
+            http_client=httpx.Client(transport=transport),
         ) as sdk:
             monkeypatch.setattr("loop.backend.openai.OpenAI", lambda **kwargs: sdk)
             backend = OpenAIBackend(**options)
@@ -5091,12 +5100,13 @@ def test_opaque_prior_state_requires_canonical_fallback_after_unsupported_route(
 
 def test_model_only_updates_reach_the_responses_wire_in_order(monkeypatch):
     """The SDK sends configuration updates including reset and filters developer text."""
-    from openai import OpenAI as SDKOpenAI
-
     records = []
 
     def reply(request):
         """Capture the actual SDK request and return an empty completed answer."""
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json={"object": "list", "data": []})
+        assert (request.method, request.url.path) == ("POST", "/v1/responses")
         records.append(json.loads(request.content))
         return httpx.Response(
             200,
@@ -5112,6 +5122,7 @@ def test_model_only_updates_reach_the_responses_wire_in_order(monkeypatch):
 
     with SDKOpenAI(
         api_key="LoopFixtureCredential_0123456789abcDEF",
+        max_retries=0,
         http_client=httpx.Client(transport=httpx.MockTransport(reply)),
     ) as sdk:
         monkeypatch.setattr("loop.backend.openai.OpenAI", lambda **kwargs: sdk)

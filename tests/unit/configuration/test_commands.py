@@ -14,11 +14,12 @@ from loop import Interaction, PermissionManager
 from loop.commands import CommandArgumentError, CommandContext, CommandManager
 from loop.completion import CommandCompletionAdapter, CompletionManager
 from loop.configuration import ConfigurationCommands, ConfigurationManager
+from loop.configuration import commands as configuration_commands
 from loop.interaction import ConsoleInteraction
 from loop.models import CommandCapability
 from loop.permissions.managed import ManagedPolicyStore
 from loop.utils import ShutdownRequested
-from tests.scheduling import deliver_callbacks
+from tests.scheduling import controlled_async_sleeps, deliver_callbacks
 
 
 def test_yolo_command_defaults_to_session_and_displays_state_in_configuration_table(tmp_path):
@@ -423,12 +424,13 @@ def test_yolo_rollback_failure_disables_automatic_approval(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])
-def test_concurrent_yolo_commands_apply_in_order(tmp_path, cancel_first):
+def test_concurrent_yolo_commands_apply_in_order(tmp_path, monkeypatch, cancel_first):
     """A later session disable takes effect after the pending user activation settles."""
     configuration = ConfigurationManager(tmp_path / "config" / "config.toml")
     configuration.initialize()
     configuration.load({})
-    started, release, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started, release = asyncio.Event(), asyncio.Event()
+    waits = controlled_async_sleeps(monkeypatch, configuration_commands, interval=0.01)
     applied = []
 
     async def apply_async(_path, settings):
@@ -444,26 +446,26 @@ def test_concurrent_yolo_commands_apply_in_order(tmp_path, cancel_first):
     )
     manager = CommandManager(providers=(provider,), interaction=Mock(spec=ConsoleInteraction))
 
-    async def disable():
-        """Signal entry before contending for the mutation transaction."""
-        second_started.set()
-        await manager.call_async("config", "set app.yolo false scope=session")
-
     async def dispatch():
         """Interleave an activation and later disable, optionally cancelling the first."""
         first = asyncio.create_task(manager.call_async("config", "set app.yolo true scope=user"))
-        await started.wait()
-        second = asyncio.create_task(disable())
-        await second_started.wait()
-        assert not second.done()
-        if cancel_first:
-            first.cancel()
-        release.set()
+        try:
+            await started.wait()
+            second = asyncio.create_task(
+                manager.call_async("config", "set app.yolo false scope=session")
+            )
+            retry = await waits.get()
+            assert not second.done()
+            if cancel_first:
+                first.cancel()
+        finally:
+            release.set()
         if cancel_first:
             with pytest.raises(asyncio.CancelledError):
                 await first
         else:
             await first
+        retry.set_result(None)
         await second
 
     asyncio.run(dispatch())
@@ -473,12 +475,13 @@ def test_concurrent_yolo_commands_apply_in_order(tmp_path, cancel_first):
     manager.close()
 
 
-def test_cancelled_yolo_waiter_does_not_retain_the_mutation_lock(tmp_path):
+def test_cancelled_yolo_waiter_does_not_retain_the_mutation_lock(tmp_path, monkeypatch):
     """Cancelling a competing command cannot strand or steal another transaction's lock."""
     configuration = ConfigurationManager(tmp_path / "config" / "config.toml")
     configuration.initialize()
     configuration.load({})
-    started, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started, release = asyncio.Event(), asyncio.Event()
+    waits = controlled_async_sleeps(monkeypatch, configuration_commands, interval=0.01)
 
     async def apply_async(_path, settings):
         """Hold the first activation while the competing command is cancelled."""
@@ -492,21 +495,21 @@ def test_cancelled_yolo_waiter_does_not_retain_the_mutation_lock(tmp_path):
     )
     manager = CommandManager(providers=(provider,), interaction=Mock(spec=ConsoleInteraction))
 
-    async def competing():
-        """Signal entry before waiting for the shared mutation transaction."""
-        waiting.set()
-        await manager.call_async("config", "set app.yolo false scope=session")
-
     async def dispatch():
         """Cancel the waiter, finish the owner, and then start another mutation."""
         first = asyncio.create_task(manager.call_async("config", "set app.yolo true scope=user"))
-        await started.wait()
-        second = asyncio.create_task(competing())
-        await waiting.wait()
-        second.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await second
-        release.set()
+        try:
+            await started.wait()
+            second = asyncio.create_task(
+                manager.call_async("config", "set app.yolo false scope=session")
+            )
+            retry = await waits.get()
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+            assert retry.cancelled()
+        finally:
+            release.set()
         await first
         await manager.call_async("config", "set app.yolo false scope=session")
 

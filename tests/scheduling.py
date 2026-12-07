@@ -2,6 +2,24 @@
 
 import asyncio
 import os
+from types import SimpleNamespace
+
+
+def controlled_async_sleeps(monkeypatch, module, *, interval):
+    """Expose a module's async retry waits as futures the test can settle explicitly."""
+    waits = asyncio.Queue()
+
+    async def sleep(seconds):
+        """Pause at a retry boundary until the test resumes or cancels the caller."""
+        assert seconds == interval
+        pending = asyncio.get_running_loop().create_future()
+        waits.put_nowait(pending)
+        await pending
+
+    monkeypatch.setattr(
+        module, "asyncio", SimpleNamespace(**(vars(module.asyncio) | {"sleep": sleep}))
+    )
+    return waits
 
 
 def await_condition(condition):

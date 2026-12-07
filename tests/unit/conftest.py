@@ -1,5 +1,6 @@
 """Fail immediately when a unit test tries to use a real external boundary."""
 
+import asyncio
 import ctypes
 import errno
 import getpass
@@ -41,6 +42,7 @@ _EXTERNAL_EVENTS = frozenset(
     }
 )
 _BOUNDARIES_GUARDED = False
+_ASYNC_SLEEP = asyncio.sleep
 
 
 @pytest.fixture
@@ -139,6 +141,8 @@ def logical_command_alias(monkeypatch):
 
 def _audit_external_resources(event, arguments):
     """Reject external calls while permitting in-process Unix socket pairs."""
+    if _BOUNDARIES_GUARDED and event == "time.sleep":
+        reject_sleep()
     if _BOUNDARIES_GUARDED and (
         event in _EXTERNAL_EVENTS
         or (event == "socket.__new__" and (len(arguments) < 2 or arguments[1] != socket.AF_UNIX))
@@ -152,6 +156,18 @@ sys.addaudithook(_audit_external_resources)
 def forbidden_resource(*args, **kwargs):
     """Reject real launches, signals, network connections and DNS in unit tests."""
     raise AssertionError("Unit tests must replace external resource boundaries with scoped doubles")
+
+
+def reject_sleep(*args, **kwargs):
+    """Require a controlled collaborator for every elapsed-time delay."""
+    raise AssertionError("Unit tests must not use real sleeps or elapsed-time delays")
+
+
+async def yield_without_sleep(delay, result=None):
+    """Allow an event-loop yield without scheduling an elapsed-time delay."""
+    if delay > 0:
+        reject_sleep()
+    return await _ASYNC_SLEEP(delay, result)
 
 
 @pytest.fixture
@@ -359,10 +375,6 @@ def controlled_time(unit_patch, clock_bindings):
 
     native_time = time
 
-    def reject_sleep(*args, **kwargs):
-        """Require a controlled collaborator for every elapsed-time delay."""
-        raise AssertionError("Unit tests must not use real sleeps or elapsed-time delays")
-
     boundary = SimpleNamespace(
         **{
             **vars(native_time),
@@ -381,6 +393,7 @@ def controlled_time(unit_patch, clock_bindings):
     )
     for module, alias, kind in clock_bindings:
         unit_patch.setattr(module, alias, boundary if kind == "module" else getattr(boundary, kind))
+    unit_patch.setattr(asyncio, "sleep", yield_without_sleep)
     timestamps = count()
 
     class ClockDateTime(datetime):

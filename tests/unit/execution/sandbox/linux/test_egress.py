@@ -62,9 +62,9 @@ def test_broker_binds_first_heartbeat_and_pauses_new_routes(broker):
     channel.close.assert_called_once()
 
 
-@pytest.mark.parametrize("resumed", [True, False])
-def test_existing_origin_waits_through_policy_transition(broker, monkeypatch, resumed):
-    """An approved fetch waits for resume and closes on revocation before DNS."""
+@pytest.mark.parametrize("outcome", ["resumed", "revoked", "still-paused"])
+def test_existing_origin_waits_through_policy_transition(broker, monkeypatch, outcome):
+    """Only a resumed policy lets an approved fetch reach DNS."""
     owner, *_ = broker
     resolver = Mock(return_value=[])
     monkeypatch.setattr(egress.socket, "getaddrinfo", resolver)
@@ -76,12 +76,15 @@ def test_existing_origin_waits_through_policy_transition(broker, monkeypatch, re
         assert 0 < timeout <= egress.AUTHORITY_SECONDS
         assert not ready()
         resolver.assert_not_called()
-        assert owner.resume(7) if resumed else owner.close()
-        assert ready()
+        if outcome == "resumed":
+            assert owner.resume(7)
+        elif outcome == "revoked":
+            assert owner.close()
+        return ready()
 
     monkeypatch.setattr(owner._lock, "wait_for", transition)
     assert owner.connect(ORIGIN) is None
-    assert resolver.call_count == resumed
+    assert resolver.call_count == int(outcome == "resumed")
     assert owner.close()
 
 
@@ -333,18 +336,13 @@ def test_namespace_proxy_refuses_unsealed_child_before_fork(monkeypatch, failure
 
 
 @pytest.mark.parametrize(
-    "case", ["dns", "unsupported-family", "invalid-answer", "socket", "connect", "paused"]
+    "case", ["dns", "unsupported-family", "invalid-answer", "socket", "connect"]
 )
 def test_broker_connection_failures_never_return_an_upstream(broker, monkeypatch, case):
-    """DNS, route, socket, connect and policy changes fail before transport reuse."""
+    """Resolution and connection failures never return a reusable transport."""
     owner, _channel, _clock, _thread, _patch = broker
     owner.start_lease(20.0)
     assert owner.heartbeat(7)
-    if case == "paused":
-        assert owner.pause(7)
-        assert owner.connect(ORIGIN) is None
-        owner.close()
-        return
     if case == "dns":
         monkeypatch.setattr(egress.socket, "getaddrinfo", Mock(side_effect=OSError("dns")))
     else:

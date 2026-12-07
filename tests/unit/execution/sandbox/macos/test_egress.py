@@ -5,7 +5,6 @@ import socket
 import stat
 import subprocess
 import threading
-import time
 from email.message import Message
 from io import BytesIO
 from types import SimpleNamespace
@@ -63,95 +62,34 @@ def test_broker_requires_one_scoped_approved_revision(tmp_path):
             egress.MacOSNetworkBroker(request, tmp_path / "proxy", Mock(), revision)
 
 
-def test_broker_bounds_stalled_resolutions_across_closed_instances(tmp_path, monkeypatch):
+def test_broker_bounds_stalled_resolutions_across_closed_instances(broker, monkeypatch):
     """A stalled resolver consumes one shared slot until it actually returns."""
-    tmp_path.chmod(0o700)
+    first, _listener, authority, _clock, _thread = broker
     monkeypatch.setattr(egress, "_RESOLUTION_SLOTS", threading.BoundedSemaphore(1))
-    monkeypatch.setattr(egress, "AUTHORITY_SECONDS", 0.2)
-    monkeypatch.setattr(egress, "POLL_SECONDS", 0.01)
-    started = threading.Event()
-    release = threading.Event()
-    finish_watch = threading.Event()
-    monkeypatch.setattr(egress.time, "sleep", lambda _seconds: finish_watch.wait(5))
-    resolved = []
+    monkeypatch.setattr(egress.socket, "socket", Mock(return_value=Mock()))
+    second = egress.MacOSNetworkBroker(
+        first.request, first.path.with_name("other.sock"), authority, first.revision
+    )
 
-    def lookup(*_args, **_kwargs):
-        """Hold the first synthetic DNS query until its broker has closed."""
-        resolved.append(True)
-        started.set()
-        assert release.wait(5)
+    def resolve(*_args, **_kwargs):
+        """Attempt a concurrent admission before the first lookup returns."""
+        assert first.close()
+        assert second.connect(HTTP_ORIGIN) is None
         return []
 
+    lookup = Mock(side_effect=resolve, return_value=[])
     monkeypatch.setattr(egress.socket, "getaddrinfo", lookup)
-    listeners = [Mock() for _ in range(3)]
-    clients = [Mock() for _ in listeners]
-    ready = {listener: threading.Event() for listener in listeners}
-    replies = [threading.Event() for _ in clients]
-    for listener, client, reply in zip(listeners, clients, replies):
-        client.recv.side_effect = [
-            b"\x05",
-            b"\x05\x01",
-            b"\x00",
-            b"\x05\x01\x00\x03",
-            b"\x0b",
-            b"example.com",
-            b"\x00\x50",
-        ]
-        client.sendall.side_effect = lambda data, event=reply: (
-            event.set() if data.startswith(b"\x05\x02") else None
-        )
-        listener.accept.side_effect = lambda listener=listener, client=client: (
-            ready[listener].clear(),
-            (client, None),
-        )[1]
-        ready[listener].set()
 
-    def select_listeners(readers, timeout):
-        """Signal only mocked listeners with a pending synthetic client."""
-        listener = readers[0]
-        return [listener] if ready[listener].wait(timeout) else []
-
-    monkeypatch.setattr(egress, "read_ready", select_listeners)
-    monkeypatch.setattr(egress.socket, "socket", Mock(side_effect=listeners))
-    authority = Mock()
-    authority.try_egress_policy_revision.return_value = 7
-    request = SimpleNamespace(
-        ingress_port=None,
-        egress_origins=(HTTP_ORIGIN,),
-        network=False,
-        deadline=time.monotonic() + 10,
-        backend_options=(),
-    )
-    owners = [
-        egress.MacOSNetworkBroker(request, tmp_path / f"{n}.sock", authority, 7) for n in range(3)
-    ]
-    entered = []
     try:
-        owners[0].__enter__()
-        entered.append(owners[0])
-        assert started.wait(5)
-        assert owners[0].close() is False
-        owners[1].__enter__()
-        entered.append(owners[1])
-        assert replies[1].wait(5)
-        assert len(resolved) == 1
-        release.set()
-        assert replies[0].wait(5)
-        owners[2].__enter__()
-        entered.append(owners[2])
-        assert replies[2].wait(5)
-        assert len(resolved) == 2
+        with second:
+            assert first.connect(HTTP_ORIGIN) is None
+            lookup.assert_called_once()
+            lookup.side_effect = None
+
+            assert second.connect(HTTP_ORIGIN) is None
+            assert lookup.call_count == 2
     finally:
-        release.set()
-        try:
-            for owner in reversed(entered):
-                if owner is owners[0]:
-                    with pytest.raises(OSError, match="closure could not be confirmed"):
-                        owner.__exit__(None, None, None)
-                else:
-                    owner.__exit__(None, None, None)
-        finally:
-            finish_watch.set()
+        first.__exit__(None, None, None)
 
 
 def test_broker_binds_and_settles_policy_lifecycle(broker):
@@ -176,9 +114,9 @@ def test_broker_binds_and_settles_policy_lifecycle(broker):
     assert not owner.allow_new()
 
 
-@pytest.mark.parametrize("resumed", [True, False])
-def test_existing_origin_waits_through_policy_transition(broker, monkeypatch, resumed):
-    """An approved fetch waits for resume and closes on revocation before DNS."""
+@pytest.mark.parametrize("outcome", ["resumed", "revoked", "still-paused"])
+def test_existing_origin_waits_through_policy_transition(broker, monkeypatch, outcome):
+    """Only a resumed policy lets an approved fetch reach DNS."""
     owner, *_ = broker
     origin = owner.request.egress_origins[0]
     resolver = Mock(return_value=[])
@@ -190,12 +128,15 @@ def test_existing_origin_waits_through_policy_transition(broker, monkeypatch, re
         assert 0 < timeout <= egress.AUTHORITY_SECONDS
         assert not ready()
         resolver.assert_not_called()
-        assert owner.resume() if resumed else owner.revoke_revision(8)
-        assert ready()
+        if outcome == "resumed":
+            assert owner.resume()
+        elif outcome == "revoked":
+            assert owner.revoke_revision(8)
+        return ready()
 
     monkeypatch.setattr(owner._lock, "wait_for", transition)
     assert owner.connect(origin) is None
-    assert resolver.call_count == resumed
+    assert resolver.call_count == int(outcome == "resumed")
     owner.__exit__(None, None, None)
 
 
@@ -744,15 +685,10 @@ def test_broker_connects_to_first_allowed_answer(broker, monkeypatch):
     owner.__exit__(None, None, None)
 
 
-@pytest.mark.parametrize("case", ["inactive", "invalid-answer", "post-dns", "capacity"])
+@pytest.mark.parametrize("case", ["invalid-answer", "post-dns", "capacity"])
 def test_broker_refuses_stale_or_invalid_numeric_admission(broker, monkeypatch, case):
     """A stale gate or malformed answer cannot turn an origin into a transport."""
     owner, _listener, _authority, _clock, _thread = broker
-    if case == "inactive":
-        owner.pause()
-        assert owner.connect(HTTP_ORIGIN) is None
-        owner.__exit__(None, None, None)
-        return
     address = "not-an-ip" if case == "invalid-answer" else "11.0.0.2"
     monkeypatch.setattr(
         egress.socket,

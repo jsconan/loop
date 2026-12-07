@@ -71,7 +71,7 @@ from loop.telemetry.policy import thaw
 from loop.utils import PathHolder, ShutdownRequested
 from loop.utils.yaml import dump_yaml, load_yaml
 from loop.workspace import Workspace, WorkspaceRepository
-from tests.scheduling import deliver_callbacks
+from tests.scheduling import controlled_async_sleeps, deliver_callbacks
 
 _HARD_LEGACY_READ_POLICY = "version: 1\nlimits:\n  readable_roots: []\n"
 
@@ -963,19 +963,7 @@ def test_yolo_rejects_invalid_policy_loading_without_recovery_prompt(tmp_path):
 @pytest.fixture
 def policy_waits(monkeypatch):
     """Expose policy-lock polling as controlled futures rather than elapsed timers."""
-    waits = asyncio.Queue()
-
-    async def sleep(seconds):
-        """Park one lock poll until the test releases ownership or cancels it."""
-        assert seconds == 0.01
-        pending = asyncio.get_running_loop().create_future()
-        waits.put_nowait(pending)
-        await pending
-
-    monkeypatch.setattr(
-        manager_module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
-    )
-    return waits
+    return controlled_async_sleeps(monkeypatch, manager_module, interval=0.01)
 
 
 def operation(action: Action, *, tool: str = "demo", target=None, reason=None) -> Operation:

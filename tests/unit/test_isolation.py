@@ -1,5 +1,6 @@
 """Verify the suite rejects external resources and production filesystem mutations."""
 
+import asyncio
 import ctypes
 import os
 import pwd
@@ -176,3 +177,9 @@ def test_unit_clocks_are_synthetic_and_sleep_is_rejected():
     assert time.perf_counter() == 1000.0
     with pytest.raises(AssertionError, match="must not use real sleeps"):
         time.sleep(0.1)
+
+
+def test_unit_async_sleep_rejects_elapsed_time():
+    """Async tests must advance their timing boundary explicitly."""
+    with pytest.raises(AssertionError, match="must not use real sleeps"):
+        asyncio.run(asyncio.sleep(0.1))
