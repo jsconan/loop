@@ -3,18 +3,22 @@
 import asyncio
 import json
 import os
+import re
 from io import StringIO
 from threading import Event, get_ident
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import create_app_session
 from prompt_toolkit.completion import CompleteEvent, DummyCompleter
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
 
 from loop import (
@@ -1391,3 +1395,87 @@ def test_pending_approval_uses_native_confirmation_ui_and_preserves_the_draft():
 
     assert messages == ["start", "unfinished draft"]
     assert approvals == [False]
+
+
+@pytest.mark.parametrize(("reply", "decision"), [("y", "allow"), ("n", "deny")])
+@pytest.mark.parametrize("rows", [6, 30])
+def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, decision, rows):
+    """Native rendering keeps context and choices with the question, even on a quick reply."""
+    transcript = StringIO()
+    output = Vt100_Output(
+        transcript,
+        lambda: Size(rows=rows, columns=100),
+        term="xterm-256color",
+        enable_cpr=False,
+    )
+    intro = "Command requests access to https://packages.example."
+    question = "Allow this origin?"
+
+    async def scenario():
+        """Switch the scope view and decide while a draft is suspended."""
+        drafted, restored = asyncio.Event(), asyncio.Event()
+        answers = []
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            editor = PromptSession(output=output)
+            choices = PromptSession(output=output)
+            source = ConsoleInteraction(
+                session=editor,
+                choices_session=choices,
+                console=Console(width=100, color_system=None),
+            )
+            controller = SessionController(source)
+            interaction = ApprovalInteraction(controller.interaction, Mock(spec=PermissionManager))
+            submitted = False
+
+            def observe_draft(_app):
+                """Signal when the draft is visible in the ordinary editor."""
+                if editor.default_buffer.text == "unfinished draft":
+                    (restored if len(answers) == 2 else drafted).set()
+
+            def answer_review(app):
+                """Respond as soon as the approval editor renders."""
+                nonlocal submitted
+                if not app.is_done and not submitted:
+                    rendered = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", transcript.getvalue())
+                    prelude = rendered.split(intro)[-1].replace("\r", "")
+                    expected = "(R) Show reduced scope" if answers else "(F) Show full scope"
+                    assert f"(N) Deny\n(Y) Allow once\n{expected}" in prelude
+                    submitted = True
+                    pipe.send_text((reply if answers else "f") + "\n")
+
+            editor.app.after_render += observe_draft
+            choices.app.after_render += answer_review
+
+            async def conversation(receive):
+                """Run both views during one turn and accept the restored message."""
+                nonlocal submitted
+                async with asyncio.timeout(5):
+                    assert await receive(DummyCompleter()) == "start"
+                    pipe.send_text("unfinished draft")
+                    await drafted.wait()
+                    for full in (False, True):
+                        answers.append(
+                            await asyncio.to_thread(
+                                interaction.prompt_while,
+                                question,
+                                choices={
+                                    "deny": "Deny",
+                                    "allow": "Allow once",
+                                    "details": "Show reduced scope" if full else "Show full scope",
+                                },
+                                index={"deny": "N", "allow": "Y", "details": "R" if full else "F"},
+                                expired=lambda: False,
+                                intro=intro + ("\nOrigin approval is required." if full else ""),
+                            )
+                        )
+                        submitted = False
+                    await restored.wait()
+                    pipe.send_text("\n")
+                    assert await receive(DummyCompleter()) == "unfinished draft"
+
+            pipe.send_text("start\n")
+            await controller.run_async(conversation)
+
+        assert answers == ["details", decision]
+
+    asyncio.run(scenario())

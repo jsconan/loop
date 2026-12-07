@@ -1,6 +1,7 @@
 """Verify marshalled interaction and response-scope forwarding."""
 
 import asyncio
+from concurrent.futures import CancelledError
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 from uuid import UUID
 
@@ -420,7 +421,11 @@ def test_mailbox_prompts_preserve_masking_choices_and_confirmation_defaults():
 
     assert (
         interaction.prompt(
-            "Choose:", choices={"selected": "Label"}, index=["a"], default="selected", secret=True
+            "Choose:",
+            choices={"selected": "Label"},
+            index=["a"],
+            default="selected",
+            secret=True,
         )
         == "selected"
     )
@@ -493,6 +498,48 @@ def test_mailbox_async_request_carries_scoped_correlation_identity():
     assert request.operation_id == "tool-call-b"
 
 
+@pytest.mark.parametrize("mode", ["direct", "expired", "cancelled"])
+def test_scoped_sync_prompt_preserves_an_independent_cancellation(mode):
+    """An expired request declines without asking and other cancellations keep their meaning."""
+    source = MagicMock(spec=ConsoleInteraction)
+    source.prompt.return_value = "answer"
+    interaction = MailboxInteraction(source)
+    expired = Mock(return_value=mode == "expired")
+    options = {"choices": {"y": "Allow"}, "index": {"y": "y"}, "expired": expired}
+    if mode == "cancelled":
+        interaction.bind(Mock(side_effect=CancelledError))
+        with pytest.raises(CancelledError):
+            interaction.prompt_while("Question?", **options)
+    else:
+        assert interaction.prompt_while("Question?", **options) == (
+            "answer" if mode == "direct" else False
+        )
+
+
+@pytest.mark.parametrize("mode", ["direct", "expired", "late", "cancelled"])
+def test_scoped_async_prompt_uses_native_input_and_preserves_cancellation(mode):
+    """Only current answers survive, and unrelated cancellation propagates to the caller."""
+    source = MagicMock(spec=ConsoleInteraction)
+    source.prompt_async.return_value = "answer"
+    interaction = MailboxInteraction(source)
+    expired = Mock(side_effect=[False, True] if mode == "late" else None)
+    expired.return_value = mode == "expired"
+    options = {"choices": {"y": "Allow"}, "index": {"y": "y"}, "expired": expired}
+    if mode == "cancelled":
+        interaction.bind(None, AsyncMock(side_effect=asyncio.CancelledError))
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(interaction.prompt_while_async("Question?", **options))
+    else:
+        answer = asyncio.run(
+            interaction.prompt_while_async(
+                "Question?", intro="One scoped question" if mode == "direct" else None, **options
+            )
+        )
+        assert answer == ("answer" if mode == "direct" else False)
+        assert source.prompt_async.await_count == (mode != "expired")
+    source.prompt.assert_not_called()
+
+
 @pytest.mark.parametrize("exit_commands", [None, "stop", ["q", "quit"]])
 def test_mailbox_preserves_explicit_prompt_exit_terms(exit_commands):
     """Explicit exit terms, including disabling them, survive mailbox forwarding."""
@@ -502,6 +549,30 @@ def test_mailbox_preserves_explicit_prompt_exit_terms(exit_commands):
     interaction.prompt("Choose:", exit_commands=exit_commands)
 
     assert source.prompt.call_args.kwargs["exit_commands"] == exit_commands
+
+
+def test_scoped_question_presents_context_without_changing_adapter_input():
+    """Direct adapters receive the established prompt arguments and visible literal context."""
+    source = MagicMock(spec=ConsoleInteraction)
+    source.prompt_context.side_effect = lambda text: Interaction.prompt_context(source, text)
+    source.prompt.return_value = "deny"
+    interaction = MailboxInteraction(source)
+    options = {
+        "choices": {"deny": "Deny"},
+        "index": {"deny": "N"},
+        "expired": lambda: False,
+        "intro": "Review\x07 context",
+    }
+
+    assert interaction.prompt_while("Continue?", **options) == "deny"
+
+    assert source.method_calls[1].args == ("Review␇ context",)
+    source.prompt.assert_called_once_with(
+        "Continue?",
+        choices=options["choices"],
+        index=options["index"],
+        exit_commands=None,
+    )
 
 
 @pytest.mark.parametrize("failure", [None, RuntimeError("failed")])

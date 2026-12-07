@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from concurrent.futures import CancelledError
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.completion import Completer
@@ -332,6 +334,144 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             kind=EVENT_PROMPT,
             **options,
         )
+
+    def prompt_while(
+        self,
+        message: str,
+        *,
+        choices: Mapping[str, str],
+        index: Mapping[str, str],
+        expired: Callable[[], bool],
+        intro: str | None = None,
+        recorded_question: str | None = None,
+    ) -> object:
+        """Ask a scoped question that retires when its originating operation expires.
+
+        Args:
+            message (str): Question to show in the UI.
+            choices (Mapping[str, str]): Allowed choice values and labels.
+            index (Mapping[str, str]): Shortcuts by choice value.
+            expired (Callable[[], bool]): Thread-safe check for loss of this input's owner.
+            intro (str | None): Text to display before the choices within the modal prompt.
+            recorded_question (str | None): Safe question text to use in the session record.
+
+        Returns:
+            object: Selected value, or False when the request retires without an answer.
+
+        Raises:
+            CancelledError: The input was cancelled while its owner was still active.
+        """
+        if self._dispatch is None and isinstance(self._source, MailboxInteraction):
+            return self._source.prompt_while(
+                message,
+                choices=choices,
+                index=index,
+                expired=expired,
+                intro=intro,
+                recorded_question=recorded_question,
+            )
+        if expired():
+            return False
+        request = self._scoped_prompt_request(
+            self._source.prompt,
+            message,
+            choices=choices,
+            index=index,
+            expired=expired,
+            intro=intro,
+            recorded_question=recorded_question,
+        )
+        if self._dispatch is None:
+            with self._source.prompt_context(intro) if intro is not None else nullcontext():
+                return request.function(*request.args, **request.kwargs)
+        try:
+            return self._dispatch(request)
+        except CancelledError:
+            if expired():
+                return False
+            raise
+
+    async def prompt_while_async(
+        self,
+        message: str,
+        *,
+        choices: Mapping[str, str],
+        index: Mapping[str, str],
+        expired: Callable[[], bool],
+        intro: str | None = None,
+        recorded_question: str | None = None,
+    ) -> object:
+        """Await a scoped question through the asynchronous UI owner.
+
+        Args:
+            message (str): Question to show in the UI.
+            choices (Mapping[str, str]): Allowed choice values and labels.
+            index (Mapping[str, str]): Shortcuts by choice value.
+            expired (Callable[[], bool]): Thread-safe check for loss of this input's owner.
+            intro (str | None): Text to display before the choices within the modal prompt.
+            recorded_question (str | None): Safe question text to use in the session record.
+
+        Returns:
+            object: Selected value, or False when the request retires without an answer.
+
+        Raises:
+            ProblemException: The source does not support asynchronous input.
+            CancelledError: The caller or a still-current input request is cancelled.
+        """
+        if self._dispatch_async is None and isinstance(self._source, MailboxInteraction):
+            return await self._source.prompt_while_async(
+                message,
+                choices=choices,
+                index=index,
+                expired=expired,
+                intro=intro,
+                recorded_question=recorded_question,
+            )
+        if expired():
+            return False
+        source = require_async_interaction(self._source, "scoped mailbox input")
+        request = self._scoped_prompt_request(
+            source.prompt_async,
+            message,
+            choices=choices,
+            index=index,
+            expired=expired,
+            intro=intro,
+            recorded_question=recorded_question,
+        )
+        if self._dispatch_async is None:
+            with self._source.prompt_context(intro) if intro is not None else nullcontext():
+                answer = await request.function(*request.args, **request.kwargs)
+            return False if expired() else answer
+        try:
+            return await self._dispatch_async(request)
+        except asyncio.CancelledError:
+            if expired() and not asyncio.current_task().cancelling():
+                return False
+            raise
+
+    def _scoped_prompt_request(
+        self,
+        function: Callable[..., Any],
+        message: str,
+        *,
+        choices: Mapping[str, str],
+        index: Mapping[str, str],
+        expired: Callable[[], bool],
+        intro: str | None,
+        recorded_question: str | None,
+    ) -> InteractionCall:
+        """Attach the same ownership and display context to either kind of dispatcher."""
+        request = self._interaction_call(
+            function,
+            (message,),
+            {"choices": choices, "index": index, "exit_commands": None},
+            EVENT_PROMPT,
+        )
+        request.expired = expired
+        request.intro = intro
+        request.recorded_question = recorded_question
+        return request
 
     def confirm(self, message: str, *, default: bool = False) -> bool:
         """Request explicit approval through the source interaction's native confirmation UI.

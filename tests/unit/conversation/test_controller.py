@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
@@ -25,6 +26,7 @@ from loop import (
     ConsoleInteraction,
     Interaction,
     MemorySessionStore,
+    PermissionManager,
     ProblemException,
     RunInterrupted,
     RunMetrics,
@@ -34,7 +36,7 @@ from loop import (
 )
 from loop.conversation import ConversationCommands, ConversationRecoveryCommands
 from loop.conversation import controller as controller_module
-from loop.conversation.interaction import MailboxInteraction
+from loop.conversation.interaction import ApprovalInteraction, MailboxInteraction
 from loop.conversation.mailbox import InputMailbox
 from loop.conversation.models import (
     EVENT_CONFIRM,
@@ -51,6 +53,7 @@ from loop.conversation.models import (
 )
 from loop.interaction import EditDraft
 from loop.models import SteeringMessage
+from loop.tooling import ToolContext, ToolRegistry, tool
 from tests.scheduling import deliver_callbacks
 
 
@@ -61,6 +64,7 @@ def ui(monkeypatch):
     source = MagicMock(spec=ConsoleInteraction)
     source.response_context.side_effect = nullcontext
     source.terminal_context.side_effect = nullcontext
+    source.prompt_context.side_effect = lambda _intro: nullcontext()
     return source
 
 
@@ -380,6 +384,101 @@ def test_sync_controller_run_routes_callback_prompts_through_the_async_ui(ui):
         default=None,
         secret=False,
     )
+
+
+def test_async_controller_routes_a_scoped_prompt_from_a_tool_worker(ui, tmp_path):
+    """A tool-worker review reaches the native async prompt through the owner relay."""
+    controller = SessionController(ui)
+    manager = PermissionManager(tmp_path)
+    interaction = ApprovalInteraction(controller.interaction, manager)
+    ui.prompt_async.return_value = "allow"
+
+    @tool
+    def request_origin(context: ToolContext) -> str:
+        """Return the answer to an origin review for a running command."""
+        return context.interaction.prompt_while(
+            "Allow this origin?",
+            choices={"allow": "Allow"},
+            index={"allow": "Y"},
+            expired=lambda: False,
+            intro="Command requests access to https://packages.example.",
+        )
+
+    registry = ToolRegistry((request_origin,), interaction=interaction, permission_manager=manager)
+    results = []
+
+    async def conversation(_receive):
+        """Run the tool without leaving async conversation ownership."""
+        results.append(await registry.call_async("request_origin", "{}"))
+
+    try:
+        asyncio.run(controller.run_async(conversation))
+    finally:
+        registry.close()
+
+    assert [json.loads(result) for result in results] == [{"ok": True, "result": "allow"}]
+    ui.prompt_async.assert_awaited_once_with(
+        "Allow this origin?", choices={"allow": "Allow"}, index={"allow": "Y"}, exit_commands=None
+    )
+    ui.prompt_context.assert_called_once_with(
+        "Command requests access to https://packages.example."
+    )
+
+
+@pytest.mark.parametrize("stage", ["before", "during", "answered"])
+@pytest.mark.parametrize("async_owner", [False, True])
+def test_owned_question_retires_when_its_operation_ends(ui, stage, async_owner):
+    """Approval wrappers preserve the whole owned prompt and retire it on expiry."""
+    controller = SessionController(ui)
+    manager = SessionManager(session_store=MemorySessionStore())
+    controller.bind_session_manager(manager)
+    interaction = ApprovalInteraction(controller.interaction, Mock(spec=PermissionManager))
+    expires = Mock(return_value=False)
+    if stage == "before":
+        expires.side_effect = [False, True, True]
+    answers = []
+    options = {
+        "choices": {"y": "Allow"},
+        "index": {"y": "y"},
+        "expired": expires,
+        "intro": "Review context",
+        "recorded_question": "Allow access to https://packages.example?",
+    }
+
+    async def prompt(message, **_kwargs):
+        """Retire the owner while its first prompt is awaiting a response."""
+        if message == "Scoped question?":
+            ui.prompt_context.assert_called_once_with("Review context")
+            if stage == "answered":
+                return "answer"
+            expires.return_value = True
+            await asyncio.Future()
+        return "next answer"
+
+    ui.prompt_async.side_effect = prompt
+
+    def conversation(_receive):
+        """Use ordinary input again as soon as the expired request lets it proceed."""
+        answers.append(interaction.prompt_while("Scoped question?", **options))
+        answers.append(controller.interaction.prompt("Next question?"))
+
+    async def conversation_async(_receive):
+        """Take another input after the asynchronous scoped request settles."""
+        answers.append(await interaction.prompt_while_async("Scoped question?", **options))
+        answers.append(await controller.interaction.prompt_async("Next question?"))
+
+    if async_owner:
+        asyncio.run(controller.run_async(conversation_async))
+    else:
+        controller.run(conversation)
+    assert answers == ["answer" if stage == "answered" else False, "next answer"]
+    assert ui.prompt_async.await_count == (1 if stage == "before" else 2)
+    questions = [
+        event.question
+        for event in manager.session.events
+        if event.type == "interaction_requested" and event.question is not None
+    ]
+    assert questions == ([] if stage == "before" else [options["recorded_question"]])
 
 
 def test_sync_controller_run_rejects_an_active_event_loop_without_claiming_controller(ui):

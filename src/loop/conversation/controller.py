@@ -7,7 +7,7 @@ import logging
 import sqlite3
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from itertools import count
@@ -1628,7 +1628,8 @@ class SessionController:
                             session_id=event.session_id,
                             run_id=event.run_id,
                             operation_id=event.operation_id,
-                            question=(
+                            question=event.recorded_question
+                            or (
                                 event.args[0]
                                 if event.args
                                 and isinstance(event.args[0], str)
@@ -2137,6 +2138,9 @@ class SessionController:
         """Refuse completed requests and revoke input after shutdown or run interruption."""
         if request.result.done():
             return True
+        if request.expired is not None and request.expired():
+            request.result.cancel()
+            return True
         if self._control.stopped:
             request.result.set_exception(KeyboardInterrupt())
             return True
@@ -2165,17 +2169,28 @@ class SessionController:
                     if request.kind == EVENT_CONFIRM
                     else self._input.prompt_async
                 )
-                answer_input = asyncio.create_task(function(*request.args, **request.kwargs))
-                self._answer_input = answer_input
-                loop = asyncio.get_running_loop()
+                with (
+                    self._source.prompt_context(request.intro)
+                    if request.intro is not None
+                    else nullcontext()
+                ):
+                    answer_input = asyncio.create_task(function(*request.args, **request.kwargs))
+                    self._answer_input = answer_input
+                    loop = asyncio.get_running_loop()
 
-                def cancel_input(future: Future) -> None:
-                    """Cancel only this request's input when its waiting owner abandons it."""
-                    if future.cancelled() and not answer_input.done():
-                        loop.call_soon_threadsafe(answer_input.cancel)
+                    def cancel_input(future: Future) -> None:
+                        """Cancel only this request's input when its waiting owner abandons it."""
+                        if future.cancelled() and not answer_input.done():
+                            loop.call_soon_threadsafe(answer_input.cancel)
 
-                request.result.add_done_callback(cancel_input)
-                result = await answer_input
+                    request.result.add_done_callback(cancel_input)
+                    if request.expired is not None:
+                        while not answer_input.done() and not request.result.done():
+                            if request.expired():
+                                request.result.cancel()
+                                break
+                            await asyncio.wait((answer_input,), timeout=0.1)
+                    result = await answer_input
             resolved_result = result
             answered = True
         except asyncio.CancelledError as error:

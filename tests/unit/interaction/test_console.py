@@ -18,6 +18,7 @@ from prompt_toolkit.history import DummyHistory, InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.patch_stdout import StdoutProxy
 from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import Markdown
@@ -347,18 +348,49 @@ def test_prompt_displays_large_choice_catalogs_in_columns(capsys):
     assert len(output.splitlines()) < len(choices)
 
 
-def test_prompt_confirms_a_single_choice_without_opening_an_input_session(monkeypatch):
-    """A singleton catalog uses confirmation and returns its mapped value when approved."""
+@pytest.mark.parametrize("with_choices,proxied", [(False, False), (True, False), (True, True)])
+def test_prompt_displays_its_introduction_before_requesting_input(with_choices, proxied):
+    """A described prompt publishes literal context and choices before reading an answer."""
+    session = Mock()
+    session.prompt.return_value = "y" if with_choices else "message"
+    output = StringIO()
+    stream = Mock(spec=StdoutProxy, original_stdout=output) if proxied else output
+    interaction = ConsoleInteraction(
+        console=Console(file=stream, width=80, force_terminal=False),
+        session=session,
+        choices_session=session,
+    )
+    labels = {"allow": "Allow", "deny": "Deny\x07"} if with_choices else None
+    expected_choices = "(Y) Allow\n(N) Deny␇\n" if with_choices else ""
+
+    def answer(message, **_options):
+        """Check the prelude is already visible when the editor starts."""
+        assert message == "Continue␇? "
+        assert output.getvalue() == f"Review␇ context\n{expected_choices}"
+        return "y" if with_choices else "message"
+
+    session.prompt.side_effect = answer
+    with interaction.prompt_context("Review\x07 context"):
+        result = interaction.prompt(
+            "Continue\x07?",
+            choices=labels,
+            index={"allow": "Y", "deny": "N"} if with_choices else None,
+        )
+    assert result == ("allow" if with_choices else "message")
+
+
+def test_prompt_confirms_a_single_choice_without_opening_an_input_session(monkeypatch, capsys):
+    """A described singleton retains its introduction and uses the existing confirmation."""
     session = Mock()
     confirm = Mock(return_value=True)
     monkeypatch.setattr(ConsoleInteraction, "confirm", confirm)
 
-    assert (
-        ConsoleInteraction(choices_session=session).prompt(choices={"model-id": "Model label"})
-        == "model-id"
-    )
+    interaction = ConsoleInteraction(choices_session=session)
+    with interaction.prompt_context("Selection context"):
+        assert interaction.prompt(choices={"model-id": "Model label"}) == "model-id"
     confirm.assert_called_once_with("Use 'Model label'?", default=False)
     session.prompt.assert_not_called()
+    assert capsys.readouterr().out.startswith("Selection context\n")
 
 
 def test_prompt_returns_false_when_its_single_choice_is_declined(monkeypatch):

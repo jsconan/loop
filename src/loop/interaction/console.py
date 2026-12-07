@@ -7,7 +7,7 @@ import os
 import sys
 import termios
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
 from pprint import pformat
@@ -29,6 +29,7 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.history import DummyHistory, History, InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bindings
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.patch_stdout import StdoutProxy
 from rich.columns import Columns
 from rich.console import Console
 from rich.constrain import Constrain
@@ -379,6 +380,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
     _stream_kind: Literal["reasoning", "answer"] | None
     _stream: MarkdownStream | None
     _plain_stream_has_output: bool
+    _prompt_intro: str | None
 
     def __init__(
         self,
@@ -399,6 +401,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         self._stream_kind = None
         self._stream = None
         self._plain_stream_has_output = False
+        self._prompt_intro = None
 
     def replace_input_history(
         self,
@@ -451,6 +454,23 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             value (str): Text to place in the primary prompt buffer.
         """
         self._session.default_buffer.text = value
+
+    @contextmanager
+    def prompt_context(self, intro: str) -> Generator[None]:
+        """Keep prompt context with its choices until the terminal takes input.
+
+        Args:
+            intro (str): Literal text shown before choices and the question.
+
+        Yields:
+            None: Control while the terminal owns this prompt.
+        """
+        previous = self._prompt_intro
+        self._prompt_intro = intro
+        try:
+            yield
+        finally:
+            self._prompt_intro = previous
 
     @contextmanager
     def response_context(self) -> Generator[None]:
@@ -688,17 +708,36 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             session = self._choices_session
             if completer is not None:
                 raise ValueError("choices cannot be combined with a custom completer.")
-            if len(normalized_choices) > 1:
-                displayed_choices = {choice.value: choice.label for choice in normalized_choices}
+        intro = self._prompt_intro
+        with self._console.capture() if intro is not None else nullcontext() as header:
+            if intro is not None:
+                self.info(render_terminal_text(intro))
+            if normalized_choices is not None and len(normalized_choices) > 1:
+                displayed_choices = {
+                    choice.value: render_terminal_text(choice.label)
+                    if intro is not None
+                    else choice.label
+                    for choice in normalized_choices
+                }
                 if len(normalized_choices) < constants.COLUMNS_THRESHOLD:
                     self.list(displayed_choices)
                 else:
                     self.columns(displayed_choices)
                 completer = DummyCompleter() if secret else _ChoiceCompleter(normalized_choices)
+        if header is not None:
+            # The input owner has suspended chat. Publish the entire prelude synchronously
+            # before starting the choice editor, including in a short terminal pane.
+            output = self._console.file
+            if isinstance(output, StdoutProxy) and output.original_stdout is not None:
+                output = output.original_stdout
+            output.write(header.get())
+            output.flush()
         conversation_prompt = message is None and normalized_choices is None
         if message is None:
             message = "\nYou:"
         message = str(message).rstrip()
+        if intro is not None:
+            message = render_terminal_text(message)
         return ConsolePrompt(
             session=session,
             message=f"{message} " if message else "",

@@ -150,6 +150,9 @@ class InteractionCall:
         session_id (str | None): Session owning the request, when available.
         run_id (str | None): Agent run owning the request, when available.
         operation_id (str | None): Tool operation owning the request, when available.
+        expired (Callable[[], bool] | None): Whether this particular input has lost its owner.
+        intro (str | None): Context to display within the input owner's modal scope.
+        recorded_question (str | None): Safe question text with enough context for the audit.
     """
 
     function: Callable[..., Any]
@@ -161,6 +164,9 @@ class InteractionCall:
     session_id: str | None = None
     run_id: str | None = None
     operation_id: str | None = None
+    expired: Callable[[], bool] | None = None
+    intro: str | None = None
+    recorded_question: str | None = None
 
 
 @dataclass

@@ -14,7 +14,7 @@ from rich.text import Text
 from .. import constants
 from ..errors import Problem, ProblemException
 from ..models import RAW_TOOL_RESULT_PRESENTATION, RunMetrics, ToolResultPresentationSpec
-from ..utils import ChoiceItem, ShutdownRequested
+from ..utils import ChoiceItem, ShutdownRequested, render_terminal_text
 from .models import ListMarker
 
 
@@ -437,6 +437,19 @@ class Interaction(InteractionInput, InteractionOutput):
             bool: ``True`` when blocking callbacks may use this interaction from a worker.
         """
         return False
+
+    @contextmanager
+    def prompt_context(self, intro: str) -> Generator[None]:
+        """Present context for a question within its input owner's modal scope.
+
+        Args:
+            intro (str): Literal text shown before accepting an answer.
+
+        Yields:
+            None: Control while the question is active.
+        """
+        self.info(render_terminal_text(intro))
+        yield
 
     @contextmanager
     def terminal_context(self) -> Generator[None]:
