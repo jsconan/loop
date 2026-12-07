@@ -1,6 +1,7 @@
 """Verify setup intent, exact input review and reuse of fixed native lifecycle owners."""
 
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -251,6 +252,7 @@ def administrator(tmp_path, monkeypatch, logical_admission_sources):
     (tmp_path / "libexec").mkdir()
     (tmp_path / "libexec").chmod(0o755)
     monkeypatch.setattr(module, "_DIRECTORY", root)
+    monkeypatch.setattr(module, "SYSTEM_RUNTIME_DIRECTORY", tmp_path)
     render_policy = module.runtime_policy_sources
     monkeypatch.setattr(
         module,
@@ -342,7 +344,7 @@ def test_install_reviewed_rechecks_fixed_helper_before_mutation(administrator):
 
 @pytest.mark.parametrize("projected", [False, True])
 def test_install_reviewed_stages_portable_sources(administrator, projected):
-    """The reviewed catalog can be recovered independently of the interpreter's cache tag."""
+    """Retain reviewed sources and stage checked bytecode for the installing interpreter."""
     name = "loop/example.py"
     contents = {"helper": b"helper", name: b"VALUE = 42\n", "loop/policy.toml": b"enabled = true\n"}
     if projected:
@@ -350,13 +352,21 @@ def test_install_reviewed_stages_portable_sources(administrator, projected):
     module.install_reviewed("install", "generation", 1000, 1000, "", contents)
 
     staged = module.install_generation.call_args.args[3]
+    cache_name = importlib.util.cache_from_source(name, optimization="")
     assert set(staged) - set(contents) == {
         "loopgen_generation.slice",
         "management.lock",
         "compiler.lock",
         "reservations/generation",
+        "python-bytecode.json",
+        cache_name,
     }
     assert all(staged[name] == data for name, data in contents.items())
+    bytecode = staged[cache_name]
+    assert bytecode[:4] == importlib.util.MAGIC_NUMBER
+    assert int.from_bytes(bytecode[4:8], "little") == 3
+    assert bytecode[8:16] == importlib.util.source_hash(contents[name])
+    assert next(iter(staged)) == "python-bytecode.json"
     assert module.install_generation.call_args.args[0].output_view is projected
 
 
@@ -480,6 +490,104 @@ def test_uninstall_cleans_reviewed_unrecorded_installation(administrator, monkey
     owner.assert_called_once()
     module.verify_uninstalled.assert_called()
     assert not partial.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "previous-interpreter",
+        "incorrect-mode",
+        "aliased-record",
+        "oversized-record",
+        "wrong-schema",
+        "missing-fields",
+        "non-text-tag",
+        "unsafe-tag",
+        "different-source",
+        "wrong-bytecode-map",
+        "missing-bytecode",
+        "non-text-bytecode",
+        "invalid-bytecode",
+    ],
+)
+def test_unrecorded_setup_recovers_the_original_python_cache(administrator, monkeypatch, case):
+    """Recover the exact recorded bytes without recompiling for the current Python."""
+    source = "loop/example.py"
+    contents = {"helper": b"helper", source: b"VALUE = 42\n"}
+    module.install_reviewed("install", "generation", 1000, 1000, "", contents)
+    created = module.install_generation.call_args.args[3]
+    record = administrator / "python-bytecode.json"
+    value = json.loads(created[record.name])
+    value["tag"] = "cpython-previous"
+    updates = {
+        "non-text-tag": {"tag": 1},
+        "unsafe-tag": {"tag": "../other"},
+        "different-source": {"sources": {}},
+        "wrong-bytecode-map": {"bytecode": []},
+        "missing-bytecode": {"bytecode": {}},
+        "non-text-bytecode": {"bytecode": {source: 42}},
+        "invalid-bytecode": {"bytecode": {source: "bad hex"}},
+    }
+    value.update(updates.get(case, {}))
+    if case == "missing-fields":
+        del value["tag"]
+    data = json.dumps([] if case == "wrong-schema" else value).encode()
+    record.write_bytes(data)
+    record.chmod(0o400 if case == "incorrect-mode" else 0o444)
+    if case == "oversized-record":
+        monkeypatch.setattr(module, "MAX_RETAINED_BYTES", 1)
+    if case == "aliased-record":
+        original = module.bind_host_file
+
+        def rebind(path):
+            """Model a protected spelling resolving to a different role."""
+            bound_file = original(path)
+            if path == record:
+                bound_file.path = record.with_name("different.json")
+            return bound_file
+
+        monkeypatch.setattr(module, "bind_host_file", rebind)
+    monkeypatch.setattr(module, "generation_limits", Mock(return_value=(1, 1)))
+    cleanup = Mock()
+    monkeypatch.setattr(module, "clean_unrecorded_installation", cleanup)
+
+    if case == "previous-interpreter":
+        module.install_reviewed("uninstall", "generation", 1000, 1000, "", contents)
+        recovered = cleanup.call_args.args[3]
+        cache_name = "loop/__pycache__/example.cpython-previous.pyc"
+        assert recovered == {
+            **contents,
+            record.name: data,
+            cache_name: bytes.fromhex(value["bytecode"][source]),
+        }
+    else:
+        with pytest.raises(ValueError, match="Python cache record|non-hexadecimal"):
+            module.install_reviewed("uninstall", "generation", 1000, 1000, "", contents)
+        cleanup.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["record-conflict", "cache-conflict", "invalid-source", "no-tag"])
+def test_install_reviewed_rejects_invalid_generated_bytecode_inputs(
+    administrator, monkeypatch, case
+):
+    """Build only derived cache data and support interpreters without a cache tag."""
+    name = "loop/example.py"
+    contents = {"helper": b"helper", name: b"VALUE = 42\n"}
+    if case == "record-conflict":
+        contents["python-bytecode.json"] = b"unexpected"
+    elif case == "cache-conflict":
+        contents[importlib.util.cache_from_source(name, optimization="")] = b"unexpected"
+    elif case == "invalid-source":
+        contents[name] = b"VALUE =\n"
+    else:
+        monkeypatch.setattr(module.sys.implementation, "cache_tag", None)
+        module.install_reviewed("install", "generation", 1000, 1000, "", contents)
+        assert "python-bytecode.json" not in module.install_generation.call_args.args[3]
+        return
+
+    with pytest.raises(ValueError, match="conflicts with|could not be compiled"):
+        module.install_reviewed("install", "generation", 1000, 1000, "", contents)
+    assert not administrator.exists()
 
 
 @pytest.mark.parametrize("case", ["alias", "multiple", "generation", "helper"])

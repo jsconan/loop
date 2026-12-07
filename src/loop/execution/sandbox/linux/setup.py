@@ -3,6 +3,9 @@
 import hashlib
 import json
 import os
+import py_compile
+import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,7 @@ from ....constants import (
     NATIVE_MANAGEMENT_TIMEOUT_SECONDS,
     NATIVE_UNIT_PREFIX,
 )
+from ....utils.json import load_unique_json
 from .admission import GenerationAdmission
 from .catalog import runtime_catalog
 from .constants import (
@@ -31,10 +35,12 @@ from .constants import (
     MANAGEMENT_RECORD_NAME,
     NATIVE_RESERVATIONS_DIRECTORY_NAME,
     OUTPUT_VIEW_FILENAME,
+    PACKAGE_ARTIFACT_PREFIX,
     PACKAGE_NAMESPACE,
     PROC_UID_MAP_PATH,
     RECEIVER_FILENAME,
     SYSTEM_PYTHON_PATH,
+    SYSTEM_RUNTIME_DIRECTORY,
     SYSTEMD_SLICE_UNIT_SUFFIX,
     UNINSTALLER_FILENAME,
 )
@@ -47,6 +53,7 @@ from .host import (
     require_reviewed_bubblewrap_bytes,
 )
 from .installation import (
+    MAX_RETAINED_BYTES,
     generation_limits,
     reserve_generation,
     stage_generation_files,
@@ -69,6 +76,7 @@ _MAX_SETUP_ERROR_REPORT_BYTES = 4_096
 _SETUP_ACTION_TIMEOUT_SECONDS = 30.0
 _MAX_SETUP_INPUT_BYTES = 34 * 1024 * 1024
 _SETUP_AUTHENTICATION_TIMEOUT_SECONDS = 120
+_BYTECODE_RECORD = "python-bytecode.json"
 
 
 def _directory(path):
@@ -88,6 +96,87 @@ def _directory(path):
         != constants.READ_ONLY_EXECUTABLE_FILE_MODE
     ):
         raise ValueError("Setup directory lacks required runtime read/traversal authority.")
+
+
+def _runtime_bytecode(contents: dict[str, bytes], *, recover: bool) -> dict[str, bytes]:
+    """Compile reviewed sources, or recover the original caches for partial removal."""
+    sources = {
+        name: data
+        for name, data in contents.items()
+        if name.startswith(PACKAGE_ARTIFACT_PREFIX) and name.endswith(".py")
+    }
+    if not sources or sys.implementation.cache_tag is None:
+        return contents
+    if _BYTECODE_RECORD in contents:
+        raise ValueError("Reviewed setup conflicts with the generated Python cache record.")
+
+    record = _DIRECTORY / _BYTECODE_RECORD
+    digests = {name: hashlib.sha256(data).hexdigest() for name, data in sources.items()}
+    if recover and (record.exists() or record.is_symlink()):
+        bound = bind_host_file(record)
+        if (
+            bound.path != record
+            or stat.S_IMODE(bound.identity[2]) != constants.READ_ONLY_FILE_MODE
+            or bound.identity[4] > MAX_RETAINED_BYTES
+        ):
+            raise ValueError("Invalid protected Python cache record.")
+        with bound.open_verified() as descriptor:
+            data = os.pread(descriptor, bound.identity[4] + 1, 0)
+        value = load_unique_json(data, duplicate_message="Duplicate Python cache record field.")
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"tag", "sources", "bytecode"}
+            or not isinstance(value["tag"], str)
+            or re.fullmatch(r"[A-Za-z0-9_-]{1,32}", value["tag"]) is None
+            or value["sources"] != digests
+            or not isinstance(value["bytecode"], dict)
+            or value["bytecode"].keys() != sources.keys()
+            or any(not isinstance(item, str) for item in value["bytecode"].values())
+        ):
+            raise ValueError("Python cache record differs from the reviewed sources.")
+        tag = value["tag"]
+        compiled = {name: bytes.fromhex(item) for name, item in value["bytecode"].items()}
+    else:
+        tag = sys.implementation.cache_tag
+        compiled = {}
+        with tempfile.TemporaryDirectory(
+            prefix="loop-native-bytecode-", dir=SYSTEM_RUNTIME_DIRECTORY
+        ) as directory:
+            source = Path(directory) / "source.py"
+            target = Path(directory) / "cache.pyc"
+            for name, payload in sources.items():
+                source.write_bytes(payload)
+                try:
+                    py_compile.compile(
+                        source,
+                        cfile=target,
+                        dfile=str(_DIRECTORY / name),
+                        doraise=True,
+                        optimize=0,
+                        invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+                    )
+                except py_compile.PyCompileError as error:
+                    raise ValueError("Reviewed Python source could not be compiled.") from error
+                compiled[name] = target.read_bytes()
+        data = json.dumps(
+            {
+                "tag": tag,
+                "sources": digests,
+                "bytecode": {name: item.hex() for name, item in compiled.items()},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("ascii")
+
+    cache = {
+        str(path.with_name("__pycache__") / f"{path.stem}.{tag}.pyc"): item
+        for name, item in compiled.items()
+        for path in (Path(name),)
+    }
+    if cache.keys() & contents.keys():
+        raise ValueError("Reviewed setup conflicts with generated Python bytecode.")
+    # Publish recovery evidence before any interpreter-specific files.
+    return {_BYTECODE_RECORD: data, **contents, **cache}
 
 
 def install_reviewed(
@@ -155,6 +244,7 @@ def install_reviewed(
                     validate_generation_catalog(_DIRECTORY, contents, executables)
                     if contents["helper"] != partial_bubblewrap_bytes(_DIRECTORY):
                         raise ValueError("Reviewed partial Bubblewrap helper changed.")
+                    contents = _runtime_bytecode(contents, recover=True)
                     sources, source = runtime_policy_sources(_DIRECTORY, generation)
                     lock = bind_host_file(_DIRECTORY / MANAGEMENT_LOCK_FILENAME)
                     compiler = bind_host_file(_DIRECTORY / COMPILER_LOCK_FILENAME)
@@ -217,6 +307,7 @@ def install_reviewed(
     slice_sources = config.unit_sources()
     validate_generation_catalog(_DIRECTORY, contents, executables)
     require_reviewed_bubblewrap_bytes(contents["helper"])
+    compiled_contents = _runtime_bytecode(contents, recover=False)
     sources, source = runtime_policy_sources(_DIRECTORY, generation)
     deadline = time.monotonic() + _SETUP_ACTION_TIMEOUT_SECONDS
     record = _DIRECTORY / MANAGEMENT_RECORD_NAME
@@ -261,7 +352,9 @@ def install_reviewed(
             raise ValueError("Partial installation reservation differs from reviewed generation.")
         original_reservation = bind_host_file(retained[0])
         generation_limits(original_reservation, generation)
-        cleanup_contents = {**contents, "helper": partial_bubblewrap_bytes(_DIRECTORY)}
+        cleanup_contents = _runtime_bytecode(
+            {**contents, "helper": partial_bubblewrap_bytes(_DIRECTORY)}, recover=True
+        )
         clean_unrecorded_installation(
             GenerationAdmission(
                 generation,
@@ -288,7 +381,7 @@ def install_reviewed(
     verify_uninstalled(_DIRECTORY, deadline)
     reservation = reserve_generation(reservations, lock, generation)
     catalog = {
-        **contents,
+        **compiled_contents,
         placeholder.path.name: slice_sources[placeholder.path.name].encode(),
         **_SEEDS,
     }
