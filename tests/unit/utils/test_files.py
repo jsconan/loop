@@ -5,8 +5,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from loop.utils.files import is_binary_file, write_text_atomically
+from loop.utils.files import create_binary_file, is_binary_file, write_text_atomically
 from loop.utils.hashing import sha256_digest
+
+
+def publish_file(publish):
+    """Publish test data once the filesystem utility has verified its file slot."""
+    publish()
 
 
 @pytest.mark.parametrize("field", ["expected_parent_device", "expected_parent_inode"])
@@ -27,6 +32,76 @@ def test_is_binary_file_detects_nul_bytes_within_its_bounded_probe(tmp_path):
 
     assert is_binary_file(binary) is True
     assert is_binary_file(text, probe_bytes=4) is False
+
+
+def test_create_binary_file_never_replaces_an_existing_destination(tmp_path):
+    """Publish completed bytes exclusively and remove provisional data when publication fails."""
+    info = tmp_path.stat()
+    identity = (info.st_dev, info.st_ino)
+    stage = tmp_path / "stage"
+    stage.mkdir(mode=0o700)
+    target = tmp_path / "artifact"
+    with create_binary_file(target, identity, stage, commit=publish_file) as output:
+        output.write(b"\0artifact")
+        assert not target.exists()
+    assert target.read_bytes() == b"\0artifact"
+    with (
+        pytest.raises(RuntimeError, match="creation was cancelled"),
+        create_binary_file(target, identity, stage, commit=publish_file) as output,
+    ):
+        output.write(b"different")
+    assert list(stage.iterdir()) == []
+    assert target.read_bytes() == b"\0artifact"
+
+
+@pytest.mark.parametrize("change", ["parent", "linked", "replaced"])
+def test_create_binary_file_rejects_rebound_authority(tmp_path, change):
+    """A changed directory or staged inode cannot publish bytes to the selected name."""
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    info = parent.stat()
+    stage = tmp_path / "stage"
+    stage.mkdir(mode=0o700)
+    with (
+        pytest.raises(RuntimeError, match="changed"),
+        create_binary_file(
+            parent / "artifact",
+            (info.st_dev, info.st_ino),
+            stage,
+            commit=publish_file,
+        ) as output,
+    ):
+        output.write(b"bytes")
+        temporary = next(stage.iterdir())
+        if change == "parent":
+            parent.rename(tmp_path / "original")
+            parent.mkdir()
+        elif change == "linked":
+            (parent / "linked").hardlink_to(temporary)
+        else:
+            temporary.unlink()
+            temporary.write_bytes(b"foreign")
+    assert not (parent / "artifact").exists()
+    if change == "replaced":
+        assert temporary.read_bytes() == b"foreign"
+
+
+@pytest.mark.parametrize("reason", ["device", "permissions"])
+def test_create_binary_file_requires_protected_staging_on_the_target_device(tmp_path, reason):
+    """Refuse publication if the staging directory has no private compatible authority."""
+    target = tmp_path / "target"
+    stage = tmp_path / "stage"
+    stage.mkdir(mode=0o700)
+    info = tmp_path.stat()
+    if reason == "permissions":
+        stage.chmod(0o770)
+    device = info.st_dev + (reason == "device")
+    with (
+        pytest.raises(OSError, match="not privately controlled on this device"),
+        create_binary_file(target, (device, info.st_ino), stage, commit=publish_file),
+    ):
+        pytest.fail("An unqualified staging directory opened")
+    assert not target.exists() and list(stage.iterdir()) == []
 
 
 def test_write_text_atomically_creates_and_replaces_expected_files(tmp_path):

@@ -46,6 +46,7 @@ __all__ = [
     "close_awaitable",
     "content_digest",
     "content_identity",
+    "create_binary_file",
     "current_interaction_correlation",
     "data_url",
     "decode_content_cursor",
@@ -148,7 +149,7 @@ from .dates import (
     validate_timezone,
     validate_timezone_selector,
 )
-from .files import is_binary_file, write_text_atomically
+from .files import create_binary_file, is_binary_file, write_text_atomically
 from .generation import GenerationStop, GenerationWatchdog
 from .hashing import matches_digest, payload_digest, sha256_digest
 from .identifiers import new_uuid
