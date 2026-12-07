@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 _MAX_METADATA_BYTES = 64 * 1024
 _MAX_INSTALLATION_ENTRIES = 1024
+_MAX_LAUNCHER_HEADER_BYTES = 4096
 _MAKE_WORD = re.compile(r"[A-Za-z0-9_.-]+")
 _MAKE_CONTROL_ENVIRONMENT = frozenset({"MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES"})
 _REQUEST_PATH_NAMES = (
@@ -71,7 +72,7 @@ def linked_project_installations(
         may_inspect (Callable[[Path, bool], bool]): Current permission to inspect a path.
             The second argument selects directory listing or file reading.
         launchers (Collection[str] | None): Literal child-command hints. When supplied, offer
-            only links identified by those named launchers.
+            only links identified by those named launchers or by their own installation.
 
     Returns:
         dict[Path, list[WorkspaceExecutableLink]]: Candidate bin/lib installations with
@@ -179,22 +180,36 @@ def workspace_shell_programs(
         return None
 
 
-def _launcher_interpreter(
+def _launcher_runtime(
     workspace: Path,
     launcher: Path,
     may_read: Callable[[Path], bool],
-) -> str | None:
-    """Read one executable launcher for an absolute interpreter reference."""
+) -> tuple[bool, str | None]:
+    """Identify an executable's own installation or its explicit absolute interpreter."""
     try:
         if not may_read(launcher) or not os.access(launcher, os.X_OK):
-            return None
-        content = _read_workspace_file(workspace, launcher, may_read)
+            return False, None
+        details = launcher.lstat()
+        if not stat.S_ISREG(details.st_mode):
+            return False, None
+        if details.st_nlink > 1:
+            # A matching executable is an installation hint. Its contents cannot be
+            # read here because another name for the same inode may be protected.
+            return True, None
+        content = _read_workspace_file(
+            workspace, launcher, may_read, prefix_bytes=_MAX_LAUNCHER_HEADER_BYTES
+        )
     except (OSError, RuntimeError, ValueError):
-        return None
-    if not content or not content.startswith(b"#!"):
-        return None
-    words = content.partition(b"\n")[0][2:].split(maxsplit=1)
-    return os.fsdecode(words[0]) if words and words[0].startswith(b"/") else None
+        return False, None
+    if not content:
+        return False, None
+    if not content.startswith(b"#!"):
+        return True, None
+    line, boundary, _ = content.partition(b"\n")
+    if not boundary and len(content) == _MAX_LAUNCHER_HEADER_BYTES:
+        return False, None
+    words = line[2:].split(maxsplit=1)
+    return False, os.fsdecode(words[0]) if words and words[0].startswith(b"/") else None
 
 
 def workspace_tool_links(
@@ -213,8 +228,8 @@ def workspace_tool_links(
         workspace (Path): Canonical active checkout.
         may_inspect (Callable[[Path, bool], bool]): Current permission to inspect a path.
             The second argument selects directory listing or file reading.
-        launchers (Collection[str] | None): When supplied, intersect the available links
-            with those named directly or used as interpreters by these local executables.
+        launchers (Collection[str] | None): When supplied, select links named directly, used
+            as interpreters, or belonging to the installation of a named executable.
 
     Returns:
         tuple[str, ...]: Absolute executable link spellings in deterministic order.
@@ -245,6 +260,8 @@ def workspace_tool_links(
                     descriptor = os.open(directory.name, flags, dir_fd=parent)
             except (FileNotFoundError, NotADirectoryError, PermissionError):
                 continue
+            installation_links = set()
+            installation_selected = False
             try:
                 with os.scandir(descriptor) as entries:
                     for count, entry in enumerate(entries):
@@ -252,15 +269,18 @@ def workspace_tool_links(
                             return ()
                         linked = entry.is_symlink()
                         if linked:
-                            links.add(str(directory / entry.name))
-                            if len(links) > limit:
+                            installation_links.add(str(directory / entry.name))
+                            if len(links) + len(installation_links) > limit:
                                 return ()
                         if launchers is not None and entry.name in launchers:
                             path = directory / entry.name
                             if linked:
                                 identified.add(str(path))
                             elif entry.is_file(follow_symlinks=False):
-                                interpreter = _launcher_interpreter(workspace, path, may_read)
+                                installation, interpreter = _launcher_runtime(
+                                    workspace, path, may_read
+                                )
+                                installation_selected |= installation
                                 if (
                                     interpreter is not None
                                     and Path(interpreter).parent == directory
@@ -268,6 +288,9 @@ def workspace_tool_links(
                                     identified.add(interpreter)
             finally:
                 os.close(descriptor)
+            links.update(installation_links)
+            if installation_selected:
+                identified.update(installation_links)
     except (OSError, RuntimeError):
         return ()
     return tuple(sorted(links if launchers is None else links & identified))
@@ -721,21 +744,23 @@ def _read_workspace_file(
     workspace: Path,
     path: Path,
     may_read: Callable[[Path], bool],
+    *,
+    prefix_bytes: int | None = None,
 ) -> bytes | None:
-    """Read a bounded stable regular workspace file without following path components."""
+    """Read bounded metadata or a stable prefix without following workspace path components."""
     if not may_read(path):
         return None
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         return None
-    if before.st_size > _MAX_METADATA_BYTES:
+    if prefix_bytes is None and before.st_size > _MAX_METADATA_BYTES:
         return None
     descriptor = open_selected_file(workspace, path, (before.st_dev, before.st_ino))
     try:
         bound = os.fstat(descriptor)
         if not may_read(path):
             return None
-        content = os.read(descriptor, _MAX_METADATA_BYTES + 1)
+        content = os.read(descriptor, prefix_bytes or _MAX_METADATA_BYTES + 1)
         latest = os.fstat(descriptor)
         if len(content) > _MAX_METADATA_BYTES or (
             bound.st_size,

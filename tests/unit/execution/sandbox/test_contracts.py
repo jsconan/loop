@@ -19,7 +19,6 @@ from loop.execution.sandbox import (
 )
 from loop.execution.sandbox.contracts import (
     NATIVE_REQUEST_FIELDS,
-    normalize_egress_origin,
     resolve_selected_executable,
 )
 
@@ -124,6 +123,7 @@ def test_native_wire_field_declaration_matches_request():
         "policy_read_roots",
         "backend_options",
         "reviewed_backend_options",
+        "forbidden_backend_options",
     }
 
 
@@ -312,48 +312,6 @@ def test_local_network_deny_is_exact_and_preserves_default_approval(tmp_path):
         request(tmp_path, network=True, local_network=False)
 
 
-@pytest.mark.parametrize(
-    ("value", "canonical"),
-    [
-        ("https://EXAMPLE.com", "https://example.com"),
-        ("http://example.com:8080", "http://example.com:8080"),
-        ("https://[2001:db8::1]", "https://[2001:db8::1]"),
-        ("http://127.0.0.1", "http://127.0.0.1"),
-    ],
-)
-def test_egress_origin_normalizes_exact_http_authorities(value, canonical):
-    """Origin grants use one stable HTTP authority without request content."""
-    assert normalize_egress_origin(value) == canonical
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        None,
-        "https://x/after",
-        "https://user:x@host",
-        "https://host?x=1",
-        "https://host#part",
-        "https://host:0",
-        "https://host:443",
-        "https://host:99999",
-        "https://001.002.003.004",
-        "https://host.",
-        "https://a..b",
-        "https://-bad",
-        "https://host%25alias",
-        "ftp://host",
-        "https://é.example",
-        "https://" + "x" * 256,
-        " https://host",
-    ],
-)
-def test_egress_origin_rejects_ambiguous_or_unsupported_spelling(value):
-    """Malformed origins never become a broader grant through URL parsing."""
-    with pytest.raises(ValueError):
-        normalize_egress_origin(value)
-
-
 def test_egress_grant_binds_wire_and_remembered_signature(tmp_path):
     """A mediated grant survives wire restoration without reusing a plain command approval."""
     origin = "https://example.com"
@@ -371,6 +329,30 @@ def test_egress_grant_binds_wire_and_remembered_signature(tmp_path):
         request(tmp_path, network=True, egress_origins=(origin,))
     with pytest.raises(ValueError):
         request(tmp_path, egress_origins=(origin, origin))
+
+
+def test_native_live_origin_review_round_trips_as_an_optional_regular_scope(tmp_path):
+    """Only an ordinary command with no other network grant can bind live review."""
+    live = request(tmp_path, review_egress=True)
+    plain = request(tmp_path)
+    assert SandboxRequest.from_wire(live.to_wire()) == live
+    assert "review_egress" not in json.loads(plain.to_wire())["request"]
+    with pytest.raises(TypeError, match="live origin review flag"):
+        request(tmp_path, review_egress=1)
+    payload = json.loads(live.to_wire())
+    payload["request"]["review_egress"] = "true"
+    with pytest.raises(ValueError, match="boolean authority"):
+        SandboxRequest.from_wire(json.dumps(payload).encode())
+    for conflicting in (
+        {"network": True},
+        {"egress_origins": ("https://example.com",)},
+        {"ingress_port": 8080},
+        {"terminal": True},
+    ):
+        with pytest.raises(
+            ValueError, match="Live origin review requires a scoped regular command"
+        ):
+            request(tmp_path, review_egress=True, **conflicting)
 
 
 def test_native_output_stream_flag_round_trips_without_changing_approval(tmp_path):

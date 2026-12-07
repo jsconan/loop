@@ -13,12 +13,12 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -37,11 +37,12 @@ _EJECT_LOCAL_SOCKET_VOLUME = macos_backend._eject_local_socket_volume
 
 
 @pytest.fixture(autouse=True)
-def macos_environment(monkeypatch, tmp_path, request):
+def macos_environment(monkeypatch, tmp_path, request, portable_directory_inventory):
     """Keep macOS backend unit tests independent of native host services."""
     local_root = tmp_path.parent / "local-sockets"
     local_root.mkdir(mode=0o700)
     monkeypatch.setattr(macos_backend, "_PRIVATE_TEMP_ROOT", tmp_path.parent)
+    monkeypatch.setattr(macos_backend, "_PACKAGE_CA_BUNDLES", ())
     original_stat = Path.stat
 
     def fake_volume_stat(path, *args, **kwargs):
@@ -63,6 +64,7 @@ def macos_environment(monkeypatch, tmp_path, request):
     )
     monkeypatch.setattr(macos_backend, "_eject_local_socket_volume", lambda _volume: None)
     monkeypatch.setattr(macos_backend, "SynchronizationBroker", MagicMock())
+    monkeypatch.setattr("loop.utils.process.os.pidfd_open", None, raising=False)
     monkeypatch.setattr(
         "loop.utils.process.os.waitid",
         lambda _kind, pid, _options: SimpleNamespace(si_pid=pid),
@@ -114,7 +116,7 @@ def request(root: Path, **changes) -> SandboxRequest:
         "network": False,
         "local_network": False,
         "environment": {"PATH": os.environ["PATH"], "LANG": "C"},
-        "policy_version": "macos-seatbelt-v6",
+        "policy_version": "macos-seatbelt-v7",
         "deadline": time.monotonic() + 30,
         "workspace_id": "test",
     }
@@ -1253,7 +1255,19 @@ def test_uncertain_socket_qualification_is_retained_before_concurrent_close(monk
     assert remove.call_args.args[:2] == (pending.device, pending.marker)
 
 
-@pytest.mark.parametrize("case", ["available", "refused", "exception", "no-scratch"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "available",
+        "refused",
+        "exception",
+        "no-scratch",
+        "expired",
+        "cancelled",
+        "before-spawn",
+        "settled-cancelled",
+    ],
+)
 def test_optional_macos_egress_qualification_requires_exact_native_socket(
     monkeypatch, tmp_path, case
 ):
@@ -1273,21 +1287,59 @@ def test_optional_macos_egress_qualification_requires_exact_native_socket(
     listener = MagicMock()
     monkeypatch.setattr(macos_backend.socket, "socket", MagicMock(return_value=listener))
     result = MagicMock(returncode=0 if case == "available" else 1)
-    run = MagicMock(return_value=result)
-    if case == "exception":
-        run.side_effect = OSError("native probe unavailable")
-    monkeypatch.setattr(macos_backend.subprocess, "run", run)
+    result.wait.return_value = result.returncode
+    spawn = MagicMock(return_value=result)
+    stop = Event()
+    kill = MagicMock()
+    monkeypatch.setattr(macos_backend, "kill_process_group", kill)
+    if case in {"expired", "cancelled"}:
+        now = [native.deadline - 0.01]
+        monkeypatch.setattr(macos_backend.time, "monotonic", lambda: now[0])
 
-    backend._qualify_mediated_egress(native)
+        def wait(**_options):
+            """Settle only after the backend has stopped waiting for a stalled probe."""
+            if kill.called:
+                return -9
+            now[0] = native.deadline if case == "expired" else now[0]
+            if case == "cancelled":
+                stop.set()
+            raise subprocess.TimeoutExpired("probe", 0.01)
+
+        result.returncode = None
+        result.wait.side_effect = wait
+    elif case == "settled-cancelled":
+
+        def finish(**_options):
+            """Settle successfully after the parent has stopped the attempt."""
+            stop.set()
+            return 0
+
+        result.wait.side_effect = finish
+    elif case == "before-spawn":
+
+        def prepare(*_args, **_kwargs):
+            """Stop the attempt while the native profile is being prepared."""
+            stop.set()
+            return "probe profile"
+
+        monkeypatch.setattr(macos_backend, "_profile", prepare)
+    if case == "exception":
+        spawn.side_effect = OSError("native probe unavailable")
+    monkeypatch.setattr(macos_backend.subprocess, "Popen", spawn)
+
+    backend._qualify_mediated_egress(native, stop.is_set)
 
     assert (SandboxCapability.MEDIATED_EGRESS in backend.capabilities) is (case == "available")
-    if case in {"available", "refused"}:
-        probe = run.call_args.args[0]
+    if case in {"available", "refused", "expired", "cancelled", "settled-cancelled"}:
+        probe = spawn.call_args.args[0]
         assert probe[0] == "/usr/bin/sandbox-exec"
         assert "(remote unix-socket (literal " in probe[2]
         assert "cross-use" in probe[-1]
+        if case in {"expired", "cancelled"}:
+            assert 0 < result.wait.call_args_list[0].kwargs["timeout"] <= 0.011
+            kill.assert_called_once_with(result)
     else:
-        assert not run.called if case == "no-scratch" else run.called
+        assert not spawn.called if case in {"no-scratch", "before-spawn"} else spawn.called
     backend.close()
 
 
@@ -1737,6 +1789,7 @@ def run_with_log(
     log_error=None,
     expire_after_wait=False,
     later_records=None,
+    on_log_start=None,
     returncode=1,
 ):
     """Run the public backend with one completed child and one log query."""
@@ -1751,6 +1804,8 @@ def run_with_log(
             return command
         if log_error is not None:
             raise log_error
+        if on_log_start is not None:
+            on_log_start()
         if launches == 2:
             return log_process
         return LogProcess(later_records) if later_records is not None else log_process.clone()
@@ -1852,6 +1907,43 @@ def test_backend_builds_profile_and_runs_child(monkeypatch, tmp_path):
     assert "LOOP_SYNC_SOCKET" not in popen.call_args.kwargs["env"]
 
 
+@pytest.mark.parametrize(
+    "state", ["file", "missing", "directory", "linked", "writable", "alias", "denied"]
+)
+def test_backend_limits_package_ca_bundles_to_exact_public_files(monkeypatch, tmp_path, state):
+    """Only a canonical unaliased bundle outside hard denials gets an exact read rule."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    parent = tmp_path / "certificates"
+    parent.mkdir()
+    path = parent / "cert.pem"
+    if state == "directory":
+        path.mkdir()
+    elif state != "missing":
+        path.write_text("public trust material", encoding="ascii")
+        path.chmod(0o644)
+        if state == "linked":
+            (parent / "linked").hardlink_to(path)
+        elif state == "writable":
+            path.chmod(0o666)
+        elif state == "alias":
+            alias = tmp_path / "alias"
+            alias.symlink_to(parent, target_is_directory=True)
+            path = alias / path.name
+    monkeypatch.setattr(macos_backend, "_PACKAGE_CA_BUNDLES", (path,))
+    popen = MagicMock(return_value=Process())
+    monkeypatch.setattr(macos_backend.subprocess, "run", MagicMock(return_value=Process()))
+    monkeypatch.setattr(macos_backend.subprocess, "Popen", popen)
+    owner = MacOSSeatbeltBackend()
+    result = owner.run(request(workspace, hard_denied_paths=(path,) if state == "denied" else ()))
+    assert result.outcome is SandboxOutcome.COMPLETED
+    assert path in owner.system_read_roots
+    profile = popen.call_args.args[0][2]
+    predicate = f'(require-all (literal "{path}") (vnode-type REGULAR-FILE))'
+    assert (f"(allow file-read* {predicate})" in profile) is (state == "file")
+    assert f'(subpath "{parent}")' not in profile
+
+
 def test_unknown_option_cannot_run_under_a_weaker_profile(tmp_path):
     """An unsupported native resource refuses execution even for direct backend callers."""
     result = MacOSSeatbeltBackend().run(request(tmp_path, backend_options=("unknown",)))
@@ -1870,6 +1962,7 @@ def test_backend_adds_only_the_requested_host_compatibility_rules(
     backend = MacOSSeatbeltBackend()
     assert {
         "account_lookup",
+        "http_proxy",
         "process_pools",
     } == set(backend.backend_options)
     result = backend.run(
@@ -1892,7 +1985,7 @@ def test_backend_adds_only_the_requested_host_compatibility_rules(
     ) is lookup
     assert "(allow ipc-posix-sem)" not in profile
     assert ("(allow ipc-posix-sem (semaphore-owner same-sandbox))" in profile) is pools
-    assert ('(allow sysctl-read (sysctl-name "kern.sysv.semmns"))' in profile) is pools
+    assert '(allow sysctl-read (sysctl-name "kern.sysv.semmns"))' in profile
     assert "(allow network*)" not in profile
     assert "LOOP_LOCAL_SOCKET_DIR" not in popen.call_args.kwargs["env"]
 
@@ -1934,12 +2027,31 @@ def test_backend_scopes_attempt_local_unix_sockets(monkeypatch, tmp_path, local_
 
 
 @pytest.mark.parametrize(
-    "case", ["missing-authority", "unqualified", "approved", "interrupted", "lost-authority"]
+    "case",
+    [
+        "missing-authority",
+        "unqualified",
+        "approved",
+        "interrupted",
+        "lost-authority",
+        "standard-http",
+        "http-without-egress",
+        "managed-deny",
+        "live-review",
+        "live-unqualified",
+        "live-incompatible",
+        "legacy-review",
+        "no-default-bridge",
+    ],
 )
 def test_backend_mediated_egress_uses_one_private_native_proxy(monkeypatch, tmp_path, case):
     """A mediated request needs exact policy authority and a scoped native broker path."""
     native = MacOSSeatbeltBackend()
-    monkeypatch.setattr(native, "_qualify_mediated_egress", lambda _request: case != "unqualified")
+    monkeypatch.setattr(
+        native,
+        "_qualify_mediated_egress",
+        lambda _request, _cancelled: not case.endswith("unqualified"),
+    )
     popen = MagicMock(return_value=Process())
     monkeypatch.setattr(macos_backend.subprocess, "Popen", popen)
     monkeypatch.setattr(
@@ -1953,15 +2065,26 @@ def test_backend_mediated_egress_uses_one_private_native_proxy(monkeypatch, tmp_
     broker.__enter__.return_value = broker
     monkeypatch.setattr(macos_backend, "MacOSNetworkBroker", broker_factory)
     authority = MagicMock()
+    review = MagicMock() if case.startswith("live-") or case == "legacy-review" else None
+    no_origins = {"http-without-egress", "live-review", "live-unqualified", "legacy-review"}
     value = request(
         tmp_path,
         local_network=False,
-        egress_origins=("https://example.com",),
+        egress_origins=() if case in no_origins else ("https://example.com",),
+        backend_options={
+            "standard-http": ("http_proxy",),
+            "http-without-egress": ("http_proxy",),
+            "legacy-review": ("process_pools",),
+        }.get(case, ()),
     )
+    if case in {"managed-deny", "no-default-bridge"}:
+        forbidden = ("http_proxy",) if case == "managed-deny" else ("http_proxy", "process_pools")
+        value = replace(value, forbidden_backend_options=forbidden)
 
     result = (
         native.run(
             value,
+            review_origin=review,
             **(
                 {}
                 if case == "missing-authority"
@@ -1976,7 +2099,19 @@ def test_backend_mediated_egress_uses_one_private_native_proxy(monkeypatch, tmp_
         )
     )
 
-    if case in {"missing-authority", "unqualified", "lost-authority"}:
+    if case == "http-without-egress":
+        assert result.outcome is SandboxOutcome.UNSUPPORTED
+        assert "requires egress_origins" in result.detail
+        popen.assert_not_called()
+    elif case == "live-incompatible":
+        assert result.outcome is SandboxOutcome.INVALID
+        assert "requires a scoped regular command" in result.detail
+        popen.assert_not_called()
+    elif case == "live-unqualified":
+        assert result.outcome is SandboxOutcome.COMPLETED
+        broker_factory.assert_not_called()
+        assert "https_proxy" not in popen.call_args.kwargs["env"]
+    elif case in {"missing-authority", "unqualified", "lost-authority"}:
         assert (
             result.outcome is SandboxOutcome.UNAVAILABLE or result.outcome is SandboxOutcome.INVALID
         )
@@ -1993,10 +2128,158 @@ def test_backend_mediated_egress_uses_one_private_native_proxy(monkeypatch, tmp_
         environment = popen.call_args.kwargs["env"]
         socket_path = broker_factory.call_args.args[1]
         assert f'(remote unix-socket (literal "{socket_path}"))' in profile
+        if review is not None:
+            assert broker_factory.call_args.kwargs["review_origin"] is review
+        if case == "no-default-bridge":
+            assert "BASH_ENV" not in environment
+            assert "kern.sysv.semmns" not in profile
+            assert "(remote tcp" not in profile
+            native.close()
+            return
+        library = Path(environment["BASH_ENV"]).with_suffix(".dylib")
+        startup = library.with_suffix(".sh")
         assert environment["https_proxy"] == f"socks5h://localhost{socket_path}"
+        assert (library.parent != socket_path.parent) is (case == "managed-deny")
+        assert environment["BASH_ENV"] == str(startup)
+        assert f'(literal "{library}")' in profile
+        assert f'(literal "{startup}")' in profile
+        assert f"export DYLD_INSERT_LIBRARIES={library}" in popen.call_args.args[0][-3]
+        assert popen.call_args.args[0][-1] == value.execution_source
+        assert "(remote tcp" not in profile
         assert environment["NO_PROXY"] == ""
         assert "LOOP_LOCAL_SOCKET_DIR" not in environment
     native.close()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_missing_bridge_refuses_its_explicit_capability_but_preserves_offline_commands(
+    monkeypatch, tmp_path, explicit
+):
+    """Keep the original sandbox for ordinary commands when optional bridge setup fails."""
+    popen = MagicMock(return_value=Process())
+    failure = OSError("Compatibility library unavailable.")
+    monkeypatch.setattr(macos_backend, "prepare_proxy_bridge", MagicMock(side_effect=failure))
+    monkeypatch.setattr(macos_backend.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        macos_backend.subprocess,
+        "run",
+        MagicMock(return_value=MagicMock(returncode=0, stderr="")),
+    )
+    with closing(MacOSSeatbeltBackend()) as native:
+        monkeypatch.setattr(native, "_qualify_mediated_egress", MagicMock(return_value=True))
+        value = request(
+            tmp_path,
+            write_roots=(),
+            backend_options=("http_proxy",) if explicit else (),
+            egress_origins=("https://example.com",) if explicit else (),
+        )
+        result = native.run(value, policy_authority=MagicMock(), approved_revision=7)
+
+    if explicit:
+        assert result.outcome is SandboxOutcome.UNAVAILABLE
+        assert result.detail == str(failure)
+        popen.assert_not_called()
+    else:
+        assert result.outcome is SandboxOutcome.COMPLETED
+        assert "BASH_ENV" not in popen.call_args.kwargs["env"]
+        assert "kern.sysv.semmns" not in popen.call_args.args[0][2]
+
+
+def test_cancelled_origin_probe_never_launches_the_command(monkeypatch, tmp_path):
+    """Cancel an attempt while its independent qualification is settling."""
+    stopped = Event()
+    spawn = Mock()
+    monkeypatch.setattr(macos_backend.subprocess, "Popen", spawn)
+
+    def qualify(_request, cancelled):
+        """Report cancellation to the parent from the qualification worker."""
+        assert not cancelled()
+        stopped.set()
+        assert cancelled()
+        return False
+
+    with closing(MacOSSeatbeltBackend()) as native:
+        monkeypatch.setattr(native, "_qualify_mediated_egress", qualify)
+        result = native.run(
+            request(tmp_path, egress_origins=("https://example.com",)),
+            cancellation_event=stopped,
+            policy_authority=Mock(),
+            approved_revision=1,
+        )
+    assert result.outcome is SandboxOutcome.CANCELLED
+    spawn.assert_not_called()
+
+
+def test_inventory_refusal_stops_the_origin_probe_before_joining(monkeypatch, tmp_path):
+    """Stop the independent qualification before its executor is asked to join."""
+
+    class ProbeExecutor:
+        """Model an owned waiting worker without relying on elapsed time."""
+
+        def __enter__(self):
+            """Provide one executor for the attempt's probe."""
+            return self
+
+        def submit(self, _function, _request, cancelled):
+            """Keep the supplied cancellation check through executor shutdown."""
+            self.cancelled = cancelled
+            assert not cancelled()
+            return Mock()
+
+        def __exit__(self, *_exception):
+            """Observe retirement before waiting for the owned worker."""
+            assert self.cancelled()
+
+    monkeypatch.setattr(macos_backend, "ThreadPoolExecutor", lambda **_options: ProbeExecutor())
+    inventory = Mock(side_effect=ValueError("Inventory authority changed."))
+    monkeypatch.setattr(macos_backend, "_inspect_granted_roots", inventory)
+    with closing(MacOSSeatbeltBackend()) as native:
+        result = native.run(
+            request(tmp_path, egress_origins=("https://example.com",)),
+            policy_authority=Mock(),
+            approved_revision=1,
+        )
+    assert result.outcome is SandboxOutcome.INVALID
+    assert result.detail == "Inventory authority changed."
+
+
+def test_backend_uses_a_private_cleanup_endpoint_without_network_or_process_pools(
+    monkeypatch, tmp_path
+):
+    """A generated output cleanup service supplies just its own Unix address."""
+    (tmp_path / ".git").mkdir()
+    ignore = tmp_path / ".gitignore"
+    ignore.write_text("/output/\n", encoding="utf-8")
+    ignore.chmod(0o600)
+    (tmp_path / "output" / ".agents" / "skills").mkdir(parents=True)
+    endpoints = []
+    popen = MagicMock(return_value=Process())
+    monkeypatch.setattr(macos_backend.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        macos_backend.subprocess,
+        "run",
+        MagicMock(return_value=MagicMock(returncode=0, stderr="")),
+    )
+
+    @contextmanager
+    def listen(_cleanup, endpoint):
+        """Record the exact socket name the backend will protect."""
+        endpoints.append(endpoint)
+        yield
+
+    monkeypatch.setattr(macos_backend.OutputCleanup, "listen", listen)
+    with closing(MacOSSeatbeltBackend()) as native:
+        result = native.run(
+            replace(request(tmp_path), forbidden_backend_options=("process_pools",))
+        )
+
+    assert result.outcome is SandboxOutcome.COMPLETED
+    (endpoint,) = endpoints
+    profile = popen.call_args.args[0][2]
+    assert f'(allow network-outbound (remote unix-socket (literal "{endpoint}")))' in profile
+    assert "broker.sock" not in profile
+    assert "kern.sysv.semmns" not in profile
+    assert popen.call_args.kwargs["env"]["LOOP_NATIVE_OUTPUT_CLEANUP"] == "1"
 
 
 def test_backend_discovers_a_verified_system_directory_from_the_existing_probe(
@@ -2813,8 +3096,15 @@ def test_backend_revalidates_exact_executables_after_diagnostic_start(
     monitor.unregister.assert_called_once()
 
 
-def test_backend_protects_instruction_files_even_with_workspace_write_grant(monkeypatch, tmp_path):
-    """Native write policy carves instructions and skills out of writable workspace roots."""
+@pytest.mark.parametrize("scope", ["workspace", "read_only", "large"])
+def test_backend_protects_instruction_files_even_with_workspace_write_grant(
+    monkeypatch, tmp_path, scope
+):
+    """Native policy preserves controls and bounds new output rules to writable scopes."""
+    child = tmp_path / "existing"
+    child.mkdir()
+    if scope == "large":
+        monkeypatch.setattr(macos_backend, "_OUTPUT_GUARD_SOURCE_BYTES", 0)
     popen = MagicMock(return_value=Process())
     monkeypatch.setattr(
         "loop.execution.sandbox.macos.backend.subprocess.run",
@@ -2823,12 +3113,16 @@ def test_backend_protects_instruction_files_even_with_workspace_write_grant(monk
     monkeypatch.setattr("loop.execution.sandbox.macos.backend.subprocess.Popen", popen)
     monkeypatch.setattr("loop.execution.sandbox.macos.backend.kill_process_group", MagicMock())
 
-    assert MacOSSeatbeltBackend().run(request(tmp_path)).outcome is SandboxOutcome.COMPLETED
+    granted = request(tmp_path, write_roots=() if scope == "read_only" else (tmp_path,))
+    assert MacOSSeatbeltBackend().run(granted).outcome is SandboxOutcome.COMPLETED
     profile = popen.call_args.args[0][2]
     assert "(AGENTS\\.md|SKILL\\.md)" in regex_patterns(profile)
     assert "/([^/]*/)*\\.agents/skills(/[^/]*)*$" in regex_patterns(profile)
     assert "/([^/]*/)*\\.gitignore$" in regex_patterns(profile)
     assert "/([^/]*/)*\\.agentignore$" in regex_patterns(profile)
+    assert (f'(literal "{tmp_path / ".gitignore"}") (subpath "{child}")' in profile) is (
+        scope == "workspace"
+    )
     assert profile.index("(deny file-write* ") > profile.index("(allow file-write* ")
 
 
@@ -2966,7 +3260,7 @@ def test_backend_limits_baseline_reads_to_system_managed_roots(monkeypatch, tmp_
 
     backend = MacOSSeatbeltBackend()
     assert backend.automatic_tool_read_roots(tmp_path, (), ()) == ()
-    assert backend.policy_version == "macos-seatbelt-v6"
+    assert backend.policy_version == "macos-seatbelt-v7"
     assert SandboxCapability.LOCAL_NETWORK in backend.requestable_capabilities
     assert SandboxCapability.LOCAL_NETWORK not in backend.capabilities
     assert backend.scratch_prefix == "loop-seatbelt-"
@@ -3678,6 +3972,172 @@ def test_backend_skips_redundant_environment_metadata_inside_workspace(
     assert f'(literal "{config}")' not in profile
 
 
+@pytest.mark.parametrize(
+    "view", ["separate", "hard_rule", "nested", "workspace_only", "visible_skill_alias"]
+)
+def test_backend_combines_all_data_roots_in_one_proof(monkeypatch, tmp_path, view):
+    """Inspect disjoint and overlapping roots in the same proof before command entry."""
+    workspace = tmp_path / "workspace"
+    scratch = tmp_path / "private"
+    side = (workspace if view == "nested" else tmp_path) / "runtime"
+    for path in (workspace, scratch, side):
+        path.mkdir(mode=0o700)
+    roots = () if view == "workspace_only" else (side,)
+    if view == "visible_skill_alias":
+        definition = workspace / "output" / "SKILL.md"
+        definition.parent.mkdir()
+        definition.touch()
+        alias = workspace / ".agents" / "skills" / "linked" / "SKILL.md"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(definition)
+    approved = request(
+        workspace,
+        read_roots=roots,
+        scratch_root=scratch,
+        hard_denied_paths=(side / "held",) if view == "hard_rule" else (),
+        protected_instruction_names=("SKILL.md",),
+        environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(scratch)},
+    )
+    observe = MagicMock(wraps=macos_backend._inspect_granted_roots)
+    monkeypatch.setattr(macos_backend, "_inspect_granted_roots", observe)
+    monkeypatch.setattr(
+        macos_backend.subprocess, "run", MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+    )
+    monkeypatch.setattr(macos_backend.subprocess, "Popen", MagicMock(return_value=Process()))
+    monkeypatch.setattr(MacOSSeatbeltBackend, "_qualify_terminal", MagicMock())
+
+    with closing(MacOSSeatbeltBackend()) as native:
+        native.complete_qualification(approved)
+        result = native.run(approved)
+
+    assert result.outcome is SandboxOutcome.COMPLETED
+    observe.assert_called_once()
+    assert observe.call_args.args[0] == (workspace, *roots, scratch)
+
+
+def test_runtime_opening_is_discarded_when_a_link_spans_read_and_write_roots(monkeypatch, tmp_path):
+    """A prequalified read-only tree never hides a new cross-scope file alias."""
+    runtime = tmp_path / "runtime"
+    workspace = tmp_path / "workspace"
+    scratch = tmp_path / "scratch"
+    for selected in (runtime, workspace, scratch):
+        selected.mkdir()
+    installed = runtime / "library"
+    installed.touch()
+    monkeypatch.setattr(macos_backend, "installed_paths", lambda _platform: (runtime,))
+    monkeypatch.setattr(macos_backend, "closing_inventory", lambda *_args: None)
+    openings = macos_backend._read_runtime_openings(time.monotonic() + 10)
+    assert tuple(openings) == (runtime,)
+    approved = request(workspace, read_roots=(runtime,), write_roots=(workspace,))
+
+    macos_backend._inspect_granted_roots(
+        (workspace, runtime, scratch),
+        approved.deadline,
+        request=approved,
+        scratch=scratch,
+        runtime_openings=openings,
+    )
+    assert runtime in openings
+
+    (workspace / "peer").hardlink_to(installed)
+    with pytest.raises(ValueError, match="Hardlink aliases cross approved read/write scopes"):
+        macos_backend._inspect_granted_roots(
+            (workspace, runtime, scratch),
+            approved.deadline,
+            request=approved,
+            scratch=scratch,
+            runtime_openings=openings,
+        )
+    assert openings == {}
+
+
+def test_runtime_opening_does_not_cover_a_newly_denied_path(monkeypatch, tmp_path):
+    """A new path restriction gets a live policy observation even if metadata is stable."""
+    runtime = tmp_path / "runtime"
+    workspace = tmp_path / "workspace"
+    runtime.mkdir()
+    workspace.mkdir()
+    destination = runtime / "library"
+    destination.touch()
+    marker = runtime / "control"
+    marker.symlink_to(destination)
+    monkeypatch.setattr(macos_backend, "installed_paths", lambda _platform: (runtime,))
+    openings = macos_backend._read_runtime_openings(time.monotonic() + 10)
+    assert tuple(openings) == (runtime,)
+    approved = request(workspace, read_roots=(runtime,), hard_denied_paths=(marker,))
+
+    with pytest.raises(ValueError, match="hard-protected symlink"):
+        macos_backend._inspect_granted_roots(
+            (workspace, runtime), approved.deadline, request=approved, runtime_openings=openings
+        )
+
+
+@pytest.mark.parametrize(
+    "reason", ["missing", "redirected", "private_alias", "budget", "expired", "preset_error"]
+)
+def test_runtime_opening_requires_a_bounded_canonical_preset(monkeypatch, tmp_path, reason):
+    """Unqualified runtime paths use the full live admission checks."""
+    runtime = tmp_path / "runtime"
+    if reason == "redirected":
+        runtime.symlink_to(tmp_path)
+    elif reason != "missing":
+        runtime.mkdir()
+    if reason == "private_alias":
+        (runtime / ".ssh").symlink_to(tmp_path)
+    if reason == "budget":
+        monkeypatch.setattr(macos_backend, "_RUNTIME_OPENING_DIRECTORIES", 1)
+        (runtime / "child").mkdir()
+    candidates = (
+        MagicMock(side_effect=OSError("Preset unavailable"))
+        if reason == "preset_error"
+        else MagicMock(return_value=(runtime,))
+    )
+    monkeypatch.setattr(macos_backend, "installed_paths", candidates)
+    deadline = 0 if reason == "expired" else time.monotonic() + 5
+
+    assert macos_backend._read_runtime_openings(deadline) == {}
+
+
+@pytest.mark.parametrize("state", ["ready", "settled", "replaced", "expired", "no-log", "error"])
+def test_backend_calibrates_startup_logs_in_the_owned_probe_workspace(monkeypatch, tmp_path, state):
+    """Qualification collects outstanding diagnostic evidence using only its owned fixture."""
+    workspace = tmp_path / "work"
+    scratch = tmp_path / "scratch"
+    workspace.mkdir()
+    scratch.mkdir(mode=0o700)
+    probe = request(
+        workspace,
+        scratch_root=scratch,
+        environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(scratch)},
+    )
+    diagnostic_service = MagicMock()
+    diagnostic_service.directory_probe_pending.return_value = state != "settled"
+    diagnostic_service.monitor.return_value = None if state == "no-log" else MagicMock()
+    if state == "replaced":
+        scratch.rename(tmp_path / "old-scratch")
+        scratch.mkdir(mode=0o700)
+    elif state == "expired":
+        probe = replace(probe, deadline=time.monotonic() - 1)
+    elif state == "error":
+        diagnostic_service.monitor.side_effect = OSError("diagnostic stream unavailable")
+    native_probe = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+    monkeypatch.setattr(macos_backend.subprocess, "run", native_probe)
+    monkeypatch.setattr(MacOSSeatbeltBackend, "_qualify_terminal", MagicMock())
+
+    with closing(MacOSSeatbeltBackend(diagnostic_service)) as backend:
+        backend.complete_qualification(probe)
+        assert SandboxCapability.WRITE_FILES in backend.capabilities
+
+    if state == "ready":
+        assert native_probe.call_args.args[0][-1] == "/usr/bin/true"
+        assert native_probe.call_args.kwargs["env"]["TMPDIR"] == str(scratch)
+        diagnostic_service.mark_parent_verified.assert_called_once_with(
+            directory_probe_attempted=True
+        )
+    else:
+        native_probe.assert_not_called()
+
+
 def test_backend_records_tagged_kernel_denial_without_losing_shell_exit(monkeypatch, tmp_path):
     """A tagged child file denial remains distinct from the shell exit status."""
     tag = "LOOP_SBX_" + "b" * 32
@@ -3711,6 +4171,58 @@ def test_backend_preserves_nonstandard_exit_after_real_denial(monkeypatch, tmp_p
     assert result.outcome is SandboxOutcome.COMPLETED
     assert result.exit_code == 7
     assert "/outside/secret" in result.observed_denial
+
+
+def test_backend_keeps_the_log_deadline_when_snapshot_start_is_slow(monkeypatch, tmp_path):
+    """Starting the optional log query consumes its original collection budget."""
+    elapsed = 0.0
+    native_clock = time.monotonic
+
+    def delay_log_start():
+        """Exhaust the collection budget before the log descriptor becomes readable."""
+        nonlocal elapsed
+        elapsed += 1.0
+
+    monkeypatch.setattr(macos_backend.time, "monotonic", lambda: native_clock() + elapsed)
+    tag = "LOOP_SBX_" + "b" * 32
+    process = LogProcess(kernel_record(f"Sandbox: cat(123) deny(1) file-read-data /outside\n{tag}"))
+
+    result, _ = run_with_log(monkeypatch, tmp_path, process, on_log_start=delay_log_start)
+
+    assert result.outcome is SandboxOutcome.COMPLETED
+    assert result.exit_code == 1
+    assert result.observed_denial == ""
+    assert process.stdout.closed
+
+
+def test_backend_keeps_buffered_denials_after_a_slow_entry(monkeypatch, tmp_path):
+    """After slow preparation the backend can report live evidence without another process."""
+    elapsed = 0.0
+    native_clock = time.monotonic
+    diagnostics = MagicMock()
+    diagnostics.directory_probe_pending.return_value = False
+    diagnostics.system_directory.return_value = None
+    diagnostics.startup_denials.return_value = frozenset()
+    monitor = diagnostics.monitor.return_value
+    denial = "Sandbox: cat(123) deny(1) file-read-data /outside"
+    monitor.denial.return_value = denial
+
+    def launch(*args, **kwargs):
+        """Delay trusted shell entry without changing the command's exit or output."""
+        nonlocal elapsed
+        elapsed += 1.0
+        return Process(stdout="", stderr="Permission denied", returncode=1)
+
+    launched = MagicMock(side_effect=launch)
+    monkeypatch.setattr(macos_backend.time, "monotonic", lambda: native_clock() + elapsed)
+    monkeypatch.setattr(macos_backend.subprocess, "Popen", launched)
+
+    result = MacOSSeatbeltBackend(diagnostics).run(request(tmp_path))
+
+    launched.assert_called_once()
+    assert result.outcome is SandboxOutcome.COMPLETED
+    assert result.exit_code == 1
+    assert denial in result.observed_denial
 
 
 def test_backend_reports_live_denial_provenance(monkeypatch, tmp_path):
@@ -4875,8 +5387,14 @@ def test_backend_refuses_unaccountable_hard_scope_before_launch(tmp_path, monkey
     launch.assert_not_called()
 
 
-def test_backend_admits_complete_benign_links_and_keeps_final_hard_rules(tmp_path, monkeypatch):
+@pytest.mark.parametrize("long_root", [False, True])
+def test_backend_admits_complete_benign_links_and_keeps_final_hard_rules(
+    tmp_path, monkeypatch, long_root
+):
     """A fully accounted benign inode launches with final environment and exact path denials."""
+    if long_root:
+        tmp_path = tmp_path / ("deep" * 50) / ("root" * 50) / ("path" * 30)
+        tmp_path.mkdir(parents=True)
     source = tmp_path / "ordinary"
     source.write_text("safe")
     os.link(source, tmp_path / "alias")

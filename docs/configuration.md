@@ -80,7 +80,7 @@ sandbox_path_aliases = []
 command_job_runtime_limit_seconds = 3600.0
 command_default_initial_wait_seconds = 10.0
 command_default_poll_wait_seconds = 30.0
-command_max_wait_seconds = 60.0
+command_max_wait_seconds = 180.0
 
 [logging]
 level = "INFO"
@@ -252,4 +252,4 @@ Connection, timeout, conflict, rate-limit, and server failures use bounded expon
 
 ## Web requests
 
-The `fetch_content` tool sends a browser-like user agent by default. Set `[web].user_agent` in user or workspace configuration, or set `USER_AGENT`, to change it.
+The `fetch_content` and `fetch_file` tools send a browser-like user agent by default. Set `[web].user_agent` in user or workspace configuration, or set `USER_AGENT`, to change it.

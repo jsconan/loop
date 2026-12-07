@@ -34,6 +34,7 @@ from .models import (
 from .skill_manager import SkillManager
 from .utils import (
     build_instructions,
+    discovery_directory,
     get_agents_files,
     load_agents_instructions,
 )
@@ -116,7 +117,12 @@ class InstructionsManager:
         self._refresh_revision = 0
         self._dirty = False
         self._generation = 0
-        self._signature = self._discovery_signature(self._working_directory)
+        scope = (
+            discovery_directory(self._working_directory, self._workspace_root)
+            if self._working_directory is not None
+            else None
+        )
+        self._signature = self._discovery_signature(scope)
         self._refresh_diagnostics = []
         self._project_sources = ()
         self._skill_discovery_enabled = False
@@ -156,10 +162,12 @@ class InstructionsManager:
             ValueError: The configured limit is invalid or initial instructions exceed it.
         """
         directory = Path(working_directory).resolve()
-        loaded = load_agents_instructions(directory, agents_filenames, max_bytes=max_bytes)
+        workspace = Path(workspace_root).resolve() if workspace_root is not None else None
+        scope = discovery_directory(directory, workspace)
+        loaded = load_agents_instructions(scope, agents_filenames, max_bytes=max_bytes)
         manager = cls(
             project_instructions=loaded.content,
-            skill_manager=skill_manager or SkillManager.discover(directory),
+            skill_manager=skill_manager or SkillManager.discover(scope, workspace_root=workspace),
             max_bytes=max_bytes,
             working_directory=directory,
             agents_filenames=agents_filenames,
@@ -473,7 +481,10 @@ class InstructionsManager:
             return results
 
     def observe_path(self, path: Path | str, *, directory: bool = False) -> None:
-        """Record a successfully accessed path as the next instruction scope.
+        """Record a successfully accessed workspace path as the next instruction scope.
+
+        Observations in a bound workspace can select its nested instruction scopes. Data read
+        through a link or an external grant stays outside that workspace's instruction discovery.
 
         Args:
             path (Path | str): Successfully accessed file or directory.
@@ -483,6 +494,8 @@ class InstructionsManager:
         target = Path(path).resolve()
         if not directory:
             target = target.parent
+        if self._workspace_root is not None and not target.is_relative_to(self._workspace_root):
+            return
         with self._lock:
             if self._working_directory != target:
                 self._working_directory = target
@@ -621,10 +634,11 @@ class InstructionsManager:
         if self._working_directory is None:
             return False
         working_directory = self._working_directory
-        signature = self._discovery_signature(working_directory)
+        scope = discovery_directory(working_directory, self._workspace_root)
+        signature = self._discovery_signature(scope)
         if not self._dirty and signature == self._signature:
             return False
-        return self._refresh(working_directory, signature)
+        return self._refresh(working_directory, scope, signature)
 
     async def _refresh_context_async(self) -> bool:
         """Load changed filesystem sources off-loop and publish a current snapshot on the owner."""
@@ -966,16 +980,16 @@ class InstructionsManager:
                 max_bytes=max_bytes,
             )
 
-    def _refresh(self, working_directory: Path, signature: tuple) -> bool:
+    def _refresh(self, working_directory: Path, scope: Path, signature: tuple) -> bool:
         """Build and atomically install a refreshed instruction snapshot."""
         active = self._skill_manager.active_identities
         loaded = load_agents_instructions(
-            working_directory,
+            scope,
             agents_filenames=self._agents_filenames,
             max_bytes=self._max_bytes,
         )
         skill_manager = (
-            SkillManager.rediscover(working_directory, active)
+            SkillManager.rediscover(scope, active, workspace_root=self._workspace_root)
             if self._skill_discovery_enabled
             else None
         )
@@ -995,16 +1009,17 @@ class InstructionsManager:
         active: tuple[tuple[str, str], ...],
     ) -> tuple[tuple, LoadedAgentInstructions | None, SkillManager | None]:
         """Read one detached candidate refresh without touching live manager state."""
-        signature = self._discovery_signature(working_directory)
+        scope = discovery_directory(working_directory, self._workspace_root)
+        signature = self._discovery_signature(scope)
         if not dirty and signature == previous_signature:
             return signature, None, None
         loaded = load_agents_instructions(
-            working_directory,
+            scope,
             agents_filenames=self._agents_filenames,
             max_bytes=self._max_bytes,
         )
         skill_manager = (
-            SkillManager.rediscover(working_directory, active)
+            SkillManager.rediscover(scope, active, workspace_root=self._workspace_root)
             if self._skill_discovery_enabled
             else None
         )
@@ -1241,7 +1256,9 @@ class InstructionsManager:
         return (
             str(working_directory),
             *fingerprints,
-            SkillManager.discovery_signature(working_directory),
+            SkillManager.discovery_signature(
+                working_directory, workspace_root=self._workspace_root
+            ),
         )
 
     @staticmethod

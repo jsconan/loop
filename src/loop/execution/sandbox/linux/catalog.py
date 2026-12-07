@@ -5,6 +5,7 @@ receiver admits authenticated bounded frames and composes trusted setup with enf
 entry. Catalog assembly grants no administrator consent or native qualification.
 """
 
+import platform
 import re
 from importlib.resources import files
 from pathlib import Path
@@ -12,6 +13,8 @@ from pathlib import Path
 from .constants import (
     BOOT_FILENAME,
     CACHE_LOCK_FILENAME,
+    OUTPUT_LOCK_FILENAME,
+    OUTPUT_VIEW_FILENAME,
     PACKAGE_ARTIFACT_PREFIX,
     PACKAGE_NAMESPACE,
     PAYLOAD_FILENAME,
@@ -28,16 +31,19 @@ _PACKAGE_FILES = (
     "utils/virtual_path.py",
     "utils/hashing.py",
     "utils/json.py",
+    "utils/network.py",
     "permissions/protection.py",
     "sandbox_catalog.py",
     "execution/sandbox/linux/policy.toml",
     "execution/sandbox/contracts.py",
     "execution/sandbox/constants.py",
+    "execution/sandbox/http_proxy.py",
     "execution/sandbox/linux/constants.py",
     "execution/sandbox/linux/host.py",
     "execution/sandbox/linux/installation.py",
     "execution/sandbox/linux/mountinfo.py",
     "execution/sandbox/linux/admission.py",
+    "execution/sandbox/linux/alias_hints.py",
     "execution/sandbox/linux/transport.py",
     "execution/sandbox/linux/egress.py",
     "execution/sandbox/linux/ingress.py",
@@ -47,6 +53,7 @@ _PACKAGE_FILES = (
     "execution/sandbox/linux/compiler.py",
     "execution/sandbox/linux/policy.py",
     "execution/sandbox/linux/paths.py",
+    "execution/sandbox/linux/outputs.py",
     "execution/sandbox/linux/namespace.py",
     "execution/sandbox/linux/bootstrap.py",
     "execution/sandbox/linux/preflight.py",
@@ -82,6 +89,8 @@ def runtime_member_names() -> tuple[str, ...]:
         "helper",
         "mask.empty",
         CACHE_LOCK_FILENAME,
+        OUTPUT_LOCK_FILENAME,
+        OUTPUT_VIEW_FILENAME,
     )
 
 
@@ -140,12 +149,18 @@ def runtime_catalog(
         catalog["helper"] = (
             helper_bytes if helper_bytes is not None else selected_bubblewrap_bytes()
         )
+        machine = platform.machine().lower()
+        architecture = "arm64" if machine in {"arm64", "aarch64"} else "amd64"
+        catalog[OUTPUT_VIEW_FILENAME] = resources.joinpath(
+            "workspace_view", f"view-{architecture}"
+        ).read_bytes()
+        catalog[OUTPUT_LOCK_FILENAME] = b""
 
     catalog["mask.empty"] = b""
     catalog[CACHE_LOCK_FILENAME] = (generation + "\n").encode("ascii")
     executable = {RECEIVER_FILENAME, UNINSTALLER_FILENAME}
     if not management_only:
-        executable.add("helper")
+        executable.update(("helper", OUTPUT_VIEW_FILENAME))
     validate_generation_catalog(directory, catalog, executable)
     sources, source = runtime_policy_sources(directory, generation)
     return catalog, executable, sources, source

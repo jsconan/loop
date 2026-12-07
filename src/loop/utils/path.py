@@ -17,6 +17,8 @@ from .models import IgnoreRule, IgnoreRules
 
 _DARWIN_EXTENDED_ACL_TYPE = 0x100
 _DARWIN_FIRST_ACL_ENTRY = 0
+_DARWIN_NEXT_ACL_ENTRY = -1
+_DARWIN_ACL_DENY = 2
 
 
 def open_selected_file(root: Path, path: Path, identity: tuple[int, int]) -> int:
@@ -186,11 +188,12 @@ def ensure_private_directory(
         os.close(descriptor)
 
 
-def has_extended_access_acl(descriptor: int) -> bool:
+def has_extended_access_acl(descriptor: int, *, ignore_darwin_denies: bool = False) -> bool:
     """Inspect an open file or directory for an extended access control list.
 
     Args:
         descriptor (int): Open descriptor referring to the file or directory to inspect.
+        ignore_darwin_denies (bool): Ignore Darwin entries that only remove access rights.
 
     Returns:
         bool: Whether an extended access control list is present, excluding Linux default ACLs.
@@ -211,10 +214,24 @@ def has_extended_access_acl(descriptor: int) -> bool:
             raise OSError(ctypes.get_errno(), "Cannot validate private directory access list.")
         try:
             entry = ctypes.c_void_p()
-            result = native.acl_get_entry(acl, _DARWIN_FIRST_ACL_ENTRY, ctypes.byref(entry))
-            if result < 0 and ctypes.get_errno() != errno.EINVAL:
-                raise OSError(ctypes.get_errno(), "Cannot inspect private directory access list.")
-            return result == 0
+            index = _DARWIN_FIRST_ACL_ENTRY
+            while True:
+                result = native.acl_get_entry(acl, index, ctypes.byref(entry))
+                if result < 0:
+                    error = ctypes.get_errno()
+                    if error != errno.EINVAL:
+                        raise OSError(error, "Cannot inspect private directory access list.")
+                    return False
+                if not ignore_darwin_denies:
+                    return True
+                native.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                native.acl_get_tag_type.restype = ctypes.c_int
+                tag = ctypes.c_int()
+                if native.acl_get_tag_type(entry, ctypes.byref(tag)) < 0:
+                    raise OSError(ctypes.get_errno(), "Cannot classify directory access list.")
+                if tag.value != _DARWIN_ACL_DENY:
+                    return True
+                index = _DARWIN_NEXT_ACL_ENTRY
         finally:
             native.acl_free(acl)
     try:
@@ -345,19 +362,6 @@ def _load_ignore_rules(
             )
 
 
-def _initial_ignore_rules(folder: Path, read_ignore: Callable[[Path], str | None]) -> IgnoreRules:
-    """Load ignore rules in scope from the Git project root through a folder."""
-    rules = {filename: [] for filename in constants.IGNORE_FILENAMES}
-    root = find_project_root(folder) or folder
-    relative_folder = folder.relative_to(root)
-    directory = root
-    _load_ignore_rules(directory, rules, read_ignore)
-    for part in relative_folder.parts:
-        directory /= part
-        _load_ignore_rules(directory, rules, read_ignore)
-    return rules
-
-
 def _ignore_decision(path: Path, is_directory: bool, rules: list[IgnoreRule]) -> bool | None:
     """Return the last matching decision from one hierarchical ignore source."""
     decision = None
@@ -383,6 +387,27 @@ def _is_ignored(path: Path, is_directory: bool, rules: IgnoreRules) -> bool:
     if agent_decision is not None:
         return agent_decision
     return _ignore_decision(path, is_directory, rules[constants.GIT_IGNORE_FILENAME]) is True
+
+
+def _ignore_scope(
+    path: Path,
+    root: Path,
+    read_ignore: Callable[[Path], str | None],
+) -> tuple[Path | None, IgnoreRules]:
+    """Collect parent rules until the target or its first ignored ancestor."""
+    relative = path.relative_to(root)
+    rules = {filename: [] for filename in constants.IGNORE_FILENAMES}
+    directory = root
+    _load_ignore_rules(directory, rules, read_ignore)
+    for index, part in enumerate(relative.parts):
+        candidate = directory / part
+        is_directory = candidate.is_dir()
+        if _is_ignored(candidate, is_directory, rules):
+            return candidate, rules
+        directory = candidate
+        if index < len(relative.parts) - 1 and is_directory:
+            _load_ignore_rules(directory, rules, read_ignore)
+    return None, rules
 
 
 def is_path_ignored(
@@ -411,23 +436,32 @@ def is_path_ignored(
     Raises:
         ValueError: If the path is outside the supplied root.
     """
+    return first_ignored_path(path, root, read_ignore=read_ignore) is not None
+
+
+def first_ignored_path(
+    path: Path | str,
+    root: Path | str | None = None,
+    *,
+    read_ignore: Callable[[Path], str | None] = _read_ignore_file,
+) -> Path | None:
+    """Return the first ignored component between the scope root and a selected path.
+
+    Args:
+        path (Path | str): File or directory to evaluate.
+        root (Path | str | None): Ignore-rule scope, or None to use the nearest project.
+        read_ignore (Callable[[Path], str | None]): Reader that limits ignore-file access.
+
+    Returns:
+        Path | None: First excluded path, if any, before consulting its rules or descendants.
+
+    Raises:
+        ValueError: The path lies outside the supplied root.
+    """
     path = Path(path).resolve()
     root = Path(root).resolve() if root is not None else find_project_root(path.parent)
-    root = root or path.parent
-    relative_path = path.relative_to(root)
-    rules = {filename: [] for filename in constants.IGNORE_FILENAMES}
-    directory = root
-    _load_ignore_rules(directory, rules, read_ignore)
-
-    for index, part in enumerate(relative_path.parts):
-        candidate = directory / part
-        is_directory = candidate.is_dir()
-        if _is_ignored(candidate, is_directory, rules):
-            return True
-        directory = candidate
-        if index < len(relative_path.parts) - 1 and is_directory:
-            _load_ignore_rules(directory, rules, read_ignore)
-    return False
+    ignored, _ = _ignore_scope(path, root or path.parent, read_ignore)
+    return ignored
 
 
 def _iter_visible_paths(
@@ -455,6 +489,7 @@ def iter_visible_paths(
     folder: Path | str,
     recursive: bool = False,
     *,
+    root: Path | None = None,
     read_ignore: Callable[[Path], str | None] = _read_ignore_file,
     allowed: Callable[[Path], bool] | None = None,
 ) -> Iterator[Path]:
@@ -468,6 +503,8 @@ def iter_visible_paths(
     Args:
         folder (Path | str): Directory whose visible children should be discovered.
         recursive (bool): Whether to traverse visible child directories recursively.
+        root (Path | None): Bound ignore scope for the folder. None selects the nearest
+            Git project or the folder itself outside a project.
         read_ignore (Callable[[Path], str | None]): Read one allowed ignore file or skip it.
             By default, read existing files under the caller's filesystem authority.
         allowed (Callable[[Path], bool] | None): Limit the entries inspected and directories
@@ -475,21 +512,27 @@ def iter_visible_paths(
 
     Yields:
         Path: Visible files and directories as absolute paths.
+
+    Raises:
+        ValueError: The folder lies outside the supplied root.
     """
     folder = Path(folder).resolve()
-    yield from _iter_visible_paths(
-        folder, recursive, _initial_ignore_rules(folder, read_ignore), read_ignore, allowed
-    )
+    root = root.resolve() if root is not None else find_project_root(folder) or folder
+    ignored, rules = _ignore_scope(folder, root, read_ignore)
+    if ignored is None:
+        if folder != root:
+            _load_ignore_rules(folder, rules, read_ignore)
+        yield from _iter_visible_paths(folder, recursive, rules, read_ignore, allowed)
 
 
 def filter_paths_by_globs(
     paths: Iterable[Path], root: Path | str, patterns: Sequence[str] | None
 ) -> Iterator[Path]:
-    """Yield paths whose root-relative names match any supplied Git-style glob.
+    """Yield entries whose root-relative spellings match a supplied Git-style glob.
 
     Args:
-        paths (Iterable[Path]): Candidate paths to filter.
-        root (Path | str): Root used to derive portable relative names.
+        paths (Iterable[Path]): Discovered absolute paths under the canonical root.
+        root (Path | str): Canonical root used to derive portable relative names.
         patterns (Sequence[str] | None): Inclusive Git-style globs, or ``None`` to include all.
 
     Yields:
@@ -499,7 +542,7 @@ def filter_paths_by_globs(
         yield from paths
         return
     spec = GitIgnoreSpec.from_lines(patterns)
-    root = Path(root).resolve()
+    root = Path(root)
     for path in paths:
-        if spec.match_file(path.resolve().relative_to(root).as_posix()):
+        if spec.match_file(path.relative_to(root).as_posix()):
             yield path

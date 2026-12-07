@@ -12,7 +12,7 @@ from pydantic_core import PydanticCustomError
 from .. import constants
 from ..errors import Problem
 from ..execution.sandbox.constants import OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE
-from ..execution.sandbox.contracts import SandboxCapability, normalize_egress_origin
+from ..execution.sandbox.contracts import SandboxCapability
 from ..models import ToolDefinition
 from ..permissions import Action, Operation, OperationPlan, ProcessBoundary, ProcessTarget
 from ..sandbox_catalog import SANDBOX_OPTIONS
@@ -25,6 +25,7 @@ from ..tooling import (
 )
 from ..tooling.context import CommandEgressAuthority
 from ..utils import VirtualPath
+from ..utils.network import normalize_egress_origin
 
 
 def _terminal_content(value: Any, info: ValidationInfo) -> Any:
@@ -174,32 +175,38 @@ def _run_command_definition(
         'Use `"write_roots": []` when the checkout must stay read-only. '
         "Use the program's supported output settings to put "
         f'generated files under "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}". '
-        'Use "$TMPDIR" for temporary files. If a wrapper synchronizes dependencies before a '
-        "check, look for its supported offline or reuse-installed mode before running it. "
-        "If discovery hits a protected path, use the program's own path exclusions. "
+        'Use "$TMPDIR" for temporary files. Before running an unfamiliar verification wrapper, '
+        "check whether it fetches or installs inputs. With a prepared environment, prefer the "
+        "documented offline or reuse-installed invocation. A lockfile alone does not stop "
+        "downloads. If discovery hits a protected path, use the program's own path exclusions. "
         "Git hooks use the same sandbox. Include any checkout files or directories they need "
         "to write in the command's write scope and keep the hooks enabled. "
         "For a missing Git identity, use an owner-configured repository identity or supply "
         "both author and committer fields for that invocation with the user's authorization. "
         f"Set wait_seconds to {settings.command_max_wait_seconds:g} when you need the completed "
-        "result, or to 0 when you need a job handle immediately. "
+        "result. Use the default for short probes and 0 when you need a job handle immediately. "
         "Run the command directly when you only need to limit displayed output. "
         "Loop returns a bounded preview and retains output for paging. "
         "A pipeline's exit code can reflect only the final stage. "
         "When a pipeline is necessary for verification, use a shell with pipeline failure "
         "detection or check the relevant stage separately. "
-        "For local verification with prepared inputs, start with the project's supported "
-        "offline or no-install mode when available. "
-        "Check sandbox_diagnostics.recovery when available. Resolve a rejected job handle "
+        "Check sandbox_diagnostics.recovery and report any degraded execution even with exit zero. "
+        "Distinguish the checks actually completed from any skipped or failed check. "
+        "Resolve a rejected job handle "
         "with inspect_command_jobs before considering a rerun."
     )
     if "egress_origins" in properties:
         definition.instructions += (
-            " When retrieval is required and the destinations are known, include their exact "
-            "HTTP(S) origins in the initial egress_origins request. Use a client compatible with "
-            "the advertised transport."
+            " Keep network=false for mediated destination approval. Use egress_origins "
+            "to pin the exact HTTP(S) destination list or to authorize "
+            "network access for background commands. For exact HTTPS artifacts, "
+            "fetch_file stages inputs in private scratch when the runtime cannot use the proxy."
         )
     if services:
+        definition.instructions += (
+            " Include the advertised runtime services in the original command request when "
+            "the project or task requires them. An explicit command review covers one use."
+        )
         field = properties["runtime_services"]
         field["anyOf"][0]["items"]["enum"] = list(services)
         field["description"] += " " + " ".join(
@@ -249,6 +256,8 @@ def _command_worker_context(context: ToolContext, worker_context: ToolContext) -
                 permissions.bind_egress,
                 permissions.unbind_egress,
                 permissions.try_egress_policy_revision,
+                permissions.settle_sandbox_origin_review,
+                permissions.record_sandbox_origin_review,
             )
             if permissions is not None
             else None
@@ -464,9 +473,10 @@ def run_command(
                 "initial call. The default is {default_seconds:g} seconds ({default_setting}); "
                 "use JSON null (unquoted) for the default or 0 for an immediate response after "
                 "approval. The whole command has a runtime limit of {runtime_limit_seconds:g} "
-                "seconds ({runtime_limit_setting}). If the command remains active, poll the "
-                "returned job handle with poll_command_job to continue waiting for the same "
-                "process. Use read_command_output only when more output pages are needed."
+                "seconds ({runtime_limit_setting}). If the command remains active, use the "
+                "returned next_tool_call arguments with poll_command_job to continue waiting "
+                "for the same process. Use read_command_output only when more output pages "
+                "are needed."
             ),
             ge=0,
             allow_inf_nan=False,
@@ -534,7 +544,7 @@ def run_command(
 
 @tool(requires_execution_service=True)
 def inspect_command_jobs(context: ToolContext) -> dict | Problem:
-    """List bounded command continuations owned by this session."""
+    """List this session's retained jobs, including any unattributed sandbox observations."""
     if context.execution_service is None:
         return Problem(
             code="command_job.unavailable",
@@ -582,18 +592,18 @@ def poll_command_job(
         str | None,
         BeforeValidator(normalize_optional_null),
         Field(
-            description="Copy stdout.next_cursor exactly from the prior result for sequential "
-            "reading. Use JSON null (unquoted) for a completion check or to start at the "
-            "beginning. Invalid cursors restart at the beginning and return a cursor error."
+            description="Use the stdout_cursor in next_tool_call.arguments to continue reading. "
+            "Use JSON null (unquoted) to read from the beginning. An invalid cursor restarts there "
+            "and returns a cursor error."
         ),
     ] = None,
     stderr_cursor: Annotated[
         str | None,
         BeforeValidator(normalize_optional_null),
         Field(
-            description="Copy stderr.next_cursor exactly from the prior result for sequential "
-            "reading. Use JSON null (unquoted) for a completion check or to start at the "
-            "beginning. Invalid cursors restart at the beginning and return a cursor error."
+            description="Use the stderr_cursor in next_tool_call.arguments to continue reading. "
+            "Use JSON null (unquoted) to read from the beginning. An invalid cursor restarts there "
+            "and returns a cursor error."
         ),
     ] = None,
 ) -> dict | Problem:
@@ -620,7 +630,10 @@ def read_command_output(
     handle: Annotated[
         str,
         Field(
-            description="Top-level command job handle from run_command or its poll.", min_length=32
+            description="Top-level command job handle from run_command or its poll. For cached "
+            "output from a completed command, use read_cached_content with the stream's exact "
+            "next_tool_call arguments.",
+            min_length=32,
         ),
     ],
     stream: Annotated[Literal["stdout", "stderr"], Field(description="Process output stream.")],

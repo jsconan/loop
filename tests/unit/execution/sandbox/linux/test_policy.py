@@ -10,6 +10,7 @@ from loop.execution.sandbox.contracts import SandboxRequest
 from loop.execution.sandbox.linux import paths as linux_paths
 from loop.execution.sandbox.linux import policy as linux_policy
 from loop.execution.sandbox.linux.host import MAX_SOURCE_BYTES, RUNTIME_READ_FILES
+from loop.execution.sandbox.linux.outputs import OutputRole
 from loop.execution.sandbox.linux.policy import (
     _literal,
     environment_value_patterns,
@@ -94,6 +95,33 @@ def test_payload_policy_retains_native_composition_denials(bound):
     assert 'link subset "/dev/shm/sem.*" -> "/dev/shm/sem.*",' in policy
 
 
+def test_working_view_keeps_raw_workspace_guards_on_the_filesystem_worker(bound):
+    """Keep raw control mutations denied while the projected path reaches only its worker."""
+    create, _, scratch = bound
+    request = create()
+    worker = render(request, scratch, output_role=OutputRole.WORKER)
+    command = render(request, scratch, output_role=OutputRole.COMMAND)
+    skills = _literal(".agents/skills")
+    instructions = _literal("AGENTS.md")
+    ignore_file = _literal(".agentignore")
+
+    assert skills in worker and instructions in worker
+    assert skills not in command and instructions not in command
+    assert ignore_file in worker and ignore_file in command
+    assert "deny /dev/fuse rwklmx," in command
+    routes = _literal(str(linux_policy.NATIVE_OUTPUT_PATH))
+    lock = _literal("/run/outputs.lock")
+    assert f'allow rwlkmix "{routes}/{{,**}}"' in worker
+    assert f'deny "{routes}/{{,**}}" rwklmx' in command
+    assert f'allow rwk "{lock}"' in worker
+    assert f'deny "{lock}" lmx' in worker
+    assert f'deny "{lock}" rwklmx' in command
+    for role in (OutputRole.WORKER, OutputRole.COMMAND):
+        assert payload_profile(
+            request, scratch, Path("/run/cache.lock"), (Path("/usr"),), output_role=role
+        )
+
+
 def test_payload_policy_limits_conventional_temporary_to_fresh_session_scratch(bound, monkeypatch):
     """Only an eligible private subtree receives conventional temporary-path policy."""
     create, _, scratch = bound
@@ -151,6 +179,28 @@ def test_payload_policy_read_only_changes_only_authorized_workspace_writes(bound
     assert sum('/{,**/}*",' in line for line in writable_rules) == 2
     assert sum('/{,**/}*",' in line for line in readonly_rules) == 1
     assert writable.count("allow rmix") == readonly.count("allow rmix")
+
+
+@pytest.mark.parametrize("case", ["output", "instruction", "source_budget"])
+def test_payload_policy_protects_existing_ignore_rules_and_controls(bound, monkeypatch, case):
+    """Render exact and recursive denials or retain the workspace-wide ignore guard."""
+    create, workspace, scratch = bound
+    existing = workspace / "existing"
+    existing.mkdir()
+    guards = linux_paths.OutputIgnoreGuards((workspace,), (existing,))
+    if case == "source_budget":
+        monkeypatch.setattr(linux_policy, "MAX_SOURCE_BYTES", 1)
+    request = create(protected_instruction_names=(".gitignore",) if case == "instruction" else ())
+    policy = render(request, scratch, ignore_guards=guards)
+    root = _literal(str(workspace))
+    ignore_file = _literal(".gitignore")
+    assert f'deny "{root}/{{,**/}}{_literal(".agentignore")}" wkl,' in policy
+    if case == "output":
+        assert f'deny "{root}/{ignore_file}" wkl,' in policy
+        assert f'deny "{_literal(str(existing))}/{{,**/}}{ignore_file}" wkl,' in policy
+        assert f'deny "{root}/{{,**/}}{ignore_file}" wkl,' not in policy
+    else:
+        assert f'deny "{root}/{{,**/}}{ignore_file}" wkl,' in policy
 
 
 def test_payload_policy_grants_exact_file_without_parent_or_link_permissions(bound):

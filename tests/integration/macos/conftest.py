@@ -34,7 +34,7 @@ from loop.instructions import InstructionsManager
 from loop.permissions.protection import is_protected_external_read
 from loop.tooling import ToolRegistration
 from loop.tools.files import search_text
-from loop.tools.system import resolve_executable, run_command
+from loop.tools.system import inspect_command_jobs, resolve_executable, run_command
 from loop.utils import process as process_utils
 
 
@@ -68,7 +68,7 @@ def macos_local_volume(require_macos):
 
 @pytest.fixture(autouse=True)
 def owned_runtime_paths(monkeypatch):
-    """Use declared test runtime paths independent of someone's installed packages."""
+    """Use explicit read roots for native test runtimes."""
     monkeypatch.setattr(
         macos_backend.MacOSSeatbeltBackend, "installed_read_roots", staticmethod(lambda: ())
     )
@@ -139,7 +139,7 @@ def native_workspace(tmp_path, request, native_directory):
 
 @pytest.fixture
 def native_execution_clock(monkeypatch):
-    """Use a synthetic clock for native command execution and child supervision."""
+    """Share synthetic deadlines with native preparation, supervision and egress."""
     clock = SimpleNamespace(
         monotonic=lambda: 100.0,
         sleep=lambda _delay: os.sched_yield(),
@@ -150,6 +150,10 @@ def native_execution_clock(monkeypatch):
     monkeypatch.setattr("loop.execution.facade.time", clock)
     monkeypatch.setattr(selection, "time", clock)
     monkeypatch.setattr("loop.execution.sandbox.macos.backend.time", clock)
+    monkeypatch.setattr(
+        "loop.execution.sandbox.macos.egress.time",
+        SimpleNamespace(monotonic=clock.monotonic, sleep=time.sleep),
+    )
     monkeypatch.setattr("loop.permissions.protection.time", clock)
     monkeypatch.setattr(process_utils, "time", clock)
     return clock
@@ -223,6 +227,7 @@ def public_command(backend, native_workspace, native_execution_clock, request):
     registry = ToolRegistry(
         [
             run_command,
+            inspect_command_jobs,
             resolve_executable,
             search_text,
             ToolRegistration(run_command, name="renamed_command"),
@@ -269,6 +274,8 @@ def live_egress_clock(monkeypatch, public_command):
         "loop.execution.facade.time",
         "loop.execution.sandbox.selection.time",
         "loop.execution.sandbox.macos.backend.time",
+        "loop.execution.sandbox.macos.egress.time",
+        "loop.permissions.protection.time",
         "loop.utils.process.time",
     ):
         monkeypatch.setattr(name, time)

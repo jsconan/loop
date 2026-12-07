@@ -44,23 +44,24 @@ def preflight(monkeypatch):
         argv = state.launch.call_args.args[0]
         if state.result:
             return state.result
-        name = argv[-1]
-        kind = "socket" if name.endswith(".socket") else "service"
-        expected = state.expectations[name] | {
-            "Id": name,
-            "LoadState": "loaded",
-            "FragmentPath": str(state.files[kind + "_unit"].path),
-            "DropInPaths": "",
-            "NeedDaemonReload": "no",
-            "Transient": "no",
-        }
-        if kind == "service":
-            expected.update(ProtectControlGroups="yes", Delegate="no", KillMode="control-group")
-        output = "\n".join(f"{key}={value}" for key, value in expected.items())
+        sections = []
+        for name in argv[argv.index("--") + 1 :]:
+            kind = "socket" if name.endswith(".socket") else "service"
+            expected = state.expectations[name] | {
+                "Id": name,
+                "LoadState": "loaded",
+                "FragmentPath": str(state.files[kind + "_unit"].path),
+                "DropInPaths": "",
+                "NeedDaemonReload": "no",
+                "Transient": "no",
+            }
+            if kind == "service":
+                expected.update(ProtectControlGroups="yes", Delegate="no", KillMode="control-group")
+            sections.append("\n".join(f"{key}={value}" for key, value in expected.items()))
         return ProcessCapture(
             ProcessCaptureStatus.COMPLETED,
             0,
-            state.output if state.output is not None else output,
+            state.output if state.output is not None else "\n\n".join(sections),
             "",
         )
 
@@ -80,10 +81,11 @@ def attest(state):
 def test_attest_units_revalidates_actual_configuration(preflight):
     """Socket and concrete template instances must match protected fragments and live properties."""
     attest(preflight)
-    assert preflight.launch.call_count == 2
-    for call in preflight.launch.call_args_list:
-        assert call.args[0][:4] == ["/usr/bin/systemctl", "--system", "--no-pager", "show"]
-        assert call.kwargs["close_fds"] and call.kwargs["start_new_session"]
+    preflight.launch.assert_called_once()
+    call = preflight.launch.call_args
+    assert call.args[0][:4] == ["/usr/bin/systemctl", "--system", "--no-pager", "show"]
+    assert call.args[0][-2:] == ["loop.socket", "loop@1000.service"]
+    assert call.kwargs["close_fds"] and call.kwargs["start_new_session"]
     assert all(bound.open_verified.call_count == 2 for bound in preflight.files.values())
     assert preflight.supervise.call_args.args[1] == 15
 
@@ -149,6 +151,30 @@ def test_attest_units_rejects_ambiguous_or_drifted_manager_output(preflight, out
     preflight.output = output
     with pytest.raises(ValueError, match="properties|authority"):
         attest(preflight)
+
+
+@pytest.mark.parametrize("blocks", ["reverse", "duplicate", "missing"])
+def test_attest_units_identifies_each_result_in_a_combined_query(preflight, blocks):
+    """Accept only the two requested units and check the requirements for each role."""
+    supervise = preflight.supervise.side_effect
+
+    def report(*args, **kwargs):
+        """Supply manager output whose section order or membership was changed."""
+        observed = supervise(*args, **kwargs)
+        socket, service = observed.stdout.split("\n\n")
+        text = {
+            "reverse": service + "\n\n" + socket + "\nUser=ignored-for-socket",
+            "duplicate": socket + "\n\n" + socket,
+            "missing": socket,
+        }[blocks]
+        return ProcessCapture(observed.status, observed.exit_code, text, observed.stderr)
+
+    preflight.supervise.side_effect = report
+    if blocks == "reverse":
+        attest(preflight)
+    else:
+        with pytest.raises(ValueError, match="loaded unit properties"):
+            attest(preflight)
 
 
 @pytest.mark.parametrize("extra", [False, True])

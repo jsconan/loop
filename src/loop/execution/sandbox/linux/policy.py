@@ -11,7 +11,12 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ....constants import GIT_DIRECTORY, NATIVE_UNIT_PREFIX
+from ....constants import (
+    DEFAULT_SKILLS_DIRECTORY,
+    GIT_DIRECTORY,
+    GIT_IGNORE_FILENAME,
+    NATIVE_UNIT_PREFIX,
+)
 from ....permissions.protection import (
     ENVIRONMENT_TEMPLATE_SUFFIXES,
     PRIVATE_READ_COMPONENTS,
@@ -22,15 +27,22 @@ from ....utils.hashing import sha256_digest
 from ..constants import TMPDIR_ENVIRONMENT_VARIABLE
 from .constants import (
     NATIVE_CONVENTIONAL_TMP_PATH,
+    NATIVE_OUTPUT_PATH,
+    NATIVE_PROJECTED_LINKS_PATH,
+    NATIVE_PUBLICATION_PATH,
     NATIVE_SCRATCH_PATH,
     NATIVE_TRACKING_PATH,
+    OUTPUT_LOCK_FILENAME,
+    OUTPUT_VIEW_FILENAME,
     SESSION_CONVENTIONAL_TMP_NAME,
 )
-from .host import RUNTIME_READ_FILES, SYSTEM_CA_DIRECTORY
+from .host import MAX_SOURCE_BYTES, RUNTIME_READ_FILES, SYSTEM_CA_DIRECTORY
+from .outputs import OutputRole
 from .paths import conventional_tmp_available, payload_path
 
 if TYPE_CHECKING:
     from ..contracts import SandboxRequest
+    from .paths import OutputIgnoreGuards
 
 _PROFILE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,127}")
 _SYSTEM_READ_ROOTS = (Path("/usr"), Path("/bin"), Path("/lib"))
@@ -86,6 +98,8 @@ def payload_policy(
     profile: str,
     *,
     runtime_roots: tuple[Path, ...] = _SYSTEM_READ_ROOTS,
+    ignore_guards: OutputIgnoreGuards | None = None,
+    output_role: OutputRole | None = None,
 ) -> str:
     """Render one enforcing payload profile from current, approved request authority.
 
@@ -104,6 +118,9 @@ def payload_policy(
         runtime_roots (tuple[Path, ...]): Host-authenticated runtime spellings and destinations.
             The default retains the standalone fixture layout; production preparation must use
             runtime_read_roots in the initial host view, never caller/model-selected roots.
+        ignore_guards (OutputIgnoreGuards | None): Existing output trees from the bound native
+            view. No proof keeps the recursive workspace guard.
+        output_role (OutputRole | None): Trusted workspace projection role, if provisioned.
 
     Returns:
         str: Complete single-profile AppArmor source with literal UTF-8 path encoding.
@@ -200,10 +217,43 @@ def payload_policy(
     ]
     workspace = _literal(str(payload_path(request.workspace, scratch)).rstrip("/"))
     protection = request.protected_paths
+    output_lock = cache_lock.with_name(OUTPUT_LOCK_FILENAME)
+    publication = _literal(str(NATIVE_PUBLICATION_PATH))
+    projected_links = _literal(str(NATIVE_PROJECTED_LINKS_PATH))
+    staged = output_role is OutputRole.COMMAND
+    if output_role is OutputRole.WORKER:
+        view = cache_lock.with_name(OUTPUT_VIEW_FILENAME)
+        lines.extend(
+            (
+                # AppArmor requires write permission for LOCK_EX. The original
+                # administrator-owned lock inode is mounted read-only.
+                f'  allow rwk "{_literal(str(output_lock))}",',
+                f'  deny "{_literal(str(output_lock))}" lmx,',
+                # The verified inventory is mounted read-only and carries the rename lock.
+                f'  allow rwk "{publication}",',
+                f'  deny "{publication}" lmx,',
+                f'  allow r "{projected_links}",',
+                f'  allow rmix "{_literal(str(view))}",',
+                f'  allow rwlkmix "{_tree(NATIVE_OUTPUT_PATH)}",',
+            )
+        )
+    else:
+        lines.extend(
+            (
+                f'  deny "{_literal(str(output_lock))}" rwklmx,',
+                f'  deny "{publication}" rwklmx,',
+                f'  deny "{projected_links}" rwklmx,',
+            )
+        )
+    if output_role in (OutputRole.COMMAND, OutputRole.GUARDED_COMMAND):
+        lines.extend((f'  deny "{_tree(NATIVE_OUTPUT_PATH)}" rwklmx,', "  deny /dev/fuse rwklmx,"))
     for name in (*protection.instruction_names, *protection.files):
-        lines.append(f'  deny "{workspace}/{{,**/}}{_literal(name)}" wkl,')
+        if name != GIT_IGNORE_FILENAME and (not staged or name not in protection.instruction_names):
+            lines.append(f'  deny "{workspace}/{{,**/}}{_literal(name)}" wkl,')
     git_granted = request.git_create or request.workspace / GIT_DIRECTORY in writes
     for name in protection.directories:
+        if staged and name == DEFAULT_SKILLS_DIRECTORY.as_posix():
+            continue
         prefix = "*/{,**/}" if git_granted and name == GIT_DIRECTORY.as_posix() else "{,**/}"
         pattern = workspace + "/" + prefix + _literal(name)
         lines.extend((f'  deny "{pattern}" wkl,', f'  deny "{pattern}/{{,**}}" wkl,'))
@@ -257,7 +307,23 @@ def payload_policy(
                 else NATIVE_CONVENTIONAL_TMP_PATH
             )
             lines.append(f'  deny "{_literal(str(alternate))}{{,/**}}" rwklmx,')
-    return "\n".join((*lines, "}", ""))
+    ignore_file = _literal(GIT_IGNORE_FILENAME)
+    baseline = f'  deny "{workspace}/{{,**/}}{ignore_file}" wkl,'
+    if ignore_guards is not None and GIT_IGNORE_FILENAME not in protection.instruction_names:
+        guards = (
+            *(
+                f'  deny "{_literal(str(payload_path(path, scratch)))}/{ignore_file}" wkl,'
+                for path in ignore_guards.parents
+            ),
+            *(
+                f'  deny "{_literal(str(payload_path(path, scratch)))}/{{,**/}}{ignore_file}" wkl,'
+                for path in ignore_guards.closed_subtrees
+            ),
+        )
+        source = "\n".join((*lines, *guards, "}", ""))
+        if len(source.encode("utf-8")) <= MAX_SOURCE_BYTES:
+            return source
+    return "\n".join((*lines, baseline, "}", ""))
 
 
 def payload_profile(
@@ -265,6 +331,9 @@ def payload_profile(
     scratch: Path,
     cache_lock: Path,
     runtime_roots: tuple[Path, ...],
+    *,
+    ignore_guards: OutputIgnoreGuards | None = None,
+    output_role: OutputRole | None = None,
 ) -> str:
     """Name a profile from its exact policy while excluding its self-referential name.
 
@@ -273,6 +342,9 @@ def payload_profile(
         scratch (Path): Private host scratch directory mounted at the stable namespace path.
         cache_lock (Path): Authenticated cache lock path denied by the generated policy.
         runtime_roots (tuple[Path, ...]): Authenticated protected runtime directories.
+        ignore_guards (OutputIgnoreGuards | None): Native output guard proof used to render
+            the profile, or None for the recursive workspace guard.
+        output_role (OutputRole | None): Trusted role used to render the workspace projection.
 
     Returns:
         str: Deterministic profile name for the rendered policy authority.
@@ -287,6 +359,8 @@ def payload_profile(
         cache_lock,
         _PROFILE_PLACEHOLDER,
         runtime_roots=runtime_roots,
+        ignore_guards=ignore_guards,
+        **({"output_role": output_role} if output_role is not None else {}),
     )
     header = f"profile {_PROFILE_PLACEHOLDER} flags=(attach_disconnected) {{"
     canonical_header = "profile <native-payload-profile> flags=(attach_disconnected) {"

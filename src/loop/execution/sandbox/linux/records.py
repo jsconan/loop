@@ -13,18 +13,19 @@ from .admission import GenerationAdmission
 from .constants import (
     INITIAL_USER_NAMESPACE_UID_MAP,
     MANAGEMENT_RECORD_NAME,
+    OUTPUT_VIEW_FILENAME,
     PROC_BOOT_ID_PATH,
     PROC_UID_MAP_PATH,
     SYSTEM_RUNTIME_DIRECTORY,
 )
-from .host import HostFile, bind_host_file
-from .installation import GenerationLifecycle
+from .host import HostFile, bind_host_file, verify_host_files
+from .installation import _UNIT_DIRECTORY, GenerationLifecycle
 
 MAX_MANAGEMENT_RECORD_BYTES = 65_536
 _MAX_BOOT_RECORD_BYTES = 4_096
 
 
-def _boot_authority(generation: str, record: HostFile) -> dict | None:
+def _boot_authority(generation: str, record: HostFile) -> tuple[HostFile, dict] | None:
     """Bind optional root-owned current-boot identities to the durable record."""
     if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,127}", generation) is None:
         raise ValueError("Invalid native boot generation.")
@@ -61,7 +62,7 @@ def _boot_authority(generation: str, record: HostFile) -> dict | None:
     ):
         raise ValueError("Native boot authority differs from this installation or boot.")
     with authority.open_verified(), record.open_verified():
-        return value
+        return authority, value
 
 
 def _check_deadline(deadline: float | None) -> None:
@@ -70,12 +71,59 @@ def _check_deadline(deadline: float | None) -> None:
         raise TimeoutError("Native installation record deadline expired.")
 
 
-def _bound(value: dict, deadline: float | None) -> HostFile:
-    """Refuse malformed or changed saved authority rather than adopting current files."""
-    bound = HostFile.from_record(value)
-    if bind_host_file(bound.path, deadline=deadline) != bound:
-        raise ValueError("Saved installation authority changed; management refused.")
-    return bound
+def _validate_private_inventory(
+    record: Path, installed: GenerationLifecycle, deadline: float | None
+) -> None:
+    """Reject unexpected names below the protected generation record."""
+    expected = {record, *(bound.path for bound in installed.artifacts.values())}
+    expected.update(
+        bound.path
+        for bound in (installed.lock, installed.compiler_lock, installed.config.reservation)
+        if bound.path.is_relative_to(record.parent)
+    )
+    expected.update(
+        parent
+        for path in tuple(expected)
+        for parent in path.parents
+        if parent.is_relative_to(record.parent)
+    )
+    for count, path in enumerate(record.parent.rglob("*"), 1):
+        _check_deadline(deadline)
+        if count > MAX_NATIVE_INSTALLATION_ENTRIES or path not in expected:
+            raise ValueError("Unknown private management inventory; authority retained.")
+
+
+def revalidate_admitted_generation(
+    installed: GenerationLifecycle, authority: HostFile, deadline: float
+) -> None:
+    """Keep the same authenticated generation across one receive and dispatch.
+
+    Revalidate each protected parent once and use the original inode and digest for every file.
+    The caller still verifies launch artifacts when pinning them through the setup boundary.
+
+    Args:
+        installed (GenerationLifecycle): The original fully authenticated inventory.
+        authority (HostFile): Exact protected management record authenticated at admission.
+        deadline (float): Original preparation deadline.
+
+    Raises:
+        ValueError: The record, an admitted file, or its protected ancestry changed.
+        OSError: Earlier authority is no longer available.
+        TimeoutError: Verification exceeds the preparation deadline.
+    """
+    bindings = (
+        *installed.artifacts.values(),
+        *installed.files.values(),
+        installed.config.slice_unit,
+        installed.config.reservation,
+        installed.compiler_lock,
+        installed.lock,
+        installed.helper,
+    )
+    verify_host_files((*bindings, authority), deadline=deadline)
+    _validate_private_inventory(authority.path, installed, deadline)
+    with authority.open_verified(deadline=deadline):
+        pass
 
 
 def read_generation(
@@ -89,9 +137,9 @@ def read_generation(
 
     Partial mode is reserved for checked teardown: missing owned files remain represented by
     their original bindings, while every surviving file and shared management authority must
-    still match. Root-only boot recovery may bind replacement volatile unit files only when
-    their protected paths and exact bytes agree with the original record. The optional deadline
-    bounds file hashing and inventory traversal.
+    still match. Checked teardown and root-only boot recovery can recognize recreated volatile
+    unit files by their protected paths and exact bytes. Runtime admission requires the
+    authenticated current-boot binding. The optional deadline bounds hashing and traversal.
 
     Args:
         record (Path): Protected original management record for one fixed generation.
@@ -174,7 +222,7 @@ def read_generation(
     ):
         # A malformed persisted record is a value error even when a field's type is wrong.
         raise ValueError("Invalid saved generation identity.")  # noqa: TRY004
-    boot = _boot_authority(config_value["generation"], authority)
+    boot_marker, boot = _boot_authority(config_value["generation"], authority) or (None, None)
     volatile = {
         "slice_unit": HostFile.from_record(config_value["slice"]),
         "socket_unit": HostFile.from_record(value["files"]["socket_unit"]),
@@ -184,7 +232,11 @@ def read_generation(
     for role, original in volatile.items():
         if boot is not None:
             current = HostFile.from_record(boot["files"][role])
-        elif boot_recovery and (original.path.exists() or original.path.is_symlink()):
+        elif (
+            partial
+            and (boot_recovery or original.path.parent == _UNIT_DIRECTORY)
+            and (original.path.exists() or original.path.is_symlink())
+        ):
             current = bind_host_file(original.path, deadline=deadline)
         else:
             current = original
@@ -197,30 +249,24 @@ def read_generation(
         rebound[original.path] = current
 
     def bound_record(saved):
-        """Authenticate a durable or explicitly boot-bound file without accepting new bytes."""
+        """Recover the original binding or its authenticated boot replacement."""
         original = HostFile.from_record(saved)
-        selected = rebound.get(original.path, original)
-        return (
-            selected
-            if partial
-            else _bound(
-                {
-                    "path": str(selected.path),
-                    "identity": list(selected.identity),
-                    "sha256": selected.digest,
-                },
-                deadline,
-            )
-        )
+        return rebound.get(original.path, original)
 
     receiver = bound_record(config_value["receiver"])
+    slice_unit = bound_record(config_value["slice"])
+    files = {role: bound_record(saved) for role, saved in value["files"].items()}
     config = GenerationAdmission(
         config_value["generation"],
         config_value["uid"],
         config_value["gid"],
         receiver.path,
-        bound_record(config_value["slice"]),
+        slice_unit,
         bound_record(config_value["reservation"]),
+        output_view=OUTPUT_VIEW_FILENAME in value["artifacts"],
+        recorded_units=(slice_unit, files["socket_unit"], files["service_unit"])
+        if partial and not boot_recovery
+        else None,
     )
     config.unit_sources()
     if receiver.path.parent != record.parent:
@@ -248,37 +294,43 @@ def read_generation(
 
     if any(not isinstance(profiles, dict) for profiles in value["policies"].values()):
         raise ValueError("Invalid saved namespace policy inventory.")
+    lock = bound_record(value["lock"])
+    compiler = bound_record(value["compiler_lock"])
+    helper = bound_record(value["helper"])
+    if not partial:
+        try:
+            verify_host_files(
+                (
+                    receiver,
+                    config.slice_unit,
+                    config.reservation,
+                    *artifacts.values(),
+                    *files.values(),
+                    lock,
+                    compiler,
+                    helper,
+                ),
+                deadline=deadline,
+            )
+        except ValueError as error:
+            raise ValueError("Saved installation authority changed; management refused.") from error
     result = GenerationLifecycle(
         config,
-        {role: bound_record(saved) for role, saved in value["files"].items()},
-        bound_record(value["lock"]),
-        bound_record(value["compiler_lock"]),
+        files,
+        lock,
+        compiler,
         artifacts,
         tuple(boot["namespace"]) if boot is not None else tuple(value["namespace"]),
         {
             namespace: {profile: contents(name) for profile, name in profiles.items()}
             for namespace, profiles in value["policies"].items()
         },
-        bound_record(value["helper"]),
+        helper,
         contents(value["compiled"]),
         contents(value["source"]),
+        boot_marker=boot_marker,
     )
-    expected = {record, *(bound.path for bound in artifacts.values())}
-    expected.update(
-        bound.path
-        for bound in (result.lock, result.compiler_lock, config.reservation)
-        if bound.path.is_relative_to(record.parent)
-    )
-    expected.update(
-        parent
-        for path in tuple(expected)
-        for parent in path.parents
-        if parent.is_relative_to(record.parent)
-    )
-    for count, path in enumerate(record.parent.rglob("*"), 1):
-        _check_deadline(deadline)
-        if count > MAX_NATIVE_INSTALLATION_ENTRIES or path not in expected:
-            raise ValueError("Unknown private management inventory; authority retained.")
+    _validate_private_inventory(record, result, deadline)
     if partial:
         for bound in (result.lock, result.compiler_lock):
             if bind_host_file(bound.path, deadline=deadline) != bound:
@@ -305,7 +357,9 @@ def read_generation(
             ):
                 continue
             if current_bound != bound:
-                raise ValueError("Saved partial installation authority changed.")
+                raise ValueError(
+                    f"Saved partial installation authority changed: {bound.path.name}."
+                )
     with authority.open_verified(deadline=deadline):
         pass
     return result, authority

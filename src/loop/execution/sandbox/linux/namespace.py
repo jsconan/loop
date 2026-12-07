@@ -10,7 +10,7 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,10 +18,10 @@ from typing import TYPE_CHECKING
 from ....permissions.protection import is_protected_external_read
 from .host import protected_path, runtime_read_files, runtime_read_roots
 from .paths import MountBudget, mount_arguments
-from .seccomp import descriptor_filter
 
 if TYPE_CHECKING:
     from ..contracts import SandboxRequest
+    from .paths import OutputIgnoreGuards
 
 _SYSTEM_ALTERNATIVES = Path("/etc/alternatives")
 _MAX_SYSTEM_ALIAS_HOPS = 40
@@ -235,11 +235,15 @@ def namespace_arguments(
     bootstrap: tuple[str, ...],
     environment: dict[str, str],
     transient_descriptors: int,
-) -> Generator[tuple[tuple[str, ...], tuple[int, ...], SandboxRequest], None, None]:
+    descriptor_program: Callable[[], bytes],
+    settle_preparation: Callable[[], object] | None = None,
+    observe_ignore_guards: Callable[[OutputIgnoreGuards | None], None] | None = None,
+    projected_workspace: bool = False,
+) -> Generator[tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int], None, None]:
     """Keep fixed isolated setup arguments and inherited source/filter descriptors owned.
 
     Use the fixed launcher arguments and environment to measure the mount budget. Resolve live
-    protected symlink targets needed by PATH roots that are already covered by native runtime mounts. Isolate
+    protected symlink targets needed by PATH roots already covered by native runtime mounts. Isolate
     user, mount, PID and IPC views, map the ordinary caller to namespace zero, create a new session,
     die with the parent and drop all capabilities. Isolate network unless explicitly granted.
     Pin protected runtime spellings and canonical destinations with read-only O_PATH mounts, and
@@ -258,10 +262,17 @@ def namespace_arguments(
             appended by the trusted launcher. Control descriptors must already be open.
         environment (dict[str, str]): Exact environment for the native helper.
         transient_descriptors (int): Slots for later preparation and launch operations.
+        descriptor_program (Callable[[], bytes]): Retrieve the independently prepared native
+            descriptor policy for this authorized request.
+        settle_preparation (Callable[[], object] | None): Wait for concurrent fixed preparation
+            to release transient descriptors before measuring the mount budget.
+        observe_ignore_guards (Callable[[OutputIgnoreGuards | None], None] | None): Receive
+            filename protection from the verified view for final profile binding.
+        projected_workspace (bool): Bind verified workspace hardlinks to the native view worker.
 
     Yields:
-        tuple[tuple[str, ...], tuple[int, ...], SandboxRequest]: Fixed Bubblewrap arguments,
-            inherited descriptors valid for this context, and the request for the mounted view.
+        tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int]: Fixed Bubblewrap arguments,
+            owned descriptors, the mounted request and the number of read-only directory groups.
 
     Raises:
         ValueError: Filesystem/request authority or native filter generation is invalid.
@@ -340,6 +351,8 @@ def namespace_arguments(
 
         def measure(mounts: tuple[str, ...]) -> MountBudget:
             """Account for all fixed argv, including pending duplicate source descriptors."""
+            if settle_preparation is not None:
+                settle_preparation()
             native = (*prefix, *mounts, *suffix, *bootstrap)
             seen = set()
             repeated = []
@@ -363,11 +376,10 @@ def namespace_arguments(
             skip_path_roots=covered_paths,
             skip_executable_roots=tuple(canonical for _, canonical in runtime_bindings),
             runtime_roots=tuple(dict.fromkeys(path for pair in runtime_bindings for path in pair)),
-        ) as (mounts, sources, mounted_request):
-            data = descriptor_filter(
-                deadline=request.deadline,
-                **({"ingress_worker": True} if request.ingress_port is not None else {}),
-            )
+            observe_ignore_guards=observe_ignore_guards,
+            projected_workspace=projected_workspace,
+        ) as (mounts, sources, mounted_request, grouped):
+            data = descriptor_program()
             if stream.write(data) != len(data):
                 raise OSError("Namespace descriptor filter write was incomplete.")
             stream.seek(0)
@@ -388,4 +400,4 @@ def namespace_arguments(
                 seen.add(descriptor)
             arguments = tuple(distinct)
             inherited = (*inherited, *duplicates)
-            yield arguments, inherited, mounted_request
+            yield arguments, inherited, mounted_request, grouped

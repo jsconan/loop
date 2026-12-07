@@ -231,6 +231,21 @@ def test_durable_policy_rejects_missing_backend_option_revocation_marker():
         PermissionConfiguration.model_validate(values)
 
 
+@pytest.mark.parametrize("preview_marker", [False, True])
+def test_durable_policy_preserves_version_ten_revocation_markers(preview_marker):
+    """An automatic managed capability does not change existing workspace revocations."""
+    markers = {
+        "account_lookup": "a" * 32,
+        "process_pools": "b" * 32,
+        "shared_dependencies": "c" * 32,
+    }
+    data = PermissionConfiguration(namespace_generation="1" * 32).model_dump()
+    data["backend_option_revisions"] = (
+        dict(markers, http_proxy="d" * 32) if preview_marker else markers
+    )
+    assert PermissionConfiguration.model_validate(data).backend_option_revisions == markers
+
+
 def test_user_permission_configuration_rejects_duplicate_rule_identifiers():
     """User-wide remembered approvals cannot use ambiguous rule identifiers."""
     with pytest.raises(ValueError, match="rule identifiers must be unique"):

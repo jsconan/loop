@@ -340,6 +340,26 @@ def test_install_reviewed_rechecks_fixed_helper_before_mutation(administrator):
     module.install_generation.assert_not_called()
 
 
+@pytest.mark.parametrize("projected", [False, True])
+def test_install_reviewed_stages_portable_sources(administrator, projected):
+    """The reviewed catalog can be recovered independently of the interpreter's cache tag."""
+    name = "loop/example.py"
+    contents = {"helper": b"helper", name: b"VALUE = 42\n", "loop/policy.toml": b"enabled = true\n"}
+    if projected:
+        contents["workspace-view"] = b"reviewed native helper"
+    module.install_reviewed("install", "generation", 1000, 1000, "", contents)
+
+    staged = module.install_generation.call_args.args[3]
+    assert set(staged) - set(contents) == {
+        "loopgen_generation.slice",
+        "management.lock",
+        "compiler.lock",
+        "reservations/generation",
+    }
+    assert all(staged[name] == data for name, data in contents.items())
+    assert module.install_generation.call_args.args[0].output_view is projected
+
+
 def test_install_reviewed_fixed_scaffolding_and_repeat(administrator):
     """Fresh setup composes the existing owners and only exact shared scaffolding can be reused."""
     module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})

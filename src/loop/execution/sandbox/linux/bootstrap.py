@@ -39,6 +39,8 @@ from .installation import MAX_RETAINED_BYTES, generation_limits
 from .seccomp import install_payload_filter
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..contracts import SandboxRequest
 
 _DIRECT_NAMESPACE_LEVEL = 1
@@ -565,6 +567,7 @@ def activate_payload(
     deadline: float | None = None,
     tracking: tuple[Path, tuple[int, int], str] | None = None,
     egress_descriptor: int | None = None,
+    output_descriptors: tuple[int, ...] = (),
 ) -> None:
     """Authenticate loaded setup policy, admit exact bytes and irreversibly enter payload.
 
@@ -597,6 +600,8 @@ def activate_payload(
             mount, original device/inode and current service name for request profile retirement.
         egress_descriptor (int | None): Sole inherited attempt bridge socket retained after
             setup descriptor cleanup; absent for ordinary commands.
+        output_descriptors (tuple[int, ...]): Private descriptors retained by the fixed output
+            worker only. The command never receives these descriptors.
 
     Raises:
         ValueError: Installed/loaded authority, inventory or transition invariants fail.
@@ -652,7 +657,11 @@ def activate_payload(
 
     for name in descriptors:
         descriptor = int(name)
-        if descriptor > 2 and descriptor != egress_descriptor:
+        if (
+            descriptor > 2
+            and descriptor != egress_descriptor
+            and descriptor not in output_descriptors
+        ):
             try:
                 os.close(descriptor)
             except OSError as error:
@@ -678,10 +687,11 @@ def execute_payload(
     egress_descriptor: int | None = None,
     local_network_filter: bytes | None = None,
     payload_descriptor_filter: bytes | None = None,
+    project: Callable[[Callable[[int], None]], None] | None = None,
 ) -> None:
     """Irreversibly activate the bound payload and replace trusted setup with its shell.
 
-    Call only in the isolated, single-threaded trusted bootstrap after enter_bootstrap. Its
+    Call only in the isolated, single-threaded trusted setup. Its
     owner must restore and authorize the shared request in the initial host view, compile its
     exact runtime profile and preserve authenticated mounts and standard payload I/O. Require
     current request paths and the original cwd before dropping setup authority; preserve the
@@ -707,6 +717,9 @@ def execute_payload(
         local_network_filter (bytes | None): Host-prepared filter for a local-network deny.
         payload_descriptor_filter (bytes | None): Full descriptor-denial filter, mandatory after
             the trusted ingress worker forks and before the agent shell can execute.
+        project (Callable[[Callable[[int], None]], None] | None): Trusted workspace setup that
+            invokes the supplied activation with its private readiness descriptor before waiting
+            for the mounted view. Direct execution leaves this unset.
 
     Raises:
         ValueError: Bound paths, cwd or activation authority differ.
@@ -722,24 +735,40 @@ def execute_payload(
     if (local_network_filter is None) != request.local_network:
         raise ValueError("Local-network filter and request authority differ.")
 
-    if not request.paths_are_current() or Path.cwd() != request.cwd:
-        raise ValueError("Payload execution paths or cwd changed.")
+    activated = False
+
+    def activate(readiness: int | None = None) -> None:
+        """Enter the same exact command policy before its shell can start."""
+        nonlocal activated
+        if readiness is not None:
+            enter_bootstrap(apparmor, namespace, host_uid, namespace_level=namespace_level)
+        activate_payload(
+            apparmor,
+            bootstrap,
+            lock,
+            profile,
+            compiled_policy,
+            namespace,
+            host_uid,
+            reservation=reservation,
+            namespace_level=namespace_level,
+            deadline=request.deadline,
+            **({"tracking": tracking} if tracking is not None else {}),
+            **({"egress_descriptor": egress_descriptor} if egress_descriptor is not None else {}),
+            **({"output_descriptors": (readiness,)} if readiness is not None else {}),
+        )
+        activated = True
+
+    if project is None:
+        if Path.cwd() != request.cwd or not request.paths_are_current():
+            raise ValueError("Payload execution paths or cwd changed.")
+        activate()
+    else:
+        project(activate)
+        if not activated or Path.cwd() != request.cwd:
+            raise ValueError("Payload projection did not establish its enforcing view.")
 
     environment = _payload_environment(request)
-    activate_payload(
-        apparmor,
-        bootstrap,
-        lock,
-        profile,
-        compiled_policy,
-        namespace,
-        host_uid,
-        reservation=reservation,
-        namespace_level=namespace_level,
-        deadline=request.deadline,
-        **({"tracking": tracking} if tracking is not None else {}),
-        **({"egress_descriptor": egress_descriptor} if egress_descriptor is not None else {}),
-    )
 
     if time.monotonic() >= request.deadline:
         raise TimeoutError("Payload execution deadline expired.")
@@ -749,11 +778,14 @@ def execute_payload(
             raise ValueError("Ingress requires an inherited private channel.")
         start_namespace_ingress(egress_descriptor, request.ingress_port)
         environment[INGRESS_PORT_ENVIRONMENT_VARIABLE] = str(request.ingress_port)
-    elif isinstance(request.egress_origins, tuple) and request.egress_origins:
+    elif request.review_egress is True or (
+        isinstance(request.egress_origins, tuple) and request.egress_origins
+    ):
         if egress_descriptor is None:
             raise ValueError("Mediated egress requires an inherited private channel.")
         proxy_port = start_namespace_proxy(egress_descriptor)
         proxy_url = f"http://127.0.0.1:{proxy_port}"
+        loopback = "localhost,127.0.0.1,::1,[::1]" if request.local_network else ""
         environment.update(
             {
                 "http_proxy": proxy_url,
@@ -762,8 +794,8 @@ def execute_payload(
                 "HTTPS_PROXY": proxy_url,
                 "ALL_PROXY": proxy_url,
                 "all_proxy": proxy_url,
-                "NO_PROXY": "",
-                "no_proxy": "",
+                "NO_PROXY": loopback,
+                "no_proxy": loopback,
             }
         )
     elif egress_descriptor is not None:

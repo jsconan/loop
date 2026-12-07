@@ -14,6 +14,7 @@ from loop.utils import (
     ensure_private_directory,
     filter_paths_by_globs,
     find_project_root,
+    has_extended_access_acl,
     is_path_ignored,
     iter_visible_paths,
     open_selected_file,
@@ -461,6 +462,16 @@ def test_iter_visible_paths_loads_rules_between_project_root_and_folder(tmp_path
     assert set(iter_visible_paths(nested)) == {nested / ".gitignore", visible}
 
 
+def test_iter_visible_paths_prunes_an_ignored_starting_path_in_the_bound_scope(tmp_path):
+    """An outer ignore rule prevents traversal even when the start contains a Git root."""
+    (tmp_path / ".gitignore").write_text("generated/\n", encoding="utf-8")
+    nested = tmp_path / "generated" / "nested"
+    (nested / ".git").mkdir(parents=True)
+    (nested / "private.txt").touch()
+
+    assert list(iter_visible_paths(nested, root=tmp_path)) == []
+
+
 def test_private_directory_creation_never_follows_a_concurrently_substituted_parent(
     monkeypatch, tmp_path
 ):
@@ -561,6 +572,39 @@ def test_private_directory_checks_darwin_access_lists(
         ensure_private_directory(directory)
     if acl:
         native.acl_free.assert_called_once_with(acl)
+
+
+@pytest.mark.parametrize("tags", [(2,), (2, 1), (2, 0), (2, -1)])
+def test_darwin_loader_ancestry_can_distinguish_restrictive_and_granting_access_lists(
+    monkeypatch, tags
+):
+    """Only a complete list of deny entries can be ignored for path replacement checks."""
+    entries = iter(tags)
+
+    def tag_type(_entry, result):
+        """Return the access-list entry type written by the Darwin API."""
+        tag = next(entries)
+        result._obj.value = tag
+        return -1 if tag < 0 else 0
+
+    native = SimpleNamespace(
+        acl_get_fd_np=Mock(return_value=1),
+        acl_get_entry=Mock(side_effect=[0] * len(tags) + [-1]),
+        acl_get_tag_type=Mock(side_effect=tag_type),
+        acl_free=Mock(),
+    )
+    monkeypatch.setattr(path_module, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(path_module.ctypes, "CDLL", Mock(return_value=native))
+    monkeypatch.setattr(path_module.ctypes, "get_errno", lambda: errno.EINVAL)
+
+    if tags[-1] < 0:
+        with pytest.raises(OSError, match="Cannot classify directory access list"):
+            has_extended_access_acl(7, ignore_darwin_denies=True)
+    else:
+        assert has_extended_access_acl(7, ignore_darwin_denies=True) is (tags[-1] != 2)
+    assert native.acl_get_entry.call_args_list[0].args[1] == 0
+    assert native.acl_get_entry.call_args_list[1].args[1] == -1
+    native.acl_free.assert_called_once_with(1)
 
 
 @pytest.mark.parametrize("value", [b"extended-acl", b"", "missing", "unsupported", "denied"])

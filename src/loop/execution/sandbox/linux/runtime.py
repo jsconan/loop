@@ -17,13 +17,16 @@ import subprocess
 import tempfile
 import termios
 import time
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
 from threading import Event, Lock
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, NamedTuple
 
 from ....constants import (
     MAX_NATIVE_SETUP_BYTES,
@@ -51,10 +54,14 @@ from .constants import (
     CACHE_LOCK_FILENAME,
     NATIVE_ALIAS_PATH,
     NATIVE_CANCEL_FRAME,
+    NATIVE_OUTPUT_PATH,
     NATIVE_PAYLOAD_MARKER_PREFIX,
     NATIVE_POLICY_VERSION,
     NATIVE_PROFILE_GROUP_HASH_CHARS,
+    NATIVE_PUBLICATION_PATH,
     NATIVE_TRACKING_PATH,
+    OUTPUT_LOCK_FILENAME,
+    OUTPUT_VIEW_FILENAME,
     PACKAGE_ARTIFACT_PREFIX,
     PACKAGE_NAMESPACE,
     PAYLOAD_FILENAME,
@@ -65,6 +72,7 @@ from .constants import (
 )
 from .egress import NetworkBroker
 from .host import (
+    HostFile,
     bind_host_file,
     discover_tool,
     installation_files,
@@ -73,14 +81,24 @@ from .host import (
     runtime_read_roots,
 )
 from .namespace import namespace_arguments
+from .outputs import (
+    OutputRole,
+    output_transaction,
+    prepare_output_view,
+    publication_registry,
+    register_output_writer,
+    verify_output_writers,
+)
+from .paths import OutputIgnoreGuards, output_ignore_guards
 from .policy import payload_profile
-from .records import read_generation
+from .records import read_generation, revalidate_admitted_generation
 from .seccomp import descriptor_filter, local_network_filter
 from .supervision import guard_client_disconnect, supervise_payload
 from .transport import exchange_request
 
 if TYPE_CHECKING:
     from .diagnostics import LinuxDenialObserver
+    from .installation import GenerationLifecycle
     from .transport import EgressLease
 
 # The retained constants module is Python source, so individual assignment shapes cannot prove
@@ -124,6 +142,12 @@ def _has_unix_isolation(installed, deadline: float | None) -> bool:
         source = os.pread(descriptor, artifact.identity[4] + 1, 0)
     if len(source) != artifact.identity[4]:
         return False
+    return _parse_unix_isolation(source)
+
+
+@lru_cache(maxsize=1)
+def _parse_unix_isolation(source: bytes) -> bool:
+    """Reuse a parse of identical bytes after the caller authenticates the live artifact."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -160,16 +184,22 @@ def _has_unix_isolation(installed, deadline: float | None) -> bool:
     return declared == features
 
 
-def _wire_capabilities(installed, deadline: float | None) -> dict[str, tuple]:
+def _wire_capabilities(installed, deadline: float | None) -> Mapping[str, tuple]:
     """Read bounded, uniquely declared protocol capabilities from retained protected code."""
     artifact = installed.artifacts.get(_WIRE_ARTIFACT)
     if artifact is None or artifact.identity[4] > MAX_NATIVE_SETUP_BYTES:
         raise NativeFeatureUnavailable("Installed Linux sandbox wire capabilities are unavailable.")
     with artifact.open_verified(deadline=deadline) as descriptor:
         source = os.pread(descriptor, artifact.identity[4] + 1, 0)
+    if len(source) != artifact.identity[4]:
+        raise NativeFeatureUnavailable("Installed Linux sandbox wire capabilities are unavailable.")
+    return _parse_wire_capabilities(source)
+
+
+@lru_cache(maxsize=1)
+def _parse_wire_capabilities(source: bytes) -> Mapping[str, tuple]:
+    """Reuse a parse of identical bytes after the caller authenticates the live artifact."""
     try:
-        if len(source) != artifact.identity[4]:
-            raise ValueError("Incomplete wire capability read.")
         tree = ast.parse(source)
         writes = [
             node.id
@@ -233,7 +263,7 @@ def _wire_capabilities(installed, deadline: float | None) -> dict[str, tuple]:
             and set(result["NATIVE_REQUEST_SCHEMA2_ABSENT_FIELDS"]) <= supported
         ):
             raise ValueError("Invalid declared request shapes.")
-        return result
+        return MappingProxyType(result)
     except NativeFeatureUnavailable:
         raise
     except (SyntaxError, ValueError, TypeError, RecursionError) as error:
@@ -327,6 +357,10 @@ def _require_wire_capabilities(installed, payload: bytes, deadline: float | None
         raise NativeFeatureUnavailable("Installed Linux sandbox cannot bind executable aliases.")
     if envelope["request"].get("egress_origins") and "mediated-egress-v1" not in features:
         raise NativeFeatureUnavailable("Installed Linux sandbox cannot mediate external egress.")
+    if envelope["request"].get("review_egress") and "live-origin-review-v1" not in features:
+        raise NativeFeatureUnavailable(
+            "Installed Linux sandbox needs refresh for live origin review."
+        )
     if envelope["request"].get("ingress_port") and "attempt-ingress-v1" not in features:
         raise NativeFeatureUnavailable("Installed Linux sandbox lacks attempt-bound ingress.")
     if envelope["request"].get("terminal") and "owned-terminal-v1" not in features:
@@ -337,14 +371,14 @@ def _require_wire_capabilities(installed, payload: bytes, deadline: float | None
         )
 
 
-def _supports_write_files(capabilities: dict[str, tuple]) -> bool:
+def _supports_write_files(capabilities: Mapping[str, tuple]) -> bool:
     """Check the retained optional wire field and its enforcing policy revision."""
     return {"write_files", "_write_file_identities"}.issubset(
         capabilities["NATIVE_REQUEST_OPTIONAL_FIELDS"]
     ) and _EXACT_WRITE_FILES_FEATURE in capabilities["NATIVE_REQUEST_FEATURES"]
 
 
-def _supports_hardlink_sources(capabilities: dict[str, tuple]) -> bool:
+def _supports_hardlink_sources(capabilities: Mapping[str, tuple]) -> bool:
     """Require both the optional identity field and its native enforcement revision."""
     return (
         "hardlink_source_identities" in capabilities["NATIVE_REQUEST_OPTIONAL_FIELDS"]
@@ -352,39 +386,47 @@ def _supports_hardlink_sources(capabilities: dict[str, tuple]) -> bool:
     )
 
 
-def installed_optional_support(record: Path) -> tuple[bool, bool]:
-    """Identify optional file-write and hardlink-source support in retained receiver metadata.
+def installed_optional_support(record: Path) -> tuple[bool, bool, bool]:
+    """Identify optional features recorded by the authenticated receiver.
 
     Args:
         record (Path): Original protected installation management record.
 
     Returns:
-        tuple[bool, bool]: Support for exact file writes and external hardlink accounting.
+        tuple[bool, bool, bool]: Support for exact file writes, external hardlink accounting,
+            and in-command origin review.
     """
     try:
         installed, _ = read_generation(record)
         capabilities = _wire_capabilities(installed, None)
-        return _supports_write_files(capabilities), _supports_hardlink_sources(capabilities)
+        return (
+            _supports_write_files(capabilities),
+            _supports_hardlink_sources(capabilities),
+            "review_egress" in capabilities["NATIVE_REQUEST_OPTIONAL_FIELDS"]
+            and {"live-origin-review-v1", "mediated-egress-v1"}.issubset(
+                capabilities["NATIVE_REQUEST_FEATURES"]
+            ),
+        )
     except (OSError, ValueError):
-        return False, False
+        return False, False, False
 
 
 def _require_runtime_revision(installed, *, deadline: float | None = None) -> None:
     """Require the installed architecture, system helper, and interface to match this client."""
     if BOOT_FILENAME not in installed.artifacts:
         raise NativeRepairRequired("Installed Linux sandbox needs /sandbox refresh.")
-    if (
-        not is_managed_bubblewrap(installed.helper.digest)
-        and discover_tool("bwrap", deadline=deadline).digest != installed.helper.digest
-    ):
-        raise NativeRepairRequired("System Bubblewrap changed; use /sandbox refresh.")
-    try:
-        require_fixed_bubblewrap(installed.helper, deadline=deadline)
-    except (OSError, TimeoutError, ValueError) as error:
-        raise NativeRepairRequired(
-            "Installed Bubblewrap lacks the fixed setup-symlink boundary; install version 0.12.0 "
-            "or newer and use /sandbox refresh."
-        ) from error
+    # The protected generation has verified the digest. The managed catalog identifies exact
+    # reviewed releases with the fix, including retained compatible builds.
+    if not is_managed_bubblewrap(installed.helper.digest):
+        if discover_tool("bwrap", deadline=deadline).digest != installed.helper.digest:
+            raise NativeRepairRequired("System Bubblewrap changed; use /sandbox refresh.")
+        try:
+            require_fixed_bubblewrap(installed.helper, deadline=deadline)
+        except (OSError, TimeoutError, ValueError) as error:
+            raise NativeRepairRequired(
+                "Installed Bubblewrap lacks the fixed setup-symlink boundary; install version "
+                "0.12.0 or newer and use /sandbox refresh."
+            ) from error
     if not _has_unix_isolation(installed, deadline):
         raise NativeRepairRequired(
             "Installed Linux sandbox lacks required Unix socket isolation or scoped socket-family "
@@ -431,10 +473,17 @@ def _cancelled_before_spawn(request: SandboxRequest, descriptor: int) -> bool:
     return False
 
 
+class AdmittedGeneration(NamedTuple):
+    """Keep the original protected record and snapshot from receiver admission."""
+
+    installed: GenerationLifecycle
+    authority: HostFile
+
+
 @contextmanager
 def receive_installed_request(
     record: Path, deadline: float
-) -> Iterator[tuple[bytes, socket.socket]]:
+) -> Iterator[tuple[bytes, socket.socket, AdmittedGeneration]]:
     """Authenticate original installation authority before accepting one ordinary bounded frame.
 
     Reuse the production receipt, peer/frame and protected membership owner. Require receipt
@@ -446,7 +495,8 @@ def receive_installed_request(
         deadline (float): Absolute monotonic admission deadline supplied by the fixed receiver.
 
     Yields:
-        tuple[bytes, socket.socket]: The admitted opaque request and its retained control socket.
+        tuple[bytes, socket.socket, AdmittedGeneration]: Admitted frame, retained control socket,
+            and the exact installation authenticated before receiving the frame.
 
     Raises:
         ValueError: Original record, receipt, peer, frame or protected membership differs.
@@ -460,7 +510,7 @@ def receive_installed_request(
     with receive_request(installed.config, receipt, deadline) as (payload, connection):
         with authority.open_verified(deadline=deadline):
             pass
-        yield payload, connection
+        yield payload, connection, AdmittedGeneration(installed, authority)
 
 
 def exchange_installed_request(
@@ -539,12 +589,15 @@ def exchange_installed_request(
 
 
 def execute_installed_request(
-    record: Path, payload: bytes, connection: socket.socket
+    generation: AdmittedGeneration,
+    request: SandboxRequest,
+    payload: bytes,
+    connection: socket.socket,
 ) -> CommandProcessResult:
     """Launch one admitted request through original installed authority and verified cleanup.
 
-    Restore the original shared snapshot, compile its concrete payload authority, retain source
-    and control bindings through launch, and supervise only the owned private PID namespace.
+    Compile payload authority from the original admitted installation and restored snapshot.
+    Retain source and control bindings through launch and supervise the owned PID namespace.
     Fixed trusted setup alone receives namespace-local MAC_ADMIN/SETPCAP. A fixed shell wrapper
     emits an attempt-bound startup header only after irreversible enforcing payload entry; opaque
     source cannot manufacture that first header. Failed setup returns invalid without a host
@@ -555,7 +608,8 @@ def execute_installed_request(
     remains subject to the process supervisor and its cleanup guarantees.
 
     Args:
-        record (Path): Original protected installed management record beside the receiver.
+        generation (AdmittedGeneration): Original protected installation the receiver admitted.
+        request (SandboxRequest): Restored and validated original request snapshot.
         payload (bytes): Authenticated admitted request snapshot, never an approval token.
         connection (socket.socket): Retained socket authenticated during request admission.
 
@@ -569,7 +623,6 @@ def execute_installed_request(
         TimeoutError: Preparation expires or descendants cannot be proven absent.
         OSError: Original native authority, compilation, launch or supervision fails.
     """
-    request = SandboxRequest.from_wire(payload)
     if request.policy_version != NATIVE_POLICY_VERSION:
         raise ValueError("Installed request has an incompatible native policy revision.")
     execution_deadline = request.deadline
@@ -581,7 +634,8 @@ def execute_installed_request(
                 detail="Native command preparation exceeded its deadline.",
             )
         request = replace(request, deadline=preparation_deadline)
-    installed, authority = read_generation(record, deadline=request.deadline)
+    installed, authority = generation
+    record = authority.path
     if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (
         installed.config.uid,
         installed.config.uid,
@@ -613,15 +667,73 @@ def execute_installed_request(
         mask.open_verified(deadline=request.deadline) as empty_mask,
         ExitStack() as prepared_paths,
     ):
+        output = writer = publication = None
+        guarded = False
+        registration_env = os.environ.get("LOOP_NATIVE_REGISTRATION_FD")
+        registration = int(registration_env) if registration_env is not None else None
+        registration_socket = (
+            pins.enter_context(socket.socket(fileno=registration))
+            if registration is not None
+            else None
+        )
+        writer_lock = installed.artifacts.get(OUTPUT_LOCK_FILENAME)
+        if writer_lock is not None:
+            writer = pins.enter_context(writer_lock.open_verified(deadline=request.deadline))
+            if registration_socket is not None:
+                guarded, output = pins.enter_context(prepare_output_view(request, Path(scratch)))
+                if guarded:
+                    publication = pins.enter_context(publication_registry(writer, request.deadline))
+                    guarded = publication is not None or output is not None
+                if guarded:
+                    program = installed.artifacts[OUTPUT_VIEW_FILENAME]
+                    pins.enter_context(program.open_verified(deadline=request.deadline))
+            with output_transaction(writer, request.deadline):
+                register_output_writer(writer, request, Path(scratch), publication is not None)
+        if registration_socket is not None and not guarded:
+            registration_socket.close()
+        command_role = (
+            (OutputRole.COMMAND if output is not None else OutputRole.GUARDED_COMMAND)
+            if guarded
+            else None
+        )
         broker = None
         bridge_child = None
-        if (isinstance(request.egress_origins, tuple) and request.egress_origins) or (
-            request.ingress_port is not None
+        review_egress = request.review_egress is True
+        output_lock = Lock() if request.stream_output is True or review_egress else None
+
+        def send_frame(frame: bytes) -> None:
+            """Deliver a bounded reply under the caller's authenticated writer lock."""
+            while frame:
+                remaining = request.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Native output delivery deadline expired.")
+                try:
+                    count = connection.send(frame, getattr(socket, "MSG_DONTWAIT", 0))
+                except BlockingIOError:
+                    select.select([], [connection], [], min(0.05, remaining))
+                    continue
+                if count <= 0:
+                    raise OSError("Native output receiver disconnected.")
+                frame = frame[count:]
+
+        def query_origin(frame: bytes) -> None:
+            """Serialize an origin query with output and policy acknowledgements."""
+            with output_lock:
+                send_frame(frame)
+
+        if (
+            (isinstance(request.egress_origins, tuple) and request.egress_origins)
+            or request.ingress_port is not None
+            or review_egress
         ):
             bridge_host, bridge_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             pins.enter_context(bridge_host)
             pins.enter_context(bridge_child)
-            broker = NetworkBroker(request, bridge_host)
+            broker = NetworkBroker(
+                request,
+                bridge_host,
+                **({"send_query": query_origin} if review_egress else {}),
+            )
             pins.callback(broker.close)
         try:
             for bound in (
@@ -652,6 +764,8 @@ def execute_installed_request(
             pins.callback(os.close, security_fd)
             executable = str(installed.helper.path)
             bootstrap_arguments = (
+                # The namespace monitor retains the leases if the receiver exits first.
+                *(("--sync-fd", str(writer)) if writer is not None else ()),
                 "--ro-bind-fd",
                 str(root_fd),
                 str(record.parent),
@@ -667,8 +781,24 @@ def execute_installed_request(
                 "CAP_MAC_ADMIN",
                 "--cap-add",
                 "CAP_SETPCAP",
+                *(
+                    ("--cap-add", "CAP_SYS_ADMIN", "--dev-bind", "/dev/fuse", "/dev/fuse")
+                    if guarded
+                    else ()
+                ),
+                *(
+                    ("--bind-fd", str(output.stage_fd), str(NATIVE_OUTPUT_PATH))
+                    if output is not None
+                    else ()
+                ),
+                *(
+                    ("--ro-bind-fd", str(publication), str(NATIVE_PUBLICATION_PATH))
+                    if publication is not None
+                    else ()
+                ),
                 str(python.path),
                 "-I",
+                "-S",
                 "-B",
                 str(entry.path),
             )
@@ -676,16 +806,114 @@ def execute_installed_request(
                 PATH_ENVIRONMENT_VARIABLE: MINIMAL_SYSTEM_PATH,
                 LC_ALL_ENVIRONMENT_VARIABLE: SYSTEM_LOCALE,
             }
+            runtime_roots = runtime_read_roots()
+            scratch_path = Path(scratch)
+            group_suffix = "_" + sha256_digest(group.name)[:NATIVE_PROFILE_GROUP_HASH_CHARS]
+            stop_preparation = Event()
+
+            def policy_name(
+                selected: SandboxRequest,
+                guards: OutputIgnoreGuards | None,
+                role: OutputRole | None = None,
+            ) -> str:
+                """Derive the exact compiler identity from the effective filename policy."""
+                return (
+                    payload_profile(
+                        selected,
+                        scratch_path,
+                        cache.path,
+                        runtime_roots,
+                        ignore_guards=guards,
+                        **({"output_role": role} if role is not None else {}),
+                    )
+                    + group_suffix
+                )
+
+            def compile_policy(
+                selected: SandboxRequest,
+                guards: OutputIgnoreGuards | None,
+                name: str | None = None,
+                role: OutputRole | None = None,
+            ) -> tuple[str, bytes]:
+                """Compile reviewed source without loading kernel policy or starting the payload."""
+                name = name if name is not None else policy_name(selected, guards, role)
+                return name, compile_payload(
+                    selected,
+                    scratch_path,
+                    cache.path,
+                    name,
+                    runtime_roots,
+                    installed.compiler_lock,
+                    cancelled=lambda: (
+                        stop_preparation.is_set() or _cancelled_before_spawn(selected, 0)
+                    ),
+                    cancel_event=stop_preparation,
+                    ignore_guards=guards,
+                    **({"output_role": role} if role is not None else {}),
+                )
+
+            # The compiler operates on bound request authority and creates no live policy.
+            # Recheck the admitted generation alongside the inventory before launch.
+            original_request = request
+            mounted_guards: OutputIgnoreGuards | None = None
+
+            def record_ignore_guards(guards: OutputIgnoreGuards | None) -> None:
+                """Retain the mount owner's verified filename protection."""
+                nonlocal mounted_guards
+                mounted_guards = guards
+
+            def prepare_policy(
+                selected: SandboxRequest,
+            ) -> tuple[
+                dict[OutputRole | None, tuple[str, bytes]],
+                bytes | None,
+                OutputIgnoreGuards | None,
+            ]:
+                """Revalidate and prepare the original request's process and network policy."""
+                revalidate_admitted_generation(installed, authority, selected.deadline)
+                # Preview only the shallow scope to overlap compilation with the full census.
+                # The native profile may enter use only after the mount owner verifies it.
+                try:
+                    guards = output_ignore_guards(selected)
+                except OSError:
+                    guards = None
+                roles = (command_role, OutputRole.WORKER) if guarded else (command_role,)
+                policies = {role: compile_policy(selected, guards, role=role) for role in roles}
+                network_filter = None
+                if not selected.local_network:
+                    network_filter = local_network_filter(
+                        mediated_egress=(
+                            bool(selected.egress_origins)
+                            or selected.ingress_port is not None
+                            or review_egress
+                        ),
+                        deadline=selected.deadline,
+                    )
+                return policies, network_filter, guards
+
+            compiler = prepared_paths.enter_context(ThreadPoolExecutor(max_workers=1))
+            descriptor_preparation = compiler.submit(
+                descriptor_filter,
+                deadline=original_request.deadline,
+                **({"ingress_worker": True} if original_request.ingress_port is not None else {}),
+            )
+            preparation = compiler.submit(prepare_policy, original_request)
             try:
-                arguments, inherited, mounted_request = prepared_paths.enter_context(
-                    namespace_arguments(
-                        request,
-                        Path(scratch),
-                        empty_mask=empty_mask,
-                        executable=executable,
-                        bootstrap=bootstrap_arguments,
-                        environment=environment,
-                        transient_descriptors=PAYLOAD_COMPILER_DESCRIPTOR_HEADROOM,
+                arguments, inherited, mounted_request, read_only_groups = (
+                    prepared_paths.enter_context(
+                        namespace_arguments(
+                            request,
+                            Path(scratch),
+                            empty_mask=empty_mask,
+                            executable=executable,
+                            bootstrap=bootstrap_arguments,
+                            environment=environment,
+                            transient_descriptors=PAYLOAD_COMPILER_DESCRIPTOR_HEADROOM,
+                            descriptor_program=descriptor_preparation.result,
+                            settle_preparation=preparation.exception,
+                            observe_ignore_guards=record_ignore_guards,
+                            projected_workspace=guarded,
+                        )
                     )
                 )
                 if mounted_request.hardlink_source_identities:
@@ -695,27 +923,24 @@ def execute_installed_request(
                     payload = replace(mounted_request, deadline=execution_deadline).to_wire()
                     request = mounted_request
             except ValueError as error:
+                stop_preparation.set()
                 return CommandProcessResult(
                     SandboxOutcome.INVALID,
                     detail=str(error),
                     failure_context="Native sandbox path preparation was refused.",
                 )
-            runtime_roots = runtime_read_roots()
+            except BaseException:
+                stop_preparation.set()
+                raise
             try:
-                profile = (
-                    payload_profile(request, Path(scratch), cache.path, runtime_roots)
-                    + "_"
-                    + sha256_digest(group.name)[:NATIVE_PROFILE_GROUP_HASH_CHARS]
-                )
-                compiled = compile_payload(
-                    request,
-                    Path(scratch),
-                    cache.path,
-                    profile,
-                    runtime_roots,
-                    installed.compiler_lock,
-                    cancelled=lambda: _cancelled_before_spawn(request, 0),
-                )
+                policies, network_filter, preview_guards = preparation.result()
+                if request is not original_request or preview_guards != mounted_guards:
+                    for role, (prepared_profile, _) in policies.items():
+                        mounted_profile = policy_name(request, mounted_guards, role)
+                        if mounted_profile != prepared_profile:
+                            policies[role] = compile_policy(
+                                request, mounted_guards, mounted_profile, role
+                            )
             except CompilationCancelled:
                 return CommandProcessResult(SandboxOutcome.CANCELLED)
             except ValueError as error:
@@ -724,6 +949,9 @@ def execute_installed_request(
                     detail=str(error),
                     failure_context="Native sandbox policy preparation was refused.",
                 )
+            profile, compiled = policies[command_role]
+            if guarded:
+                worker_profile, worker_compiled = policies[OutputRole.WORKER]
             value = {
                 "request": base64.b64encode(payload).decode("ascii"),
                 "compiled": base64.b64encode(compiled).decode("ascii"),
@@ -731,6 +959,19 @@ def execute_installed_request(
                 "namespace": installed.config.generation,
                 "uid": installed.config.uid,
                 "tracking": [group_info.st_dev, group_info.st_ino, group.name],
+                **(
+                    {
+                        "output_view": {
+                            "names": output.names if output is not None else (),
+                            "registration": registration,
+                            "profile": worker_profile,
+                            "compiled": base64.b64encode(worker_compiled).decode("ascii"),
+                            "deadline": request.deadline,
+                        }
+                    }
+                    if guarded
+                    else {}
+                ),
                 **({"egress_fd": bridge_child.fileno()} if bridge_child is not None else {}),
                 **(
                     {
@@ -742,16 +983,8 @@ def execute_installed_request(
                     else {}
                 ),
                 **(
-                    {
-                        "local_network_filter": base64.b64encode(
-                            local_network_filter(
-                                mediated_egress=bool(request.egress_origins)
-                                or request.ingress_port is not None,
-                                deadline=request.deadline,
-                            )
-                        ).decode("ascii")
-                    }
-                    if not request.local_network
+                    {"local_network_filter": base64.b64encode(network_filter).decode("ascii")}
+                    if network_filter is not None
                     else {}
                 ),
                 **{
@@ -825,6 +1058,10 @@ def execute_installed_request(
                         root_fd,
                         security_fd,
                         group_fd,
+                        *((writer,) if writer is not None else ()),
+                        *((registration,) if guarded else ()),
+                        *((output.stage_fd,) if output is not None else ()),
+                        *((publication,) if publication is not None else ()),
                         *((bridge_child.fileno(),) if bridge_child is not None else ()),
                     ),
                     start_new_session=True,
@@ -838,6 +1075,8 @@ def execute_installed_request(
                     detail=f"Native sandbox launch exceeded the {exhausted} limit.",
                     failure_context="Native sandbox path preparation was refused.",
                 )
+            if registration_socket is not None:
+                registration_socket.close()
             if terminal_slave is not None:
                 terminal_slave.close()
                 read_end, write_end = os.pipe()
@@ -856,7 +1095,6 @@ def execute_installed_request(
                 bridge_child.close()
                 broker.start_lease(request.deadline)
                 connection.sendall(b"E")
-            output_lock = Lock() if request.stream_output is True else None
             output_marker = NATIVE_PAYLOAD_MARKER_PREFIX + request.attempt_id + "\n"
             pending_marker = ""
             pending_stderr = ProvisionalTextOutput()
@@ -876,18 +1114,7 @@ def execute_installed_request(
                     + len(encoded).to_bytes(4, "big")
                     + encoded
                 )
-                while frame:
-                    remaining = request.deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("Native output delivery deadline expired.")
-                    try:
-                        count = connection.send(frame, getattr(socket, "MSG_DONTWAIT", 0))
-                    except BlockingIOError:
-                        select.select([], [connection], [], min(0.05, remaining))
-                        continue
-                    if count <= 0:
-                        raise OSError("Native output receiver disconnected.")
-                    frame = frame[count:]
+                send_frame(frame)
 
             def publish_output(stream: str, chunk: str) -> None:
                 """Withhold both streams until the trusted payload marker is verified."""
@@ -921,10 +1148,9 @@ def execute_installed_request(
                     connection=0,
                     **({"terminal_master": master} if request.terminal else {}),
                     **({"mediator": broker} if broker is not None else {}),
+                    **({"send_lock": output_lock} if output_lock is not None else {}),
                     **(
-                        {"output_observer": publish_output, "send_lock": output_lock}
-                        if output_lock is not None
-                        else {}
+                        {"output_observer": publish_output} if request.stream_output is True else {}
                     ),
                 )
             finally:
@@ -936,6 +1162,30 @@ def execute_installed_request(
                     possible_effects=True,
                     cleanup_verified=True,
                 )
+            if (
+                output is not None
+                and captured.status is ProcessCaptureStatus.COMPLETED
+                and captured.stdout.startswith(output_marker)
+                and os.listdir(output.stage_fd)
+            ):
+                try:
+                    with (
+                        output_transaction(publication, request.deadline)
+                        if publication is not None
+                        else nullcontext(),
+                        output_transaction(writer, request.deadline),
+                    ):
+                        verify_output_writers(writer, request, output)
+                        output.publish(request, publication)
+                except (OSError, ValueError) as error:
+                    return CommandProcessResult(
+                        SandboxOutcome.INVALID,
+                        detail=str(error)
+                        if isinstance(error, ValueError)
+                        else "Isolated generated output could not be published safely.",
+                        possible_effects=True,
+                        cleanup_verified=True,
+                    )
     header = NATIVE_PAYLOAD_MARKER_PREFIX + request.attempt_id + "\n"
     entered = captured.stdout.startswith(header)
     invalid_entry = not entered and captured.status not in (
@@ -947,6 +1197,18 @@ def execute_installed_request(
     error_output = captured.stderr
     extra = max(0, len(output) - MAX_OUTPUT_CHARS)
     error_extra = max(0, len(error_output) - MAX_OUTPUT_CHARS)
+    if invalid_entry:
+        detail = "Trusted payload entry was not established."
+    elif outcome is SandboxOutcome.UNAVAILABLE:
+        detail = "Native command output capture failed."
+    elif entered and captured.exit_code and read_only_groups:
+        detail = (
+            f"Hardlink protection applied read-only directory mounts ({read_only_groups}). "
+            "If a required write failed there, request a narrower file or directory write "
+            "scope before retrying. Check for effects from this attempt first."
+        )
+    else:
+        detail = ""
     return CommandProcessResult(
         outcome,
         exit_code=captured.exit_code if outcome is SandboxOutcome.COMPLETED else None,
@@ -958,11 +1220,7 @@ def execute_installed_request(
         stderr_discarded=None
         if captured.stderr_discarded is None
         else captured.stderr_discarded + error_extra,
-        detail="Trusted payload entry was not established."
-        if invalid_entry
-        else "Native command output capture failed."
-        if outcome is SandboxOutcome.UNAVAILABLE
-        else "",
+        detail=detail,
         possible_effects=True,
         cleanup_verified=True,
         failure_context="Native trusted setup did not establish command entry."

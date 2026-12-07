@@ -5,12 +5,29 @@ from pathlib import Path
 from typing import Any
 
 from .. import constants
-from ..utils import YAMLError, find_project_root, is_path_ignored, load_yaml
+from ..utils import YAMLError, find_project_root, first_ignored_path, is_path_ignored, load_yaml
 from .models import (
     AgentInstructionsSource,
     InstructionBudgetExceededError,
     LoadedAgentInstructions,
 )
+
+
+def discovery_directory(working_directory: Path, workspace_root: Path | None) -> Path:
+    """Find the visible instruction scope within an already bound workspace.
+
+    Args:
+        working_directory (Path): Canonical directory whose instructions would apply.
+        workspace_root (Path | None): Canonical outer workspace selected by the user.
+
+    Returns:
+        Path: Effective instruction directory, stopping outside any ignored subtree.
+    """
+    if workspace_root is not None and working_directory.is_relative_to(workspace_root):
+        ignored = first_ignored_path(working_directory, workspace_root)
+        if ignored is not None:
+            return ignored.parent
+    return working_directory
 
 
 def get_skill_directories(
@@ -25,8 +42,9 @@ def get_skill_directories(
 
     Returns:
         list[Path]: Project directories from ``working_directory`` through the repository root,
-            followed by the directory in the user's home. Outside a repository, only the
-            working-directory and user scopes are returned.
+            excluding existing skill roots scoped to ignored project directories, followed by
+            the directory in the user's home. Outside a repository, only the working-directory
+            and user scopes are returned.
     """
     project_root = find_project_root(working_directory)
     if project_root is None:
@@ -34,11 +52,12 @@ def get_skill_directories(
     else:
         scoped = []
         directory = working_directory
-        while True:
-            scoped.append(directory / relative_directory)
-            if directory == project_root:
-                break
+        while directory != project_root:
+            scope = directory / relative_directory
+            if not scope.is_dir() or not is_path_ignored(directory, root=project_root):
+                scoped.append(scope)
             directory = directory.parent
+        scoped.append(project_root / relative_directory)
         directories = scoped
     directories.append(Path.home() / relative_directory)
     return directories
@@ -127,7 +146,7 @@ def get_agents_files(
     working_directory: Path | str,
     agents_filenames: Iterable[str] = (constants.DEFAULT_AGENTS_FILENAME,),
 ) -> list[Path]:
-    """Return applicable recursively indexed agent instruction files in root-to-leaf order.
+    """Return applicable agent instruction files in root-to-leaf order.
 
     Args:
         working_directory (Path | str): Directory whose instruction scope should be discovered.
@@ -135,40 +154,24 @@ def get_agents_files(
 
     Returns:
         list[Path]: Canonical paths for existing instruction files in scope, choosing the first
-            available candidate filename in each directory.
+            available candidate filename in each directory. Ignore links to sources outside the
+            discovery root.
     """
-    working_directory = Path(working_directory)
-    project_root = find_project_root(working_directory)
-    directories = [working_directory]
-    if project_root is not None:
-        directories = [
-            directory
-            for directory in reversed((working_directory, *working_directory.parents))
-            if directory == project_root or project_root in directory.parents
-        ]
+    working_directory = Path(working_directory).resolve()
+    root = find_project_root(working_directory) or working_directory
     names = tuple(dict.fromkeys(agents_filenames))
-    if project_root is None:
-        available = {
-            candidate.resolve()
-            for filename in names
-            if (candidate := working_directory / filename).is_file()
-        }
-    else:
-        available = {
-            candidate.resolve()
-            for filename in names
-            for candidate in project_root.rglob(filename)
-            if candidate.is_file()
-        }
-
     discovered = []
-    for directory in directories:
+    for directory in reversed((working_directory, *working_directory.parents)):
+        if not directory.is_relative_to(root):
+            continue
         for filename in names:
-            candidate = (directory / filename).resolve()
-            if candidate in available and not is_path_ignored(
-                candidate, root=project_root or directory
+            source = (directory / filename).resolve()
+            if (
+                source.is_relative_to(root)
+                and source.is_file()
+                and not is_path_ignored(source, root=root)
             ):
-                discovered.append(candidate)
+                discovered.append(source)
                 break
     return discovered
 

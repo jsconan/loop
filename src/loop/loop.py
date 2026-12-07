@@ -373,6 +373,7 @@ class Loop:
                     ProjectPathMentionHandler(
                         directory_reference,
                         marker=path_marker,
+                        permission_manager=configured_permissions,
                         sync_blocking_runner=configured_commands.run_blocking,
                         async_blocking_runner=configured_commands.run_blocking_async,
                     ),

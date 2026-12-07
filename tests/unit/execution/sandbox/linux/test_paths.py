@@ -1,9 +1,10 @@
 """Verify bound Linux path inspection, private masks and protected ancestor preparation."""
 
 import errno
+import fcntl
 import os
 import struct
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,12 +13,14 @@ from unittest.mock import Mock
 import pytest
 
 from loop.execution.sandbox.contracts import SandboxRequest
+from loop.execution.sandbox.linux import alias_hints, host
 from loop.execution.sandbox.linux import paths as linux_paths
 from loop.execution.sandbox.linux.paths import (
     MountBudget,
     bind_paths,
     prepare_paths,
 )
+from loop.permissions.protection import HardlinkInventory, IncompleteHardlinkAliases
 
 from ..helpers import logical_private_name
 
@@ -64,7 +67,7 @@ def bound(monkeypatch, tmp_path):
 def mount_arguments(request, scratch, *, budget=None, **options):
     """Prepare actual mounts with a controlled native resource budget."""
     if budget is None:
-        budget = MountBudget(1_000_000, (10_000,), 0, 0)
+        budget = MountBudget(1_000_000, (10_000,), 0, 0, 9000)
     return linux_paths.mount_arguments(request, scratch, measure=lambda _args: budget, **options)
 
 
@@ -113,14 +116,48 @@ def test_prepare_paths_preserves_sorted_protection_private_masks_and_ancestor_wr
     git.mkdir()
     (git / "config").write_text("git")
     result = prepare_paths(create(protected_instruction_names=("CUSTOM.md",)), scratch)
-    assert result == (
+    assert result[:4] == (
         tuple(sorted((protected, skills, custom, git))),
         tuple(sorted((private, config))),
         tuple(sorted((protected.parent, skills, skills.parent, git, config))),
-        (),
+        {},
     )
     assert ordinary.read_text() == "unchanged"
     assert not (workspace / "must-not-run").exists()
+
+
+@pytest.mark.parametrize("scope", ["workspace", "narrow", "read_only", "outside"])
+def test_output_ignore_guards_use_the_verified_writable_directory_view(bound, tmp_path, scope):
+    """Narrow write scopes reopen only the path to their new output children."""
+    create, workspace, scratch = bound
+    branch = workspace / "branch"
+    project = branch / "project"
+    existing = project / "existing"
+    existing.mkdir(parents=True)
+    neighbor = workspace / "neighbor"
+    neighbor.mkdir()
+    (workspace / "alias").symlink_to(neighbor, target_is_directory=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    write_roots = {
+        "workspace": (workspace,),
+        "narrow": (project,),
+        "read_only": (),
+        "outside": (outside,),
+    }[scope]
+    request = create(cwd=project, write_roots=write_roots)
+    preview = linux_paths.output_ignore_guards(request)
+    verified = prepare_paths(request, scratch).ignore_guards
+
+    assert preview == verified
+    if scope == "workspace":
+        assert verified.parents == (workspace, branch, project)
+        assert verified.closed_subtrees == (workspace / ".git", existing, neighbor)
+    elif scope == "narrow":
+        assert verified.parents == (workspace, project)
+        assert verified.closed_subtrees == (workspace / ".git", existing)
+    else:
+        assert verified is None
 
 
 def test_prepare_paths_uses_only_the_mask_for_a_denied_control_file(bound):
@@ -128,11 +165,11 @@ def test_prepare_paths_uses_only_the_mask_for_a_denied_control_file(bound):
     create, workspace, scratch = bound
     instructions = workspace / "AGENTS.md"
     instructions.write_text("denied-instructions")
-    assert prepare_paths(create(hard_denied_paths=(instructions,)), scratch) == (
+    assert prepare_paths(create(hard_denied_paths=(instructions,)), scratch)[:4] == (
         (),
         (instructions,),
         (),
-        (),
+        {},
     )
 
 
@@ -147,8 +184,8 @@ def test_prepare_paths_records_read_only_hardlinks_for_granted_roots(bound, tmp_
     root = external if read_only else workspace
     os.link(outside, root / "alias")
     request = create(read_roots=(external,), write_roots=() if read_only else (workspace,))
-    expected_mounts = () if read_only else (root / "alias",)
-    assert prepare_paths(request, scratch) == ((), (), (), expected_mounts)
+    expected_mounts = {} if read_only else {str(root / "alias"): outside.stat()}
+    assert prepare_paths(request, scratch)[:4] == ((), (), (), expected_mounts)
     assert outside.read_text() == "original"
 
 
@@ -196,15 +233,20 @@ def test_prepare_paths_reclassifies_renamed_subtree_at_protected_destination(
         ("approved", None),
         ("public-storage", None),
         ("owner-only-traversal", None),
+        ("account-group-peer", "names outside the verified scope"),
+        ("account-group-file", None),
+        ("private-ancestor-peer", None),
         ("several-installations", None),
         ("scoped-sources", None),
+        ("protected-source-ancestor", "owner-controlled account directory"),
         ("separate-home-filesystem", None),
         ("missing-revision", "Unapproved Linux hardlink source"),
         ("wrong-account", "Unapproved Linux hardlink source"),
         ("shared-write-home", "owner-controlled account directory"),
         ("denied-home", "owner-controlled account directory"),
         ("writable-parent", "unsafe account ancestry"),
-        ("writable-peer", "names outside the verified scope"),
+        ("other-group-peer", "names outside the verified scope"),
+        ("public-write-peer", "names outside the verified scope"),
         ("denied-file", "names outside the verified scope"),
         ("protected-file", "names outside the verified scope"),
         ("protected-storage", "names outside the verified scope"),
@@ -224,8 +266,8 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
     create, workspace, scratch = bound
     account = tmp_path / "account"
     account.mkdir(mode=0o755)
-    storage = account / "storage"
-    storage.mkdir(mode=0o700)
+    storage = account / ("AGENTS.md/store" if case == "protected-source-ancestor" else "storage")
+    storage.mkdir(mode=0o700, parents=True)
     source = storage / ("AGENTS.md" if case == "protected-file" else "package")
     source.write_text("dependency")
     source.chmod(0o644)
@@ -237,20 +279,41 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
     if case in {"several-installations", "scoped-sources", "protected-storage"}:
         alternate.mkdir(mode=0o755)
         (alternate / "package").hardlink_to(source)
-    if case in {"public-storage", "writable-peer"}:
+    if case in {"public-storage", "other-group-peer", "public-write-peer", "account-group-file"}:
         storage.chmod(0o755)
+    if case == "account-group-peer":
+        storage.chmod(0o775)
+    if case == "private-ancestor-peer":
+        private = storage / "cache"
+        private.mkdir(mode=0o775)
+        private.chmod(0o775)
+        source = source.rename(private / source.name)
     if case == "shared-write-home":
         account.chmod(0o770)
     if case == "writable-parent":
         tmp_path.chmod(0o770)
-    if case in {"writable-peer", "owner-only-traversal"}:
+    if case in {
+        "account-group-peer",
+        "account-group-file",
+        "other-group-peer",
+        "owner-only-traversal",
+    }:
         source.chmod(0o664)
+    if case in {"account-group-peer", "account-group-file", "other-group-peer"}:
+        account_group = source.stat().st_gid + int(case == "other-group-peer")
+        monkeypatch.setattr(linux_paths.os, "getgid", lambda: account_group)
+    if case == "public-write-peer":
+        source.chmod(0o666)
     denial = {"denied-home": (account,), "denied-file": (source,)}.get(case, ())
+    selected_sources = {
+        "scoped-sources": (storage, alternate),
+        "protected-source-ancestor": (storage,),
+    }.get(case, (account,))
     request = create(
         hard_denied_paths=denial,
         protected_host_roots=(alternate,) if case == "protected-storage" else (),
         permission_revision=None if case == "missing-revision" else 2,
-    ).with_backend_options((), (storage, alternate) if case == "scoped-sources" else (account,))
+    ).with_backend_options((), selected_sources)
     mount = {
         "peer-file-mount": source,
         "workspace-file-mount": alias,
@@ -267,7 +330,7 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
     resolved = tmp_path / "another-account" if case == "wrong-account" else account
     monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (resolved,))
     if refusal is None:
-        assert prepare_paths(request, scratch) == ((), (), (), (alias,))
+        assert prepare_paths(request, scratch)[:4] == ((), (), (), {str(alias): source.stat()})
     else:
         with pytest.raises(ValueError, match=refusal):
             prepare_paths(request, scratch)
@@ -300,10 +363,216 @@ def test_cache_is_unused_when_all_visible_links_are_accounted_for(
     monkeypatch.setattr(linux_paths, "read_mountinfo", mountinfo)
     monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (cache,))
 
-    _, private, _, immutable = prepare_paths(request, scratch)
+    _, private, _, immutable = prepare_paths(request, scratch)[:4]
     assert (directory in private) is concealed
-    assert (directory / "first" in immutable) is not concealed
+    assert (str(directory / "first") in immutable) is not concealed
     mountinfo.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["current", "moved", "partial", "denied", "changed-ancestry"])
+def test_linux_peer_directory_hints_still_require_a_complete_current_view(
+    bound, tmp_path, monkeypatch, case
+):
+    """Broaden an incomplete hint search within the same verified data view."""
+    create, workspace, scratch = bound
+    parent = tmp_path / "cache-parent"
+    account = parent / "account"
+    old, new = account / "old", account / "new"
+    parent.mkdir(mode=0o755)
+    account.mkdir(mode=0o755)
+    old.mkdir(mode=0o755)
+    new.mkdir(mode=0o755)
+    peer = old / "data"
+    peer.write_text("shared data")
+    visible = workspace / "data"
+    visible.hardlink_to(peer)
+    hints = Mock(directories=frozenset(map(str, (account, old))))
+    if case in {"moved", "changed-ancestry"}:
+        peer.rename(new / peer.name)
+    elif case == "partial":
+        (new / peer.name).hardlink_to(peer)
+    denial = (old,) if case == "denied" else ()
+    request = create(hard_denied_paths=denial, permission_revision=1).with_backend_options(
+        (), (account,)
+    )
+    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (account,))
+    mounts = Mock(return_value=[["1", "0", "1:0", "/", "/", "rw", "-", "ext4", "disk", "rw"]])
+    monkeypatch.setattr(linux_paths, "read_mountinfo", mounts)
+    scans = []
+    scan = HardlinkInventory.scan
+
+    def observe_scan(inventory, roots, *args, **kwargs):
+        """Record complete scans of the admitted data view."""
+        scans.append(roots)
+        return scan(inventory, roots, *args, **kwargs)
+
+    monkeypatch.setattr(HardlinkInventory, "scan", observe_scan)
+    if case == "changed-ancestry":
+        scandir = os.scandir
+        hinted_directory = old.stat()
+
+        @contextmanager
+        def finish_hinted_search(descriptor):
+            """Withdraw source ancestry authority before the wider search."""
+            with scandir(descriptor) as entries:
+                yield entries
+            if isinstance(descriptor, int) and os.path.samestat(
+                os.fstat(descriptor), hinted_directory
+            ):
+                parent.chmod(0o777)
+
+        monkeypatch.setattr(os, "scandir", finish_hinted_search)
+        with pytest.raises(ValueError, match="unsafe account ancestry"):
+            prepare_paths(request, scratch, alias_hints=hints)
+        hints.store.assert_not_called()
+    elif case == "denied":
+        with pytest.raises(ValueError, match="names outside the verified scope"):
+            prepare_paths(request, scratch, alias_hints=hints)
+        hints.store.assert_not_called()
+    else:
+        assert prepare_paths(request, scratch, alias_hints=hints)[:4] == (
+            (),
+            (),
+            (),
+            {str(visible): visible.stat()},
+        )
+        expected = {"moved": (new,), "partial": (old, new)}.get(case, (old,))
+        hints.store.assert_called_once_with(frozenset(map(str, (account, *expected))))
+    assert scans == [(workspace, scratch)]
+    assert mounts.call_count == (1 if case == "changed-ancestry" else 2)
+
+
+def test_native_inventory_clears_review_hint_after_a_peer_directory_moves(
+    bound, tmp_path, monkeypatch
+):
+    """Stop offering metadata access once the same inode's names are in the data view."""
+    create, workspace, scratch = bound
+    account = tmp_path / "account"
+    peers = account / "peers"
+    account.mkdir(mode=0o755)
+    peers.mkdir(mode=0o755)
+    original = peers / "remote-name"
+    original.write_text("shared")
+    visible = workspace / "local-name"
+    visible.hardlink_to(original)
+    runtime = tmp_path / "runtime"
+    (runtime / "user" / str(os.getuid())).mkdir(mode=0o700, parents=True)
+    monkeypatch.setattr(host, "SYSTEM_RUNTIME_DIRECTORY", runtime)
+    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (account,))
+    monkeypatch.setattr(
+        linux_paths,
+        "read_mountinfo",
+        lambda: [["1", "0", "1:0", "/", "/", "rw", "-", "ext4", "disk", "rw"]],
+    )
+    request = create(permission_revision=1).with_backend_options((), (account,))
+    view = alias_hints.review_scope(request)
+    with alias_hints.AliasDirectoryHints.open(workspace, (account,)) as hints:
+        prepare_paths(request, scratch, alias_hints=hints)
+        recorded = hints.review_witness(view)
+        assert recorded is not None and recorded.path == visible
+        peers.rename(workspace / "peers")
+        assert recorded.matches(visible.stat())
+        prepare_paths(request, scratch, alias_hints=hints)
+        assert hints.review_witness(view) is None
+
+
+def test_advisory_link_review_rechecks_a_changed_opening_witness(bound, tmp_path, monkeypatch):
+    """Use a fresh inode observation if a linked file changes during advisory discovery."""
+    create, workspace, scratch = bound
+    name = workspace / "shared"
+    name.write_text("original")
+    (tmp_path / "peer").hardlink_to(name)
+    identity = workspace.stat()
+    scandir = os.scandir
+    updated = False
+
+    @contextmanager
+    def observe(descriptor):
+        """Change the inode once after the physical directory has been examined."""
+        nonlocal updated
+        with scandir(descriptor) as entries:
+            yield entries
+        if not updated and os.path.samestat(os.fstat(descriptor), identity):
+            name.write_text("longer current content")
+            updated = True
+
+    monkeypatch.setattr(os, "scandir", observe)
+    with pytest.raises(linux_paths.IncompleteHardlinkAliases) as error:
+        prepare_paths(create(), scratch, advisory=True)
+    observed_name, details = error.value.witness
+    assert updated and observed_name == name and details.st_size == name.stat().st_size
+
+
+def test_advisory_review_rebuilds_when_its_first_group_is_already_complete(bound, tmp_path):
+    """A local alias group cannot conceal another group that needs account metadata review."""
+    create, workspace, scratch = bound
+    local = workspace / "local"
+    local.touch()
+    (workspace / "local-peer").hardlink_to(local)
+    directory = workspace / "directory"
+    directory.mkdir()
+    needs_review = directory / "shared"
+    needs_review.touch()
+    (tmp_path / "outside-peer").hardlink_to(needs_review)
+
+    with pytest.raises(IncompleteHardlinkAliases) as refusal:
+        prepare_paths(create(), scratch, advisory=True)
+
+    assert refusal.value.witness[0] == needs_review
+
+
+def test_advisory_link_review_closes_its_witness_without_closing_other_inodes(
+    bound, tmp_path, monkeypatch
+):
+    """The review proposal needs a live missing peer, while admission closes every name."""
+    create, workspace, scratch = bound
+    name = workspace / "shared"
+    name.write_text("external peer")
+    (tmp_path / "peer").hardlink_to(name)
+    ordinary = workspace / "ordinary"
+    ordinary.write_text("complete group")
+    alias = workspace / "ordinary-alias"
+    alias.hardlink_to(ordinary)
+    lstat = os.lstat
+    checked = set()
+
+    def observe(path, *args, **kwargs):
+        """Record the closing checks separately from the opening directory walk."""
+        if isinstance(path, str):
+            checked.add(path)
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", observe)
+    with pytest.raises(linux_paths.IncompleteHardlinkAliases):
+        prepare_paths(create(), scratch, advisory=True)
+    assert str(name) in checked
+    assert checked.isdisjoint((str(ordinary), str(alias)))
+    checked.clear()
+
+    with pytest.raises(linux_paths.IncompleteHardlinkAliases):
+        prepare_paths(create(), scratch)
+    assert {str(name), str(ordinary), str(alias)} <= checked
+
+
+@pytest.mark.parametrize("case", ["changed", "different-name"])
+def test_linux_hardlink_binding_requires_the_current_inventory_identity(binding, monkeypatch, case):
+    """The actual mount descriptor must match both the verified inode and name."""
+    _, parent, _, _ = binding
+    file = parent / "shared"
+    file.touch()
+    (parent / "peer").hardlink_to(file)
+    original = file.stat()
+    if case == "changed":
+        file.write_text("changed after inspection")
+        expected = "Linux bound mount source changed"
+    else:
+        monkeypatch.setattr(os, "readlink", Mock(return_value=str(parent / "peer")))
+        expected = "Linux hardlink mount source is not canonical"
+    with (
+        ExitStack() as opened,
+        pytest.raises(ValueError, match=expected),
+    ):
+        linux_paths._bind_sources((file,), opened, float("inf"), hardlinks={str(file): original})
 
 
 @pytest.mark.parametrize("authority", ["read", "write", "workspace", "descendant"])
@@ -328,7 +597,7 @@ def test_runtime_duplicate_does_not_reclassify_system_hardlinks_as_data(
     with pytest.raises(ValueError, match="Incomplete hardlink aliases"):
         prepare_paths(request, scratch)
     if authority == "read":
-        assert prepare_paths(request, scratch, runtime_roots=(runtime,)) == ((), (), (), ())
+        assert prepare_paths(request, scratch, runtime_roots=(runtime,))[:4] == ((), (), (), {})
     else:
         with pytest.raises(ValueError, match="Incomplete hardlink aliases"):
             prepare_paths(request, scratch, runtime_roots=(runtime,))
@@ -371,7 +640,7 @@ def test_prepare_paths_skips_ordinary_symlinks_and_preserves_bound_read_aliases(
     alias = workspace / "approved"
     alias.symlink_to(external, target_is_directory=True)
     request = create(read_roots=(external,), read_aliases=(alias,))
-    assert prepare_paths(request, scratch) == ((), (), (), ())
+    assert prepare_paths(request, scratch)[:4] == ((), (), (), {})
     alias.unlink()
     alias.symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match="approved path authority changed"):
@@ -390,7 +659,7 @@ def test_prepare_paths_limits_git_authority_to_top_level_metadata(bound, git_cre
     git = workspace / ".git"
     if git_create:
         request = create(git_create=True)
-        assert prepare_paths(request, scratch) == ((), (), (), ())
+        assert prepare_paths(request, scratch)[:4] == ((), (), (), {})
         return
     nested = git / "nested/.git"
     nested.mkdir(parents=True)
@@ -399,11 +668,11 @@ def test_prepare_paths_limits_git_authority_to_top_level_metadata(bound, git_cre
     instruction = git / "AGENTS.md"
     instruction.write_text("protected")
     request = create(write_roots=(workspace, git))
-    protected, private, anchors, hardlinked = prepare_paths(request, scratch)
+    protected, private, anchors, hardlinked = prepare_paths(request, scratch)[:4]
     assert protected == tuple(sorted((nested, instruction)))
     assert private == ()
     assert anchors == tuple(sorted((git, nested.parent, nested)))
-    assert hardlinked == ()
+    assert hardlinked == {}
 
 
 @pytest.mark.parametrize("unsafe", ["binding", "mode", "owner", "type"])
@@ -557,22 +826,25 @@ def test_prepare_paths_rechecks_earlier_directories_after_the_complete_walk(boun
     nested.mkdir()
     (nested / "AGENTS.md").write_text("protected")
     request = create()
-    original = Path.lstat
+    original = os.scandir
+    identity = nested.stat()
     observations = 0
 
-    def lstat(path, *args, **kwargs):
-        """Replace the prior ancestor at the final whole-tree identity check."""
+    @contextmanager
+    def scandir(descriptor):
+        """Move the prior ancestor after its closing directory read."""
         nonlocal observations
-        if path == nested:
+        with original(descriptor) as entries:
+            yield entries
+        if isinstance(descriptor, int) and os.path.samestat(os.fstat(descriptor), identity):
             observations += 1
             if observations == 2:
                 nested.rename(workspace / "old-nested")
                 nested.mkdir()
-        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(os, "scandir", scandir)
     moved = workspace / "old-nested"
-    assert prepare_paths(request, scratch) == ((moved / "AGENTS.md",), (), (moved,), ())
+    assert prepare_paths(request, scratch)[:4] == ((moved / "AGENTS.md",), (), (moved,), {})
 
 
 @pytest.mark.parametrize(
@@ -622,11 +894,11 @@ def test_prepare_paths_classifies_again_after_live_membership_change(
     anchor = path if kind == "directory" else path.parent
     root = scratch if location == "scratch" else workspace
     anchors = (anchor, *(parent for parent in anchor.parents if parent.is_relative_to(root)))
-    assert prepare_paths(request, scratch) == (
+    assert prepare_paths(request, scratch)[:4] == (
         (path,) if kind == "control" else (),
         () if kind == "control" else (path,),
         tuple(sorted(set(anchors) - {root})),
-        (),
+        {},
     )
 
 
@@ -635,16 +907,29 @@ def binding(monkeypatch, bound):
     """Observe portable descriptor ownership while modeling the Linux O_PATH capability."""
     monkeypatch.setattr(os, "O_PATH", 0, raising=False)
     original_open = os.open
+    original_readlink = os.readlink
     descriptors = []
+    descriptor_paths = {}
 
     def open_path(path, flags, *args, **kwargs):
         """Record mount descriptors separately from directory scanning descriptors."""
         descriptor = original_open(path, flags, *args, **kwargs)
         if not flags & os.O_DIRECTORY:
             descriptors.append(descriptor)
+            descriptor_paths[f"/proc/self/fd/{descriptor}"] = os.fspath(path)
         return descriptor
 
+    def read_bound_path(path, *args, **kwargs):
+        """Model the Linux procfs pathname of a held mount descriptor."""
+        if path in descriptor_paths:
+            return descriptor_paths[path]
+        if hasattr(fcntl, "F_GETPATH") and os.fspath(path).startswith("/proc/self/fd/"):
+            data = fcntl.fcntl(int(os.path.basename(path)), fcntl.F_GETPATH, bytes(1024))
+            return os.fsdecode(data.split(b"\0", 1)[0])
+        return original_readlink(path, *args, **kwargs)
+
     monkeypatch.setattr(os, "open", open_path)
+    monkeypatch.setattr(os, "readlink", read_bound_path)
     return *bound, descriptors
 
 
@@ -677,11 +962,11 @@ def test_bind_paths_pins_complete_sources_and_closes_them_on_exit(
     def inspect():
         """Require live inode matches and simulate an optional trusted caller failure."""
         with bind_paths(request, scratch) as (inventories, descriptors):
-            assert inventories == (
+            assert inventories[:4] == (
                 (protected,),
                 tuple(sorted((private_file, private_directory))),
                 tuple(sorted((protected.parent, private_directory))),
-                (),
+                {},
             )
             assert set(descriptors) == expected
             assert len(set(descriptors.values())) == len(expected) == len(opened)
@@ -874,7 +1159,22 @@ def test_mount_arguments_preserves_grant_roles_protection_and_private_masks(bind
     private.mkdir()
     (private / "AGENTS.md").write_text("private instructions")
     request = create(write_roots=() if read_only else (workspace,))
-    with mount_arguments(request, scratch) as (arguments, inherited, _):
+    expected_guards = (
+        None
+        if read_only
+        else linux_paths.OutputIgnoreGuards(
+            (workspace,),
+            tuple(sorted((workspace / ".git", private, instruction.parent))),
+        )
+    )
+    observe = Mock()
+    with mount_arguments(request, scratch, observe_ignore_guards=observe) as (
+        arguments,
+        inherited,
+        _,
+        _,
+    ):
+        observe.assert_called_once_with(expected_guards)
         operation = "--ro-bind-fd" if read_only else "--bind-fd"
         workspace_index = arguments.index(str(workspace))
         assert arguments[workspace_index - 2] == operation
@@ -899,6 +1199,44 @@ def test_mount_arguments_preserves_grant_roles_protection_and_private_masks(bind
     assert (private / "AGENTS.md").read_text() == "private instructions"
 
 
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_mount_arguments_bind_projected_hardlink_identities(binding, monkeypatch, incomplete):
+    """Use a read-only identity table for projected names and keep other hardlink mounts."""
+    create, workspace, scratch, _ = binding
+    separate = workspace.parent / "separate"
+    separate.mkdir()
+    alias = workspace / "local"
+    peer = separate / "peer"
+    alias.write_text("shared", encoding="utf-8")
+    peer.hardlink_to(alias)
+    request = create(write_roots=(workspace, separate))
+    if incomplete:
+        stream = Mock()
+        stream.write.return_value = 0
+        monkeypatch.setattr(linux_paths.tempfile, "TemporaryFile", lambda: nullcontext(stream))
+        with (
+            pytest.raises(OSError, match="identity write was incomplete"),
+            mount_arguments(request, scratch, projected_workspace=True),
+        ):
+            pytest.fail("The projected worker received an incomplete identity table.")
+        return
+
+    with mount_arguments(request, scratch, projected_workspace=True) as (
+        arguments,
+        inherited,
+        _,
+        _,
+    ):
+        index = arguments.index("--ro-bind-data")
+        destination = arguments[index + 2]
+        descriptor = int(arguments[index + 1])
+        assert descriptor in inherited
+        assert destination == str(linux_paths.NATIVE_PROJECTED_LINKS_PATH)
+        assert alias not in _read_only_targets(arguments) and peer in _read_only_targets(arguments)
+        details = alias.stat()
+        assert os.pread(descriptor, 32, 0) == struct.pack("=QQ", details.st_dev, details.st_ino)
+
+
 def test_mount_arguments_binds_only_a_private_session_temporary_subdirectory(binding, monkeypatch):
     """The conventional temporary path receives a pinned session-owned subtree."""
     create, _, scratch, _ = binding
@@ -906,7 +1244,7 @@ def test_mount_arguments_binds_only_a_private_session_temporary_subdirectory(bin
     monkeypatch.setattr(linux_paths, "NATIVE_CONVENTIONAL_TMP_PATH", destination, raising=False)
     request = create(scratch_root=scratch, scratch_data=True)
 
-    with mount_arguments(request, scratch) as (arguments, inherited, _):
+    with mount_arguments(request, scratch) as (arguments, inherited, _, _):
         index = len(arguments) - 1 - arguments[::-1].index(str(destination))
         assert arguments[index - 2] == "--bind-fd"
         descriptor = int(arguments[index - 1])
@@ -935,6 +1273,8 @@ def test_conventional_temporary_mount_rejects_existing_hardlinks(binding, monkey
         mount_arguments(request, scratch),
     ):
         pytest.fail("A shared inode became accessible through the conventional alias")
+    with pytest.raises(ValueError, match="Session scratch contains a shared inode"):
+        prepare_paths(request, scratch, advisory=True)
 
 
 def test_conventional_temporary_refuses_substituted_scratch_before_creation(binding, monkeypatch):
@@ -1124,7 +1464,7 @@ def test_mount_arguments_binds_hardlinks_read_only_after_writable_roots(binding,
     alias = workspace / "alias"
     os.link(outside, alias)
     request = create(read_roots=(peers,))
-    with mount_arguments(request, scratch) as (arguments, inherited, _):
+    with mount_arguments(request, scratch) as (arguments, inherited, _, _):
         workspace_index = arguments.index(str(workspace))
         alias_index = arguments.index(str(alias))
         assert arguments[workspace_index - 2] == "--bind-fd"
@@ -1192,12 +1532,13 @@ def test_mount_budget_measures_encoded_argv_environment_and_free_decimal_slots(m
     entries.assert_called_once_with("/proc/self/fd")
     close.assert_called_once_with(9)
     assert budget.free_descriptors == (1, 2)
+    assert budget.argument_slots == 9000 - (len(arguments) - 1)
     assert budget.fits(1, 0)  # Decimal widths 1 and 2.
     assert not budget.fits(1, 1)
     assert not budget.fits(2, 0)  # Keep one slot for transient setup.
 
 
-@pytest.mark.parametrize("ceiling", ["ample", "descriptors", "arguments"])
+@pytest.mark.parametrize("ceiling", ["ample", "descriptors", "arguments", "argument_count"])
 def test_hardlink_grouping_stops_as_soon_as_the_launch_fits(shared_files, ceiling):
     """Use narrow groups only when actual resources require them, retaining other file mounts."""
     create, link, workspace, scratch = shared_files
@@ -1212,11 +1553,12 @@ def test_hardlink_grouping_stops_as_soon_as_the_launch_fits(shared_files, ceilin
         for option in ("--ro-bind-fd", "0", str(leaf))
     )
     budgets = {
-        "ample": MountBudget(exact_mount_bytes, (4,), 0, 0),
-        "descriptors": MountBudget(exact_mount_bytes, (3,), 0, 0),
-        "arguments": MountBudget(exact_mount_bytes - 1, (4,), 0, 0),
+        "ample": MountBudget(exact_mount_bytes, (4,), 0, 0, 9000),
+        "descriptors": MountBudget(exact_mount_bytes, (3,), 0, 0, 9000),
+        "arguments": MountBudget(exact_mount_bytes - 1, (4,), 0, 0, 9000),
+        "argument_count": MountBudget(exact_mount_bytes, (4,), 0, 0, 9),
     }
-    with mount_arguments(create(), scratch, budget=budgets[ceiling]) as (arguments, _, _):
+    with mount_arguments(create(), scratch, budget=budgets[ceiling]) as (arguments, _, _, _):
         targets = _read_only_targets(arguments)
         assert {leaf for leaf in leaves if leaf in targets} == (
             set(leaves) if ceiling == "ample" else set(leaves[2:])
@@ -1225,13 +1567,141 @@ def test_hardlink_grouping_stops_as_soon_as_the_launch_fits(shared_files, ceilin
         assert workspace / "b" not in targets
 
 
+@pytest.mark.parametrize("slots", [4, 20])
+def test_large_hardlink_sets_group_for_latency(shared_files, monkeypatch, slots):
+    """Use a narrow read-only subtree while retaining explicit writes outside it."""
+    create, link, workspace, scratch = shared_files
+    links = [link(Path("group/shared") / str(index)) for index in range(3)]
+    nested = workspace / "group/writable"
+    nested_links = [link(Path("group/writable/tree") / str(index)) for index in range(2)]
+    exact = workspace / "group/output"
+    request = create(write_roots=(workspace, nested), write_files=(exact,))
+    monkeypatch.setattr(linux_paths, "_COMPACT_HARDLINK_MOUNTS_ABOVE", 3)
+    monkeypatch.setattr(linux_paths, "_PREFERRED_HARDLINK_MOUNTS", 3)
+
+    with mount_arguments(request, scratch, budget=MountBudget(100_000, (slots,), 0, 0, 9000)) as (
+        arguments,
+        _,
+        _,
+        _,
+    ):
+        targets = _read_only_targets(arguments)
+        assert workspace / "group/shared" in targets
+        assert targets.isdisjoint([workspace / "group", nested, nested / "tree", exact, *links])
+        assert set(nested_links) <= targets
+        assert arguments[arguments.index(str(nested)) - 2] == "--bind-fd"
+
+
+@pytest.mark.parametrize("slots", [3, 5])
+def test_hardlink_launch_still_works_when_latency_target_is_unreachable(
+    shared_files, monkeypatch, slots
+):
+    """Fall back to the least grouping needed by the actual launch limits."""
+    create, link, workspace, scratch = shared_files
+    leaves = [link(Path("group") / str(index)) for index in range(3)]
+    root_leaves = [link(f"alias-{index}") for index in range(2)]
+    monkeypatch.setattr(linux_paths, "_COMPACT_HARDLINK_MOUNTS_ABOVE", 2)
+    monkeypatch.setattr(linux_paths, "_PREFERRED_HARDLINK_MOUNTS", 2)
+
+    with mount_arguments(create(), scratch, budget=MountBudget(100_000, (slots,), 0, 0, 9000)) as (
+        arguments,
+        _,
+        _,
+        _,
+    ):
+        targets = _read_only_targets(arguments)
+        assert set(root_leaves) <= targets
+        assert (workspace / "group" in targets) is (slots == 3)
+        assert set(leaves).isdisjoint(targets) is (slots == 3)
+
+
+def test_large_hardlink_plan_can_compact_to_its_lowest_reachable_mount_count(
+    shared_files, monkeypatch
+):
+    """Keep a useful grouped plan when a root-level link needs its own mount."""
+    create, link, workspace, scratch = shared_files
+    links = [link(Path("group") / str(index)) for index in range(3)]
+    root_link = link("root-link")
+    monkeypatch.setattr(linux_paths, "_COMPACT_HARDLINK_MOUNTS_ABOVE", 3)
+    monkeypatch.setattr(linux_paths, "_PREFERRED_HARDLINK_MOUNTS", 1)
+
+    with mount_arguments(create(), scratch) as (arguments, _, _, _):
+        targets = _read_only_targets(arguments)
+        assert {workspace / "group", root_link} <= targets
+        assert targets.isdisjoint(links)
+
+
+def test_latency_groups_cover_only_immediate_hardlink_names(shared_files, monkeypatch):
+    """Keep a mount at each linked file's own parent when deeper linked names also exist."""
+    create, link, workspace, scratch = shared_files
+    direct = link("group/direct")
+    deeper = [link(Path("group/child") / str(index)) for index in range(4)]
+    monkeypatch.setattr(linux_paths, "_COMPACT_HARDLINK_MOUNTS_ABOVE", 3)
+    monkeypatch.setattr(linux_paths, "_PREFERRED_HARDLINK_MOUNTS", 1)
+
+    with mount_arguments(create(), scratch) as (arguments, _, _, _):
+        targets = _read_only_targets(arguments)
+        assert {direct, workspace / "group/child"} <= targets
+        assert targets.isdisjoint([workspace / "group", *deeper])
+
+
+@pytest.mark.parametrize("phase", ["directory", "parent", "leaf"])
+def test_grouped_hardlink_sources_must_match_the_closed_inventory(shared_files, phase):
+    """Refuse the mount plan if grouping would conceal changed name or inode evidence."""
+    create, link, workspace, scratch = shared_files
+    links = [link(Path("group") / f"child-{index}" / "linked") for index in range(2)]
+
+    def measure(_arguments):
+        """Change the selected part of the tree after the census closes."""
+        if phase == "leaf":
+            links[0].chmod(0o600)
+        else:
+            directory = workspace / "group" if phase == "directory" else links[0].parent
+            directory.rename(directory.with_name("moved"))
+            directory.mkdir()
+        return MountBudget(100_000, (1,), 0, 0, 9000)
+
+    with (
+        pytest.raises(ValueError, match="grouped hardlink.*changed before binding"),
+        linux_paths.mount_arguments(create(), scratch, measure=measure),
+    ):
+        pytest.fail("A grouped mount must retain the observed name and inode evidence.")
+
+
+@pytest.mark.parametrize("target", ["directory", "parent"])
+@pytest.mark.parametrize("change", ["name", "authority"])
+def test_grouped_links_refuse_late_directory_changes(shared_files, monkeypatch, target, change):
+    """Keep the verified ancestor identities and names current through the final mount fence."""
+    create, link, workspace, scratch = shared_files
+    links = [link(Path("group") / f"child-{index}" / "linked") for index in range(2)]
+    changed = workspace / "group" if target == "directory" else links[0].parent
+    readlink = os.readlink
+
+    def observe(path, *args, **kwargs):
+        """Report a changed identity or canonical name at the closing descriptor check."""
+        resolved = readlink(path, *args, **kwargs)
+        if os.fspath(path).startswith("/proc/self/fd/") and resolved == str(changed):
+            if change == "name":
+                return str(changed.with_name("changed"))
+            changed.chmod(0o711)
+        return resolved
+
+    monkeypatch.setattr(os, "readlink", observe)
+    with (
+        pytest.raises(ValueError, match=f"grouped hardlink {target} is no longer canonical"),
+        mount_arguments(create(), scratch, budget=MountBudget(100_000, (1,), 0, 0, 9000)),
+    ):
+        pytest.fail("A changed grouped source must not produce mount arguments.")
+
+
 def test_hardlink_grouping_restores_disjoint_files_when_a_later_merge_is_enough(shared_files):
     """A wider merge leaves no redundant read-only directory in a disjoint branch."""
     create, link, workspace, scratch = shared_files
     first = [link(Path("a") / str(index)) for index in range(2)]
     second = [link(Path("b") / str(index)) for index in range(4)]
-    with mount_arguments(create(), scratch, budget=MountBudget(100_000, (3,), 0, 0)) as (
+    with mount_arguments(create(), scratch, budget=MountBudget(100_000, (3,), 0, 0, 9000)) as (
         arguments,
+        _,
         _,
         _,
     ):
@@ -1245,17 +1715,25 @@ def test_hardlink_grouping_restores_disjoint_files_when_a_later_merge_is_enough(
 def test_hardlink_grouping_updates_ancestor_costs_and_prunes_subsumed_groups(shared_files):
     """Replace children by one ancestor only when the narrower mounts still cannot fit."""
     create, link, workspace, scratch = shared_files
-    leaves = [link(Path("packages") / f"child-{i // 2}" / str(i)) for i in range(5)]
-    with mount_arguments(create(), scratch, budget=MountBudget(100_000, (1,), 0, 0)) as (
+    nested = Path("packages/intermediate/group")
+    leaves = [link(nested / f"child-{i // 2}" / str(i)) for i in range(4)]
+    leaves.append(link("packages/other/linked"))
+    with mount_arguments(create(), scratch, budget=MountBudget(100_000, (1,), 0, 0, 9000)) as (
         arguments,
+        _,
         _,
         _,
     ):
         targets = _read_only_targets(arguments)
         assert workspace / "packages" in targets
-        assert (workspace / "packages/child-0") not in targets
-        assert (workspace / "packages/child-1") not in targets
-        assert targets.isdisjoint(leaves)
+        assert targets.isdisjoint(
+            [
+                workspace / nested,
+                workspace / nested / "child-0",
+                workspace / nested / "child-1",
+                *leaves,
+            ]
+        )
 
 
 @pytest.mark.parametrize("phase", [2, 5])
@@ -1280,7 +1758,7 @@ def test_scattered_hardlink_grouping_stops_when_its_deadline_expires(
             return request.deadline if calls[0] >= phase else 0
 
         monkeypatch.setattr(linux_paths.time, "monotonic", clock)
-        return MountBudget(100_000, (2,), 0, 0)
+        return MountBudget(100_000, (2,), 0, 0, 9000)
 
     with (
         pytest.raises(TimeoutError, match="exceeded the command deadline"),
@@ -1304,7 +1782,7 @@ def test_hardlink_grouping_preserves_explicit_nested_write_grants(shared_files, 
     )
     with (
         pytest.raises(ValueError, match="exceed the native argument or open-file limit"),
-        mount_arguments(create(**changes), scratch, budget=MountBudget(100_000, (2,), 0, 0)),
+        mount_arguments(create(**changes), scratch, budget=MountBudget(100_000, (2,), 0, 0, 9000)),
     ):
         pytest.fail("A nested write grant was grouped.")
 
@@ -1315,7 +1793,7 @@ def test_large_root_hardlink_sets_fail_before_exceeding_native_limits(shared_fil
     create, link, _, scratch = shared_files
     for index in range(3):
         link(f"alias-{index}")
-    budget = MountBudget(100_000, (2,), 0, 0 if fixed_fits else 3)
+    budget = MountBudget(100_000, (2,), 0, 0 if fixed_fits else 3, 9000)
     expected = "writable hardlinks exceed" if fixed_fits else "fixed launch arguments"
     with (
         pytest.raises(ValueError, match=expected),
@@ -1332,7 +1810,7 @@ def test_mount_arguments_preserves_nested_write_grants_inside_readonly_workspace
     instruction = nested / "AGENTS.md"
     instruction.write_text("instructions")
     request = create(read_roots=(nested,), write_roots=(nested,))
-    with mount_arguments(request, scratch) as (arguments, _, _):
+    with mount_arguments(request, scratch) as (arguments, _, _, _):
         workspace_index = arguments.index(str(workspace))
         nested_index = arguments.index(str(nested))
         instruction_index = arguments.index(str(instruction))
@@ -1352,7 +1830,7 @@ def test_mount_arguments_keeps_exact_file_parent_mutable_for_filename_policy(bin
     control.write_text("protected")
     request = create(write_roots=(), write_files=(coverage,))
 
-    with mount_arguments(request, scratch) as (arguments, descriptors, _):
+    with mount_arguments(request, scratch) as (arguments, descriptors, _, _):
         workspace_index = arguments.index(str(workspace))
         parent_index = arguments.index(str(parent))
         control_index = arguments.index(str(control))
@@ -1422,7 +1900,12 @@ def test_mount_arguments_owns_only_its_private_mask_duplicate(binding, tmp_path,
                 if caller_failure
                 else nullcontext()
             ),
-            mount_arguments(create(), scratch, empty_mask=descriptor) as (arguments, inherited, _),
+            mount_arguments(create(), scratch, empty_mask=descriptor) as (
+                arguments,
+                inherited,
+                _,
+                _,
+            ),
         ):
             duplicates = set()
             for name in (".ssh", ".aws"):
@@ -1482,7 +1965,7 @@ def test_mount_arguments_keeps_selected_workspace_read_only_in_scratch_mirror(bi
     selected.mkdir()
     (selected / "ordinary").write_text("selected")
     request = create(cwd=selected, workspace=selected, write_roots=())
-    with mount_arguments(request, scratch) as (arguments, inherited, _):
+    with mount_arguments(request, scratch) as (arguments, inherited, _, _):
         for path in (selected, _TEST_NATIVE_SCRATCH / "selected"):
             index = arguments.index(str(path))
             assert arguments[index - 2] == "--ro-bind-fd"
@@ -1508,6 +1991,7 @@ def test_mount_arguments_mirrors_scratch_hardlinks_and_private_masks(binding, tm
         mount_arguments(create(read_roots=(peers,)), scratch, empty_mask=empty.fileno()) as (
             arguments,
             inherited,
+            _,
             _,
         ),
     ):
@@ -1544,7 +2028,7 @@ def test_mount_arguments_pins_external_executables_once_by_file_identity(binding
         request,
         scratch,
         skip_executable_roots=(tools,) if skip else (),
-    ) as (arguments, inherited, _):
+    ) as (arguments, inherited, _, _):
         if skip:
             assert str(executable) not in arguments
         else:
@@ -1715,7 +2199,7 @@ def test_mount_arguments_preserves_external_path_symlink_metadata(bound, monkeyp
     alias.symlink_to(runtime, target_is_directory=True)
     monkeypatch.setattr(os, "O_PATH", os.O_RDONLY, raising=False)
     request = create(environment={"PATH": str(alias), "TMPDIR": str(scratch)})
-    with mount_arguments(request, scratch) as (arguments, _, _):
+    with mount_arguments(request, scratch) as (arguments, _, _, _):
         index = arguments.index("--symlink")
         assert arguments[index : index + 3] == ("--symlink", str(runtime), str(alias))
         assert arguments[-5:-3] == ("--dir", str(_TEST_NATIVE_SCRATCH))
@@ -1734,7 +2218,7 @@ def test_mount_arguments_skips_path_roots_supplied_by_runtime_mount(bound, monke
     monkeypatch.setattr(os, "O_PATH", os.O_RDONLY, raising=False)
     request = create(environment={"PATH": str(alias), "TMPDIR": str(scratch)})
 
-    with mount_arguments(request, scratch, skip_path_roots=(alias,)) as (arguments, _, _):
+    with mount_arguments(request, scratch, skip_path_roots=(alias,)) as (arguments, _, _, _):
         assert str(canonical.parent) not in arguments
         assert str(alias) not in arguments
 
@@ -1763,27 +2247,73 @@ def test_session_scratch_under_private_ancestry_keeps_masks_and_hardlink_guards(
         environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(scratch)},
         scratch_root=scratch,
     )
-    _, masked, _, _ = prepare_paths(value, scratch)
+    _, masked, _, _ = prepare_paths(value, scratch)[:4]
     assert private in masked
     (scratch / "public-alias").hardlink_to(private / "key")
     with pytest.raises(ValueError, match="aliases protected or private"):
         prepare_paths(value, scratch)
 
 
-def test_fresh_session_data_scan_allows_private_names_without_exposing_workspace(bound):
-    """Fresh scratch data is ordinary while identically named workspace entries stay masked."""
+@pytest.mark.parametrize("aliases", ["local", "denied", "outside", "workspace"])
+def test_fresh_session_data_scan_keeps_shared_files_within_its_own_scope(
+    bound, tmp_path, monkeypatch, aliases
+):
+    """Verified private scratch links remain writable, and links across its scope are refused."""
     create, workspace, scratch = bound
     (workspace / ".loop").mkdir()
     (scratch / ".loop").mkdir()
     (scratch / "library").write_text("data")
     source = create(scratch_root=scratch, scratch_data=True)
-    _, private, _, _ = prepare_paths(source, scratch)
+    _, private, _, _ = prepare_paths(source, scratch)[:4]
     assert workspace / ".loop" in private
     assert scratch / ".loop" not in private
     assert scratch / "library" not in private
-    (scratch / "shared").hardlink_to(scratch / "library")
-    with pytest.raises(ValueError, match="shared inode"):
-        prepare_paths(create(scratch_root=scratch, scratch_data=True), scratch)
+    if aliases in {"local", "denied"}:
+        peer = scratch / "shared"
+        peer.hardlink_to(scratch / "library")
+        if aliases == "denied":
+            denied = create(scratch_root=scratch, scratch_data=True, hard_denied_paths=(peer,))
+            with pytest.raises(ValueError, match="aliases protected or private"):
+                prepare_paths(denied, scratch)
+        else:
+            checkout_file = workspace / "local"
+            checkout_peer = workspace / "link"
+            checkout_file.touch()
+            checkout_peer.hardlink_to(checkout_file)
+            assert set(prepare_paths(source, scratch).hardlinked) == {
+                str(checkout_file),
+                str(checkout_peer),
+            }
+    else:
+        peer = (workspace if aliases == "workspace" else tmp_path) / "shared"
+        peer.hardlink_to(scratch / "library")
+        monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (tmp_path,))
+        mountinfo = Mock(side_effect=AssertionError("Scratch peers cannot use account lookup."))
+        monkeypatch.setattr(linux_paths, "read_mountinfo", mountinfo)
+        account_lookup = create(
+            scratch_root=scratch, scratch_data=True, permission_revision=1
+        ).with_backend_options((), (tmp_path,))
+        with pytest.raises(ValueError, match="shared inode outside its scope"):
+            prepare_paths(account_lookup, scratch)
+        mountinfo.assert_not_called()
+
+
+def test_scratch_hardlink_scope_cannot_overlap_the_workspace(bound):
+    """Require the private scratch grant to be disjoint before classifying its inodes."""
+    create, _, scratch = bound
+    workspace = scratch / "project"
+    workspace.mkdir()
+    peer = scratch / "mutable"
+    peer.touch()
+    (workspace / "linked").hardlink_to(peer)
+    with pytest.raises(ValueError, match="Session scratch authority must be explicit and disjoint"):
+        create(
+            workspace=workspace,
+            cwd=workspace,
+            write_roots=(),
+            scratch_root=scratch,
+            scratch_data=True,
+        )
 
 
 def test_prepare_paths_refuses_environment_value_root(bound, tmp_path):
@@ -1802,7 +2332,9 @@ def test_prepare_paths_checks_alias_authority_in_one_overlapping_walk(bound, mon
     inner.mkdir()
     instruction = inner / "AGENTS.md"
     instruction.write_text("instructions")
-    request = create(read_roots=(inner,))
+    private = inner / "local-settings"
+    private.write_text("private")
+    request = create(read_roots=(inner,), hard_denied_paths=(private,))
     check = SandboxRequest.denies_path
     classified = []
 
@@ -1812,8 +2344,8 @@ def test_prepare_paths_checks_alias_authority_in_one_overlapping_walk(bound, mon
         return check(value, path)
 
     monkeypatch.setattr(SandboxRequest, "denies_path", denies_path)
-    assert prepare_paths(request, scratch) == ((instruction,), (), (inner,), ())
-    assert classified.count(instruction) == 1
+    assert prepare_paths(request, scratch)[:4] == ((instruction,), (private,), (inner,), {})
+    assert classified == [private]
 
 
 @pytest.mark.parametrize(
@@ -1880,11 +2412,11 @@ def test_prepare_paths_hides_links_only_inside_denied_directories(
             cached.unlink()
     request = create(**changes)
     if required == "unused":
-        assert prepare_paths(request, scratch) == (
+        assert prepare_paths(request, scratch)[:4] == (
             (),
             (environment,),
             tuple(sorted((environment, environment.parent))),
-            (),
+            {},
         )
     elif required in {"extra-alias", "visible"}:
         with pytest.raises(ValueError, match="Incomplete hardlink aliases"):

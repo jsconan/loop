@@ -43,7 +43,7 @@ def _receive_request(entry: Path):
 
 
 def _execute_request(
-    entry: Path, payload: bytes, connection: socket.socket
+    payload: bytes, connection: socket.socket, generation: object
 ) -> tuple[object, object]:
     """Restore an admitted request and retain its authenticated timeout result."""
     from loop.execution.sandbox.contracts import (
@@ -61,9 +61,7 @@ def _execute_request(
         result = CommandProcessResult(SandboxOutcome.TIMED_OUT)
     else:
         try:
-            result = execute_installed_request(
-                entry.parent / "management.json", payload, connection
-            )
+            result = execute_installed_request(generation, request, payload, connection)
         except TimeoutError:
             # Preparation did not produce trustworthy capture or a descendant-cleanup result.
             result = CommandProcessResult(
@@ -76,7 +74,7 @@ def _execute_request(
 
 
 def _deliver_result(request: Any, result: Any, delivery_seconds: float) -> None:
-    """Send one bounded attempt-authenticated result within the fixed delivery allowance."""
+    """Send the bounded attempt result and finish the response stream."""
     data = result.to_wire(request.attempt_id, include_cleanup_proof=request.cleanup_proof)
     remaining = request.deadline + delivery_seconds - time.monotonic()
     if remaining <= 0:
@@ -85,6 +83,9 @@ def _deliver_result(request: Any, result: Any, delivery_seconds: float) -> None:
     with socket.fromfd(1, socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(remaining)
         connection.sendall(data)
+        # The admitted connection and standard descriptors share the same socket. Signal
+        # EOF after the complete result instead of making the client wait for process exit.
+        connection.shutdown(socket.SHUT_WR)
 
 
 def main() -> None:
@@ -105,10 +106,10 @@ def main() -> None:
     entry = _validate_installed_entry()
     # Load retained modules only after proving immutable code ancestry.
     sys.path.insert(0, str(entry.parent))
-    with _receive_request(entry) as (payload, connection):
+    with _receive_request(entry) as (payload, connection, generation):
         from loop.constants import NATIVE_RESULT_DELIVERY_SECONDS
 
-        request, result = _execute_request(entry, payload, connection)
+        request, result = _execute_request(payload, connection, generation)
         _deliver_result(request, result, NATIVE_RESULT_DELIVERY_SECONDS)
 
 

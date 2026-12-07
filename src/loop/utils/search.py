@@ -50,6 +50,40 @@ def _rg_text(value: dict[str, str]) -> str:
         raise RuntimeError("Native search returned invalid structured output.") from exc
 
 
+def _include_context(
+    matches: list[TextSearchMatch],
+    contexts: dict[tuple[str, int], str],
+    context_lines: int,
+    remaining_bytes: int,
+) -> bool:
+    """Use the remaining result budget for neighboring lines, including repeated context."""
+    if not contexts:
+        return False
+    for match in matches:
+        context: list[TextSearchContext] = []
+        for number in range(match["line"] - context_lines, match["line"] + context_lines + 1):
+            line = contexts.get((match["path"], number))
+            if line is None or number == match["line"]:
+                continue
+            item: TextSearchContext = {"line": number, "text": line}
+            if not context:
+                remaining_bytes -= len(', "context": []')
+            remaining_bytes -= _result_item_bytes(item)
+            if remaining_bytes < 0:
+                if context:
+                    match["context"] = context
+                return True
+            context.append(item)
+        if context:
+            match["context"] = context
+    return False
+
+
+def _result_item_bytes(item: TextSearchMatch | TextSearchContext) -> int:
+    """Budget the wire JSON representation, including an array separator."""
+    return len(json.dumps(item)) + 2
+
+
 def search_text_paths(
     paths: Iterable[Path],
     query: str,
@@ -74,7 +108,7 @@ def search_text_paths(
         case (TextSearchCase): Case matching strategy.
         context_lines (int): Number of neighboring lines retained around every match.
         max_results (int): Maximum matching lines returned across every file.
-        max_bytes (int): Maximum approximate result bytes retained across matches and context.
+        max_bytes (int): Maximum JSON bytes budgeted for the matches and their context.
         opener (Callable[[Path], int] | None): Policy-bound descriptor opener for direct tools,
             or None for a trusted caller using selected file identities.
         native_runner (Callable | None): Trusted read-only argv executor for ripgrep searches,
@@ -116,7 +150,7 @@ def search_text_paths(
         raise RuntimeError(f"regex parse error: {exc}") from exc
     matches: list[TextSearchMatch] = []
     contexts: dict[tuple[str, int], str] = {}
-    retained_bytes = 0
+    retained_bytes = len("[]")
     truncated = False
     result_limit_reached = False
     deadline = time.monotonic() + _SEARCH_SECONDS
@@ -156,19 +190,19 @@ def search_text_paths(
                     except TimeoutError as exc:
                         raise RuntimeError("Search pattern exceeded its time limit.") from exc
                     if found is not None:
-                        retained_bytes += len(relative.encode()) + len(line.encode()) + 64
-                        if retained_bytes > max_bytes or len(matches) >= max_results:
+                        match: TextSearchMatch = {
+                            "path": relative,
+                            "line": number,
+                            "column": found.start() + 1,
+                            "text": line,
+                        }
+                        size = _result_item_bytes(match)
+                        if retained_bytes + size > max_bytes or len(matches) >= max_results:
                             truncated = True
                             result_limit_reached = True
                             break
-                        matches.append(
-                            {
-                                "path": relative,
-                                "line": number,
-                                "column": found.start() + 1,
-                                "text": line,
-                            }
-                        )
+                        retained_bytes += size
+                        matches.append(match)
                         for prior_number, prior_line in previous:
                             contexts[(relative, prior_number)] = prior_line
                         trailing = context_lines
@@ -180,18 +214,13 @@ def search_text_paths(
             raise RuntimeError(f"Could not search selected file: {path}") from exc
         if result_limit_reached:
             break
-    if context_lines:
-        for match in matches:
-            context: list[TextSearchContext] = []
-            for number in range(match["line"] - context_lines, match["line"] + context_lines + 1):
-                if number == match["line"]:
-                    continue
-                line = contexts.get((match["path"], number))
-                if line is not None:
-                    context.append({"line": number, "text": line})
-            if context:
-                match["context"] = context
-    return matches, truncated
+    context_truncated = _include_context(
+        matches,
+        contexts,
+        context_lines,
+        max_bytes - retained_bytes,
+    )
+    return matches, truncated or context_truncated
 
 
 def _search_native(
@@ -211,7 +240,7 @@ def _search_native(
     """Search selected descriptors through a read-only, bounded ripgrep launch."""
     matches: list[TextSearchMatch] = []
     contexts: dict[tuple[str, int], str] = {}
-    retained_bytes = 0
+    retained_bytes = len("[]")
     truncated = False
     for offset in range(0, len(candidates), 200):
         with ExitStack() as stack:
@@ -286,31 +315,29 @@ def _search_native(
                 line = line.rstrip("\r\n")
                 number = data["line_number"]
                 if kind == "context":
-                    retained_bytes += len(relative.encode()) + len(line.encode()) + 64
-                    if retained_bytes > max_bytes:
-                        truncated = True
-                        break
                     contexts[(relative, number)] = line
                     continue
                 start = data["submatches"][0]["start"] if data["submatches"] else 0
                 column = len(line.encode("utf-8")[:start].decode("utf-8", errors="replace")) + 1
-                retained_bytes += len(relative.encode()) + len(line.encode()) + 64
-                if retained_bytes > max_bytes or len(matches) >= max_results:
+                match: TextSearchMatch = {
+                    "path": relative,
+                    "line": number,
+                    "column": column,
+                    "text": line,
+                }
+                size = _result_item_bytes(match)
+                if retained_bytes + size > max_bytes or len(matches) >= max_results:
                     truncated = True
                     break
-                matches.append({"path": relative, "line": number, "column": column, "text": line})
+                retained_bytes += size
+                matches.append(match)
             if truncated:
                 break
-    if context_lines:
-        for match in matches:
-            context = [
-                {"line": number, "text": contexts[(match["path"], number)]}
-                for number in range(
-                    match["line"] - context_lines, match["line"] + context_lines + 1
-                )
-                if number != match["line"] and (match["path"], number) in contexts
-            ]
-            if context:
-                match["context"] = context
     matches.sort(key=lambda item: (item["path"], item["line"], item["column"]))
-    return matches, truncated
+    context_truncated = _include_context(
+        matches,
+        contexts,
+        context_lines,
+        max_bytes - retained_bytes,
+    )
+    return matches, truncated or context_truncated

@@ -20,6 +20,9 @@ for _package in files(__package__).joinpath("execution", "sandbox").iterdir():
 SANDBOX_OPTIONS = {
     key: detail for preset in _PRESETS.values() for key, detail in preset.get("options", {}).items()
 }
+WORKSPACE_SANDBOX_OPTIONS = frozenset(
+    name for name, detail in SANDBOX_OPTIONS.items() if not detail.get("managed_only")
+)
 
 
 def managed_directory(platform: str | None = None) -> Path | None:

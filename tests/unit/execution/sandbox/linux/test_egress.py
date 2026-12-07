@@ -5,13 +5,12 @@ import ipaddress
 import json
 import socket
 import stat
-from email.message import Message
-from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from loop.execution.sandbox import http_proxy
 from loop.execution.sandbox.linux import egress
 
 ORIGIN = "http://example.com"
@@ -61,6 +60,29 @@ def test_broker_binds_first_heartbeat_and_pauses_new_routes(broker):
     assert owner.close()
     assert owner.close()
     channel.close.assert_called_once()
+
+
+@pytest.mark.parametrize("resumed", [True, False])
+def test_existing_origin_waits_through_policy_transition(broker, monkeypatch, resumed):
+    """An approved fetch waits for resume and closes on revocation before DNS."""
+    owner, *_ = broker
+    resolver = Mock(return_value=[])
+    monkeypatch.setattr(egress.socket, "getaddrinfo", resolver)
+    assert owner.heartbeat(7)
+    assert owner.pause(7)
+
+    def transition(ready, *, timeout):
+        """Settle a controlled policy pause while a route is waiting."""
+        assert 0 < timeout <= egress.AUTHORITY_SECONDS
+        assert not ready()
+        resolver.assert_not_called()
+        assert owner.resume(7) if resumed else owner.close()
+        assert ready()
+
+    monkeypatch.setattr(owner._lock, "wait_for", transition)
+    assert owner.connect(ORIGIN) is None
+    assert resolver.call_count == resumed
+    assert owner.close()
 
 
 def test_broker_observes_the_launched_deadline_after_preparation_expires(broker):
@@ -153,9 +175,7 @@ def test_broker_selects_only_public_pinned_answer(broker, monkeypatch):
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("11.0.0.2", 80)),
     ]
     monkeypatch.setattr(egress.socket, "getaddrinfo", Mock(return_value=answers))
-    monkeypatch.setattr(
-        egress.NetworkBroker, "_external_route", staticmethod(lambda _address: True)
-    )
+    monkeypatch.setattr(egress, "has_public_route", lambda _address: True)
     upstream = Mock()
     monkeypatch.setattr(egress.socket, "socket", Mock(return_value=upstream))
 
@@ -180,9 +200,7 @@ def test_broker_re_resolves_after_a_previous_allowed_connection(broker, monkeypa
     ]
     resolver = Mock(side_effect=answers)
     monkeypatch.setattr(egress.socket, "getaddrinfo", resolver)
-    monkeypatch.setattr(
-        egress.NetworkBroker, "_external_route", staticmethod(lambda _address: True)
-    )
+    monkeypatch.setattr(egress, "has_public_route", lambda _address: True)
     upstream = Mock()
     monkeypatch.setattr(egress.socket, "socket", Mock(return_value=upstream))
     assert owner.connect(ORIGIN) is upstream
@@ -202,9 +220,7 @@ def test_broker_route_probe_rejects_host_local_and_unusable_routes(monkeypatch, 
         return_value=SimpleNamespace(stdout=json.dumps([{"type": route, "dev": "eth0"}]).encode())
     )
     monkeypatch.setattr(egress.subprocess, "run", probe)
-    assert egress.NetworkBroker._external_route(ipaddress.ip_address("11.0.0.2")) is (
-        route == "unicast"
-    )
+    assert egress.has_public_route(ipaddress.ip_address("11.0.0.2")) is (route == "unicast")
     probe.assert_called_once()
 
 
@@ -224,217 +240,20 @@ def test_broker_route_probe_fails_closed_on_untrusted_or_invalid_metadata(monkey
     if unsafe == "tool":
         probe.side_effect = OSError("missing route tool")
     monkeypatch.setattr(egress.subprocess, "run", probe)
-    assert not egress.NetworkBroker._external_route(ipaddress.ip_address("11.0.0.2"))
+    assert not egress.has_public_route(ipaddress.ip_address("11.0.0.2"))
 
 
-def _handler(method="GET", path=ORIGIN + "/", headers=None, body=b""):
-    """Build a parser instance around byte streams without constructing a network service."""
-    handler = object.__new__(egress.ProxyHandler)
-    handler.command = method
-    handler.path = path
-    handler.headers = Message()
-    for name, value in [("Host", "example.com")] if headers is None else headers:
-        handler.headers.add_header(name, value)
-    handler.rfile = BytesIO(body)
-    handler.wfile = BytesIO()
-    handler.connection = Mock()
-    handler.server = Mock()
-    handler.send_error = Mock()
-    handler.send_response = Mock()
-    handler.end_headers = Mock()
-    return handler
-
-
-def test_visible_http_request_regenerates_authority_and_framing(monkeypatch):
-    """A client's Connection tokens cannot strip the validated Host or body length."""
-    upstream = Mock()
-    upstream.recv.side_effect = [b"HTTP/1.1 200 OK\r\n\r\nbody", b""]
-    handler = _handler(
-        "POST",
-        ORIGIN + "/submit?x=1",
-        [
-            ("Host", "example.com"),
-            ("Connection", "Host, Content-Length"),
-            ("Content-Length", "3"),
-        ],
-        b"abc",
-    )
-    handler.server.connect.return_value = upstream
-    handler.server.active.return_value = True
-    monkeypatch.setattr(egress.select, "select", lambda *_: ([upstream], [], []))
-
-    handler.do_POST()
-
-    sent = b"".join(call.args[0] for call in upstream.sendall.call_args_list)
-    assert sent.startswith(b"POST /submit?x=1 HTTP/1.1\r\n")
-    assert sent.count(b"Host: example.com\r\n") == 1
-    assert sent.count(b"Content-Length: 3\r\n") == 1
-    assert sent.endswith(b"\r\n\r\nabc")
-    handler.connection.sendall.assert_called_once_with(b"HTTP/1.1 200 OK\r\n\r\nbody")
-    handler.server.release.assert_called_once_with(upstream)
-    handler.send_error.assert_not_called()
-
-
-def test_visible_head_and_default_port_forward_only_checked_headers(monkeypatch):
-    """HEAD on port 80 preserves the path and safe headers without a request body."""
-    handler = _handler(
-        "HEAD",
-        "http://example.com:80/a?x=1",
-        [("Host", "example.com:80"), ("X-Fixture", "safe"), ("Proxy-Authorization", "secret")],
-    )
-    upstream = Mock()
-    upstream.recv.return_value = b""
-    handler.server.connect.return_value = upstream
-    handler.server.active.return_value = True
-    monkeypatch.setattr(egress.select, "select", lambda *_: ([upstream], [], []))
-    handler.do_HEAD()
-    sent = b"".join(call.args[0] for call in upstream.sendall.call_args_list)
-    assert b"HEAD /a?x=1 HTTP/1.1\r\n" in sent
-    assert b"X-Fixture: safe\r\n" in sent
-    assert b"Proxy-Authorization" not in sent
-    handler.server.connect.assert_called_once_with(ORIGIN)
-
-
-@pytest.mark.parametrize(
-    ("method", "headers", "body", "fault"),
-    [
-        ("GET", [("Host", "example.com")], b"", "unapproved"),
-        ("GET", [("Host", "example.com"), ("Content-Length", "1")], b"", "short-body"),
-        ("POST", [("Host", "example.com"), ("Content-Length", "2")], b"x", "partial-body"),
-        ("GET", [("Host", "example.com")], b"", "upstream-error"),
-        ("GET", [("Host", "example.com")], b"", "idle-upstream"),
-    ],
-)
-def test_visible_http_fails_closed_when_transport_or_body_is_incomplete(
-    monkeypatch, method, headers, body, fault
-):
-    """No denied or incomplete HTTP request can continue forwarding another response."""
-    handler = _handler(method, ORIGIN + "/", headers, body)
-    if fault == "unapproved":
-        handler.server.connect.return_value = None
-        getattr(handler, "do_" + method)()
-        handler.send_error.assert_called_once_with(403)
-        return
-    upstream = Mock()
-    handler.server.connect.return_value = upstream
-    if fault == "partial-body":
-        handler.server.active.side_effect = [True, False]
-    elif fault == "idle-upstream":
-        handler.server.active.side_effect = [True, False]
-        monkeypatch.setattr(egress.select, "select", lambda *_: ([], [], []))
-    else:
-        handler.server.active.return_value = True
-        monkeypatch.setattr(egress.select, "select", lambda *_: ([upstream], [], []))
-    if fault == "upstream-error":
-        upstream.sendall.side_effect = OSError("route closed")
-    getattr(handler, "do_" + method)()
-    handler.server.release.assert_called_once_with(upstream)
-    handler.connection.sendall.assert_not_called()
-
-
-def test_https_connect_denies_unapproved_origin_after_validating_authority():
-    """A well-formed CONNECT still needs its exact approved destination."""
-    handler = _handler("CONNECT", "example.com:8443", [("Host", "example.com:8443")])
-    handler.server.connect.return_value = None
-    handler.do_CONNECT()
-    handler.server.connect.assert_called_once_with("https://example.com:8443")
-    handler.send_error.assert_called_once_with(403)
-
-
-def test_opaque_tunnel_relays_only_while_lease_is_active(monkeypatch):
-    """Forward one opaque chunk and stop on EOF without inspecting TLS contents."""
-    handler = _handler()
-    upstream = Mock()
-    handler.server.active.side_effect = [True, True]
-    polls = iter([([upstream], [], []), ([handler.connection], [], [])])
-    monkeypatch.setattr(egress.select, "select", lambda *_: next(polls))
-    upstream.recv.return_value = b"tls-data"
-    handler.connection.recv.return_value = b""
-    handler._relay(upstream)
-    handler.connection.sendall.assert_called_once_with(b"tls-data")
-    upstream.sendall.assert_not_called()
-
-
-def test_opaque_tunnel_stops_on_transport_failure(monkeypatch):
-    """A closed source or write error never keeps the CONNECT tunnel alive."""
-    handler = _handler()
-    upstream = Mock()
-    handler.server.active.return_value = True
-    monkeypatch.setattr(egress.select, "select", lambda *_: ([handler.connection], [], []))
-    handler.connection.recv.return_value = b"tls-data"
-    upstream.sendall.side_effect = OSError("closed")
-    handler._relay(upstream)
-    upstream.sendall.assert_called_once_with(b"tls-data")
-
-
-def test_opaque_tunnel_does_not_poll_after_lease_expiry(monkeypatch):
-    """An expired attempt cannot forward even a queued TLS chunk."""
-    handler = _handler()
-    handler.server.active.return_value = False
-    polling = Mock()
-    monkeypatch.setattr(egress.select, "select", polling)
-    handler._relay(Mock())
-    polling.assert_not_called()
-
-
-def test_proxy_log_and_worker_errors_do_not_disclose_request_data(broker, monkeypatch):
-    """The parser omits URLs from routine logs and releases failed client workers."""
-    handler = _handler()
-    handler.log_message("%s", "secret-path")
+def test_worker_errors_close_the_owned_client(broker, monkeypatch):
+    """A failed protocol parser closes and releases its owned client."""
     owner, _channel, _clock, _thread, _patch = broker
     client = Mock()
     client.getpeername.return_value = ("127.0.0.1", 4000)
     parser = Mock(side_effect=ValueError("malformed"))
-    monkeypatch.setattr(egress, "ProxyHandler", parser)
+    monkeypatch.setattr(http_proxy, "ProxyHandler", parser)
     owner._serve(client)
     parser.assert_called_once()
     client.close.assert_called_once()
     owner.close()
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "headers"),
-    [
-        ("GET", "ftp://example.com/", [("Host", "example.com")]),
-        ("GET", ORIGIN + "/#fragment", [("Host", "example.com")]),
-        ("GET", ORIGIN + "/", []),
-        ("GET", ORIGIN + "/", [("Host", "other.example")]),
-        ("GET", ORIGIN + "/", [("Host", "example.com"), ("Host", "example.com")]),
-        ("GET", ORIGIN + "/", [("Host", "example.com"), ("Transfer-Encoding", "chunked")]),
-        ("GET", ORIGIN + "/", [("Host", "example.com"), ("Upgrade", "websocket")]),
-        ("GET", ORIGIN + "/", [("Host", "example.com"), ("Expect", "100-continue")]),
-        ("GET", ORIGIN + "/", [("Host", "example.com"), ("Content-Length", "-1")]),
-        ("GET", ORIGIN + "/", [("Host", "example.com"), ("Content-Length", "1,2")]),
-        ("POST", ORIGIN + "/", [("Host", "example.com")]),
-    ],
-)
-def test_visible_http_rejects_ambiguous_or_unsupported_requests(method, path, headers):
-    """Malformed authority, framing, and unsupported schemes never reach an upstream socket."""
-    handler = _handler(method, path, headers)
-    getattr(handler, "do_" + method)()
-    handler.send_error.assert_called_once_with(403)
-    handler.server.connect.assert_not_called()
-
-
-@pytest.mark.parametrize("authority", ["example.com", "example.com:443/path", "other:443"])
-def test_https_connect_requires_an_exact_approved_authority(authority):
-    """Reject malformed CONNECT targets and other destinations before tunnel creation."""
-    handler = _handler("CONNECT", authority)
-    handler.server.connect.return_value = None
-    handler.do_CONNECT()
-    handler.send_error.assert_called_once_with(403)
-
-
-def test_https_connect_accepts_default_port_and_closes_opaque_tunnel(monkeypatch):
-    """Canonicalize standard port 443 and release the pinned tunnel after relay."""
-    handler = _handler("CONNECT", "example.com:443", [("Host", "example.com:443")])
-    upstream = Mock()
-    handler.server.connect.return_value = upstream
-    monkeypatch.setattr(egress.ProxyHandler, "_relay", Mock())
-    handler.do_CONNECT()
-    handler.server.connect.assert_called_once_with("https://example.com")
-    handler.send_response.assert_called_once_with(200, "Connection Established")
-    handler.server.release.assert_called_once_with(upstream)
 
 
 def test_namespace_proxy_requires_first_authenticated_gate(monkeypatch):
@@ -536,7 +355,7 @@ def test_broker_connection_failures_never_return_an_upstream(broker, monkeypatch
             "getaddrinfo",
             Mock(return_value=[(family, socket.SOCK_STREAM, 6, "", (address, 80))]),
         )
-    monkeypatch.setattr(egress.NetworkBroker, "_external_route", staticmethod(lambda _: True))
+    monkeypatch.setattr(egress, "has_public_route", lambda _: True)
     upstream = Mock()
     if case == "socket":
         monkeypatch.setattr(egress.socket, "socket", Mock(side_effect=OSError("socket")))
@@ -551,6 +370,52 @@ def test_broker_connection_failures_never_return_an_upstream(broker, monkeypatch
 
 
 @pytest.mark.parametrize(
+    "case", ["allow", "deny", "close", "expiry", "send-failed", "private", "full"]
+)
+def test_broker_reviews_new_destinations_before_dns_without_repeating_queries(broker, case):
+    """Only a live, scoped decision can release exact destination resolution."""
+    _, channel, clock, _, monkeypatch = broker
+    origin = "http://127.0.0.1" if case == "private" else "https://packages.example"
+    resolver = Mock(return_value=[])
+    monkeypatch.setattr(egress.socket, "getaddrinfo", resolver)
+    request = SimpleNamespace(ingress_port=None, egress_origins=(), network=False, deadline=20.0)
+
+    def answer(frame):
+        """Settle a framed query at the trusted application boundary."""
+        tag, ticket, size = frame[:3]
+        assert tag == ord("Q") and size == len(frame[3:])
+        if case in {"allow", "deny"}:
+            assert resolver.call_count == 0
+        if case == "close":
+            assert owner.close()
+        elif case == "expiry":
+            clock[0] = 21.0
+        elif case == "send-failed":
+            raise OSError("Closed transport")
+        else:
+            assert not owner.origin_decision(ticket + 200, True)
+            assert owner.origin_decision(ticket, case == "allow")
+            assert not owner.origin_decision(ticket, True)
+
+    send = Mock(side_effect=answer)
+    owner = egress.NetworkBroker(request, channel, send_query=send)
+    owner.start_lease(20.0)
+    assert owner.heartbeat(7)
+    if case == "full":
+        for index in range(egress.MAX_ORIGIN_REVIEWS):
+            assert owner.connect(f"https://{index}.example") is None
+    assert owner.connect(origin) is None
+    assert owner.connect(origin) is None
+    assert resolver.call_count == (2 if case == "allow" else 0)
+    expected_queries = egress.MAX_ORIGIN_REVIEWS if case == "full" else int(case != "private")
+    assert send.call_count == expected_queries
+    if case not in {"full", "private"}:
+        assert send.call_args.args[0][3:] == origin.encode()
+    assert owner.close()
+    assert not owner.origin_decision(1, True)
+
+
+@pytest.mark.parametrize(
     "case", ["missing-host", "route", "paused-after-dns", "capacity", "revoked-after-connect"]
 )
 def test_broker_rechecks_each_transport_before_admission(broker, monkeypatch, case):
@@ -559,18 +424,20 @@ def test_broker_rechecks_each_transport_before_admission(broker, monkeypatch, ca
     owner.start_lease(20.0)
     assert owner.heartbeat(7)
     if case == "missing-host":
-        owner.request.egress_origins = ("http://",)
-        assert owner.connect("http://") is None
         owner.close()
+        owner.request.egress_origins = ("http://",)
+        malformed = egress.NetworkBroker(owner.request, owner.channel)
+        malformed.start_lease(20.0)
+        assert malformed.heartbeat(7)
+        assert malformed.connect("http://") is None
+        malformed.close()
         return
     monkeypatch.setattr(
         egress.socket,
         "getaddrinfo",
         Mock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("11.0.0.2", 80))]),
     )
-    monkeypatch.setattr(
-        egress.NetworkBroker, "_external_route", staticmethod(lambda _: case != "route")
-    )
+    monkeypatch.setattr(egress, "has_public_route", lambda _: case != "route")
     upstream = Mock()
     monkeypatch.setattr(egress.socket, "socket", Mock(return_value=upstream))
     if case == "paused-after-dns":
@@ -607,7 +474,7 @@ def test_broker_refuses_new_socket_after_attempt_socket_limit(broker):
         "ignored-control",
         "fd-ctor",
         "fd-close-fails",
-        "not-admitted",
+        "policy-paused",
         "worker-limit",
         "peer-error",
         "revoke-before-start",
@@ -651,7 +518,7 @@ def test_broker_handoff_accepts_only_one_private_tcp_descriptor(monkeypatch, cas
         "threading",
         SimpleNamespace(
             Event=egress.threading.Event,
-            Lock=lambda: lock,
+            Condition=lambda: lock,
             Thread=thread,
             current_thread=egress.threading.current_thread,
         ),
@@ -659,10 +526,10 @@ def test_broker_handoff_accepts_only_one_private_tcp_descriptor(monkeypatch, cas
     monkeypatch.setattr(egress.socket, "MSG_CMSG_CLOEXEC", 0x40000000, raising=False)
     channel = Mock()
     if case == "idle":
-        polls = iter([([], [], []), ([channel], [], []), ([channel], [], [])])
-        monkeypatch.setattr(egress.select, "select", lambda *_: next(polls))
+        polls = iter([[], [channel], [channel]])
+        monkeypatch.setattr(egress, "read_ready", lambda *_: next(polls))
     else:
-        monkeypatch.setattr(egress.select, "select", lambda *_: ([channel], [], []))
+        monkeypatch.setattr(egress, "read_ready", lambda *_: [channel])
     close_fd = Mock()
     if case == "fd-close-fails":
         close_fd.side_effect = OSError("already closed")
@@ -705,7 +572,7 @@ def test_broker_handoff_accepts_only_one_private_tcp_descriptor(monkeypatch, cas
     owner = egress.NetworkBroker(request, channel)
     owner.start_lease(20.0)
     assert owner.heartbeat(7)
-    if case == "not-admitted":
+    if case == "policy-paused":
         assert owner.pause(7)
     elif case == "worker-limit":
         monkeypatch.setattr(egress, "MAX_CLIENTS", 1)
@@ -717,12 +584,12 @@ def test_broker_handoff_accepts_only_one_private_tcp_descriptor(monkeypatch, cas
 
     assert not owner.active()
     channel.close.assert_called_once()
-    if case in {"valid", "idle"}:
+    if case in {"valid", "idle", "policy-paused"}:
         factory.assert_called_once_with(fileno=91)
         assert len(workers) == 2
         workers[1].start.assert_called_once()
         accepted.close.assert_called_once()
-    elif case == "start-error" or case in {"not-admitted", "worker-limit", "peer-error"}:
+    elif case in {"start-error", "worker-limit", "peer-error"}:
         accepted.close.assert_called_once()
     elif case == "revoke-at-start":
         workers[1].join.assert_called_once()
@@ -764,7 +631,7 @@ def test_broker_handoff_rejects_nonprivate_or_nontcp_socket(monkeypatch, problem
         (b"C", [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [91]).tobytes())], 0, None),
         (b"", [], 0, None),
     ]
-    monkeypatch.setattr(egress.select, "select", lambda *_: ([channel], [], []))
+    monkeypatch.setattr(egress, "read_ready", lambda *_: [channel])
     accepted = Mock()
     accepted.family = socket.AF_UNIX if problem == "family" else socket.AF_INET
     accepted.type = socket.SOCK_DGRAM if problem == "type" else socket.SOCK_STREAM
@@ -786,7 +653,7 @@ def test_closed_broker_reader_does_not_receive_another_descriptor(broker, monkey
     owner, channel, _clock, thread, _patch = broker
     assert owner.close()
     polling = Mock()
-    monkeypatch.setattr(egress.select, "select", polling)
+    monkeypatch.setattr(egress, "read_ready", polling)
     thread.call_args.kwargs["target"]()
     polling.assert_not_called()
     channel.close.assert_called_once()
@@ -831,10 +698,10 @@ def test_ingress_handoff_retains_revocable_host_socket(broker, monkeypatch, endi
         monkeypatch.setattr(owner, "allow_new", lambda: owner.pause(7))
     elif ending == "closed":
         owner.close()
-    ready = [([], [], []), ([listener], [], []), ([channel], [], []), OSError("closed")]
+    ready = [[], [listener], [channel], OSError("closed")]
     if ending == "io":
         ready = [ValueError("invalid descriptor")]
-    monkeypatch.setattr(egress.select, "select", Mock(side_effect=ready))
+    monkeypatch.setattr(egress, "read_ready", Mock(side_effect=ready))
     thread.call_args.kwargs["target"]()
     assert not owner.active()
     listener.close.assert_called()
@@ -851,8 +718,8 @@ def test_ingress_reader_can_wait_before_first_approved_heartbeat(broker, monkeyp
     """No listener exists before authority activation and control loss closes the route."""
     owner, channel, _clock, thread, _patch = broker
     owner.request.ingress_port = 8123
-    selected = Mock(side_effect=[([], [], []), OSError("closed")])
-    monkeypatch.setattr(egress.select, "select", selected)
+    selected = Mock(side_effect=[[], OSError("closed")])
+    monkeypatch.setattr(egress, "read_ready", selected)
     thread.call_args.kwargs["target"]()
     assert selected.call_args_list[0].args[0] == [channel]
     assert not owner.active()

@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import termios
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,11 @@ def _bound_host_file(value: dict[str, Any], role: str) -> Any:
 
 def _enter_and_execute(request: Any, value: dict[str, Any]) -> None:
     """Enter trusted bootstrap, discard private stdin and irreversibly start the payload."""
-    from loop.execution.sandbox.linux.bootstrap import enter_bootstrap, execute_payload
+    from loop.execution.sandbox.linux.bootstrap import (
+        activate_payload,
+        enter_bootstrap,
+        execute_payload,
+    )
     from loop.execution.sandbox.linux.constants import NATIVE_TRACKING_PATH
 
     library = _bound_host_file(value, "apparmor")
@@ -56,7 +61,45 @@ def _enter_and_execute(request: Any, value: dict[str, Any]) -> None:
         or not isinstance(tracking[2], str)
     ):
         raise ValueError("Invalid generation tracking input.")
-    enter_bootstrap(library, value["namespace"], value["uid"])
+    output = value.get("output_view")
+
+    def project(activate: Callable[[int], None]) -> None:
+        """Set up the guarded mount and its independently confined workers."""
+        from dataclasses import replace
+
+        from loop.execution.sandbox.linux.outputs import project_workspace
+
+        def confine_worker(descriptors: tuple[int, ...]) -> None:
+            """Apply the raw-workspace policy to the isolated, fixed filesystem worker."""
+            if not request.paths_are_current():
+                raise ValueError(
+                    "Workspace authority changed before entering the filesystem worker."
+                )
+            enter_bootstrap(library, value["namespace"], value["uid"])
+            activate_payload(
+                library,
+                _bound_host_file(value, "bootstrap"),
+                _bound_host_file(value, "cache_lock"),
+                output["profile"],
+                base64.b64decode(output["compiled"], validate=True),
+                value["namespace"],
+                value["uid"],
+                reservation=_bound_host_file(value, "reservation"),
+                tracking=(NATIVE_TRACKING_PATH, (tracking[0], tracking[1]), tracking[2]),
+                deadline=output["deadline"],
+                output_descriptors=descriptors,
+            )
+
+        project_workspace(
+            replace(request, deadline=output["deadline"]),
+            output["names"],
+            output["registration"],
+            confine_worker,
+            activate,
+        )
+
+    if output is None:
+        enter_bootstrap(library, value["namespace"], value["uid"])
     if request.terminal:
         if not os.isatty(1) or not os.isatty(2):
             raise ValueError("Interactive payload lacks its receiver-owned terminal slave.")
@@ -72,7 +115,11 @@ def _enter_and_execute(request: Any, value: dict[str, Any]) -> None:
             os.close(descriptor)
     egress_fd = value.get("egress_fd")
     origins = getattr(request, "egress_origins", ())
-    if (isinstance(origins, tuple) and origins) or request.ingress_port is not None:
+    if (
+        (isinstance(origins, tuple) and origins)
+        or request.ingress_port is not None
+        or request.review_egress is True
+    ):
         if not isinstance(egress_fd, int) or isinstance(egress_fd, bool) or egress_fd <= 2:
             raise ValueError("Mediated egress descriptor is unavailable.")
         if not stat.S_ISSOCK(os.fstat(egress_fd).st_mode):
@@ -96,6 +143,7 @@ def _enter_and_execute(request: Any, value: dict[str, Any]) -> None:
         value["uid"],
         reservation=_bound_host_file(value, "reservation"),
         tracking=(NATIVE_TRACKING_PATH, (tracking[0], tracking[1]), tracking[2]),
+        **({"project": project} if output is not None else {}),
         **({"egress_descriptor": egress_fd} if egress_fd is not None else {}),
         **(
             {"payload_descriptor_filter": base64.b64decode(descriptor_filter, validate=True)}

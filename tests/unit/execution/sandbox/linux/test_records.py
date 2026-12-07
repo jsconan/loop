@@ -11,6 +11,31 @@ from loop.execution.sandbox.linux import records as linux_records
 from .helpers import publish
 
 
+@pytest.mark.parametrize("change", ["unchanged", "bytes", "ancestor", "unrecognized"])
+def test_admitted_generation_revalidates_its_own_original_authority(installation, change):
+    """Reusing a received snapshot still rejects later record, inode, or directory changes."""
+    record, _ = installation
+    publish(installation)
+    installed, authority = linux_records.read_generation(record)
+    if change == "unchanged":
+        linux_records.revalidate_admitted_generation(installed, authority, float("inf"))
+        return
+    if change == "bytes":
+        installed.helper.path.chmod(0o644)
+        installed.helper.path.write_bytes(b"edited")
+        installed.helper.path.chmod(0o555)
+        expected = "Prepared native host authority changed"
+    elif change == "ancestor":
+        original = record.parent.rename(record.parent.with_name("formerly-installed"))
+        record.parent.symlink_to(original, target_is_directory=True)
+        expected = "generation ancestry changed"
+    else:
+        (record.parent / "unexpected").write_bytes(b"unrecognized")
+        expected = "Unknown private management inventory"
+    with pytest.raises(ValueError, match=expected):
+        linux_records.revalidate_admitted_generation(installed, authority, float("inf"))
+
+
 @pytest.fixture
 def boot_record(installation, monkeypatch, tmp_path):
     """Prepare a current-boot record beside an independently authenticated installation."""
@@ -60,6 +85,32 @@ def test_boot_record_rebinds_recreated_volatile_units(boot_record):
     assert recovered.files["socket_unit"] == linux_host.bind_host_file(
         arguments[1]["socket_unit"].path
     )
+
+
+@pytest.mark.parametrize("change", ["exact", "different", "symlink"])
+def test_partial_recovery_only_recognizes_exact_volatile_fragments(
+    boot_record, monkeypatch, change
+):
+    """Checked teardown accepts exact boot replacements without enabling ordinary admission."""
+    record, arguments, _, _ = boot_record
+    unit = arguments[1]["socket_unit"].path
+    monkeypatch.setattr(linux_records, "_UNIT_DIRECTORY", unit.parent)
+    replacement = unit.with_name(unit.name + ".new")
+    replacement.write_bytes(unit.read_bytes() if change != "different" else b"different")
+    replacement.chmod(0o444)
+    if change == "symlink":
+        unit.unlink()
+        unit.symlink_to(replacement)
+    else:
+        os.replace(replacement, unit)
+    with pytest.raises(ValueError, match="Saved installation authority changed"):
+        linux_records.read_generation(record)
+    if change == "exact":
+        recovered, _ = linux_records.read_generation(record, partial=True)
+        assert recovered.files["socket_unit"] == linux_host.bind_host_file(unit)
+    else:
+        with pytest.raises(ValueError, match="Boot unit differs"):
+            linux_records.read_generation(record, partial=True)
 
 
 @pytest.mark.parametrize(

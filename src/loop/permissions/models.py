@@ -24,8 +24,9 @@ from pydantic_core import PydanticCustomError
 
 from .. import constants
 from ..errors import safe_error_detail
-from ..sandbox_catalog import SANDBOX_OPTIONS, validate_sandbox_options
+from ..sandbox_catalog import WORKSPACE_SANDBOX_OPTIONS, validate_sandbox_options
 from ..utils import VirtualPath, YAMLError, load_yaml, sha256_digest
+from ..utils.network import normalize_egress_origin
 from .protection import validate_hard_denied_paths
 
 type FileKind = Literal["file", "directory", "symlink"]
@@ -244,6 +245,7 @@ class NetworkTarget(BaseModel):
         addresses (tuple[str, ...]): Resolved IP addresses pinned for the request connection.
         method (str): Uppercase HTTP method.
         sends_body (bool): Whether request content leaves the process.
+        display_origin_only (bool): Keep an untrusted redirect URL out of prompts and audit records.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -254,6 +256,50 @@ class NetworkTarget(BaseModel):
     addresses: tuple[str, ...] = ()
     method: str = "GET"
     sends_body: bool = False
+    display_origin_only: bool = Field(default=False, exclude=True)
+
+
+class NetworkOriginTarget(BaseModel):
+    """Identify the full origin a sandbox proxy can authorize, including opaque TLS.
+
+    Args:
+        kind (Literal["network_origin"]): Target discriminator.
+        origin (str): Exact normalized HTTP(S) scheme, host and optional port.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["network_origin"] = "network_origin"
+    origin: Annotated[str, AfterValidator(normalize_egress_origin)]
+
+
+class NetworkRequestFingerprint(BaseModel):
+    """Match one exact request in saved policy without retaining its URL.
+
+    Args:
+        kind (Literal["network_request_fingerprint"]): Rule target discriminator.
+        origin (str): Normalized scheme and authority shown when listing rules.
+        digest (str): SHA-256 of the URL, origin, method, and body-presence flag.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: Literal["network_request_fingerprint"] = "network_request_fingerprint"
+    origin: str
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @classmethod
+    def from_request(cls, target: NetworkTarget) -> NetworkRequestFingerprint:
+        """Derive a stable exact matcher before anything is written to policy.
+
+        Args:
+            target (NetworkTarget): Normalized request whose full URL may contain credentials.
+
+        Returns:
+            NetworkRequestFingerprint: Exact request identity without URL path or query.
+        """
+        identity = json.dumps((target.url, target.origin, target.method, target.sends_body))
+        return cls(origin=target.origin, digest=sha256_digest(identity))
 
 
 class NetworkAccessTarget(BaseModel):
@@ -337,10 +383,15 @@ class SessionTarget(BaseModel):
 OperationTarget = Annotated[
     FileTarget
     | NetworkTarget
+    | NetworkOriginTarget
     | NetworkAccessTarget
     | NetworkIngressTarget
     | ProcessTarget
     | SessionTarget,
+    Field(discriminator="kind"),
+]
+_RuleTarget = Annotated[
+    OperationTarget | NetworkRequestFingerprint,
     Field(discriminator="kind"),
 ]
 
@@ -385,10 +436,10 @@ class Operation(BaseModel):
             if self.action is Action.PROCESS_EXECUTE
             else SessionTarget
         )
-        if not isinstance(self.target, expected_type):
-            raise ValueError(  # noqa: TRY004 - Pydantic wraps ValueError as ValidationError.
-                f"Action '{self.action.value}' requires a {expected_type.__name__}."
-            )
+        if not isinstance(self.target, expected_type) and not (
+            self.action is Action.NETWORK_REQUEST and isinstance(self.target, NetworkOriginTarget)
+        ):
+            raise ValueError(f"Action '{self.action.value}' requires a {expected_type.__name__}.")
         if isinstance(self.target, NetworkAccessTarget) and (
             self.action.value != "network." + self.target.scope
         ):
@@ -407,6 +458,8 @@ class Operation(BaseModel):
             return self.target.path
         if isinstance(self.target, NetworkTarget):
             return self.target.url
+        if isinstance(self.target, NetworkOriginTarget):
+            return self.target.origin
         if isinstance(self.target, NetworkIngressTarget):
             return f"tcp://127.0.0.1:{self.target.port}"
         if isinstance(self.target, NetworkAccessTarget):
@@ -474,8 +527,8 @@ class PermissionRule(BaseModel):
         tool_exact (bool): Whether ``tool`` is matched literally instead of as a glob.
         action (Action | None): Required action, or every action when omitted.
         resource (str | None): Canonical resource glob, or every target when omitted.
-        target (OperationTarget | None): Exact typed target, or glob matching through ``resource``
-            when omitted.
+        target (OperationTarget | NetworkRequestFingerprint | None): Exact typed target, or
+            glob matching through ``resource`` when omitted.
         source (PresetSource | None): Preset snapshot that installed this rule, when any.
     """
 
@@ -488,7 +541,7 @@ class PermissionRule(BaseModel):
     tool_exact: bool = False
     action: Action | None = None
     resource: str | None = None
-    target: OperationTarget | None = None
+    target: _RuleTarget | None = None
     source: PresetSource | None = None
 
     @model_validator(mode="after")
@@ -1085,15 +1138,17 @@ class PermissionConfiguration(BaseModel):
             ValueError: A capability key is unknown.
         """
         validate_sandbox_options(tuple(value))
-        return value
+        return {name: marker for name, marker in value.items() if name in WORKSPACE_SANDBOX_OPTIONS}
 
     @model_validator(mode="after")
     def _initialize_backend_option_revisions(self) -> PermissionConfiguration:
         """Give new durable policies fresh markers and require a complete saved set."""
         if self.namespace_generation is not None:
             if "backend_option_revisions" not in self.model_fields_set:
-                self.backend_option_revisions = {name: uuid4().hex for name in SANDBOX_OPTIONS}
-            elif self.backend_option_revisions.keys() != SANDBOX_OPTIONS.keys():
+                self.backend_option_revisions = {
+                    name: uuid4().hex for name in sorted(WORKSPACE_SANDBOX_OPTIONS)
+                }
+            elif self.backend_option_revisions.keys() != WORKSPACE_SANDBOX_OPTIONS:
                 raise ValueError("Workspace backend option revocation markers are incomplete.")
         return self
 

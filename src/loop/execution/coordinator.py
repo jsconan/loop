@@ -334,6 +334,7 @@ class CommandExecutionCoordinator:
         output_observer: Callable[[str, str], None] | None = None,
         terminal_input: Callable[[], bytes | None] | None = None,
         egress_authority: object | None = None,
+        review_origin: Callable[[str, int, threading.Event], bool] | None = None,
         sandbox_admission: (
             Callable[..., AbstractContextManager[SandboxRequest | None]] | None
         ) = None,
@@ -344,7 +345,8 @@ class CommandExecutionCoordinator:
             request (SandboxRequest): Exact approved command, policy, and path identities.
             tool_id (str): Registered execution tool identity used for permission evaluation.
             prelaunch_failure (CommandProcessResult | None): Typed startup capability failure to
-                return without invoking the backend, after authorization and path validation.
+                return without invoking the backend. Integrity or support failures require no
+                command approval and have no host recovery offer.
             prepared_access (bool): Require an exact approval for automatically prepared access.
             reason (str | None): Explanation for additional sandbox authority.
             execution_timeout (float | None): Runtime seconds starting at native launch, with a
@@ -360,6 +362,8 @@ class CommandExecutionCoordinator:
                 approved receiver-owned terminal.
             egress_authority (object | None): Thread-safe restricted egress authority, or None
                 to use the permission manager.
+            review_origin (Callable[[str, int, threading.Event], bool] | None): Request owner
+                review of a new destination while the command call and mediator remain active.
             sandbox_admission (Callable[..., AbstractContextManager[SandboxRequest | None]] |
                 None): Thread-safe native admission retained across owner-loop handoff, or None
                 to use the manager. Accepts request, revision and cancellation event.
@@ -373,6 +377,12 @@ class CommandExecutionCoordinator:
         _check_command_deadlines(request, execution_timeout)
         if admission_cancellation_event is not None and admission_cancellation_event.is_set():
             return CommandAttempt(CommandProcessResult(SandboxOutcome.CANCELLED), None)
+        if prelaunch_failure is not None and prelaunch_failure.outcome in {
+            SandboxOutcome.INVALID,
+            SandboxOutcome.STALE,
+            SandboxOutcome.UNSUPPORTED,
+        }:
+            return CommandAttempt(prelaunch_failure, None)
         reason_argument = {"reason": reason} if reason is not None else {}
         approved_revision: list[int] = []
         runtime_roots = getattr(self._backend, "system_read_roots", ())
@@ -454,7 +464,9 @@ class CommandExecutionCoordinator:
                                     "policy_authority": egress_authority or self._permissions,
                                     "approved_revision": approved_revision[0],
                                 }
-                                if request.egress_origins or request.ingress_port is not None
+                                if request.egress_origins
+                                or request.ingress_port is not None
+                                or review_origin
                                 else {}
                             )
                             result = self._backend.run(
@@ -462,6 +474,11 @@ class CommandExecutionCoordinator:
                                 cancellation_event=cancellation,
                                 **authority,
                                 **output_argument,
+                                **(
+                                    {"review_origin": review_origin}
+                                    if review_origin is not None
+                                    else {}
+                                ),
                             )
         telemetry_audit(
             "sandbox.completed",

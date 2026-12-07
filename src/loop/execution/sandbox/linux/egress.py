@@ -7,37 +7,23 @@ import ctypes
 import ipaddress
 import json
 import os
-import select
 import socket
 import stat
 import subprocess
 import threading
 import time
-from http.server import BaseHTTPRequestHandler
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
-from ..contracts import SandboxRequest, normalize_egress_origin
+from ....utils.network import MAX_ORIGIN_REVIEWS, reviewable_origin
+from ....utils.process import read_ready
+from ..contracts import SandboxRequest
 
 MAX_CLIENTS = 64
-MAX_BODY_BYTES = 16 * 1024 * 1024
 AUTHORITY_SECONDS = 2.0
 POLL_SECONDS = 0.1
 ROUTE_TOOL = "/usr/bin/ip"
 MAX_ROUTE_BYTES = 4096
-_FORWARDED_METHODS = frozenset({"GET", "HEAD", "POST"})
-_HOP_HEADERS = frozenset(
-    {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    }
-)
 
 
 def start_namespace_proxy(descriptor: int) -> int:
@@ -93,6 +79,49 @@ def start_namespace_proxy(descriptor: int) -> int:
         channel.close()
 
 
+def has_public_route(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Qualify a route reported by the host routing table before opening a socket.
+
+    Args:
+        address (ipaddress.IPv4Address | ipaddress.IPv6Address): Already classified public IP.
+
+    Returns:
+        bool: Whether the kernel reports a usable route outside host loopback.
+    """
+    try:
+        for path in ("/usr", "/usr/bin", ROUTE_TOOL):
+            details = os.lstat(path)
+            if details.st_uid != 0 or details.st_mode & 0o022 or stat.S_ISLNK(details.st_mode):
+                return False
+        result = subprocess.run(
+            [
+                ROUTE_TOOL,
+                "-j",
+                "route",
+                "get",
+                str(address),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=1.0,
+            env={},
+        )
+        if len(result.stdout) > MAX_ROUTE_BYTES:
+            return False
+        routes = json.loads(result.stdout)
+        return (
+            isinstance(routes, list)
+            and len(routes) == 1
+            and isinstance(routes[0], dict)
+            and routes[0].get("type", "unicast") == "unicast"
+            and routes[0].get("dev") != "lo"
+            and "encap" not in routes[0]
+            and isinstance(routes[0].get("dev"), str)
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 class NetworkBroker:
     """Own checked host transports for one isolated sandbox attempt.
 
@@ -103,7 +132,7 @@ class NetworkBroker:
 
     request: SandboxRequest
     channel: socket.socket
-    _lock: threading.Lock
+    _lock: threading.Condition
     _sockets: set[socket.socket]
     _workers: set[threading.Thread]
     _reader: threading.Thread
@@ -119,13 +148,24 @@ class NetworkBroker:
     _listener: socket.socket | None
     _ingress_clients: dict[int, socket.socket]
     _next_client: int
+    _origins: set[str]
+    _origin_reviews: dict[str, tuple[int, threading.Event]]
+    _send_query: Callable[[bytes], None] | None
 
-    def __init__(self, request: SandboxRequest, channel: socket.socket) -> None:
-        if (not request.egress_origins and request.ingress_port is None) or request.network:
+    def __init__(
+        self,
+        request: SandboxRequest,
+        channel: socket.socket,
+        *,
+        send_query: Callable[[bytes], None] | None = None,
+    ) -> None:
+        if (
+            not request.egress_origins and request.ingress_port is None and send_query is None
+        ) or request.network:
             raise ValueError("The broker requires one isolated mediated network grant.")
         self.request = request
         self.channel = channel
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._sockets = set()
         self._workers = set()
         self._active = True
@@ -140,6 +180,9 @@ class NetworkBroker:
         self._listener = None
         self._ingress_clients = {}
         self._next_client = 0
+        self._origins = set(request.egress_origins)
+        self._origin_reviews = {}
+        self._send_query = send_query
         self._reader = threading.Thread(target=self._receive, daemon=True)
         self._reader.start()
 
@@ -240,23 +283,25 @@ class NetworkBroker:
             if not self._active or self._revision != revision or not self._paused:
                 return False
             self._paused = False
+            self._lock.notify_all()
             return True
 
-    def allow_new(self) -> bool:
+    def allow_new(self, *, wait: bool = False) -> bool:
         """Report whether this lease permits a new destination connection.
+
+        Args:
+            wait (bool): Wait through a bounded policy pause before checking authorization.
 
         Returns:
             bool: Active, unpaused admission before the command deadline.
         """
         with self._lock:
-            return (
-                self._active
-                and self._gate_open
-                and not self._paused
-                and self._revision is not None
-                and time.monotonic() < self._deadline
-                and time.monotonic() - self._last_heartbeat < AUTHORITY_SECONDS
-            )
+            if wait and self._paused:
+                self._lock.wait_for(
+                    lambda: not self._active or not self._paused,
+                    timeout=min(self._deadline - time.monotonic(), AUTHORITY_SECONDS),
+                )
+            return not self._paused and self._lease_current()
 
     def active(self) -> bool:
         """Check the bound deadline and independent two-second authority lease.
@@ -265,13 +310,18 @@ class NetworkBroker:
             bool: Whether new or continuing transports still have authority.
         """
         with self._lock:
-            return (
-                self._active
-                and self._gate_open
-                and self._revision is not None
-                and time.monotonic() < self._deadline
-                and time.monotonic() - self._last_heartbeat < AUTHORITY_SECONDS
-            )
+            return self._lease_current()
+
+    def _lease_current(self) -> bool:
+        """Check the bound process and heartbeat while the caller owns the lock."""
+        now = time.monotonic()
+        return (
+            self._active
+            and self._gate_open
+            and self._revision is not None
+            and now < self._deadline
+            and now - self._last_heartbeat < AUTHORITY_SECONDS
+        )
 
     def close(self) -> bool:
         """Stop new handoffs and close every tracked client and upstream socket.
@@ -287,6 +337,9 @@ class NetworkBroker:
             else:
                 already_closing = False
                 self._active = False
+                self._lock.notify_all()
+                for _, decision in self._origin_reviews.values():
+                    decision.set()
                 sockets = tuple(self._sockets)
                 workers = tuple(self._workers)
         if already_closing:
@@ -314,6 +367,59 @@ class NetworkBroker:
         self._closed.set()
         return result
 
+    def origin_decision(self, ticket: int, approved: bool) -> bool:
+        """Settle a pending exact decision from the authenticated application control channel.
+
+        Args:
+            ticket (int): Attempt-local ticket supplied by the receiver.
+            approved (bool): Whether the owner granted the exact requested origin.
+
+        Returns:
+            bool: Whether this message settled an active original query.
+        """
+        with self._lock:
+            if self._active:
+                for origin, (identity, settled) in self._origin_reviews.items():
+                    if ticket == identity and not settled.is_set():
+                        if approved:
+                            self._origins.add(origin)
+                        settled.set()
+                        return True
+        return False
+
+    def _authorize_destination(self, origin: str) -> bool:
+        """Reuse a scoped grant or get one shared decision before performing DNS."""
+        if not self.allow_new(wait=True):
+            return False
+        with self._lock:
+            if origin in self._origins:
+                return True
+            if self._send_query is None or not reviewable_origin(origin):
+                return False
+            pending = self._origin_reviews.get(origin)
+            if pending is None:
+                if len(self._origin_reviews) >= MAX_ORIGIN_REVIEWS:
+                    return False
+                pending = len(self._origin_reviews) + 1, threading.Event()
+                self._origin_reviews[origin] = pending
+                first = True
+            else:
+                first = False
+            ticket, settled = pending
+        if first:
+            name = origin.encode("ascii")
+            try:
+                self._send_query(bytes((ord("Q"), ticket, len(name))) + name)
+            except OSError:
+                settled.set()
+                return False
+        if not settled.wait(max(0.0, self._deadline - time.monotonic())) or not self.allow_new(
+            wait=True
+        ):
+            return False
+        with self._lock:
+            return origin in self._origins
+
     def connect(self, origin: str) -> socket.socket | None:
         """Resolve once, filter every address, and connect only to a selected numeric peer.
 
@@ -323,7 +429,7 @@ class NetworkBroker:
         Returns:
             socket.socket | None: Tracked pinned upstream socket, or None on denial/failure.
         """
-        if origin not in self.request.egress_origins or not self.allow_new():
+        if not self._authorize_destination(origin):
             return None
         target = urlsplit(origin)
         if target.hostname is None:
@@ -342,62 +448,29 @@ class NetworkBroker:
                 numeric = ipaddress.ip_address(address[0])
             except ValueError:
                 continue
-            if not numeric.is_global or not self._external_route(numeric):
+            if not numeric.is_global or not has_public_route(numeric):
                 continue
-            if not self.allow_new():
-                return None
-            try:
-                upstream = socket.socket(family, kind, protocol)
-            except OSError:
-                continue
-            if not self._track(upstream):
-                upstream.close()
-                return None
+            with self._lock:
+                if not self.allow_new(wait=True):
+                    return None
+                try:
+                    upstream = socket.socket(family, kind, protocol)
+                except OSError:
+                    continue
+                if not self._track(upstream):
+                    upstream.close()
+                    return None
             try:
                 upstream.settimeout(min(1.0, max(0.1, self._deadline - time.monotonic())))
                 upstream.connect(address)
                 upstream.settimeout(None)
-                if not self.allow_new():
+                if not self.allow_new(wait=True):
                     self.release(upstream)
                     return None
                 return upstream
             except OSError:
                 self.release(upstream)
         return None
-
-    @staticmethod
-    def _external_route(address: ipaddress.IPv4Address) -> bool:
-        """Reject a globally addressed host-local route before transport creation."""
-        try:
-            for path in ("/usr", "/usr/bin", ROUTE_TOOL):
-                details = os.lstat(path)
-                if details.st_uid != 0 or details.st_mode & 0o022 or stat.S_ISLNK(details.st_mode):
-                    return False
-            result = subprocess.run(
-                [
-                    ROUTE_TOOL,
-                    "-j",
-                    "route",
-                    "get",
-                    str(address),
-                ],
-                capture_output=True,
-                check=True,
-                timeout=1.0,
-            )
-            if len(result.stdout) > MAX_ROUTE_BYTES:
-                return False
-            routes = json.loads(result.stdout)
-            return (
-                isinstance(routes, list)
-                and len(routes) == 1
-                and isinstance(routes[0], dict)
-                and routes[0].get("type", "unicast") == "unicast"
-                and routes[0].get("dev") != "lo"
-                and isinstance(routes[0].get("dev"), str)
-            )
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return False
 
     def release(self, connection: socket.socket) -> None:
         """Remove and close one owned transport after forwarding settles.
@@ -409,10 +482,14 @@ class NetworkBroker:
             self._sockets.discard(connection)
         connection.close()
 
-    def _track(self, connection: socket.socket) -> bool:
-        """Admit a socket only while the bounded attempt remains active."""
+    def _track(self, connection: socket.socket, *, local_proxy: bool = False) -> bool:
+        """Retain a bounded descriptor, including local clients waiting for policy."""
         with self._lock:
-            if not self._active or self._paused or len(self._sockets) >= MAX_CLIENTS * 2:
+            if (
+                not self._lease_current()
+                or (self._paused and not local_proxy)
+                or len(self._sockets) >= MAX_CLIENTS * 2
+            ):
                 return False
             self._sockets.add(connection)
             return True
@@ -427,8 +504,7 @@ class NetworkBroker:
                 if not self._active:
                     break
             try:
-                ready, _, _ = select.select([self.channel], [], [], POLL_SECONDS)
-                if not ready:
+                if not read_ready((self.channel,), POLL_SECONDS):
                     continue
                 data, controls, flags, _ = self.channel.recvmsg(
                     1, socket.CMSG_SPACE(array.array("i", [0]).itemsize), socket.MSG_CMSG_CLOEXEC
@@ -459,12 +535,11 @@ class NetworkBroker:
                 break
             try:
                 if (
-                    not self.allow_new()
-                    or client.family != socket.AF_INET
+                    client.family != socket.AF_INET
                     or client.type != socket.SOCK_STREAM
                     or client.getsockname()[0] != "127.0.0.1"
                     or client.getpeername()[0] != "127.0.0.1"
-                    or not self._track(client)
+                    or not self._track(client, local_proxy=True)
                 ):
                     client.close()
                     continue
@@ -493,7 +568,7 @@ class NetworkBroker:
                         return
                     listener = self._listener
                 sockets = [self.channel, *([listener] if listener is not None else [])]
-                ready, _, _ = select.select(sockets, [], [], POLL_SECONDS)
+                ready = read_ready(sockets, POLL_SECONDS)
                 if self.channel in ready:
                     message = self.channel.recv(6)
                     if len(message) != 5 or message[:1] != b"D":
@@ -505,8 +580,12 @@ class NetworkBroker:
                 if listener is not None and listener in ready:
                     client, _ = listener.accept()
                     with self._lock:
-                        capacity = len(self._sockets) < MAX_CLIENTS
-                    if not self.allow_new() or not capacity or not self._track(client):
+                        admitted = (
+                            self.allow_new()
+                            and len(self._sockets) < MAX_CLIENTS
+                            and self._track(client)
+                        )
+                    if not admitted:
                         client.close()
                         continue
                     self._next_client += 1
@@ -528,6 +607,9 @@ class NetworkBroker:
     def _serve(self, client: socket.socket) -> None:
         """Run one bounded proxy parser and release its client even on failure."""
         try:
+            # Only proxy connections need the HTTP stack. Namespace setup also imports this module.
+            from ..http_proxy import ProxyHandler
+
             client.settimeout(2.0)
             ProxyHandler(client, client.getpeername(), self)
         except (OSError, ValueError):
@@ -536,155 +618,3 @@ class NetworkBroker:
             self.release(client)
             with self._lock:
                 self._workers.discard(threading.current_thread())
-
-
-class ProxyHandler(BaseHTTPRequestHandler):
-    """Forward only visible HTTP requests or an explicitly approved opaque HTTPS tunnel."""
-
-    protocol_version = "HTTP/1.1"
-    server: NetworkBroker
-
-    def log_message(self, format: str, *args: object) -> None:
-        """Discard request paths and destination names from routine receiver logs.
-
-        Args:
-            format (str): Standard-library log template, intentionally ignored.
-            *args (object): Standard-library log arguments, intentionally ignored.
-        """
-        del format, args
-
-    def do_CONNECT(self) -> None:
-        """Connect one approved HTTPS origin and relay its opaque bytes."""
-        try:
-            target = urlsplit("https://" + self.path)
-            if (
-                target.port is None
-                or target.path
-                or target.query
-                or target.fragment
-                or target.username is not None
-                or target.password is not None
-                or len(self.headers.get_all("Host", [])) != 1
-                or self.headers["Host"].casefold() != self.path.casefold()
-                or self.headers.get("Content-Length") is not None
-                or self.headers.get("Transfer-Encoding") is not None
-                or self.headers.get("Upgrade") is not None
-                or self.headers.get("Expect") is not None
-            ):
-                raise ValueError("CONNECT requires an explicit TCP port.")
-            authority = self.path
-            if target.port == 443:
-                authority = self.path.rsplit(":", 1)[0]
-            origin = normalize_egress_origin("https://" + authority)
-        except ValueError:
-            self.send_error(403)
-            return
-        upstream = self.server.connect(origin)
-        if upstream is None:
-            self.send_error(403)
-            return
-        try:
-            self.send_response(200, "Connection Established")
-            self.end_headers()
-            self._relay(upstream)
-        finally:
-            self.server.release(upstream)
-
-    def do_GET(self) -> None:
-        """Forward an approved plaintext HTTP GET."""
-        self._forward_http()
-
-    def do_HEAD(self) -> None:
-        """Forward an approved plaintext HTTP HEAD."""
-        self._forward_http()
-
-    def do_POST(self) -> None:
-        """Forward an approved plaintext HTTP POST with a bounded body."""
-        self._forward_http()
-
-    def _forward_http(self) -> None:
-        """Validate every visible request before opening an upstream connection."""
-        try:
-            target = urlsplit(self.path)
-            authority = target.netloc
-            if target.port == 80:
-                authority = target.netloc.rsplit(":", 1)[0]
-            origin = normalize_egress_origin(f"{target.scheme}://{authority}")
-            lengths = self.headers.get_all("Content-Length", [])
-            if (
-                target.scheme != "http"
-                or target.fragment
-                or self.command not in _FORWARDED_METHODS
-                or len(self.headers.get_all("Host", [])) != 1
-                or self.headers["Host"].casefold() != target.netloc.casefold()
-                or len(lengths) > 1
-                or self.headers.get("Transfer-Encoding") is not None
-                or self.headers.get("Upgrade") is not None
-                or self.headers.get("Expect") is not None
-                or any("\r" in value or "\n" in value for value in self.headers.values())
-            ):
-                raise ValueError("Unsupported or ambiguous HTTP request.")
-            if lengths and not lengths[0].isascii() or lengths and not lengths[0].isdecimal():
-                raise ValueError("Unsupported HTTP request body length.")
-            length = int(lengths[0]) if lengths else 0
-            if length > MAX_BODY_BYTES or (self.command == "POST" and not lengths):
-                raise ValueError("Unsupported HTTP request body length.")
-        except (ValueError, TypeError):
-            self.send_error(403)
-            return
-        upstream = self.server.connect(origin)
-        if upstream is None:
-            self.send_error(403)
-            return
-        try:
-            path = target.path or "/"
-            if target.query:
-                path += "?" + target.query
-            upstream.sendall(f"{self.command} {path} HTTP/1.1\r\n".encode("ascii"))
-            connection_tokens = {
-                token.strip().lower() for token in self.headers.get("Connection", "").split(",")
-            }
-            for name, value in self.headers.items():
-                if name.lower() not in _HOP_HEADERS | connection_tokens | {
-                    "host",
-                    "content-length",
-                }:
-                    upstream.sendall(f"{name}: {value}\r\n".encode("latin-1"))
-            upstream.sendall(f"Host: {target.netloc}\r\n".encode("ascii"))
-            if lengths:
-                upstream.sendall(f"Content-Length: {length}\r\n".encode("ascii"))
-            upstream.sendall(b"Connection: close\r\n\r\n")
-            remaining = length
-            while remaining and self.server.active():
-                data = self.rfile.read(min(65536, remaining))
-                if not data:
-                    return
-                upstream.sendall(data)
-                remaining -= len(data)
-            if remaining:
-                return
-            while self.server.active():
-                ready, _, _ = select.select([upstream], [], [], POLL_SECONDS)
-                if ready:
-                    data = upstream.recv(65536)
-                    if not data:
-                        break
-                    self.connection.sendall(data)
-        except (OSError, ValueError, UnicodeError):
-            return
-        finally:
-            self.server.release(upstream)
-
-    def _relay(self, upstream: socket.socket) -> None:
-        """Forward opaque CONNECT bytes only during the active attempt lease."""
-        while self.server.active():
-            try:
-                ready, _, _ = select.select([upstream, self.connection], [], [], POLL_SECONDS)
-                for source in ready:
-                    data = source.recv(65536)
-                    if not data:
-                        return
-                    peer = self.connection if source is upstream else upstream
-                    peer.sendall(data)
-            except OSError:
-                return

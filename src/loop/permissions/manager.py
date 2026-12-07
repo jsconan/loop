@@ -21,7 +21,7 @@ from _thread import LockType
 from atexit import register
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from functools import partial
@@ -29,7 +29,7 @@ from importlib import import_module
 from pathlib import Path
 from threading import Event, Lock, RLock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 from weakref import WeakSet
@@ -38,7 +38,7 @@ from pydantic import TypeAdapter
 
 from .. import constants
 from ..command_authorities import CommandAuthorityConflict, command_authorities
-from ..errors import Problem, log_problem, safe_error_detail
+from ..errors import Problem, ProblemException, log_problem, safe_error_detail
 from ..interaction import (
     Interaction,
     prompt_recovery,
@@ -47,6 +47,7 @@ from ..interaction import (
 )
 from ..sandbox_catalog import (
     SANDBOX_OPTIONS,
+    WORKSPACE_SANDBOX_OPTIONS,
     hardlink_source_paths,
     hardlink_sources_within_roots,
     sandbox_options,
@@ -81,6 +82,8 @@ from .models import (
     LimitClassification,
     NetworkAccessTarget,
     NetworkIngressTarget,
+    NetworkOriginTarget,
+    NetworkRequestFingerprint,
     NetworkTarget,
     Operation,
     Operations,
@@ -198,6 +201,7 @@ _ASYNC_POLICY_ATTEMPTS = 3
 _POLICY_LOCK_POLL_SECONDS = 0.01
 _MAX_CANCELLATION_NOTES = 8
 _RESET_PENDING_SUFFIX = ".reset-pending"
+_EXPIRED_REVIEW = "This permission review expired."
 _HOST_COMMAND_TOOL_ID = "request_host_command"
 _BROAD_NETWORK_POLICY_ORIGIN = "https://loop.invalid"
 _SIMPLE_COMMAND = re.compile(r"[A-Za-z0-9_./:@+=,-]+(?: [A-Za-z0-9_./:@+=,-]+)+")
@@ -238,6 +242,10 @@ def _close_live_managers() -> None:
 
 
 register(_close_live_managers)
+
+
+class _ApprovalExpired(TimeoutError):
+    """Retire a bounded approval whose storage transaction has made no changes."""
 
 
 class RememberedApproval(NamedTuple):
@@ -309,6 +317,8 @@ class PermissionManager:
         audit_path (Path | str | None): Central SQLite audit database path.
         protected_host_roots (tuple[Path | str, ...]): Application storage roots that no
             manually granted sandbox read or write scope may intersect.
+        artifact_staging_parent (Path | None): Existing protected application directory for
+            unpublished downloads. Standalone managers default to a separate private directory.
         workspace_id (str | None): Stable identity attached to centralized audit records.
         namespace_catalog_path (Path | str | None): Independent workspace registry used to
             validate durable permission-policy namespace identity and migration.
@@ -359,6 +369,8 @@ class PermissionManager:
     _session_overrides: SessionPolicyOverrides
     _temporary_directory: tempfile.TemporaryDirectory[str]
     _temporary_path: Path | PathReference
+    _artifact_staging: tempfile.TemporaryDirectory[str]
+    _artifact_staging_root: Path
     _temporary_ordinary_names: Callable[[], bool] | None
     _temporary_bound: bool
     _standalone_leases: int
@@ -381,6 +393,7 @@ class PermissionManager:
     _policy_lock: RLock
     _async_policy_write_lock: LockType
     _policy_revision: int
+    _egress_extension: tuple[int, int] | None
     _egress_revokers: set[EgressRevocationLease]
     _sandbox_attempts: dict[str, tuple[Event, SandboxRequest]]
     _egress_updating: bool
@@ -406,6 +419,7 @@ class PermissionManager:
         user_configuration_path: Path | str | None = None,
         audit_path: Path | str | None = None,
         protected_host_roots: tuple[Path | str, ...] = (),
+        artifact_staging_parent: Path | None = None,
         workspace_id: str | None = None,
         namespace_catalog_path: Path | str | None = None,
         bootstrap_pristine_policy: bool = False,
@@ -427,7 +441,7 @@ class PermissionManager:
         self._temporary_bound = False
         self._standalone_leases = 0
         self._closing = False
-        self._closed = False
+        self._closed = True
         self._async_policy_write_lock = Lock()
         self._host_rules_lock = Lock()
         self._host_rules_revision = 0
@@ -436,6 +450,7 @@ class PermissionManager:
         self._egress_updating = False
         self._policy_update_depth = 0
         self._policy_revision = 0
+        self._egress_extension = None
         self._allow_direct_host_execution = allow_direct_host_execution
         self._yolo = yolo
         self._yolo_generation = 0
@@ -465,12 +480,30 @@ class PermissionManager:
         self._workspace_root = (
             Path(workspace_root).resolve() if workspace_root is not None else None
         )
-        # pylint: disable-next=consider-using-with
-        self._temporary_directory = tempfile.TemporaryDirectory(
-            prefix=constants.TEMPORARY_DIRECTORY_PREFIX
-        )
-        self._temporary_path = Path(self._temporary_directory.name).resolve()
+        protected_read = [Path(root).resolve() for root in protected_host_roots]
+        if artifact_staging_parent is not None:
+            artifact_staging_parent = artifact_staging_parent.resolve(strict=True)
+            if not any(artifact_staging_parent.is_relative_to(root) for root in protected_read):
+                raise ValueError("Artifact staging must be beneath protected application storage.")
+        with ExitStack() as storage:
+            self._temporary_directory = tempfile.TemporaryDirectory(
+                prefix=constants.TEMPORARY_DIRECTORY_PREFIX
+            )
+            storage.callback(self._temporary_directory.cleanup)
+            self._temporary_path = Path(self._temporary_directory.name).resolve()
+            self._artifact_staging = tempfile.TemporaryDirectory(
+                prefix=f"{constants.TEMPORARY_DIRECTORY_PREFIX}artifacts-",
+                dir=artifact_staging_parent,
+            )
+            storage.callback(self._artifact_staging.cleanup)
+            # A concurrent manager's sandbox also recognizes the built-in private name.
+            self._artifact_staging_root = (
+                Path(self._artifact_staging.name).resolve() / constants.APP_DIRECTORY
+            )
+            self._artifact_staging_root.mkdir(mode=0o700)
+            storage.pop_all()
         self._temporary_ordinary_names = None
+        self._closed = False
         _LIVE_MANAGERS.add(self)
         try:
             self._configuration_path = (
@@ -511,8 +544,7 @@ class PermissionManager:
             )
             managed_directory = self._managed_policy_store.directory
             managed_expectation = self._managed_policy_store.expectation_path
-            protected_read = [Path(root).resolve() for root in protected_host_roots]
-            protected = [Path(root) for root in protected_host_roots]
+            protected = [self._artifact_staging_root, *map(Path, protected_host_roots)]
             if managed_directory is not None:
                 protected_read.append(managed_directory)
                 protected.append(managed_directory)
@@ -577,7 +609,7 @@ class PermissionManager:
             raise
 
     def close(self) -> None:
-        """Release the manager-owned temporary directory.
+        """Release the manager-owned temporary directories.
 
         Raises:
             OSError: A standalone command retains the directory, cleanup fails, or mediated
@@ -591,6 +623,7 @@ class PermissionManager:
             self._closing = True
             confirmations = self._revoke_egress_leases(self._policy_revision + 1)
             self._temporary_directory.cleanup()
+            self._artifact_staging.cleanup()
             if not all(confirmations):
                 raise OSError("Mediated egress closure could not be confirmed.")
             self._closed = True
@@ -612,7 +645,7 @@ class PermissionManager:
                 self._closing
                 or self._closed
                 or self._egress_updating
-                or revision != self._policy_revision
+                or not self._egress_revision_current(revision)
                 or self._managed_current_error() is not None
             ):
                 raise OSError("Mediated egress policy changed before activation.")
@@ -662,11 +695,14 @@ class PermissionManager:
                 raise OSError("Mediated egress managed policy is unavailable.")
             return self._policy_revision
 
-    def try_egress_policy_revision(self) -> int | None:
+    def try_egress_policy_revision(self, revision: int | None = None) -> int | None:
         """Check live authority without blocking the independent heartbeat sender.
 
+        Args:
+            revision (int | None): Original lease revision, or None for the current revision.
+
         Returns:
-            int | None: Active revision, or None while an exclusive policy update runs.
+            int | None: Lease-compatible revision, or None during an exclusive policy update.
 
         Raises:
             OSError: Required managed authority is invalid, changed, or stale.
@@ -674,9 +710,23 @@ class PermissionManager:
         if not self._policy_lock.acquire(blocking=False):
             return None
         try:
-            return self.egress_policy_revision()
+            current = self.egress_policy_revision()
+            return (
+                revision
+                if revision is not None and self._egress_revision_current(revision)
+                else current
+            )
         finally:
             self._policy_lock.release()
+
+    def _egress_revision_current(self, revision: int) -> bool:
+        """Accept only the current revision or a continuous sequence of exact origin additions."""
+        extension = self._egress_extension
+        return revision == self._policy_revision or (
+            extension is not None
+            and extension[1] == self._policy_revision
+            and extension[0] <= revision < extension[1]
+        )
 
     @property
     def direct_host_execution_enabled(self) -> bool:
@@ -685,7 +735,7 @@ class PermissionManager:
         Returns:
             bool: Whether explicit host requests may seek separate authorization.
         """
-        with self.policy_update():
+        with self._policy_lock:
             return self._allow_direct_host_execution and not self._managed_host_prohibited()
 
     def host_tool_available(self, tool_id: str) -> bool:
@@ -965,7 +1015,7 @@ class PermissionManager:
                 raise
             else:
                 if outer:
-                    if self._policy_revision != revision:
+                    if not self._egress_revision_current(revision):
                         confirmations = self._revoke_egress_leases(self._policy_revision)
                     else:
                         confirmations = _settle_egress_leases(
@@ -1118,7 +1168,7 @@ class PermissionManager:
             ValueError: The name, value, workspace enrollment or administrator policy is invalid.
             OSError: The workspace policy cannot be persisted.
         """
-        if name not in SANDBOX_OPTIONS or not isinstance(enabled, bool):
+        if name not in WORKSPACE_SANDBOX_OPTIONS or not isinstance(enabled, bool):
             raise ValueError("Expected a known sandbox option and a boolean setting.")
         with self.policy_update():
             if limit := self._sandbox_option_boundary(name, require_allowed=enabled):
@@ -1612,12 +1662,28 @@ class PermissionManager:
             paths += self._managed_policy.policy.hard_denied_paths
         return paths
 
-    def _bind_sandbox_protection(self, request: SandboxRequest, revision: int) -> SandboxRequest:
+    def _bind_sandbox_protection(
+        self,
+        request: SandboxRequest,
+        revision: int,
+        *,
+        for_signature: bool = False,
+    ) -> SandboxRequest:
         """Attach the same hard-resource snapshot to preparation and actual admission."""
         return replace(
             request,
-            hard_denied_paths=self._sandbox_hard_paths(),
+            # The per-manager staged-file directory is always denied at execution. It
+            # carries no durable user authority and must not invalidate saved approvals.
+            hard_denied_paths=(
+                *self._sandbox_hard_paths(),
+                *(() if for_signature else (self._artifact_staging_root,)),
+            ),
             protected_host_roots=self._protected_read_roots,
+            forbidden_backend_options=(
+                self._managed_policy.policy.forbidden_backend_options
+                if self._managed_policy is not None
+                else ()
+            ),
             permission_revision=revision,
         )
 
@@ -1854,6 +1920,18 @@ class PermissionManager:
         """
         return self._user_configuration_path
 
+    def workspace_scope_for(self, path: Path) -> Path | None:
+        """Find the enclosing workspace for an already resolved path.
+
+        Args:
+            path (Path): Canonical local path under consideration.
+
+        Returns:
+            Path | None: Bound workspace root when it contains the path, or None.
+        """
+        root = self._workspace_root
+        return root if root is not None and path.is_relative_to(root) else None
+
     @property
     def temporary_directory(self) -> Path:
         """Return the active scratch directory allowed by the application temporary-root token.
@@ -1862,6 +1940,26 @@ class PermissionManager:
             Path: Bound session directory, or manager-owned storage before session binding.
         """
         return Path(self._temporary_path)
+
+    def artifact_staging_directory(self, device: int) -> Path:
+        """Select application-only staging on the destination's filesystem.
+
+        Args:
+            device (int): Device of the already pinned destination directory.
+
+        Returns:
+            Path: Protected staging directory outside command-writable scratch.
+
+        Raises:
+            OSError: No protected directory is available on the destination filesystem.
+        """
+        if self._artifact_staging_root.stat().st_dev == device:
+            return self._artifact_staging_root
+        scratch = self.temporary_directory
+        for root in scratch.parents:
+            if root in self._protected_read_roots and root.stat().st_dev == device:
+                return root
+        raise OSError("No protected artifact staging directory on the destination filesystem.")
 
     def bind_temporary_directory(
         self,
@@ -2028,6 +2126,7 @@ class PermissionManager:
         interaction: Interaction | None = None,
         recorder: PermissionRecorder | None = None,
         protected_instruction_names: tuple[str, ...] = (),
+        review_time_left: Callable[[], float] | None = None,
     ) -> AuthorizationResult:
         """Evaluate and approve one complete operation set atomically.
 
@@ -2037,10 +2136,17 @@ class PermissionManager:
             recorder (PermissionRecorder | None): Invocation recorder overriding the default.
             protected_instruction_names (tuple[str, ...]): Active instruction filenames that
                 require a fresh decision when a structured tool changes them.
+            review_time_left (Callable[[], float] | None): Remaining seconds for a bounded
+                approval, or None for ordinary interaction.
 
         Returns:
             AuthorizationResult: Policy, prompt, and effective result for the complete set.
         """
+
+        def expired() -> bool:
+            """Retire the input and refuse a decision after its owning operation expires."""
+            return review_time_left is not None and review_time_left() <= 0
+
         policy, fresh_file_review = self._authorization_policy(
             operations, protected_instruction_names
         )
@@ -2048,13 +2154,19 @@ class PermissionManager:
         prompt = None
         selected = None
         headless = policy.decision is Decision.ASK and active_interaction is None and not self.yolo
-        if policy.decision is Decision.ASK and active_interaction is not None and not self.yolo:
+        if (
+            policy.decision is Decision.ASK
+            and active_interaction is not None
+            and not self.yolo
+            and not expired()
+        ):
             prompt_body = self._prompt(operations)
             prompt = self._authorization_prompt(prompt_body, fresh_file_review)
             selected = self.request_permission(
                 prompt_body,
                 interaction=active_interaction,
                 fresh_only=fresh_file_review,
+                expired=expired if review_time_left is not None else None,
             )
         return self._complete_authorization(
             operations,
@@ -2064,6 +2176,7 @@ class PermissionManager:
             selected,
             headless=headless,
             recorder=recorder,
+            expired=expired,
         )
 
     async def authorize_async(
@@ -2073,6 +2186,7 @@ class PermissionManager:
         interaction: Interaction | None = None,
         recorder: PermissionRecorder | None = None,
         protected_instruction_names: tuple[str, ...] = (),
+        review_time_left: Callable[[], float] | None = None,
     ) -> AuthorizationResult:
         """Evaluate and approve one complete operation set without blocking native async input.
 
@@ -2082,6 +2196,8 @@ class PermissionManager:
             recorder (PermissionRecorder | None): Invocation recorder overriding the default.
             protected_instruction_names (tuple[str, ...]): Active instruction filenames that
                 require a fresh decision when a structured tool changes them.
+            review_time_left (Callable[[], float] | None): Remaining seconds for an owned
+                async review, safe to query from the policy writer. The caller retires the input.
 
         Returns:
             AuthorizationResult: Policy, prompt, and effective result for the complete set.
@@ -2089,6 +2205,11 @@ class PermissionManager:
         Raises:
             asyncio.CancelledError: If approval or owned audit and recording work is cancelled.
         """
+
+        def expired() -> bool:
+            """Check whether the owner still accepts a reviewed decision."""
+            return review_time_left is not None and review_time_left() <= 0
+
         policy, fresh_file_review = await self._authorization_policy_async(
             operations, protected_instruction_names
         )
@@ -2096,7 +2217,12 @@ class PermissionManager:
         prompt = None
         selected = None
         headless = policy.decision is Decision.ASK and active_interaction is None and not self.yolo
-        if policy.decision is Decision.ASK and active_interaction is not None and not self.yolo:
+        if (
+            policy.decision is Decision.ASK
+            and active_interaction is not None
+            and not self.yolo
+            and not expired()
+        ):
             prompt_body = self._prompt(operations)
             prompt = self._authorization_prompt(prompt_body, fresh_file_review)
             selected = await self.request_permission_async(
@@ -2104,6 +2230,8 @@ class PermissionManager:
                 interaction=active_interaction,
                 fresh_only=fresh_file_review,
             )
+            if expired():
+                selected = ApprovalChoice.DENY
         result, cancellation = await self._complete_authorization_async(
             operations,
             policy,
@@ -2111,6 +2239,7 @@ class PermissionManager:
             prompt,
             selected,
             headless=headless,
+            expired=expired,
         )
         audit_failures: list[tuple[asyncio.CancelledError, BaseException]] = []
         try:
@@ -2243,6 +2372,7 @@ class PermissionManager:
         *,
         headless: bool,
         recorder: PermissionRecorder | None,
+        expired: Callable[[], bool],
     ) -> AuthorizationResult:
         """Apply an approval response, record its decision, and return the final result."""
         (
@@ -2262,15 +2392,15 @@ class PermissionManager:
         installed_rule_ids = ()
         if approval_scope is not None:
             try:
-                with self.policy_update():
-                    installed_rule_ids = self._remember_approval(
-                        operations,
-                        scope=approval_scope,
-                    )
+                installed_rule_ids = self._remember_approval(
+                    operations, scope=approval_scope, expired=expired
+                )
             except OSError as exc:
                 decision = Decision.DENY
                 reason = f"Could not persist the approved permission policy: {exc}"
                 source = "persistence"
+        if expired() and not installed_rule_ids:
+            decision, reason, source = Decision.DENY, _EXPIRED_REVIEW, "expired"
 
         result = self._authorization_result(
             operations,
@@ -2297,6 +2427,7 @@ class PermissionManager:
         selected: object | None,
         *,
         headless: bool,
+        expired: Callable[[], bool],
     ) -> tuple[AuthorizationResult, asyncio.CancelledError | None]:
         """Apply an async approval without doing policy-file I/O on the event loop."""
         current_policy = None
@@ -2326,7 +2457,11 @@ class PermissionManager:
         cancellation = None
         if approval_scope is not None:
             try:
-                remembered = await self._remember_approval_async(operations, scope=approval_scope)
+                remembered = await self._remember_approval_async(
+                    operations,
+                    scope=approval_scope,
+                    expired=expired,
+                )
             except OSError as exc:
                 decision = Decision.DENY
                 reason = f"Could not persist the approved permission policy: {exc}"
@@ -2343,9 +2478,12 @@ class PermissionManager:
                         current_policy = await self.evaluate_async(operations)
                     except asyncio.CancelledError as error:
                         cancellation = cancellation or error
-                        decision = Decision.DENY
-                        reason = "Permission authorization was cancelled after its rule was saved."
-                        source = "cancelled"
+                        if not (installed_rule_ids and expired()):
+                            decision = Decision.DENY
+                            reason = (
+                                "Permission authorization was cancelled after its rule was saved."
+                            )
+                            source = "cancelled"
                     else:
                         if current_policy.decision is Decision.DENY:
                             policy = current_policy
@@ -2355,6 +2493,9 @@ class PermissionManager:
                                 "approval was pending."
                             )
                             source = "policy"
+
+        if expired() and not installed_rule_ids:
+            decision, reason, source = Decision.DENY, _EXPIRED_REVIEW, "expired"
 
         result = self._authorization_result(
             operations,
@@ -2495,13 +2636,22 @@ class PermissionManager:
 
     @staticmethod
     def _recordable_result(result: AuthorizationResult) -> AuthorizationResult:
-        """Remove host command material from routine decision and session records."""
+        """Remove host command material and server-supplied URLs from decision records."""
         if not any(
             isinstance(operation.target, ProcessTarget)
             and operation.target.boundary is ProcessBoundary.HOST
             for operation in result.operations
         ):
-            return result
+            operations = tuple(
+                operation.model_copy(
+                    update={"target": target.model_copy(update={"url": target.origin})}
+                )
+                if isinstance(target := operation.target, NetworkTarget)
+                and target.display_origin_only
+                else operation
+                for operation in result.operations
+            )
+            return result.model_copy(update={"operations": operations})
         return result.model_copy(
             update={
                 "operations": (),
@@ -3268,6 +3418,8 @@ class PermissionManager:
             if limits.deny_private_networks:
                 return (
                     "A general network grant cannot enforce the effective private-network limit. "
+                    "For scoped HTTP(S), request exact egress_origins with network=false on a "
+                    "qualified backend. "
                     "A trusted user who intends general access may deliberately run "
                     "'/permissions limit set workspace private-network allow' (or select session "
                     "scope), then request the general grant again. That grant can reach private "
@@ -3286,11 +3438,11 @@ class PermissionManager:
                     "deliberately allow the '*' network origin in the applicable policy scope, "
                     "then request the general grant again. That grant is not origin-scoped."
                 )
-            if self._has_scoped_network_rule(tool_id):
+            if self._has_scoped_network_rule(tool_id, include_origins=True):
                 return (
-                    "A network URL or exact-request rule cannot be enforced by a general "
-                    "network grant. Use a qualified mediator for exact destinations or change "
-                    "the rule through trusted policy."
+                    "A network URL, origin or exact-request rule cannot be enforced by a "
+                    "general network grant. Use a qualified mediator for exact destinations "
+                    "or change the rule through trusted policy."
                 )
         return None
 
@@ -3348,6 +3500,194 @@ class PermissionManager:
                 )
         return None
 
+    def sandbox_origin_review_policy(
+        self, tool_id: str, origin: str, revision: int
+    ) -> PolicyDecision:
+        """Evaluate one exact destination without granting or recording permission.
+
+        Args:
+            tool_id (str): Tool that started the active sandbox attempt.
+            origin (str): Canonical destination presented by the native mediator.
+            revision (int): Scope revision captured at command admission.
+
+        Returns:
+            PolicyDecision: Effective live destination policy and determining sources.
+        """
+        operation = self._sandbox_origin_operation(tool_id, origin)
+        with self._policy_lock:
+            return self._sandbox_origin_policy(operation, revision)
+
+    def settle_sandbox_origin_review(
+        self,
+        tool_id: str,
+        origin: str,
+        revision: int,
+        selected: ApprovalChoice | None,
+        *,
+        defer_review: bool = False,
+        expired: Callable[[], bool] | None = None,
+    ) -> AuthorizationResult | None:
+        """Apply a scoped live origin decision using the ordinary permission rule store.
+
+        Args:
+            tool_id (str): Tool that started the active sandbox attempt.
+            origin (str): Canonical destination presented by the native mediator.
+            revision (int): Scope revision captured at command admission.
+            selected (ApprovalChoice | None): Trusted answer, or None for a policy-only decision.
+            defer_review (bool): Leave fresh questions and recording to the attempt owner.
+            expired (Callable[[], bool] | None): Loss of the interactive review's owning lease.
+
+        Returns:
+            AuthorizationResult | None: Attempt decision and saved rule identities, or None
+                when the interactive owner must decide.
+        """
+        operation = self._sandbox_origin_operation(tool_id, origin)
+        rule_ids = ()
+        retired = Decision.DENY, "This origin review expired.", "origin_review_expired"
+        with ExitStack() as lock:
+            held = False
+            if expired is None:
+                lock.enter_context(self._policy_lock)
+                held = True
+            else:
+                # Revocation can join this caller while it owns the same policy lock.
+                while not expired():
+                    if self._policy_lock.acquire(timeout=_POLICY_LOCK_POLL_SECONDS):
+                        lock.callback(self._policy_lock.release)
+                        held = True
+                        break
+            policy = (
+                self._sandbox_origin_policy(operation, revision)
+                if held
+                else PolicyDecision(decision=retired[0], reason=retired[1], sources=(retired[2],))
+            )
+            decision, reason, source = policy.decision, policy.reason, "policy"
+            if not held or (expired is not None and expired()):
+                decision, reason, source = retired
+            elif decision is Decision.ASK and selected is None:
+                if defer_review:
+                    return None
+                decision, reason, source = Decision.DENY, "This origin needs review.", "headless"
+            elif decision is not Decision.DENY and selected is not None:
+                choices, _ = self.sandbox_origin_review_choices(policy)
+                if selected is ApprovalChoice.DENY or selected not in choices:
+                    decision, reason, source = Decision.DENY, "Origin approval declined.", "user"
+                else:
+                    decision, reason, source = (
+                        Decision.ALLOW,
+                        "Origin approved by the user.",
+                        "user",
+                    )
+                    if selected is not ApprovalChoice.ONCE:
+                        try:
+                            with self.policy_update():
+                                if expired is not None and expired():
+                                    decision, reason, source = retired
+                                else:
+                                    before = self._policy_revision
+                                    extension = self._egress_extension
+                                    rule_ids = self._remember_approval(
+                                        (operation,),
+                                        scope=selected,
+                                        expired=expired,
+                                    )
+                                    if not rule_ids and expired is not None and expired():
+                                        decision, reason, source = retired
+                                    # An exact allow only affects future destination admission.
+                                    if rule_ids and self._policy_revision == before + 1:
+                                        floor = (
+                                            extension[0]
+                                            if extension and extension[1] == before
+                                            else before
+                                        )
+                                        self._egress_extension = (floor, self._policy_revision)
+                        except (OSError, PermissionNamespaceError) as error:
+                            decision = Decision.DENY
+                            if rule_ids:
+                                self._egress_extension = None
+                                self._revoke_egress_leases(self._policy_revision)
+                                reason = "Origin approval saved. The connection could not continue."
+                                source = "egress_transition"
+                            else:
+                                reason = (
+                                    "Could not activate this origin approval. Repair the "
+                                    "permission policy before retrying."
+                                    if isinstance(error, PermissionNamespaceError)
+                                    else "Could not save this origin approval."
+                                )
+                                source = "persistence"
+        prompt = f"Allow access to {operation.resource}?" if selected is not None else None
+        result = self._authorization_result(
+            (operation,),
+            policy,
+            decision,
+            reason,
+            source,
+            prompt,
+            selected,
+            rule_ids,
+        )
+        if selected is not None or not defer_review:
+            self.record_sandbox_origin_review(result)
+        return result
+
+    def record_sandbox_origin_review(self, result: AuthorizationResult) -> None:
+        """Record an origin decision from the owner, outside native broker shutdown.
+
+        Args:
+            result (AuthorizationResult): Settled origin decision under the attempt policy.
+        """
+        self._audit(result)
+        if self._recorder is not None:
+            self._recorder.record_authorization(self._recordable_result(result))
+
+    def sandbox_origin_review_choices(
+        self,
+        policy: PolicyDecision,
+        *,
+        full: bool = False,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Use ordinary approval scopes with any managed fresh-review restriction.
+
+        Args:
+            policy (PolicyDecision): Current exact destination policy.
+            full (bool): Whether the prompt is displaying full scope.
+
+        Returns:
+            tuple[dict[str, str], dict[str, str]]: Choice labels and keyboard shortcuts.
+        """
+        return self.permission_choices(
+            fresh_only=any(source.startswith("managed:human:") for source in policy.sources),
+            full=full,
+        )
+
+    @staticmethod
+    def _sandbox_origin_operation(tool_id: str, origin: str) -> Operation:
+        """Construct the same exact destination authority used at initial sandbox admission."""
+        return Operation(
+            tool_id=tool_id,
+            action=Action.NETWORK_REQUEST,
+            target=NetworkOriginTarget(origin=origin),
+        )
+
+    def _sandbox_origin_policy(self, operation: Operation, revision: int) -> PolicyDecision:
+        """Keep every destination decision inside current managed policy and proxy capability."""
+        if self._managed_current_error() is not None or not self._egress_revision_current(revision):
+            return self._stale_policy_decision()
+        reason = self.sandbox_egress_limit(operation.tool_id, (operation.resource,))
+        if reason is not None:
+            return PolicyDecision(
+                decision=Decision.DENY, reason=reason, sources=("boundary:mediated_egress",)
+            )
+        decision, _ = self._sandbox_policy_snapshot((operation,))
+        if decision.decision is Decision.ASK and self.yolo:
+            return PolicyDecision(
+                decision=Decision.DENY,
+                reason="A new origin needs approval and no-prompt mode is active.",
+                sources=("mode:yolo",),
+            )
+        return decision
+
     @staticmethod
     def _resource_glob_can_match_network_url(resource: str) -> bool:
         """Check whether a glob can match an HTTP(S) URL scheme prefix.
@@ -3381,7 +3721,7 @@ class PermissionManager:
                 return True
         return False
 
-    def _has_scoped_network_rule(self, tool_id: str) -> bool:
+    def _has_scoped_network_rule(self, tool_id: str, *, include_origins: bool = False) -> bool:
         """Identify scoped network rules and generic rules that may match HTTP URLs."""
         rules = (
             *self._configuration.rules,
@@ -3393,7 +3733,9 @@ class PermissionManager:
             (rule.tool == tool_id if rule.tool_exact else fnmatchcase(tool_id, rule.tool))
             and rule.action in (None, Action.NETWORK_REQUEST)
             and (
-                isinstance(rule.target, NetworkTarget)
+                isinstance(rule.target, (NetworkTarget, NetworkRequestFingerprint))
+                or include_origins
+                and isinstance(rule.target, NetworkOriginTarget)
                 or rule.resource is not None
                 and rule.resource != "*"
                 and (
@@ -3493,11 +3835,7 @@ class PermissionManager:
                 else ()
             ),
             *(
-                Operation(
-                    tool_id=tool_id,
-                    action=Action.NETWORK_REQUEST,
-                    target=NetworkTarget(url=origin + "/", origin=origin),
-                )
+                PermissionManager._sandbox_origin_operation(tool_id, origin)
                 for origin in request.egress_origins
             ),
             *(
@@ -4230,7 +4568,11 @@ class PermissionManager:
                 )
             )
         with self._policy_lock:
-            protected_request = self._bind_sandbox_protection(request, self._policy_revision)
+            protected_request = self._bind_sandbox_protection(
+                request,
+                self._policy_revision,
+                for_signature=True,
+            )
         return protected_request.sandbox_command_signature(identity)
 
     @staticmethod
@@ -4835,6 +5177,7 @@ class PermissionManager:
         *,
         interaction: Interaction | None = None,
         fresh_only: bool = False,
+        expired: Callable[[], bool] | None = None,
     ) -> ApprovalChoice:
         """Request one scoped approval through a generic user interaction.
 
@@ -4842,6 +5185,7 @@ class PermissionManager:
             prompt (str): Complete operation description to display.
             interaction (Interaction | None): Invocation interaction overriding the default.
             fresh_only (bool): Offer only a one-time choice for user-managed data changes.
+            expired (Callable[[], bool] | None): Whether a bounded input owner has retired.
 
         Returns:
             ApprovalChoice: Selected denial or approval lifetime. Cancellation denies.
@@ -4849,13 +5193,20 @@ class PermissionManager:
         if self.confirmation_decision() is True:
             return ApprovalChoice.ONCE
         active_interaction = interaction if interaction is not None else self._interaction
+        scoped_prompt = getattr(active_interaction, "prompt_while", None) if expired else None
         full = False
-        while True:
-            choices, index = self._permission_options(fresh_only, full)
-            active_interaction.info(self._operation_review(prompt, fresh_only, full))
-            selected = active_interaction.prompt(
-                "Proceed?", exit_commands=None, choices=choices, index=index
-            )
+        while expired is None or not expired():
+            choices, index = self.permission_choices(fresh_only=fresh_only, full=full)
+            intro = self._operation_review(prompt, fresh_only, full)
+            if callable(scoped_prompt):
+                selected = scoped_prompt(
+                    "Proceed?", choices=choices, index=index, expired=expired, intro=intro
+                )
+            else:
+                active_interaction.info(intro)
+                selected = active_interaction.prompt(
+                    "Proceed?", exit_commands=None, choices=choices, index=index
+                )
             if selected != "details":
                 return (
                     selected
@@ -4863,6 +5214,7 @@ class PermissionManager:
                     else ApprovalChoice.DENY
                 )
             full = not full
+        return ApprovalChoice.DENY
 
     async def request_permission_async(
         self,
@@ -4891,7 +5243,7 @@ class PermissionManager:
         async_interaction = require_async_interaction(active_interaction, "permission approval")
         full = False
         while True:
-            choices, index = self._permission_options(fresh_only, full)
+            choices, index = self.permission_choices(fresh_only=fresh_only, full=full)
             active_interaction.info(self._operation_review(prompt, fresh_only, full))
             selected = await async_interaction.prompt_async(
                 "Proceed?", exit_commands=None, choices=choices, index=index
@@ -4916,12 +5268,18 @@ class PermissionManager:
             )
         return prompt
 
-    def _permission_options(
-        self,
-        fresh_only: bool,
-        full: bool,
+    def permission_choices(
+        self, *, fresh_only: bool, full: bool = False
     ) -> tuple[dict[str, str], dict[str, str]]:
-        """Build the eligible lifetimes and disclosure control for this operation."""
+        """Build the eligible approval lifetimes and disclosure control.
+
+        Args:
+            fresh_only (bool): Restrict decisions to deny or allow once.
+            full (bool): Whether the prompt is displaying full scope.
+
+        Returns:
+            tuple[dict[str, str], dict[str, str]]: Choice labels and keyboard shortcuts by key.
+        """
         choices = {ApprovalChoice.DENY: "Deny", ApprovalChoice.ONCE: "Allow once"}
         index = {ApprovalChoice.DENY: "N", ApprovalChoice.ONCE: "Y"}
         if not fresh_only:
@@ -4942,29 +5300,36 @@ class PermissionManager:
         operations: Operations,
         *,
         scope: ApprovalChoice,
+        expired: Callable[[], bool] | None = None,
     ) -> tuple[str, ...]:
         """Install exact, deduplicated allow rules for one approved operation set."""
-        if scope is ApprovalChoice.SESSION:
-            with self.policy_update():
+        with self.policy_update():
+            if expired is not None and expired():
+                return ()
+            if scope is ApprovalChoice.SESSION:
                 additions = self._approval_additions(
                     operations, self._session_overrides.rules, scope
                 )
                 self._session_overrides.rules.extend(additions)
                 if additions:
                     self._policy_revision += 1
-        else:
-            with self.policy_update():
+            else:
                 if scope is ApprovalChoice.USER:
                     current = self._user_configuration
                 else:
                     current = self._configuration
                 additions = self._approval_additions(operations, current.rules, scope)
+                if not additions:
+                    return ()
                 updated = current.model_copy(deep=True)
                 updated.rules.extend(additions)
-                if scope is ApprovalChoice.USER:
-                    self._replace_user_configuration(updated)
-                else:
-                    self._replace_configuration(updated)
+                try:
+                    if scope is ApprovalChoice.USER:
+                        self._replace_user_configuration(updated, expired=expired)
+                    else:
+                        self._replace_configuration(updated, expired=expired)
+                except _ApprovalExpired:
+                    return ()
         return tuple(rule.id for rule in additions)
 
     async def _remember_approval_async(
@@ -4972,13 +5337,14 @@ class PermissionManager:
         operations: Operations,
         *,
         scope: ApprovalChoice,
+        expired: Callable[[], bool] | None = None,
     ) -> RememberedApproval:
         """Return rule IDs, retained cancellation, and whether the policy was applied."""
         if scope is ApprovalChoice.SESSION:
             await self._acquire_policy_lock_async()
             try:
                 return RememberedApproval(
-                    self._remember_approval(operations, scope=scope), None, True
+                    self._remember_approval(operations, scope=scope, expired=expired), None, True
                 )
             finally:
                 self._policy_lock.release()
@@ -4999,7 +5365,7 @@ class PermissionManager:
                 if not owned:
                     await asyncio.sleep(0.01)
             return await self._remember_persistent_approval_async(
-                operations, scope=scope, path=path
+                operations, scope=scope, path=path, expired=expired
             )
         finally:
             if owned:
@@ -5011,6 +5377,7 @@ class PermissionManager:
         *,
         scope: ApprovalChoice,
         path: Path,
+        expired: Callable[[], bool] | None,
     ) -> RememberedApproval:
         """Write and publish one serialized approval, retaining cancellation and applied state."""
         cancellation = None
@@ -5033,10 +5400,11 @@ class PermissionManager:
                 path,
                 updated,
                 revision,
+                expired,
             )
             cancellation = cancellation or stopped
             if not written:
-                if cancellation is not None:
+                if cancellation is not None or (expired is not None and expired()):
                     return RememberedApproval((), cancellation, False)
                 continue
             return RememberedApproval(tuple(rule.id for rule in additions), cancellation, True)
@@ -5050,13 +5418,19 @@ class PermissionManager:
         """Build the exact allow rules not already present at the requested scope."""
         additions = []
         for operation in operations:
-            target = PermissionManager._approval_target(operation.target)
+            request = operation.target
+            target = (
+                NetworkRequestFingerprint.from_request(request)
+                if isinstance(request, NetworkTarget) and request.display_origin_only
+                else PermissionManager._approval_target(request)
+            )
             if any(
                 rule.decision is Decision.ALLOW
                 and rule.tool == operation.tool_id
                 and (rule.tool_exact or not any(character in rule.tool for character in "*?["))
                 and rule.action is operation.action
-                and rule.target == target
+                and rule.target is not None
+                and PermissionManager._matches(rule, operation)
                 for rule in (*existing, *additions)
             ):
                 continue
@@ -5082,12 +5456,16 @@ class PermissionManager:
         path: Path,
         configuration: PermissionConfiguration | UserPermissionConfiguration,
         revision: int,
+        expired: Callable[[], bool] | None,
     ) -> bool:
         """Persist and publish one current policy candidate in the same transaction."""
         with self.policy_update():
             if revision != self._policy_revision:
                 return False
-            self._persist_checked(path, configuration)
+            try:
+                self._persist_checked(path, configuration, expired=expired)
+            except _ApprovalExpired:
+                return False
             if isinstance(configuration, UserPermissionConfiguration):
                 self._user_configuration = configuration
             else:
@@ -5439,25 +5817,35 @@ class PermissionManager:
         self,
         rule: PermissionRule,
         *,
-        scope: PolicyScope = PolicyScope.WORKSPACE,
+        scope: PolicyScope | Literal[ApprovalChoice.USER] = PolicyScope.WORKSPACE,
     ) -> None:
-        """Add one workspace or session-scoped policy rule.
+        """Add one scoped policy rule, with user-wide edits limited to exact origins.
 
         Args:
             rule (PermissionRule): Rule to add.
-            scope (PolicyScope): Workspace persistence or process-local lifetime.
+            scope (PolicyScope | Literal[ApprovalChoice.USER]): Workspace, session, or user scope.
 
         Raises:
-            ValueError: If another active rule already uses the same identifier.
+            ValueError: If an active rule has the same identifier or user-wide scope is invalid.
         """
         rule = rule.model_copy(deep=True)
+        if scope is ApprovalChoice.USER and not isinstance(rule.target, NetworkOriginTarget):
+            raise ValueError("User rule creation requires an exact network origin.")
         with self.policy_update():
             if any(
                 existing.id == rule.id
-                for existing in (*self._configuration.rules, *self._session_overrides.rules)
+                for existing in (
+                    *self._configuration.rules,
+                    *self._session_overrides.rules,
+                    *self._user_configuration.rules,
+                )
             ):
                 raise ValueError(f"Permission rule '{rule.id}' already exists.")
-            if scope is PolicyScope.WORKSPACE:
+            if scope is ApprovalChoice.USER:
+                updated_user = self._user_configuration.model_copy(deep=True)
+                updated_user.rules.append(rule)
+                self._replace_user_configuration(updated_user)
+            elif scope is PolicyScope.WORKSPACE:
                 updated = self._configuration.model_copy(deep=True)
                 updated.rules.append(rule)
                 self._replace_configuration(updated)
@@ -5472,13 +5860,13 @@ class PermissionManager:
         self,
         rule_id: str,
         *,
-        scope: PolicyScope = PolicyScope.WORKSPACE,
+        scope: PolicyScope | Literal[ApprovalChoice.USER] = PolicyScope.WORKSPACE,
     ) -> bool:
         """Remove one rule by stable identifier.
 
         Args:
             rule_id (str): Identifier of the rule to remove.
-            scope (PolicyScope): Workspace or session layer to search.
+            scope (PolicyScope | Literal[ApprovalChoice.USER]): Policy layer to search.
 
         Returns:
             bool: Whether a rule was removed.
@@ -5494,14 +5882,25 @@ class PermissionManager:
                     self._policy_revision += 1
         else:
             with self.policy_update():
-                rules = list(self._configuration.rules)
+                configuration = (
+                    self._user_configuration
+                    if scope is ApprovalChoice.USER
+                    else self._configuration
+                )
+                rules = list(configuration.rules)
                 removed = next(
                     (index for index, rule in enumerate(rules) if rule.id == rule_id), None
                 )
                 if removed is not None:
                     rules.pop(removed)
-                    updated = self._configuration.model_copy(update={"rules": rules}, deep=True)
-                    self._replace_configuration(updated)
+                    if scope is ApprovalChoice.USER:
+                        self._replace_user_configuration(
+                            self._user_configuration.model_copy(update={"rules": rules}, deep=True)
+                        )
+                    else:
+                        self._replace_configuration(
+                            self._configuration.model_copy(update={"rules": rules}, deep=True)
+                        )
         if removed is not None:
             self._audit_policy_change("permission.rule_removed", scope, rule_id=rule_id)
             return True
@@ -6105,7 +6504,7 @@ class PermissionManager:
         Args:
             tool (str): Registered tool identity to evaluate.
             action (Action): Typed action to evaluate.
-            resource (str): Path, URL, shell source, or session identifier.
+            resource (str): Path, URL, exact `origin=` destination, shell source, or session ID.
 
         Returns:
             PolicyDecision: Effective policy decision and determining sources.
@@ -6114,6 +6513,10 @@ class PermissionManager:
             ValueError: If the resource cannot identify a target for the action.
             OSError: Mediated egress cannot settle a protected policy change.
         """
+        if action is Action.NETWORK_REQUEST and resource.startswith("origin="):
+            operation = self._sandbox_origin_operation(tool, resource.removeprefix("origin="))
+            with self._policy_lock:
+                return self._sandbox_origin_policy(operation, self._policy_revision)
         if action in _READ_ACTIONS | _WRITE_ACTIONS:
             path = Path(resource)
             if not path.is_absolute() and self._workspace_root is not None:
@@ -6168,11 +6571,16 @@ class PermissionManager:
         """
         self._persist(self._configuration)
 
-    def _persist(self, configuration: PermissionConfiguration) -> None:
+    def _persist(
+        self,
+        configuration: PermissionConfiguration,
+        *,
+        expired: Callable[[], bool] | None = None,
+    ) -> None:
         if self._configuration_path is None:
             raise ValueError("An in-memory PermissionManager cannot persist configuration.")
         with self.policy_update():
-            self._persist_checked(self._configuration_path, configuration)
+            self._persist_checked(self._configuration_path, configuration, expired=expired)
 
     @staticmethod
     def _read_storage_revision(path: Path) -> bytes | None:
@@ -6289,6 +6697,8 @@ class PermissionManager:
         self,
         path: Path,
         configuration: PermissionConfiguration | UserPermissionConfiguration,
+        *,
+        expired: Callable[[], bool] | None = None,
     ) -> Path | None:
         """Publish only when the manager still owns the loaded storage revision."""
         user_scope = isinstance(configuration, UserPermissionConfiguration)
@@ -6305,6 +6715,8 @@ class PermissionManager:
                 raise PermissionNamespaceError(path, namespace.reason)
             self._require_completed_reset(path)
             self._check_storage_revision(path, expected)
+            if expired is not None and expired():
+                raise _ApprovalExpired(_EXPIRED_REVIEW)
             recovering = path in self._recovery_defaults
             backup = None
             if recovering and expected is not None:
@@ -6391,21 +6803,31 @@ class PermissionManager:
         temporary_path.replace(path)
         return content.encode("utf-8")
 
-    def _replace_configuration(self, configuration: PermissionConfiguration) -> None:
+    def _replace_configuration(
+        self,
+        configuration: PermissionConfiguration,
+        *,
+        expired: Callable[[], bool] | None = None,
+    ) -> None:
         """Persist and activate one workspace policy transactionally."""
         with self.policy_update():
-            self._persist(configuration)
+            self._persist(configuration, expired=expired)
             with self.policy_update():
                 self._configuration = configuration
                 self._policy_revision += 1
 
-    def _replace_user_configuration(self, configuration: UserPermissionConfiguration) -> None:
+    def _replace_user_configuration(
+        self,
+        configuration: UserPermissionConfiguration,
+        *,
+        expired: Callable[[], bool] | None = None,
+    ) -> None:
         """Persist and activate one user-wide remembered-approval policy transactionally."""
         configuration = UserPermissionConfiguration.model_validate(configuration.model_dump())
         if self._user_configuration_path is None:
             raise ValueError("A user permission policy path is not configured.")
         with self.policy_update():
-            self._persist_checked(self._user_configuration_path, configuration)
+            self._persist_checked(self._user_configuration_path, configuration, expired=expired)
             with self.policy_update():
                 self._user_configuration = configuration
                 self._policy_revision += 1
@@ -7789,7 +8211,7 @@ class PermissionManager:
                 return self._boundary_denial("sandbox_local_network")
             if target.scope == "broad" and self.sandbox_network_limit(operation.tool_id):
                 return self._boundary_denial("sandbox_broad_network")
-        elif isinstance(target, NetworkTarget):
+        elif isinstance(target, (NetworkTarget, NetworkOriginTarget)):
             if not any(fnmatchcase(target.origin, pattern) for pattern in limits.network_origins):
                 return self._limit_denial("network_origin", "network_origins")
             if limits.deny_private_networks and self._is_private_network(target):
@@ -7830,11 +8252,16 @@ class PermissionManager:
 
     @staticmethod
     def _matches(rule: PermissionRule, operation: Operation) -> bool:
-        exact_target = (
-            PermissionManager._approval_target(operation.target) == rule.target
-            if rule.target is not None
-            else True
-        )
+        if isinstance(rule.target, NetworkRequestFingerprint):
+            exact_target = (
+                isinstance(operation.target, NetworkTarget)
+                and NetworkRequestFingerprint.from_request(operation.target) == rule.target
+            )
+        else:
+            exact_target = (
+                rule.target is None
+                or PermissionManager._approval_target(operation.target) == rule.target
+            )
         return (
             (
                 operation.tool_id == rule.tool
@@ -8052,6 +8479,63 @@ class PermissionManager:
                 return denial
         return None
 
+    def require_web_destination(self, operation: Operation) -> bool:
+        """Recheck an approved web operation before resolution or connection.
+
+        Args:
+            operation (Operation): Authorized request, with addresses once resolved.
+
+        Returns:
+            bool: Whether the direct transport must use a qualified public route.
+
+        Raises:
+            ProblemException: Current authority denies the request.
+        """
+        with self._policy_lock:
+            self._require_authorized_effects((operation,))
+            return self.effective_configuration.limits.deny_private_networks
+
+    def publish_artifact(
+        self,
+        destination: Path,
+        operations: Operations,
+        publish: Callable[[], None],
+    ) -> None:
+        """Recheck current rules at the authorized download's atomic creation boundary.
+
+        Args:
+            destination (Path): Exact approved file slot in the active scratch directory.
+            operations (Operations): Original approved effects and separately reviewed redirects.
+            publish (Callable[[], None]): Atomic creation using privately prepared bytes.
+
+        Raises:
+            ProblemException: Current authority refuses publication.
+            ValueError: The destination no longer belongs to the active scratch directory.
+            OSError: The checked atomic publication fails.
+        """
+        with self._policy_lock:
+            if not destination.parent.is_relative_to(self.temporary_directory):
+                raise ValueError("Session scratch changed before the download was published.")
+            self._require_authorized_effects(operations)
+            publish()
+
+    def _require_authorized_effects(self, operations: Operations) -> None:
+        """Keep the original review while honoring recovery requirements and current denials."""
+        denial = self._namespace_recovery_decision()
+        if denial is None:
+            denial = next(
+                (
+                    result
+                    for operation in operations
+                    if (result := self._evaluate_operation(operation)).decision is Decision.DENY
+                ),
+                None,
+            )
+        if denial is not None:
+            raise ProblemException(
+                Problem(code="tool.denied", title="Tool denied", detail=denial.reason)
+            )
+
     async def check_boundaries_async(self, operations: Operations) -> PolicyDecision | None:
         """Check planned effects against filesystem boundaries without blocking the owner loop.
 
@@ -8106,7 +8590,11 @@ class PermissionManager:
             if all(candidate.is_relative_to(temporary) for candidate in (requested, path))
             else self._protected_read_roots
         )
-        for configured in (*self._hard_path_designations(), *application_roots):
+        for configured in (
+            self._artifact_staging_root,
+            *self._hard_path_designations(),
+            *application_roots,
+        ):
             for root in (Path(configured), Path(configured).resolve()):
                 if any(
                     candidate.is_relative_to(root)
@@ -8144,11 +8632,13 @@ class PermissionManager:
         return False
 
     @staticmethod
-    def _is_private_network(target: NetworkTarget) -> bool:
-        hostname = urlsplit(target.url).hostname
+    def _is_private_network(target: NetworkTarget | NetworkOriginTarget) -> bool:
+        hostname = urlsplit(
+            target.url if isinstance(target, NetworkTarget) else target.origin
+        ).hostname
         if hostname is None or hostname.casefold() == "localhost":
             return True
-        addresses = target.addresses
+        addresses = target.addresses if isinstance(target, NetworkTarget) else ()
         try:
             addresses = addresses or (str(ipaddress.ip_address(hostname)),)
         except ValueError:
@@ -8184,6 +8674,8 @@ class PermissionManager:
             str | None: Cleaned display string, or the raw resource when no
                 workspace is configured or the target is not a file or process.
         """
+        if isinstance(operation.target, NetworkTarget) and operation.target.display_origin_only:
+            return f"{operation.target.origin} (exact redirected URL)"
         if operation.resource is None or self._workspace_root is None:
             return operation.resource
         if isinstance(operation.target, FileTarget):

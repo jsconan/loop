@@ -12,11 +12,20 @@ from pydantic import BeforeValidator, Field
 from .. import constants
 from ..errors import Problem, ProblemException, log_problem
 from ..models import ToolResultPresentation, ToolResultPresentationSpec
-from ..permissions import Action, FileKind, FileManifestEntry, FileTarget, Operation, OperationPlan
+from ..permissions import (
+    Action,
+    FileKind,
+    FileManifestEntry,
+    FileTarget,
+    Operation,
+    OperationPlan,
+    PermissionManager,
+)
 from ..tooling import ToolContext, normalize_optional_null, tool
 from ..utils import (
     TextSearchCase,
     VirtualPath,
+    content_digest,
     filter_paths_by_globs,
     format_content_diff,
     format_content_preview,
@@ -32,6 +41,7 @@ from ..utils import (
 from .models import FileContentResult, FolderEntry, TextSearchResult
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_SEARCH_CONTEXT_LINES = 20
 
 
 def _write_preview(path: Path, content: str, existing: str | None) -> str:
@@ -98,6 +108,14 @@ def _approved_read_root(context: ToolContext, action: Action) -> FileTarget | No
     )
 
 
+def _file_authority(context: ToolContext) -> PermissionManager:
+    """Require the context's local file permission authority."""
+    authority = context.permission_manager
+    if authority is None:
+        raise RuntimeError("File permission authority is unavailable.")
+    return authority
+
+
 def _readable(
     context: ToolContext,
     path: Path,
@@ -106,9 +124,7 @@ def _readable(
     supporting: bool = False,
 ) -> bool:
     """Apply current policy before a tool discovers or inspects one path."""
-    if context.permission_manager is None:
-        raise RuntimeError("File permission authority is unavailable.")
-    allowed = context.permission_manager.can_inspect_file(
+    allowed = _file_authority(context).can_inspect_file(
         path,
         tool_id=context.tool_name,
         action=action,
@@ -121,8 +137,7 @@ def _readable(
 
 def _open_read(context: ToolContext, path: Path, *, supporting: bool = False) -> int:
     """Recheck current policy and open the authorized identity for one tool read."""
-    if context.permission_manager is None:
-        raise RuntimeError("File permission authority is unavailable.")
+    authority = _file_authority(context)
     identity = next(
         (
             (
@@ -143,7 +158,7 @@ def _open_read(context: ToolContext, path: Path, *, supporting: bool = False) ->
         ),
         None,
     )
-    selected, descriptor = context.permission_manager.open_read_file(
+    selected, descriptor = authority.open_read_file(
         path,
         identity,
         tool_id=context.tool_name,
@@ -863,8 +878,17 @@ def list_folder(
     ] = "all",
     recursive: Annotated[
         bool,
-        Field(description="Whether to include entries in nested folders."),
+        Field(description="Include nested entries when a shallow listing cannot answer the task."),
     ] = False,
+    include: Annotated[
+        list[str] | None,
+        Field(
+            description="Limit results to these Git-style globs relative to the selected folder. "
+            "Use JSON null (unquoted) for all visible names.",
+            max_length=20,
+        ),
+        BeforeValidator(normalize_optional_null),
+    ] = None,
 ) -> list[FolderEntry] | Problem:
     """List selected, non-ignored entries in a folder on the local disk."""
     try:
@@ -872,8 +896,9 @@ def list_folder(
         if not _readable(context, requested, Action.FILESYSTEM_LIST):
             raise PermissionError("File policy no longer permits listing this folder.")
         folder = requested.resolve()
+        scope = _file_authority(context).workspace_scope_for(folder)
         read_ignore = partial(_read_ignore, context)
-        if is_path_ignored(folder, read_ignore=read_ignore):
+        if is_path_ignored(folder, scope, read_ignore=read_ignore):
             return Problem(
                 code="filesystem.path_ignored",
                 title="Folder cannot be listed",
@@ -883,6 +908,7 @@ def list_folder(
         entries = iter_visible_paths(
             folder,
             recursive,
+            root=scope,
             read_ignore=read_ignore,
             allowed=lambda entry: _readable(context, entry, Action.FILESYSTEM_LIST),
         )
@@ -892,7 +918,7 @@ def list_folder(
                     path=str(entry.relative_to(folder)) if recursive else entry.name,
                     type="folder" if entry.is_dir() else "file",
                 )
-                for entry in entries
+                for entry in filter_paths_by_globs(entries, folder, include)
                 if (entry_type in ("all", "files") and entry.is_file())
                 or (entry_type in ("all", "folders") and entry.is_dir())
             ),
@@ -917,7 +943,7 @@ def list_folder(
     actions={Action.FILESYSTEM_READ},
     operation_planner=_file_plan(Action.FILESYSTEM_READ),
     result_presentation=ToolResultPresentationSpec(kind=ToolResultPresentation.TEXT),
-    result_path_fields=(("result", "path"),),
+    result_path_fields=(("result", "path"), ("result", "next_tool_call", "arguments", "path")),
 )
 def read_text_file(
     context: ToolContext,
@@ -985,6 +1011,18 @@ def read_text_file(
             )
         if not _readable(context, file_path):
             raise PermissionError("File policy changed while reading.")
+        if result["truncated"]:
+            next_line = result.get("next_start_line")
+            result["next_tool_call"] = {
+                "name": context.tool_name,
+                "arguments": {
+                    "path": path,
+                    "start_line": next_line,
+                    "start_byte": result["next_start_byte"] if next_line is None else None,
+                    "max_lines": max_lines,
+                    "max_bytes": max_bytes,
+                },
+            }
         context.record_file_read(file_path, result["version"])
         context.observe_file(path)
         return result
@@ -1054,7 +1092,11 @@ def search_text(
     ] = None,
     context_lines: Annotated[
         int,
-        Field(description="Return 0 to 10 neighboring lines around each match.", ge=0, le=10),
+        Field(
+            description=f"Return up to {_MAX_SEARCH_CONTEXT_LINES} lines on each side of a match.",
+            ge=0,
+            le=_MAX_SEARCH_CONTEXT_LINES,
+        ),
     ] = 0,
     max_results: Annotated[
         int,
@@ -1063,7 +1105,7 @@ def search_text(
     max_bytes: Annotated[
         int,
         Field(
-            description="Maximum approximate result bytes retained, capped by the application.",
+            description="Maximum JSON bytes budgeted for matches and their context.",
             ge=1,
             le=constants.MAX_TOOL_CONTENT_BYTES,
         ),
@@ -1075,8 +1117,9 @@ def search_text(
         if not _readable(context, requested):
             raise PermissionError("File policy no longer permits searching this path.")
         target = requested.resolve()
+        scope = _file_authority(context).workspace_scope_for(target)
         read_ignore = partial(_read_ignore, context)
-        if is_path_ignored(target, read_ignore=read_ignore):
+        if is_path_ignored(target, scope, read_ignore=read_ignore):
             return Problem(
                 code="filesystem.path_ignored",
                 title="Path cannot be searched",
@@ -1093,6 +1136,7 @@ def search_text(
                 for entry in iter_visible_paths(
                     target,
                     True,
+                    root=scope,
                     read_ignore=read_ignore,
                     allowed=lambda candidate: _readable(context, candidate),
                 )
@@ -1193,7 +1237,7 @@ def write_text_file(
             expected_parent_device=planned.expected_parent_device,
             expected_parent_inode=planned.expected_parent_inode,
         )
-        context.record_file_version(Path(planned.path), content)
+        context.record_file_version(Path(planned.path), content_digest(content))
         context.observe_file(target)
         context.invalidate_instructions(target)
         return f"Successfully wrote to file '{context.display_path(path)}'."
@@ -1272,7 +1316,7 @@ def edit_text_file(
             expected_parent_inode=planned.expected_parent_inode,
         )
         context.record_file_read(target, f"sha256:{planned.expected_digest}")
-        context.record_file_version(target, updated)
+        context.record_file_version(target, content_digest(updated))
         context.observe_file(target)
         context.invalidate_instructions(target)
         noun = "replacement" if replacement_count == 1 else "replacements"

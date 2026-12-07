@@ -3,6 +3,7 @@
 import hashlib
 import os
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -32,7 +33,7 @@ def native_inventory(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "glob", glob)
 
 
-def test_original_record_status_export_and_uninstall(installation, monkeypatch):
+def test_original_record_status_export_and_uninstall(installation, monkeypatch, tmp_path):
     """Persistent authority supplies the exact original transaction after reconstruction."""
     record, arguments = installation
     authority = publish(installation)
@@ -46,6 +47,10 @@ def test_original_record_status_export_and_uninstall(installation, monkeypatch):
     retire = Mock()
     monkeypatch.setattr(linux_installation.GenerationLifecycle, "retire", retire)
     monkeypatch.setattr(linux_management, "_remove_boot_unit", Mock())
+    monkeypatch.setattr(linux_management, "_administration", lambda _: nullcontext())
+    policy = tmp_path / "policy"
+    (policy / "namespaces" / "test").mkdir(parents=True)
+    monkeypatch.setattr(linux_management, "_policy_root", lambda: (policy, 1))
     monkeypatch.setattr(linux_management.time, "monotonic", lambda: 10)
     linux_management.uninstall_generation(record, 123)
     assert retire.call_args.args[0] == authority
@@ -127,6 +132,139 @@ def test_boot_recovery_recreates_bindings_and_is_idempotent(boot_recovery):
     assert linux_host.bind_host_file(marker) == original
     assert policy.call_count == 2
     assert sum(call.args[1][0] == "start" for call in manager.call_args_list) == 2
+
+
+def test_boot_recovery_refuses_changed_receipt_before_publishing_units(boot_recovery):
+    """A changed distribution binary cannot leave partially recreated admission units."""
+    record, _, _, runtime, _, policy, manager = boot_recovery
+    linux_management.installation_files.side_effect = ValueError("Changed receipt dependency")
+    with pytest.raises(ValueError, match="Changed receipt dependency"):
+        linux_management.recover_boot_generation(record, 50)
+    linux_management._provision_generation_units.assert_not_called()
+    policy.assert_not_called()
+    manager.assert_not_called()
+    assert not list(runtime.iterdir())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "partial",
+        "removed_units",
+        "listener",
+        "jobs",
+        "instances",
+        "tracking",
+        "unit",
+        "unit_binding",
+        "withdrawn",
+        "removed_helper",
+        "changed_helper",
+    ],
+)
+def test_uninstall_checks_unactivated_boot_fragments_before_retiring(
+    installation, monkeypatch, tmp_path, change
+):
+    """Orphaned exact files can be retired only after proving idle kernel and manager state."""
+    record, arguments = installation
+    config, originals = arguments[:2]
+    units = {**originals, "slice_unit": config.slice_unit}
+    sources = config.unit_sources()
+    for role in ("slice_unit", "socket_unit", "service_unit"):
+        unit = units[role].path
+        unit.chmod(0o644)
+        unit.write_text(sources[unit.name])
+        unit.chmod(0o444)
+        units[role] = linux_host.bind_host_file(unit)
+    config = replace(config, slice_unit=units.pop("slice_unit"))
+    authority = publish((record, (config, units, *arguments[2:])))
+    fragment_paths = (config.slice_unit.path, units["socket_unit"].path, units["service_unit"].path)
+    if change == "unit":
+        socket = fragment_paths[1]
+        socket.chmod(0o644)
+        socket.write_text("unexpected source")
+        socket.chmod(0o444)
+    if change == "partial":
+        fragment_paths[1].unlink()
+    if change == "removed_units":
+        for unit in fragment_paths:
+            unit.unlink()
+    if change == "withdrawn":
+        arguments[6].path.chmod(0o444)
+    if change == "removed_helper":
+        arguments[6].path.unlink()
+    if change == "changed_helper":
+        original_bind = linux_management.bind_host_file
+
+        def bind_after_drift(path, **options):
+            """Expose helper drift between reading the record and checked teardown."""
+            bound = original_bind(path, **options)
+            return replace(bound, digest="0" * 64) if path == arguments[6].path else bound
+
+        monkeypatch.setattr(linux_management, "bind_host_file", bind_after_drift)
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    tool = tmp_path / "systemctl"
+    tool.write_bytes(b"tool")
+    tool.chmod(0o555)
+    if change == "listener":
+        (runtime / units["socket_unit"].path.name).touch()
+    monkeypatch.setattr(
+        linux_management,
+        "_UNIT_DIRECTORY",
+        runtime if change == "unit_binding" else config.slice_unit.path.parent,
+    )
+    monkeypatch.setattr(linux_installation, "_UNIT_DIRECTORY", config.slice_unit.path.parent)
+    monkeypatch.setattr(linux_management, "SYSTEMCTL_PATH", tool)
+    monkeypatch.setattr(linux_management, "SYSTEM_RUNTIME_DIRECTORY", runtime)
+    monkeypatch.setattr(linux_management, "_policy_root", lambda: (tmp_path / "policy", 1))
+    monkeypatch.setattr(linux_management, "_attachment_entry", lambda *_: None)
+    monkeypatch.setattr(linux_management, "_administration", lambda _: nullcontext())
+    monkeypatch.setattr(linux_management, "_recursive_idle", Mock())
+    monkeypatch.setattr(linux_management, "_remove_boot_unit", Mock())
+    monkeypatch.setattr(
+        linux_management, "_manager", Mock(return_value="job" if change == "jobs" else "")
+    )
+    monkeypatch.setattr(
+        linux_management,
+        "attest_idle_generation_instances",
+        Mock(return_value=["instance"] if change == "instances" else []),
+    )
+    monkeypatch.setattr(
+        linux_management,
+        "_unit_state",
+        Mock(
+            return_value={
+                "ActiveState": "active" if change == "tracking" else "inactive",
+                "SubState": "dead",
+                "ControlGroup": "",
+            }
+        ),
+    )
+    stop = Mock()
+    monkeypatch.setattr(linux_installation.GenerationLifecycle, "retire", stop)
+    remaining = tuple(unit.exists() for unit in fragment_paths)
+    if change in {"none", "partial", "removed_units", "withdrawn", "removed_helper"}:
+        linux_management.uninstall_generation(record, float("inf"))
+        stop.assert_called_once_with(authority, float("inf"))
+        assert tuple(unit.exists() for unit in fragment_paths) == (
+            remaining if change in {"withdrawn", "removed_helper"} else (False, False, False)
+        )
+        if change == "removed_units":
+            linux_management._manager.assert_called_once_with(
+                linux_host.bind_host_file(tool), ["daemon-reload"], float("inf")
+            )
+    else:
+        expected = (
+            "Saved partial installation authority changed"
+            if change == "unit"
+            else "Unactivated boot"
+        )
+        with pytest.raises(ValueError, match=expected):
+            linux_management.uninstall_generation(record, float("inf"))
+        assert tuple(unit.exists() for unit in fragment_paths) == remaining
+        stop.assert_not_called()
 
 
 def test_boot_recovery_starts_idle_tracking_before_admission(boot_recovery, monkeypatch):
@@ -290,6 +428,7 @@ def test_absent_record_requires_empty_private_and_native_inventory(tmp_path, mon
         "jobs",
         "tracking",
         "listener",
+        "boot",
         "namespace",
         "attachment",
         "namespace_limit",
@@ -345,6 +484,11 @@ def test_absent_record_refuses_remaining_authority(tmp_path, monkeypatch, case):
         rows = f"{valid} loaded inactive dead\n{valid} loaded inactive dead\n"
     elif case == "jobs":
         jobs = "1 pending"
+    elif case == "boot":
+        runtime = tmp_path / "run"
+        runtime.mkdir()
+        (runtime / f"{prefix}.boot").write_bytes(b"remaining boot binding")
+        monkeypatch.setattr(linux_management, "SYSTEM_RUNTIME_DIRECTORY", runtime)
     elif case == "namespace":
         (policy / "namespaces" / ("native_" + "a" * 32)).mkdir()
     elif case == "attachment":
@@ -383,7 +527,7 @@ def test_absent_record_refuses_remaining_authority(tmp_path, monkeypatch, case):
         ValueError,
         match=(
             "alias|seed|private|capacity|unit|manager|jobs|tracking|"
-            "listener|namespace|profile|attachment"
+            "listener|boot|namespace|profile|attachment"
         ),
     ):
         linux_management.verify_uninstalled(root, 20)
@@ -1736,10 +1880,12 @@ def test_installation_enables_exact_boot_service(composition, existing):
 @pytest.mark.parametrize(
     "output,expected",
     [
-        ("ActiveState=activating\nJob=\n", "activating"),
-        ("ActiveState=inactive\nJob=17\n", "activating"),
-        ("ActiveState=active\nJob=\n", "active"),
-        ("ActiveState=failed\nJob=\n", "failed"),
+        ("ActiveState=activating\nSubState=start\nJob=\n", "activating"),
+        ("ActiveState=inactive\nSubState=dead\nJob=17\n", "activating"),
+        ("ActiveState=active\nSubState=exited\nJob=\n", "active"),
+        ("ActiveState=failed\nSubState=failed\nJob=\n", "failed"),
+        ("ActiveState=activating\nSubState=auto-restart\nJob=17\n", "failed"),
+        ("ActiveState=activating\nSubState=auto-restart-queued\nJob=17\n", "failed"),
     ],
 )
 def test_boot_state_authenticates_unit_and_manager(composition, output, expected):
@@ -1759,12 +1905,14 @@ def test_boot_state_refuses_untrusted_or_ambiguous_input(composition, change):
     if change == "unit":
         unit.chmod(0o644)
     outputs = {
-        "duplicate": "ActiveState=active\nActiveState=active\nJob=\n",
+        "duplicate": "ActiveState=active\nActiveState=active\nSubState=exited\nJob=\n",
         "malformed": "bad-line\n",
         "missing": "ActiveState=active\n",
-        "unknown": "ActiveState=other\nJob=\n",
+        "unknown": "ActiveState=other\nSubState=dead\nJob=\n",
     }
-    linux_management._manager.return_value = outputs.get(change, "ActiveState=active\nJob=\n")
+    linux_management._manager.return_value = outputs.get(
+        change, "ActiveState=active\nSubState=exited\nJob=\n"
+    )
     with pytest.raises(ValueError, match="Boot|boot"):
         linux_management.boot_activation_state(inputs[0].receiver.parent, 50)
 
@@ -1825,7 +1973,7 @@ def test_boot_state_accepts_safe_entry_path(composition, directory):
     unit.chmod(0o644)
     unit.write_text(source)
     unit.chmod(0o444)
-    linux_management._manager.return_value = "ActiveState=active\nJob=\n"
+    linux_management._manager.return_value = "ActiveState=active\nSubState=exited\nJob=\n"
     assert linux_management.boot_activation_state(directory, 50) == "active"
 
 
@@ -1881,17 +2029,31 @@ def test_uninstall_retires_boot_activation(composition, monkeypatch, tmp_path, c
             "protected_path",
             lambda path, **kwargs: path / "other" if path == selected else path,
         )
-    installed = SimpleNamespace(config=config, lock=lock, retire=Mock())
+    files = {
+        "socket_unit": replace(config.slice_unit, path=runtime / "socket"),
+        "service_unit": replace(config.slice_unit, path=runtime / "service"),
+    }
+    installed = SimpleNamespace(
+        config=replace(config, slice_unit=replace(config.slice_unit, path=runtime / "slice")),
+        lock=lock,
+        files=files,
+        boot_marker=linux_host.bind_host_file(marker) if marker.exists() else None,
+        retire=Mock(),
+    )
+    policy = tmp_path / "policy"
+    (policy / "namespaces" / config.generation).mkdir(parents=True)
+    monkeypatch.setattr(linux_management, "_policy_root", lambda: (policy, 1))
     monkeypatch.setattr(
         linux_management, "read_generation", Mock(return_value=(installed, authority))
     )
     if change in {"bad_unit", "bad_link", "bad_wants", "bad_directory"}:
         with pytest.raises(ValueError, match="Boot"):
             linux_management.uninstall_generation(authority.path, 50)
+        installed.retire.assert_not_called()
     else:
         linux_management.uninstall_generation(authority.path, 50)
-        assert not unit.exists() and not link.is_symlink() and not marker.exists()
-    installed.retire.assert_called_once_with(authority, 50)
+        assert not unit.exists() and not link.is_symlink()
+        installed.retire.assert_called_once_with(authority, 50)
 
 
 def test_uninstalled_check_rejects_remaining_boot_activation(composition, tmp_path):

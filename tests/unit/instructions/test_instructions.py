@@ -136,7 +136,7 @@ def test_async_refresh_rejects_a_missing_discovered_skill_snapshot(tmp_path, mon
     """Async refresh reports an invalid detached skill discovery result."""
     manager = configured_discovered(tmp_path)
     manager.invalidate()
-    monkeypatch.setattr(SkillManager, "rediscover", lambda *_args: None)
+    monkeypatch.setattr(SkillManager, "rediscover", lambda *_args, **_kwargs: None)
 
     with pytest.raises(RuntimeError, match="refreshed skill manager is required"):
         asyncio.run(manager.refresh_async())
@@ -705,6 +705,78 @@ def test_observed_file_changes_scope_and_rediscovers_nested_sources(tmp_path):
     changes = manager.list_skills()["instruction_context"]["refresh_changes"]
     assert changes[0] == f"Instruction scope changed to '{nested.resolve()}'."
     assert changes[1] == f"Added instruction source '{(nested / 'AGENTS.md').resolve()}'."
+
+
+def test_observed_external_output_preserves_nested_workspace_skill_scope(tmp_path):
+    """Linked build output stays data while workspace observations still discover nested skills."""
+    workspace = tmp_path / "project"
+    (workspace / ".git").mkdir(parents=True)
+    source = workspace / "src"
+    output = tmp_path / "generated"
+    write_skill(source / ".agents" / "skills" / "local", "local")
+    write_skill(output / ".agents" / "skills" / "packaged", "packaged")
+    (output / "AGENTS.md").write_text("Packaged documentation.", encoding="utf-8")
+    (output / "artifact").touch()
+    alias = workspace / "build"
+    alias.symlink_to(output, target_is_directory=True)
+    manager = configured_discovered(workspace, workspace_root=workspace)
+
+    manager.observe_path(source, directory=True)
+    assert manager.refresh() is True
+    assert manager.skill_manager.names == ["local"]
+
+    manager.observe_path(alias / "artifact")
+    assert manager.refresh() is False
+    assert manager.working_directory == source.resolve()
+    assert manager.skill_manager.names == ["local"]
+    assert "Packaged documentation." not in prepared(manager)
+
+
+def test_ignored_workspace_data_does_not_contribute_nested_skills(tmp_path):
+    """Reading generated files preserves ancestor skills without discovering packaged skills."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".gitignore").write_text("/build/\n/src/.agents/\n", encoding="utf-8")
+    write_skill(tmp_path / ".agents" / "skills" / "root", "root")
+    write_skill(tmp_path / "build" / "package" / ".agents" / "skills" / "packaged", "packaged")
+    write_skill(tmp_path / "src" / ".agents" / "skills" / "local", "local")
+    assert SkillManager.discover(tmp_path / "build/package").names == ["root"]
+    manager = configured_discovered(tmp_path, workspace_root=tmp_path)
+
+    manager.observe_path(tmp_path / "build/package/artifact")
+    assert manager.refresh() is True
+    assert manager.skill_manager.names == ["root"]
+
+    manager.observe_path(tmp_path / "src/module")
+    assert manager.refresh() is True
+    assert manager.skill_manager.names == ["local", "root"]
+
+
+def test_nested_repository_cannot_restart_discovery_inside_ignored_data(tmp_path):
+    """Find visible nested repository controls and skip an ignored vendored checkout."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".gitignore").write_text("/generated/\n", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Outer instructions.", encoding="utf-8")
+    for relative, name in (("generated/vendor", "vendored"), ("product", "product")):
+        nested = tmp_path / relative
+        write_skill(nested / ".agents" / "skills" / name, name)
+        (nested / ".git").mkdir()
+        (nested / "AGENTS.md").write_text(f"Instructions for {name}.", encoding="utf-8")
+
+    vendored = tmp_path / "generated/vendor"
+    manager = configured_discovered(vendored, workspace_root=tmp_path)
+    assert manager.working_directory == vendored
+    assert manager.skill_manager.names == []
+    assert "Outer instructions." in prepared(manager)
+
+    manager.observe_path(tmp_path / "product", directory=True)
+    assert manager.refresh() is True
+    assert manager.skill_manager.names == ["product"]
+    assert "Instructions for product." in prepared(manager)
+
+    manager.observe_path(vendored, directory=True)
+    assert asyncio.run(manager.refresh_async()) is True
+    assert manager.skill_manager.names == []
+    assert "Instructions for vendored." not in prepared(manager)
 
 
 def test_refresh_preserves_same_skill_identity_and_reloads_changed_body(tmp_path):

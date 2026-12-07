@@ -8,7 +8,7 @@ import copy
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import is_dataclass, replace
@@ -43,6 +43,7 @@ from ..permissions import (
     Action,
     Decision,
     FileTarget,
+    NetworkTarget,
     Operation,
     OperationPlan,
     OperationPlanner,
@@ -62,7 +63,7 @@ from ..utils import (
     is_async_callable,
     settle_future_async,
 )
-from .context import ToolContext, VerificationScope
+from .context import ApprovalTimeLeft, ToolContext, VerificationScope
 from .file_observations import FileObservations
 from .models import (
     ToolExecutionAdmissionRejected,
@@ -93,6 +94,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _TOOL_WORKER_COUNT = 4
 _TOOL_WORKER_QUEUE_SIZE = 4
+_REVIEW_CANCELLATION_INTERVAL = 0.05
 
 
 class ToolExecutionPortal:
@@ -1497,18 +1499,7 @@ class ToolRegistry:
 
         if not is_async_callable(tool.function):
             portal = ToolExecutionPortal(asyncio.get_running_loop())
-            worker_context = self._worker_context(
-                context,
-                portal,
-                lambda dynamic_arguments: self._authorized_plan_additional_async(
-                    tool,
-                    dynamic_arguments,
-                    interaction,
-                    active_permissions,
-                    instructions_manager,
-                    file_observations,
-                ),
-            )
+            worker_context = self._worker_context(context, portal)
             if tool.worker_context_transform is not None:
                 worker_context = tool.worker_context_transform(context, worker_context)
             active_context = worker_context
@@ -1764,6 +1755,8 @@ class ToolRegistry:
         file_observations: FileObservations | None = None,
         *,
         command_paths: VirtualPath | None = None,
+        runtime_discovered: bool = False,
+        review_time_left: ApprovalTimeLeft = None,
     ) -> tuple[OperationPlan | None, str | None]:
         """Resolve and authorize every phase of one operation plan."""
         try:
@@ -1797,10 +1790,11 @@ class ToolRegistry:
                         return None, output
                 denied = self._authorize(
                     tool,
-                    plan.operations,
+                    self._review_operations(plan.operations, runtime_discovered),
                     interaction,
                     permission_manager,
                     instructions_manager,
+                    review_time_left,
                 )
                 if denied is not None:
                     return None, denied
@@ -1831,6 +1825,8 @@ class ToolRegistry:
         file_observations: FileObservations | None = None,
         *,
         command_paths: VirtualPath | None = None,
+        runtime_discovered: bool = False,
+        review_time_left: ApprovalTimeLeft = None,
     ) -> tuple[OperationPlan | None, str | None]:
         """Resolve and authorize every phase of one operation plan asynchronously."""
         try:
@@ -1870,10 +1866,11 @@ class ToolRegistry:
                         return None, output
                 denied = await self._authorize_async(
                     tool,
-                    plan.operations,
+                    self._review_operations(plan.operations, runtime_discovered),
                     interaction,
                     permission_manager,
                     instructions_manager,
+                    review_time_left,
                 )
                 if denied is not None:
                     return None, denied
@@ -1899,6 +1896,20 @@ class ToolRegistry:
             return None, self._problem(
                 "tool.planning_failed", "Tool planning failed", str(exc), tool.name or "tool"
             )
+
+    @staticmethod
+    def _review_operations(operations: Operations, runtime_discovered: bool) -> Operations:
+        """Keep a server-discovered URL exact for rules and limit its disclosure to origin."""
+        if not runtime_discovered:
+            return operations
+        return tuple(
+            operation.model_copy(
+                update={"target": target.model_copy(update={"display_origin_only": True})}
+            )
+            if isinstance(target := operation.target, NetworkTarget)
+            else operation
+            for operation in operations
+        )
 
     def _resolve_model_paths(
         self,
@@ -1971,6 +1982,7 @@ class ToolRegistry:
         permission_manager: PermissionManager,
         instructions_manager: InstructionsManager | None,
         file_observations: FileObservations | None,
+        review_time_left: ApprovalTimeLeft,
     ) -> OperationPlan:
         """Authorize runtime-discovered effects through the regular sync policy path."""
         plan, error = self._authorized_plan(
@@ -1980,6 +1992,8 @@ class ToolRegistry:
             permission_manager,
             instructions_manager,
             file_observations,
+            runtime_discovered=True,
+            review_time_left=review_time_left,
         )
         if error is not None:
             raise ProblemException(self._additional_problem_from_output(error, tool))
@@ -1993,16 +2007,47 @@ class ToolRegistry:
         permission_manager: PermissionManager,
         instructions_manager: InstructionsManager | None,
         file_observations: FileObservations | None,
+        review_time_left: ApprovalTimeLeft,
     ) -> OperationPlan:
         """Authorize runtime-discovered effects through the regular async policy path."""
-        plan, error = await self._authorized_plan_async(
-            tool,
-            arguments,
-            interaction,
-            permission_manager,
-            instructions_manager,
-            file_observations,
-        )
+        seconds = review_time_left() if review_time_left is not None else None
+        if seconds is not None and seconds <= 0:
+            raise TimeoutError("Additional operation review expired.")
+        async with asyncio.timeout(seconds) as deadline:
+            cancellation_check = None
+            if review_time_left is not None:
+                loop = asyncio.get_running_loop()
+
+                def check_owner() -> None:
+                    """Retire the modal if its worker has been interrupted."""
+                    nonlocal cancellation_check
+                    if deadline.expired():
+                        return
+                    remaining = review_time_left()
+                    if remaining <= 0:
+                        deadline.reschedule(loop.time())
+                    else:
+                        cancellation_check = loop.call_later(
+                            min(remaining, _REVIEW_CANCELLATION_INTERVAL), check_owner
+                        )
+
+                check_owner()
+            try:
+                plan, error = await self._authorized_plan_async(
+                    tool,
+                    arguments,
+                    interaction,
+                    permission_manager,
+                    instructions_manager,
+                    file_observations,
+                    runtime_discovered=True,
+                    review_time_left=review_time_left,
+                )
+            finally:
+                if cancellation_check is not None:
+                    cancellation_check.cancel()
+        if review_time_left is not None and review_time_left() <= 0:
+            raise TimeoutError("Additional operation review expired.")
         if error is not None:
             raise ProblemException(self._additional_problem_from_output(error, tool))
         return cast(OperationPlan, plan)
@@ -2027,12 +2072,9 @@ class ToolRegistry:
         )
 
     @staticmethod
-    def _worker_context(
-        context: ToolContext,
-        portal: ToolExecutionPortal,
-        additional_authorizer: (Callable[[dict[str, object]], Awaitable[OperationPlan]] | None),
-    ) -> ToolContext:
+    def _worker_context(context: ToolContext, portal: ToolExecutionPortal) -> ToolContext:
         """Give a worker detached values and owner-thread proxies for session services."""
+        additional_authorizer = context.additional_authorizer_async
         return ToolContext(
             interaction=(
                 ToolOwnerServiceProxy(context.interaction, portal)
@@ -2049,8 +2091,8 @@ class ToolRegistry:
             prerequisite_operations=copy.deepcopy(context.prerequisite_operations),
             call_id=context.call_id,
             additional_authorizer=(
-                lambda arguments: (
-                    portal.call(additional_authorizer, copy.deepcopy(arguments))
+                lambda arguments, review_time_left: (
+                    portal.call(additional_authorizer, copy.deepcopy(arguments), review_time_left)
                     if additional_authorizer is not None
                     else None
                 )
@@ -2080,6 +2122,7 @@ class ToolRegistry:
         interaction: Interaction | None,
         permission_manager: PermissionManager,
         instructions_manager: InstructionsManager | None,
+        review_time_left: ApprovalTimeLeft = None,
     ) -> str | None:
         """Return a serialized denial or authorize the complete operation plan."""
         if tool.requires_fresh_host_approval:
@@ -2094,6 +2137,7 @@ class ToolRegistry:
             protected_instruction_names=(
                 instructions_manager.agents_filenames if instructions_manager is not None else ()
             ),
+            review_time_left=review_time_left,
         )
 
         if result.decision is Decision.DENY:
@@ -2107,6 +2151,7 @@ class ToolRegistry:
         interaction: Interaction | None,
         permission_manager: PermissionManager,
         instructions_manager: InstructionsManager | None,
+        review_time_left: ApprovalTimeLeft = None,
     ) -> str | None:
         """Return a serialized denial or asynchronously authorize the complete operation plan."""
         if tool.requires_fresh_host_approval:
@@ -2123,6 +2168,7 @@ class ToolRegistry:
             protected_instruction_names=(
                 instructions_manager.agents_filenames if instructions_manager is not None else ()
             ),
+            review_time_left=review_time_left,
         )
 
         if result.decision is Decision.DENY:
@@ -2335,7 +2381,10 @@ class ToolRegistry:
         if interaction is None:
             interaction = self._interaction
 
-        def authorize_additional(arguments: dict[str, object]) -> OperationPlan:
+        def authorize_additional(
+            arguments: dict[str, object],
+            review_time_left: ApprovalTimeLeft,
+        ) -> OperationPlan:
             """Plan and authorize one runtime-discovered operation set."""
             return self._authorized_plan_additional(
                 tool,
@@ -2344,10 +2393,12 @@ class ToolRegistry:
                 permission_manager,
                 instructions_manager,
                 file_observations,
+                review_time_left,
             )
 
         async def authorize_additional_async(
             arguments: dict[str, object],
+            review_time_left: ApprovalTimeLeft,
         ) -> OperationPlan:
             """Plan and authorize dynamic operations through native async policy APIs."""
             return await self._authorized_plan_additional_async(
@@ -2357,6 +2408,7 @@ class ToolRegistry:
                 permission_manager,
                 instructions_manager,
                 file_observations,
+                review_time_left,
             )
 
         return ToolContext(

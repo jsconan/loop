@@ -2237,6 +2237,20 @@ def test_unsafe_or_stale_native_preparation_never_offers_host_execution(tmp_path
     host.run_host_command.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "outcome", [SandboxOutcome.INVALID, SandboxOutcome.STALE, SandboxOutcome.UNSUPPORTED]
+)
+def test_unusable_sandbox_skips_an_approval_that_cannot_enable_execution(tmp_path, outcome):
+    """Known unsafe or unsupported setup issues return before any command approval."""
+    failure = CommandProcessResult(outcome, detail="Invalid native setup.")
+    service, backend, host, interaction = coordinator(tmp_path, failure)
+    attempt = service.run_sandboxed(request(tmp_path), "run_command", prelaunch_failure=failure)
+    assert attempt.result is failure and attempt.offer is None
+    interaction.prompt.assert_not_called()
+    backend.run.assert_not_called()
+    host.run_host_command.assert_not_called()
+
+
 @pytest.mark.parametrize("capture_revision", [True, False])
 def test_mediated_attempt_binds_exact_approval_without_host_fallback(
     tmp_path, monkeypatch, capture_revision

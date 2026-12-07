@@ -18,8 +18,8 @@ import subprocess
 import termios
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
 from ....constants import MAX_OUTPUT_CHARS
@@ -38,6 +38,30 @@ _CLEANUP_POLL_SECONDS = 0.01
 _MAX_CGROUP_MEMBERSHIP_BYTES = 65_536
 _MAX_TERMINAL_INPUT_BYTES = 4_096
 _TERMINAL_INPUT_SECONDS = 1.0
+
+
+@contextmanager
+def _control_watcher(
+    watch: Callable[[int], None],
+    stopped: threading.Event,
+    failure: str,
+) -> Generator[None, None, None]:
+    """Wake a control watcher on teardown without waiting for the next socket poll."""
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(writer, "wb", buffering=0) as signal:
+            watcher = threading.Thread(target=lambda: watch(reader), daemon=True)
+            watcher.start()
+            try:
+                yield
+            finally:
+                stopped.set()
+                signal.close()
+                watcher.join(_CLEANUP_SECONDS)
+                if watcher.is_alive():
+                    raise OSError(failure)
+    finally:
+        os.close(reader)
 
 
 @contextmanager
@@ -68,13 +92,14 @@ def guard_client_disconnect(connection: socket.socket) -> Iterator[threading.Eve
     stopped = threading.Event()
     spawn_returned = threading.Event()
 
-    def watch() -> None:
+    def watch(wakeup: int) -> None:
         """Exit without interpreting a half-close as a disconnect."""
         status = 1
         exit_receiver = True
         control_deadline = None
         control_observed = False
         try:
+            poller.register(wakeup, select.POLLIN)
             while not stopped.is_set():
                 if control_observed and spawn_returned.is_set():
                     control_deadline = None
@@ -84,6 +109,9 @@ def guard_client_disconnect(connection: socket.socket) -> Iterator[threading.Eve
                 events = poller.poll(_CLIENT_DISCONNECT_POLL_MILLISECONDS)
                 if not events:
                     continue
+                if any(descriptor == wakeup for descriptor, _ in events):
+                    exit_receiver = False
+                    return
                 if len(events) != 1 or events[0][0] != descriptor:
                     break
                 mask = events[0][1]
@@ -113,15 +141,8 @@ def guard_client_disconnect(connection: socket.socket) -> Iterator[threading.Eve
             if exit_receiver:
                 os._exit(status)
 
-    watcher = threading.Thread(target=watch, daemon=True)
-    watcher.start()
-    try:
+    with _control_watcher(watch, stopped, "Client disconnect watcher did not stop."):
         yield spawn_returned
-    finally:
-        stopped.set()
-        watcher.join(_CLEANUP_SECONDS)
-        if watcher.is_alive():
-            raise OSError("Client disconnect watcher did not stop.")
 
 
 def supervise_payload(
@@ -199,12 +220,13 @@ def supervise_payload(
             with send_lock:
                 os.write(connection, payload)
 
-    def watch():
+    def watch(wakeup: int) -> None:
         """Cancel the owned launcher on a bound control byte or full client disconnect."""
         try:
             poller = select.poll()
             disconnected = select.POLLHUP | select.POLLERR | select.POLLNVAL
             poller.register(connection, select.POLLIN | disconnected)
+            poller.register(wakeup, select.POLLIN)
             frame = bytearray()
             while not stopped.is_set():
                 if mediator is not None and mediator.lease_expired():
@@ -215,6 +237,8 @@ def supervise_payload(
                 events = poller.poll(_CLIENT_DISCONNECT_POLL_MILLISECONDS)
                 if not events:
                     continue
+                if any(descriptor == wakeup for descriptor, _ in events):
+                    return
                 mask = events[0][1]
                 if mask & select.POLLIN:
                     marker = frame[0] if frame else None
@@ -224,7 +248,7 @@ def supervise_payload(
                         else 5
                         if marker == ord("Z")
                         else 3
-                        if marker == ord("I") and len(frame) < 3
+                        if marker == ord("D") or (marker == ord("I") and len(frame) < 3)
                         else 3 + int.from_bytes(frame[1:3], "big")
                         if marker == ord("I")
                         else 1
@@ -235,6 +259,19 @@ def supervise_payload(
                         if frame == NATIVE_CANCEL_FRAME:
                             cancelled.set()
                             return
+                        if frame[0] == ord("D"):
+                            if len(frame) < 3:
+                                continue
+                            if (
+                                mediator is None
+                                or frame[2] not in (0, 1)
+                                or not mediator.origin_decision(frame[1], frame[2] == 1)
+                            ):
+                                failed.set()
+                                cancelled.set()
+                                return
+                            frame.clear()
+                            continue
                         if frame[0] in (ord("I"), ord("Z"), ord("F"), ord("X")):
                             if terminal_master is None:
                                 failed.set()
@@ -316,10 +353,12 @@ def supervise_payload(
             failed.set()
             cancelled.set()
 
-    watcher = threading.Thread(target=watch, daemon=True) if connection is not None else None
-    if watcher is not None:
-        watcher.start()
-    try:
+    watch_context = (
+        _control_watcher(watch, stopped, "Client cancellation watcher did not stop.")
+        if connection is not None
+        else nullcontext()
+    )
+    with watch_context:
 
         def read_pty(stream, chunks, *, maximum):
             """Treat EIO as EOF only for the receiver-owned terminal master."""
@@ -339,12 +378,6 @@ def supervise_payload(
             **({"output_observer": output_observer} if output_observer else {}),
             **({"reader": read_pty} if terminal_master is not None else {}),
         )
-    finally:
-        stopped.set()
-        if watcher is not None:
-            watcher.join(_CLEANUP_SECONDS)
-            if watcher.is_alive():
-                raise OSError("Client cancellation watcher did not stop.")
     cleanup_deadline = time.monotonic() + _CLEANUP_SECONDS
     while True:
         current = admission_group(config)

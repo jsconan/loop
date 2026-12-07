@@ -226,6 +226,7 @@ def test_spawn_client_reuses_released_counter_capacity(optional_ipc_command):
     runtime = Path(sys.base_prefix).resolve(strict=True)
     interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve(strict=True)
     command = (
+        "unset DYLD_INSERT_LIBRARIES BASH_ENV; "
         f"PYTHONPATH={shlex.quote(str(binding))} {shlex.quote(str(interpreter))} -B "
         f"{shlex.quote(str(binding / 'stdlib_workload.py'))}"
     )

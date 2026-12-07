@@ -906,7 +906,8 @@ def test_permissions_rule_without_mutation_lists_scoped_rules(tmp_path):
     interaction.report.assert_not_called()
 
 
-def test_permissions_user_rule_view_preserves_exact_target_and_provenance(tmp_path):
+@pytest.mark.parametrize("redirected", [False, True])
+def test_permissions_user_rule_view_preserves_exact_target_and_provenance(tmp_path, redirected):
     """User rule listings show remembered typed targets and exclude workspace rules."""
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = ApprovalChoice.USER
@@ -919,7 +920,11 @@ def test_permissions_user_rule_view_preserves_exact_target_and_provenance(tmp_pa
     requested = Operation(
         tool_id="fetch_url",
         action=Action.NETWORK_REQUEST,
-        target=NetworkTarget(url="https://example.com/api", origin="https://example.com"),
+        target=NetworkTarget(
+            url="https://example.com/api",
+            origin="https://example.com",
+            display_origin_only=redirected,
+        ),
     )
     result = permissions.authorize((requested,))
     [rule_id] = result.installed_rule_ids
@@ -931,8 +936,36 @@ def test_permissions_user_rule_view_preserves_exact_target_and_provenance(tmp_pa
         [row] = table_rows(interaction, "User permission rules")
         assert (row["Scope"], row["Rule ID"], row["Decision"]) == ("user", rule_id, "allow")
         assert "fetch_url (exact)" in row["Match"]
-        assert '"kind":"network"' in row["Match"] and "https://example.com/api" in row["Match"]
+        if redirected:
+            assert "Exact request to https://example.com" in row["Match"]
+            assert "/api" not in row["Match"]
+        else:
+            assert '"kind":"network"' in row["Match"] and "https://example.com/api" in row["Match"]
         interaction.report.assert_not_called()
+
+
+def test_permissions_manage_exact_user_origins(tmp_path):
+    """An owner can preapprove, inspect, complete, and revoke an exact command origin."""
+    interaction = Mock(spec=ConsoleInteraction)
+    permissions = PermissionManager(tmp_path, user_configuration_path=tmp_path / "user.yaml")
+    manager = command_manager(permissions, interaction)
+    origin = "origin=https://packages.example.org"
+    manager.call("permissions", f"rule add user allow run_command network.request {origin}")
+    [saved] = permissions.user_rules
+    manager.call("permissions", "rule list user")
+    [row] = table_rows(interaction, "User permission rules")
+    assert (row["Rule ID"], row["Decision"]) == (saved.id, "allow")
+    assert origin in row["Match"]
+    manager.call("permissions", f"explain run_command network.request {origin}")
+    assert facts(interaction, "Permission decision")["Effective decision"] == "allow"
+    completer = CompletionManager((CommandCompletionAdapter(lambda: manager.commands),))
+    assert [item.text for item in complete(completer, "/permissions rule remove user ")] == [
+        saved.id
+    ]
+    manager.call("permissions", f"rule remove user {saved.id}")
+    assert not permissions.user_rules
+    interaction.confirm.assert_not_called()
+    interaction.report.assert_not_called()
 
 
 def test_permissions_show_and_explain_report_the_complete_effective_policy(tmp_path):

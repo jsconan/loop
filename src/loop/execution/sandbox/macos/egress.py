@@ -10,17 +10,30 @@ import stat
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, cast
 from urllib.parse import urlsplit
 
-from ..contracts import SandboxRequest, normalize_egress_origin
+from ....utils.hashing import sha256_digest
+from ....utils.network import MAX_ORIGIN_REVIEWS, normalize_egress_origin, reviewable_origin
+from ....utils.process import read_ready
+from ..contracts import SandboxRequest
+from ..http_proxy import ProxyHandler, forward_plaintext, plaintext_request, relay_tunnel
+from .compat import HTTP_PROXY_SERVICE
 from .ingress import (
     INGRESS_ENDPOINT_NOT_READY,
     INGRESS_PEER_MISMATCH,
     INGRESS_SOCKET_ENVIRONMENT_VARIABLE,
     connector_arguments,
+)
+from .trust import (
+    MAX_TLS_REQUEST_BYTES,
+    TLS_CHAIN_REQUEST,
+    TLS_REQUESTS,
+    TLS_VERIFICATION_REQUEST,
+    verify_tls_request,
 )
 
 if TYPE_CHECKING:
@@ -31,24 +44,11 @@ POLL_SECONDS = 0.1
 MAX_CLIENTS = 64
 MAX_PENDING_RESOLUTIONS = 64
 _RESOLUTION_SLOTS = threading.BoundedSemaphore(MAX_PENDING_RESOLUTIONS)
-MAX_BODY_BYTES = 16 * 1024 * 1024
+_TRUST_SLOTS = threading.BoundedSemaphore(16)
+_MAX_RETAINED_TLS_CHAINS = 8
 MAX_ROUTE_BYTES = 4096
 ROUTE_TOOL = "/sbin/route"
 _INGRESS_FAILURE = "The native macOS ingress connector failed."
-_FORWARDED_METHODS = frozenset({"GET", "HEAD", "POST"})
-_HOP_HEADERS = frozenset(
-    {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    }
-)
 
 
 def _read_exact(connection: socket.socket, size: int) -> bytes:
@@ -62,18 +62,26 @@ def _read_exact(connection: socket.socket, size: int) -> bytes:
     return bytes(result)
 
 
-def _external_route(address: ipaddress.IPv4Address) -> bool:
-    """Reject an externally numbered address routed to a local host interface."""
+def has_public_route(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Qualify a route reported by the host routing table before opening a socket.
+
+    Args:
+        address (ipaddress.IPv4Address | ipaddress.IPv6Address): Already classified public IP.
+
+    Returns:
+        bool: Whether the kernel reports a usable route outside host loopback.
+    """
     try:
         for path in ("/sbin", ROUTE_TOOL):
             details = os.lstat(path)
             if details.st_uid != 0 or details.st_mode & 0o022 or stat.S_ISLNK(details.st_mode):
                 return False
         result = subprocess.run(
-            [ROUTE_TOOL, "-n", "get", "-inet", str(address)],
+            [ROUTE_TOOL, "-n", "get", "-inet" if address.version == 4 else "-inet6", str(address)],
             capture_output=True,
             check=True,
             timeout=1.0,
+            env={},
         )
         if len(result.stdout) > MAX_ROUTE_BYTES:
             return False
@@ -87,7 +95,7 @@ def _external_route(address: ipaddress.IPv4Address) -> bool:
         flags = fields.get("flags", "").strip("<>").split(",")
         interface = fields.get("interface", "")
         return (
-            fields.get("route to") == str(address)
+            ipaddress.ip_address(fields.get("route to", "")) == address
             and bool(interface)
             and not interface.startswith("lo")
             and "UP" in flags
@@ -115,7 +123,7 @@ class MacOSNetworkBroker:
     authority: PermissionManager
     revision: int
     _listener: socket.socket | None
-    _lock: threading.Lock
+    _lock: threading.Condition
     _sockets: set[socket.socket]
     _workers: set[threading.Thread]
     _acceptor: threading.Thread | None
@@ -138,6 +146,11 @@ class MacOSNetworkBroker:
     _origin_cancel: threading.Event | None
     cancellation_event: threading.Event
     failure_detail: str
+    _tls_hosts: frozenset[str]
+    _tls_chains: dict[tuple[frozenset[str], str], tuple[float, bytes]]
+    _origins: set[str]
+    _review_origin: Callable[[str, int, threading.Event], bool] | None
+    _stopping: threading.Event
 
     def __init__(
         self,
@@ -145,19 +158,30 @@ class MacOSNetworkBroker:
         path: Path,
         authority: PermissionManager,
         revision: int,
+        *,
+        review_origin: Callable[[str, int, threading.Event], bool] | None = None,
     ) -> None:
         if (
-            (not request.egress_origins and request.ingress_port is None)
+            (not request.egress_origins and request.ingress_port is None and review_origin is None)
             or request.network
             or revision < 0
         ):
             raise ValueError("The macOS broker requires one mediated-only approved grant.")
         self.request = request
+        self._origins = set(request.egress_origins)
+        self._review_origin = review_origin
+        self._stopping = threading.Event()
+        self._tls_hosts = frozenset(
+            target.hostname
+            for origin in request.egress_origins
+            if (target := urlsplit(origin)).scheme == "https" and target.hostname is not None
+        )
+        self._tls_chains = {}
         self.path = path
         self.authority = authority
         self.revision = revision
         self._listener = None
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._sockets = set()
         self._workers = set()
         self._acceptor = None
@@ -268,6 +292,7 @@ class MacOSNetworkBroker:
             if self._lease_current():
                 self._paused = False
                 self._pause_deadline = None
+                self._lock.notify_all()
                 return True
             self._interrupted = True
         self.close()
@@ -311,13 +336,21 @@ class MacOSNetworkBroker:
             self._revocation_confirmed = confirmed
         return confirmed
 
-    def allow_new(self) -> bool:
+    def allow_new(self, *, wait: bool = False) -> bool:
         """Check the active admission gate, revision lease, and command deadline.
+
+        Args:
+            wait (bool): Wait through a bounded policy pause before checking authorization.
 
         Returns:
             bool: Whether a fresh client and upstream may be admitted.
         """
         with self._lock:
+            if wait and self._pause_deadline is not None:
+                self._lock.wait_for(
+                    lambda: not self._active or not self._paused,
+                    timeout=min(self._pause_deadline, self._deadline) - time.monotonic(),
+                )
             return self._active and not self._paused and self._lease_current()
 
     def active(self) -> bool:
@@ -389,7 +422,10 @@ class MacOSNetworkBroker:
             else:
                 waiting = False
                 self._closing = True
+                self._stopping.set()
                 self._active = False
+                self._lock.notify_all()
+                self._tls_chains.clear()
                 listener = self._listener
                 sockets = tuple(self._sockets)
                 workers = tuple(self._workers)
@@ -440,7 +476,7 @@ class MacOSNetworkBroker:
                     if self._origin_cancel is not None and self._origin_cancel.is_set():
                         self.cancellation_event.set()
                 try:
-                    current = self.authority.try_egress_policy_revision()
+                    current = self.authority.try_egress_policy_revision(self.revision)
                 except OSError:
                     current = -1
                 if current is not None:
@@ -472,16 +508,16 @@ class MacOSNetworkBroker:
             worker = None
             client = None
             try:
-                if not select.select([listener], [], [], POLL_SECONDS)[0]:
+                if not read_ready((listener,), POLL_SECONDS):
                     continue
                 client, _ = listener.accept()
-                if not self._track(client):
+                if not self._track(client, local_proxy=self.request.ingress_port is None):
                     client.close()
                     continue
                 with self._lock:
                     if (
                         not self._active
-                        or self._paused
+                        or (self._paused and self.request.ingress_port is not None)
                         or not self._lease_current()
                         or len(self._workers) >= MAX_CLIENTS
                     ):
@@ -502,23 +538,32 @@ class MacOSNetworkBroker:
                     if worker is not None:
                         self._workers.discard(worker)
                 if client is not None:
-                    self._release(client)
+                    self.release(client)
                 break
         with self._lock:
             if self._active:
                 self._interrupted = True
         self.close()
 
-    def _track(self, connection: socket.socket) -> bool:
-        """Retain one owned descriptor under the active admission barrier."""
+    def _track(self, connection: socket.socket, *, local_proxy: bool = False) -> bool:
+        """Retain a bounded descriptor, including local clients waiting for policy."""
         with self._lock:
-            if not self._active or self._paused or len(self._sockets) >= MAX_CLIENTS * 2:
+            if (
+                not self._active
+                or not self._lease_current()
+                or (self._paused and not local_proxy)
+                or len(self._sockets) >= MAX_CLIENTS * 2
+            ):
                 return False
             self._sockets.add(connection)
             return True
 
-    def _release(self, connection: socket.socket) -> None:
-        """Remove and close one owned connection."""
+    def release(self, connection: socket.socket) -> None:
+        """Remove and close one owned connection.
+
+        Args:
+            connection (socket.socket): A client or upstream owned by this attempt.
+        """
         with self._lock:
             self._sockets.discard(connection)
         connection.close()
@@ -544,13 +589,52 @@ class MacOSNetworkBroker:
                 candidate = normalize_egress_origin(candidate)
             except ValueError:
                 continue
-            if candidate in self.request.egress_origins:
+            if candidate in self._origins:
                 matches.append(candidate)
-        return matches[0] if len(matches) == 1 else None
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+        if self._review_origin is not None and port in (80, 443):
+            try:
+                return normalize_egress_origin(f"{'https' if port == 443 else 'http'}://{host}")
+            except ValueError:
+                pass
+        return None
 
-    def _connect(self, origin: str) -> socket.socket | None:
-        """Resolve each candidate and connect only to a pinned public IPv4 route."""
-        if not self.allow_new():
+    def _authorize_destination(self, origin: str) -> bool:
+        """Check the lease and permit one exact origin before any DNS or socket operation."""
+        if not self.allow_new(wait=True):
+            return False
+        with self._lock:
+            if origin in self._origins:
+                return True
+            if len(self._origins) >= MAX_ORIGIN_REVIEWS:
+                return False
+        if (
+            self._review_origin is None
+            or not reviewable_origin(origin)
+            or not self._review_origin(origin, self.revision, self._stopping)
+            or not self.allow_new(wait=True)
+        ):
+            return False
+        target = urlsplit(origin)
+        with self._lock:
+            if origin not in self._origins and len(self._origins) >= MAX_ORIGIN_REVIEWS:
+                return False
+            self._origins.add(origin)
+            if target.scheme == "https":
+                self._tls_hosts |= {cast(str, target.hostname)}
+        return True
+
+    def connect(self, origin: str) -> socket.socket | None:
+        """Connect an approved origin through a pinned public IPv4 route.
+
+        Args:
+            origin (str): Exact normalized HTTP(S) destination.
+
+        Returns:
+            socket.socket | None: Tracked connection, or None if denied or unavailable.
+        """
+        if not self._authorize_destination(origin):
             return None
         target = urlsplit(origin)
         if not _RESOLUTION_SLOTS.acquire(blocking=False):
@@ -572,25 +656,28 @@ class MacOSNetworkBroker:
                 numeric = ipaddress.IPv4Address(address[0])
             except ipaddress.AddressValueError:
                 continue
-            if not numeric.is_global or not _external_route(numeric) or not self.allow_new():
+            if not numeric.is_global or not has_public_route(numeric):
                 continue
-            try:
-                upstream = socket.socket(family, kind, protocol)
-            except OSError:
-                continue
-            if not self._track(upstream):
-                upstream.close()
-                return None
+            with self._lock:
+                if not self.allow_new(wait=True):
+                    return None
+                try:
+                    upstream = socket.socket(family, kind, protocol)
+                except OSError:
+                    continue
+                if not self._track(upstream):
+                    upstream.close()
+                    return None
             try:
                 upstream.settimeout(min(1.0, max(0.1, self._deadline - time.monotonic())))
                 upstream.connect(address)
                 upstream.settimeout(None)
-                if not self.allow_new():
-                    self._release(upstream)
+                if not self.allow_new(wait=True):
+                    self.release(upstream)
                     return None
                 return upstream
             except OSError:
-                self._release(upstream)
+                self.release(upstream)
         return None
 
     def _fail_ingress(self, detail: str) -> None:
@@ -640,9 +727,8 @@ class MacOSNetworkBroker:
             client.settimeout(AUTHORITY_SECONDS)
             reading_client = True
             while self.active():
-                ready, _, _ = select.select(
-                    [connector.stdout, *([client] if reading_client else [])], [], [], POLL_SECONDS
-                )
+                sources = (connector.stdout, client) if reading_client else (connector.stdout,)
+                ready = read_ready(sources, POLL_SECONDS)
                 if connector.stdout in ready:
                     try:
                         data = os.read(connector.stdout.fileno(), 65536)
@@ -681,17 +767,27 @@ class MacOSNetworkBroker:
                 finally:
                     connector.stdin.close()
                     connector.stdout.close()
-            self._release(client)
+            self.release(client)
             with self._lock:
                 self._workers.discard(threading.current_thread())
 
     def _serve(self, client: socket.socket) -> None:
-        """Handle one bounded SOCKS request and relay only approved HTTP(S) bytes."""
+        """Serve the selected proxy protocol using the same scoped Unix listener."""
         upstream = None
         try:
             client.settimeout(AUTHORITY_SECONDS)
-            version, count = _read_exact(client, 2)
-            if version != 5 or not 1 <= count <= 16 or 0 not in _read_exact(client, count):
+            first = client.recv(1, socket.MSG_PEEK)
+            if not first:
+                return
+            if first != b"\x05":
+                if HTTP_PROXY_SERVICE not in self.request.forbidden_backend_options:
+                    if first in TLS_REQUESTS:
+                        self._verify_tls(client)
+                    else:
+                        ProxyHandler(client, ("localhost", 0), self)
+                return
+            _, count = _read_exact(client, 2)
+            if not 1 <= count <= 16 or 0 not in _read_exact(client, count):
                 client.sendall(b"\x05\xff")
                 return
             client.sendall(b"\x05\x00")
@@ -699,7 +795,7 @@ class MacOSNetworkBroker:
             if version != 5 or command != 1 or reserved != 0:
                 return
             origin = self._origin(address_type, client)
-            if origin is None or (upstream := self._connect(origin)) is None:
+            if origin is None or (upstream := self.connect(origin)) is None:
                 client.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
                 return
             client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
@@ -707,28 +803,64 @@ class MacOSNetworkBroker:
                 SocksHttpHandler(client, ("localhost", 0), self, origin, upstream)
             else:
                 client.settimeout(None)
-                self._relay(client, upstream)
+                relay_tunnel(client, upstream, self.active)
         except (OSError, UnicodeError, ValueError):
             pass
         finally:
             if upstream is not None:
-                self._release(upstream)
-            self._release(client)
+                self.release(upstream)
+            self.release(client)
             with self._lock:
                 self._workers.discard(threading.current_thread())
 
-    def _relay(self, client: socket.socket, upstream: socket.socket) -> None:
-        """Forward an opaque HTTPS tunnel only while its lease remains active."""
-        while self.active():
-            try:
-                ready, _, _ = select.select([client, upstream], [], [], POLL_SECONDS)
-                for source in ready:
-                    data = source.recv(65536)
-                    if not data:
-                        return
-                    (upstream if source is client else client).sendall(data)
-            except OSError:
+    def _verify_tls(self, client: socket.socket) -> None:
+        """Return scoped certificate evidence only while the attempt authorizes it."""
+        header = _read_exact(client, 5)
+        kind = header[:1]
+        length = int.from_bytes(header[1:], "big")
+        if not 0 < length <= MAX_TLS_REQUEST_BYTES or not self.allow_new(wait=True):
+            return
+        data = _read_exact(client, length)
+        digest = sha256_digest(data) if kind == TLS_CHAIN_REQUEST else None
+        with self._lock:
+            if not self.allow_new(wait=True):
                 return
+            hosts = self._tls_hosts
+            chain_key = (hosts, digest) if digest is not None else None
+            cached = self._tls_chains.get(chain_key) if chain_key is not None else None
+            now = time.monotonic()
+            cached_reply = cached[1] if cached is not None and now < cached[0] else None
+            if cached_reply is None and not _TRUST_SLOTS.acquire(blocking=False):
+                return
+        if cached_reply is not None:
+            client.sendall(cached_reply)
+            return
+        deadline = now + AUTHORITY_SECONDS
+
+        def preliminary_current() -> bool:
+            """Share one lease and deadline across the preliminary host checks."""
+            return time.monotonic() < deadline and self.active()
+
+        try:
+            reply = verify_tls_request(
+                data,
+                hosts,
+                preliminary_current=preliminary_current,
+                kind=kind,
+            )
+        finally:
+            _TRUST_SLOTS.release()
+        if self.active() and (kind == TLS_VERIFICATION_REQUEST or time.monotonic() < deadline):
+            if chain_key is not None and len(reply) > 4:
+                # Bound retained evidence per attempt. Verdicts and dictionaries stay fresh.
+                with self._lock:
+                    if self._closing:
+                        return
+                    self._tls_chains.pop(chain_key, None)
+                    if len(self._tls_chains) == _MAX_RETAINED_TLS_CHAINS:
+                        del self._tls_chains[next(iter(self._tls_chains))]
+                    self._tls_chains[chain_key] = deadline, reply
+            client.sendall(reply)
 
 
 class SocksHttpHandler(BaseHTTPRequestHandler):
@@ -784,59 +916,13 @@ class SocksHttpHandler(BaseHTTPRequestHandler):
         """Validate visible authority and headers before forwarding one request."""
         self.close_connection = True
         target = urlsplit(self.origin)
-        lengths = self.headers.get_all("Content-Length", [])
         try:
-            if (
-                not self.path.startswith("/")
-                or self.path.startswith("//")
-                or "#" in self.path
-                or self.command not in _FORWARDED_METHODS
-                or len(self.headers.get_all("Host", [])) != 1
-                or self.headers["Host"].casefold() != target.netloc.casefold()
-                or len(lengths) > 1
-                or self.headers.get("Transfer-Encoding") is not None
-                or self.headers.get("Upgrade") is not None
-                or self.headers.get("Expect") is not None
-                or any("\r" in value or "\n" in value for value in self.headers.values())
-                or lengths
-                and (not lengths[0].isascii() or not lengths[0].isdecimal())
-            ):
+            if not self.path.startswith("/") or self.path.startswith("//") or "#" in self.path:
                 raise ValueError("Unsupported or ambiguous plaintext request.")
-            length = int(lengths[0]) if lengths else 0
-            if length > MAX_BODY_BYTES or self.command == "POST" and not lengths:
-                raise ValueError("Unsupported HTTP request body length.")
+            request = plaintext_request(self.command, self.headers, target.netloc, self.path)
         except (TypeError, ValueError):
             self.send_error(403)
             return
-        try:
-            self.upstream.sendall(f"{self.command} {self.path} HTTP/1.1\r\n".encode("ascii"))
-            connection_tokens = {
-                token.strip().lower() for token in self.headers.get("Connection", "").split(",")
-            }
-            for name, value in self.headers.items():
-                if name.lower() not in _HOP_HEADERS | connection_tokens | {
-                    "host",
-                    "content-length",
-                }:
-                    self.upstream.sendall(f"{name}: {value}\r\n".encode("latin-1"))
-            self.upstream.sendall(f"Host: {target.netloc}\r\n".encode("ascii"))
-            if lengths:
-                self.upstream.sendall(f"Content-Length: {length}\r\n".encode("ascii"))
-            self.upstream.sendall(b"Connection: close\r\n\r\n")
-            remaining = length
-            while remaining and self.server.active():
-                data = self.rfile.read(min(65536, remaining))
-                if not data:
-                    return
-                self.upstream.sendall(data)
-                remaining -= len(data)
-            if remaining:
-                return
-            while self.server.active():
-                if select.select([self.upstream], [], [], POLL_SECONDS)[0]:
-                    data = self.upstream.recv(65536)
-                    if not data:
-                        return
-                    self.connection.sendall(data)
-        except (OSError, ValueError, UnicodeError):
-            return
+        forward_plaintext(
+            self.upstream, self.connection, request, reader=self.rfile, active=self.server.active
+        )

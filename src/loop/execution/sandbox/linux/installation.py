@@ -86,16 +86,43 @@ _MAX_POLICY_ATTACHMENT_BYTES = 4096
 _MAX_RESERVATION_RECORD_BYTES = 256
 
 
-def _retirement_sources(config: "GenerationAdmission", service: HostFile | None) -> dict[str, str]:
-    """Authenticate the saved service digest against the current fixed source."""
-    name = NATIVE_UNIT_PREFIX + config.generation + SYSTEMD_SERVICE_TEMPLATE_SUFFIX
+def retirement_unit_digests(
+    config: "GenerationAdmission",
+    service: HostFile | None,
+) -> dict[str, str]:
+    """Authenticate retirement against installed units or a fresh generation's fixed sources.
+
+    Args:
+        config (GenerationAdmission): Fixed generation identity and optional recorded bindings.
+        service (HostFile | None): Saved service binding when present in the caller's authority.
+
+    Returns:
+        dict[str, str]: Expected original unit digests by their fixed fragment names.
+
+    Raises:
+        ValueError: A fragment or its binding lies outside the original generation authority.
+    """
+    prefix = NATIVE_UNIT_PREFIX + config.generation
+    name = prefix + SYSTEMD_SERVICE_TEMPLATE_SUFFIX
     sources = config.unit_sources()
-    if service is not None and (
-        service.path.name != name
-        or hashlib.sha256(sources[name].encode()).hexdigest() != service.digest
-    ):
+    if config.recorded_units is None:
+        digests = {
+            key: hashlib.sha256(value.encode()).hexdigest() for key, value in sources.items()
+        }
+    else:
+        units = config.recorded_units
+        if {unit.path for unit in units} != {_UNIT_DIRECTORY / key for key in sources} or any(
+            not stat.S_ISREG(unit.identity[2])
+            or stat.S_IMODE(unit.identity[2]) != constants.READ_ONLY_FILE_MODE
+            or unit.identity[3] != 1
+            or not 0 < unit.identity[4] <= MAX_NATIVE_UNIT_BYTES
+            for unit in units
+        ):
+            raise ValueError("Recorded unit bindings differ from the original generation.")
+        digests = {unit.path.name: unit.digest for unit in units}
+    if service is not None and (service.path.name != name or digests[name] != service.digest):
         raise ValueError("Saved service template differs from fixed source.")
-    return sources
+    return digests
 
 
 class RetirementState(IntEnum):
@@ -127,6 +154,7 @@ class GenerationLifecycle:
         helper (HostFile): Original helper authority, including a known withdrawn binding.
         compiled (bytes): Exact global compiled attachment policy.
         source (bytes): Original literal global attachment source.
+        boot_marker (HostFile | None): Authenticated volatile bindings for the current boot.
     """
 
     config: "GenerationAdmission"
@@ -139,6 +167,7 @@ class GenerationLifecycle:
     helper: HostFile
     compiled: bytes
     source: bytes
+    boot_marker: HostFile | None = None
 
     def retire(self, record: HostFile, deadline: float) -> None:
         """Remove original idle authority using observed native state and fixed file bindings.
@@ -333,6 +362,7 @@ class GenerationLifecycle:
                     raise ValueError("Unexpected private files after capacity release.")
                 if bind_host_file(record.path) != record:
                     raise ValueError("Original management record changed before removal.")
+                _remove_boot_marker(self.config.generation, self.boot_marker, deadline)
                 record.path.unlink()
             return
         empty_directories = {
@@ -356,6 +386,7 @@ class GenerationLifecycle:
             tracking_absent=missing_tracking and attachment is None,
             empty_directories=empty_directories or None,
             cached_payloads=recovery is RetirementState.COMPLETE,
+            boot_marker=self.boot_marker,
         )
 
 
@@ -1181,21 +1212,17 @@ def _drained_generation(
         raise ValueError(
             "Known removed slice requires explicit stopped tracking and receiver binding."
         )
-    sources = _retirement_sources(config, files.get("service_unit"))
+    digests = retirement_unit_digests(config, files.get("service_unit"))
     if template_removed and files.get("service_unit") is None:
         raise ValueError("Known removed template differs from fixed source.")
     if socket_removed and (
         files.get("socket_unit") is None
         or files["socket_unit"].path.name
         != NATIVE_UNIT_PREFIX + config.generation + SYSTEMD_SOCKET_UNIT_SUFFIX
-        or files["socket_unit"].digest
-        != hashlib.sha256(sources[files["socket_unit"].path.name].encode()).hexdigest()
+        or files["socket_unit"].digest != digests[files["socket_unit"].path.name]
     ):
         raise ValueError("Known removed socket differs from fixed source.")
-    if slice_removed and (
-        config.slice_unit.digest
-        != hashlib.sha256(sources[config.slice_unit.path.name].encode()).hexdigest()
-    ):
+    if slice_removed and (config.slice_unit.digest != digests[config.slice_unit.path.name]):
         raise ValueError("Known removed slice differs from fixed source.")
     tool = bind_host_file(SYSTEMCTL_PATH)
     with _administration(lock) if scope is None else scope, ExitStack() as inputs:
@@ -1227,10 +1254,10 @@ def _drained_generation(
                 and template_removed
             ):
                 continue
-            fd = inputs.enter_context(bound.open_verified())
+            inputs.enter_context(bound.open_verified())
             if role in roles and (
                 bound.path.name != NATIVE_UNIT_PREFIX + config.generation + roles[role]
-                or os.pread(fd, MAX_NATIVE_UNIT_BYTES + 1, 0) != sources[bound.path.name].encode()
+                or bound.digest != digests[bound.path.name]
             ):
                 raise ValueError("Generation fragment differs from fixed authority.")
         if (
@@ -2205,7 +2232,7 @@ def attest_idle_generation_instances(
         OSError: Manager inspection or protected authority access fails.
     """
     prefix = NATIVE_UNIT_PREFIX + config.generation
-    _retirement_sources(config, service)
+    retirement_unit_digests(config, service)
     lines = _manager(
         tool,
         ["list-units", "--all", "--plain", "--no-legend", "--", prefix + "@*.service"],
@@ -2368,6 +2395,16 @@ def reclaim_generation(
     )
 
 
+def _remove_boot_marker(generation: str, marker: HostFile | None, deadline: float) -> None:
+    """Remove only an authenticated boot binding after its native generation is gone."""
+    if marker is not None:
+        expected = SYSTEM_RUNTIME_DIRECTORY / f"{NATIVE_UNIT_PREFIX}{generation}.boot"
+        if marker.path != expected:
+            raise ValueError("Invalid retired boot marker authority.")
+        with marker.open_verified(deadline=deadline):
+            marker.path.unlink()
+
+
 def _reclaim_generation(
     config: "GenerationAdmission",
     files: dict[str, HostFile],
@@ -2381,6 +2418,7 @@ def _reclaim_generation(
     removed_receiver: HostFile | None,
     recovery: RetirementState,
     tracking_absent: bool = False,
+    boot_marker: HostFile | None = None,
 ) -> None:
     """Apply checked removal within the caller-owned exclusive drain scope."""
     if tracking_absent and recovery is not RetirementState.ATTACHMENT_REMOVED:
@@ -2736,6 +2774,7 @@ def _reclaim_generation(
                         os.fsync(stream.fileno())
                 raise
 
+        _remove_boot_marker(config.generation, boot_marker, deadline)
         release()
         if retained_record is not None:
             # Keep the original manifest until native cleanup and capacity release complete.
@@ -2761,6 +2800,7 @@ def retire_generation(
     tracking_absent: bool = False,
     empty_directories: dict[str, tuple[int, int]] | None = None,
     cached_payloads: bool = False,
+    boot_marker: HostFile | None = None,
 ) -> None:
     """Retire one fixed generation under uninterrupted authenticated management authority.
 
@@ -2787,6 +2827,7 @@ def retire_generation(
             names bound to device/inode; None (default) allows only file-derived directories.
         cached_payloads (bool): Authenticate managed add-only payload entries after closing and
             draining admission; False preserves exact fixed-inventory retirement by default.
+        boot_marker (HostFile | None): Authenticated current-boot binding retained until cleanup.
 
     Raises:
         PermissionError: Initial-host administrator authority is absent.
@@ -2862,4 +2903,5 @@ def retire_generation(
             removed_receiver,
             recovery,
             tracking_absent,
+            boot_marker,
         )

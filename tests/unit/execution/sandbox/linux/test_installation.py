@@ -873,15 +873,15 @@ def drain(installation, monkeypatch, logical_admission_sources):
 
     directory, lock = installation
     root = directory.parent
-    retirement_sources = linux_installation._retirement_sources
+    retirement_digests = linux_installation.retirement_unit_digests
 
     def sources_for_logical_receiver(config, service):
         """Retain the real current and saved digest checks for the fixture's logical path."""
-        return retirement_sources(
+        return retirement_digests(
             replace(config, receiver=logical_admission_sources(config.receiver)), service
         )
 
-    monkeypatch.setattr(linux_installation, "_retirement_sources", sources_for_logical_receiver)
+    monkeypatch.setattr(linux_installation, "retirement_unit_digests", sources_for_logical_receiver)
     receiver = root / "receiver"
     receiver.write_bytes(b"receiver")
     receiver.chmod(0o555)
@@ -1177,6 +1177,38 @@ def test_drain_refuses_changed_service_before_closure(drain):
     with pytest.raises(ValueError, match="Saved service template differs"):
         enter_drain(drain)
     assert not drain.entered and drain.config.reservation.path.exists()
+
+
+@pytest.mark.parametrize("drift", [None, "path", "mode", "contents"])
+def test_drain_uses_the_recorded_generation_across_template_versions(drain, monkeypatch, drift):
+    """Retire the known installation across source revisions while rejecting subsequent drift."""
+    service = drain.files["service_unit"]
+    directory = service.path.parent
+    monkeypatch.setattr(linux_installation, "_UNIT_DIRECTORY", directory)
+    service.path.chmod(0o644)
+    with service.path.open("a", encoding="utf-8") as template:
+        template.write("# Original installer template\n")
+    service.path.chmod(0o444)
+    service = drain.files["service_unit"] = linux_host.bind_host_file(service.path)
+    if drift == "path":
+        service = replace(service, path=directory / "another@.service")
+    elif drift == "mode":
+        service = replace(
+            service, identity=(*service.identity[:2], 0o100644, *service.identity[3:])
+        )
+    drain.config = replace(
+        drain.config,
+        recorded_units=(drain.config.slice_unit, drain.files["socket_unit"], service),
+    )
+    if drift == "contents":
+        changed_service(drain)
+    if drift is None:
+        enter_drain(drain)
+        assert drain.entered and drain.closed
+    else:
+        with pytest.raises(ValueError, match="Recorded unit bindings|Saved service template"):
+            enter_drain(drain)
+        assert not drain.entered and not drain.closed
 
 
 def test_drain_rejects_invalid_logical_receiver_before_closure(drain):
@@ -5623,6 +5655,64 @@ def test_observed_retirement_finishes_after_capacity_release(
     assert not fixture.record.path.exists()
     if inert_instance:
         assert inert in checked.call_args.args[2]
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_observed_retirement_retries_boot_marker_removal(
+    installation_owner, monkeypatch, tmp_path, invalid
+):
+    """Retain the authenticated record until its boot marker can be removed successfully."""
+    fixture = installation_owner
+    state = fixture.state
+    group = Path("/sys/fs/cgroup") / state.config.slice_unit.path.name
+    original_exists = Path.exists
+    monkeypatch.setattr(
+        Path,
+        "exists",
+        lambda path: not state.stopped if path == group else original_exists(path),
+    )
+    recovery_manager(fixture, monkeypatch)
+    volatile = tmp_path / "run"
+    volatile.mkdir()
+    monkeypatch.setattr(linux_installation, "SYSTEM_RUNTIME_DIRECTORY", volatile)
+    supervise = linux_installation.supervise_process
+
+    def manager_output(process, *args, **kwargs):
+        """Report the socket address in the fixture's owned runtime directory."""
+        result = supervise(process, *args, **kwargs)
+        result.stdout = result.stdout.replace("Listen=/run/", f"Listen={volatile}/")
+        return result
+
+    monkeypatch.setattr(linux_installation, "supervise_process", manager_output)
+    expected = volatile / f"loopgen_{state.config.generation}.boot"
+    marker = volatile / "foreign.boot" if invalid else expected
+    marker.write_bytes(b"boot authority")
+    marker.chmod(0o444)
+    owner = replace(fixture.owner, boot_marker=linux_host.bind_host_file(marker))
+    original_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        """Interrupt just before the original boot binding is removed."""
+        if path == marker:
+            raise OSError("marker cleanup interrupted")
+        return original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        error = ValueError if invalid else OSError
+        message = (
+            "Invalid retired boot marker authority" if invalid else "marker cleanup interrupted"
+        )
+        with pytest.raises(error, match=message):
+            owner.retire(fixture.record, 20)
+    assert (
+        marker.exists() and fixture.record.path.exists() and state.config.reservation.path.exists()
+    )
+    if invalid:
+        marker.rename(expected)
+        owner = replace(owner, boot_marker=linux_host.bind_host_file(expected))
+    owner.retire(fixture.record, 20)
+    assert not expected.exists() and not fixture.record.path.exists()
 
 
 @pytest.mark.parametrize("change", ["manager", "jobs", "inventory", "record"])

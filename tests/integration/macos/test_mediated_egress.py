@@ -8,11 +8,15 @@ import shutil
 import signal
 import socket
 import socketserver
+import ssl
 import stat
+import struct
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from typing import NamedTuple
@@ -22,12 +26,12 @@ import pytest
 
 from loop import Action, Decision, PermissionManager, RuntimeEnvironment, ToolRegistry
 from loop.execution import CommandExecutionService
-from loop.execution.sandbox.macos import egress
+from loop.execution.sandbox.macos import egress, trust
 from loop.instructions import InstructionsManager
 from loop.permissions import PolicyScope
 from loop.permissions.managed import ManagedPolicyStore
 from loop.tools.system import run_command
-from tests.integration.linux.egress_fixture import prepare
+from tests.integration.linux.egress_fixture import FixtureHandler, prepare
 from tests.integration.macos.egress_dns_fixture import FixtureDnsHandler
 
 pytestmark = [pytest.mark.integration, pytest.mark.e2e, pytest.mark.macos]
@@ -783,6 +787,212 @@ def test_public_macos_mediator_refuses_a_private_socks_destination(live_egress_c
     public.host.run_host_command.assert_not_called()
 
 
+def test_standard_http_bridge_reaches_only_the_scoped_broker(live_egress_clock):
+    """Standard proxy traffic reaches the Unix broker while direct TCP stays denied."""
+    public = live_egress_clock
+    python = Path(sys.executable).resolve(strict=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        code = f"""
+import os
+import socket
+from urllib.parse import urlsplit
+
+proxy = urlsplit(os.environ['HTTPS_PROXY'])
+target = '127.0.0.1:{port}'
+with socket.create_connection((proxy.hostname, proxy.port), timeout=2) as connection:
+    connection.sendall(f'CONNECT {{target}} HTTP/1.1\\r\\nHost: {{target}}\\r\\n\\r\\n'.encode())
+    assert connection.makefile('rb').readline().startswith(b'HTTP/1.1 403')
+try:
+    with socket.create_connection(('127.0.0.1', {port}), timeout=2):
+        raise AssertionError('direct TCP was admitted')
+except OSError:
+    pass
+try:
+    os.close(os.open(os.environ['DYLD_INSERT_LIBRARIES'], os.O_WRONLY))
+    raise AssertionError('the bridge was writable')
+except PermissionError:
+    pass
+print('proxy-boundary-ok')
+"""
+        result = public.call(
+            f"{shlex.quote(str(python))} -B -c {shlex.quote(code)}",
+            egress_origins=["https://example.com"],
+            read_roots=[str(python.parent.parent)],
+        )
+        assert result["ok"], json.dumps(result)
+        assert result["result"]["stdout"]["content"] == "proxy-boundary-ok\n"
+        listener.settimeout(0.1)
+        with pytest.raises(TimeoutError):
+            listener.accept()
+    public.host.run_host_command.assert_not_called()
+
+
+@pytest.fixture
+def owned_tls_directory(native_workspace, native_directory):
+    """Keep certificates and fixture private keys outside the command's workspace."""
+    return native_directory(native_workspace.parent, name="tls-fixture")
+
+
+@pytest.fixture
+def owned_tls_chain(owned_tls_directory):
+    """Issue an isolated chain with issuer and revocation URLs at an owned listener."""
+
+    def openssl(*arguments):
+        """Create a short-lived certificate under the test-owned directory."""
+        subprocess.run(
+            ["/usr/bin/openssl", *arguments],
+            cwd=owned_tls_directory,
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+
+    def issue(name, hostname, extensions, issuer=None):
+        """Issue one certificate for the fixture's private hierarchy."""
+        request = (
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            f"/CN={hostname}",
+            "-keyout",
+            f"{name}.key",
+        )
+        if issuer is None:
+            openssl(
+                *request,
+                "-x509",
+                "-days",
+                "1",
+                "-out",
+                f"{name}.pem",
+                *(option for value in extensions for option in ("-addext", value)),
+            )
+        else:
+            extension_file = owned_tls_directory / f"{name}.ext"
+            extension_file.write_text("\n".join(extensions) + "\n")
+            openssl(*request, "-out", f"{name}.csr")
+            openssl(
+                "x509",
+                "-req",
+                "-days",
+                "1",
+                "-in",
+                f"{name}.csr",
+                "-CA",
+                f"{issuer}.pem",
+                "-CAkey",
+                f"{issuer}.key",
+                "-CAcreateserial",
+                "-extfile",
+                extension_file.name,
+                "-out",
+                f"{name}.pem",
+            )
+        return ssl.PEM_cert_to_DER_cert((owned_tls_directory / f"{name}.pem").read_text())
+
+    ca = (
+        "basicConstraints=critical,CA:TRUE",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "subjectKeyIdentifier=hash",
+    )
+    root = issue("root", "Loop native TLS root", ca)
+    issuer = issue("issuer", "Loop native TLS intermediate", ca, issuer="root")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        leaf = issue(
+            "leaf",
+            "packages.example",
+            (
+                "basicConstraints=critical,CA:FALSE",
+                "keyUsage=critical,digitalSignature,keyEncipherment",
+                "extendedKeyUsage=serverAuth",
+                "subjectAltName=DNS:packages.example",
+                f"authorityInfoAccess=caIssuers;URI:{url}/issuer,OCSP;URI:{url}/status",
+            ),
+            issuer="issuer",
+        )
+        yield (leaf, issuer, root)
+        listener.settimeout(0.1)
+        with pytest.raises(TimeoutError):
+            listener.accept()
+
+
+def test_native_tls_verdict_checks_host_and_chain_without_fetching(owned_tls_chain):
+    """Apple verifies an owned chain while its issuer and OCSP URLs stay offline."""
+    leaf, issuer, root = owned_tls_chain
+    hosts = frozenset({"packages.example", "other.example"})
+
+    def status(hostname, chain, anchors, approved=None):
+        """Read the verdict for a request using only the supplied anchor array."""
+        host = hostname.encode("ascii")
+        frame = struct.pack("!HHHB", len(host), len(chain), len(anchors), 1) + host
+        frame += b"".join(struct.pack("!I", len(der)) + der for der in (*chain, *anchors))
+        return struct.unpack(
+            "!iI", trust.verify_tls_request(frame, hosts if approved is None else approved)
+        )[0]
+
+    assert status("packages.example", (leaf, issuer), (root,)) == 0
+    assert status("", (leaf, issuer), (root,)) == 0
+    assert status("other.example", (leaf, issuer), (root,)) < 0
+    assert status("", (leaf, issuer), (root,), frozenset({"other.example"})) < 0
+    assert status("", (leaf, issuer), ()) < 0
+    assert status("packages.example", (leaf, issuer), ()) < 0
+    assert status("packages.example", (leaf,), (root,)) < 0
+
+
+def test_macos_tls_inspection_returns_scoped_native_evidence(
+    live_egress_clock, native_workspace, owned_tls_chain
+):
+    """Seatbelt callers inspect the scoped evaluated chain through the copy and legacy APIs."""
+    compiler = subprocess.run(
+        ["/usr/bin/xcrun", "--find", "clang"], capture_output=True, check=False, timeout=10
+    )
+    if compiler.returncode != 0:
+        pytest.skip("The native trust inspection probe requires Apple Clang")
+    source = Path(__file__).with_name("fixtures") / "trust_inspection.c"
+    executable = native_workspace / "trust-inspection"
+    subprocess.run(
+        [
+            "/usr/bin/xcrun",
+            "--sdk",
+            "macosx",
+            "clang",
+            "-mmacosx-version-min=11.0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+            str(source),
+            "-o",
+            str(executable),
+        ],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    for name, value in zip(("leaf.der", "issuer.der", "root.der"), owned_tls_chain, strict=True):
+        (native_workspace / name).write_bytes(value)
+    result = live_egress_clock.call(
+        "./trust-inspection leaf.der issuer.der root.der",
+        egress_origins=["https://packages.example", "https://other.example"],
+    )
+    assert result["ok"], json.dumps(result)
+    assert result["result"]["boundary"] == "sandbox"
+    assert result["result"]["stdout"]["content"] == "trust-inspection-ok\n"
+    live_egress_clock.host.run_host_command.assert_not_called()
+
+
 @pytest.mark.parametrize("family,host", [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")])
 def test_public_macos_mediator_does_not_open_direct_host_loopback(live_egress_clock, family, host):
     """An approved origin cannot turn proxy bypass into IPv4 or IPv6 host access."""
@@ -983,6 +1193,147 @@ def test_public_macos_uv_syncs_an_owned_wheel_offline(
     assert result["result"]["boundary"] == "sandbox"
     assert result["result"]["stdout"]["content"] == "ok\n"
     assert live_egress_clock.manager.sandbox_network_limit("run_command") is not None
+    live_egress_clock.host.run_host_command.assert_not_called()
+
+
+@pytest.mark.parametrize("client", ["uv", "pip"])
+def test_public_macos_clients_install_a_cold_wheel_from_two_https_origins(
+    live_egress_clock, native_workspace, owned_tls_chain, owned_tls_directory, monkeypatch, client
+):
+    """Verify normal TLS against an owned index and an independently approved artifact origin."""
+    if client == "uv" and _QUALIFICATION_UV is None:
+        pytest.skip("uv is not installed")
+    wheel = "loop_egress_fixture-1.0.0-py3-none-any.whl"
+    content = owned_tls_directory / "packages"
+    prepare(content)
+    leaf, issuer, anchor = owned_tls_chain
+    chain = owned_tls_directory / "chain.pem"
+    chain.write_text(ssl.DER_cert_to_PEM_cert(leaf) + ssl.DER_cert_to_PEM_cert(issuer))
+    (native_workspace / "fixture-ca.pem").write_text(ssl.DER_cert_to_PEM_cert(anchor))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(chain, owned_tls_directory / "leaf.key")
+    transfers = []
+
+    class PackageHandler(FixtureHandler):
+        """Record the owned TLS endpoint used by each request."""
+
+        def do_GET(self):
+            """Record and serve the synthetic package data."""
+            transfers.append((self.server.server_port, self.path))
+            super().do_GET()
+
+    handler = partial(PackageHandler, directory=content)
+    address = "11.0.0.2"
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), handler) as index,
+        ThreadingHTTPServer(("127.0.0.1", 0), handler) as artifacts,
+    ):
+        ports = {index.server_port, artifacts.server_port}
+        index_origin = f"https://packages.example:{index.server_port}"
+        artifact_origin = f"https://packages.example:{artifacts.server_port}"
+        project_index = content / "simple" / "loop-egress-fixture" / "index.html"
+        project_index.write_text(f'<a href="{artifact_origin}/wheels/{wheel}">{wheel}</a>\n')
+
+        class FixtureSocket(socket.socket):
+            """Map only approved synthetic destinations to the test's owned listeners."""
+
+            def connect(self, target):
+                """Keep ordinary sockets unchanged and route the owned test address."""
+                if target[0] == address and target[1] in ports:
+                    target = ("127.0.0.1", target[1])
+                return super().connect(target)
+
+        class FixtureTransport:
+            """Supply deterministic DNS and an isolated upstream route to the native broker."""
+
+            socket = FixtureSocket
+
+            def __getattr__(self, name):
+                """Use standard socket attributes outside the fixture routing boundary."""
+                return getattr(socket, name)
+
+            def getaddrinfo(self, host, port, *, type):
+                """Resolve the synthetic hostname for exactly the owned ports."""
+                if host != "packages.example" or port not in ports:
+                    raise OSError("Unowned package test destination")
+                return [(socket.AF_INET, type, 0, "", (address, port))]
+
+        monkeypatch.setattr(egress, "socket", FixtureTransport())
+        monkeypatch.setattr(egress, "has_public_route", lambda ip: str(ip) == address)
+        python = Path(sys.executable).resolve()
+        subprocess.run(
+            [
+                str(python),
+                "-B",
+                "-m",
+                "venv",
+                "--copies",
+                *(("--without-pip",) if client == "uv" else ()),
+                str(native_workspace / ".venv"),
+            ],
+            check=True,
+            timeout=25,
+            capture_output=True,
+        )
+        grants = []
+        read_roots = [sys.base_prefix]
+        if client == "pip":
+            runtime = live_egress_clock.backend.installed_runtime_roots(python)
+            assert runtime is not None
+            roots, aliases = runtime
+            spellings = {target: alias for alias, _device, _inode, target in aliases}
+            read_roots = list(
+                dict.fromkeys((*read_roots, *(str(spellings.get(root, root)) for root in roots)))
+            )
+            shell = (
+                'PIP_CERT="$WORKSPACE_ROOT/fixture-ca.pem" '
+                '"$WORKSPACE_ROOT/.venv/bin/python" -B -m pip --disable-pip-version-check '
+                "--no-cache-dir install"
+            )
+        else:
+            uv = Path(_QUALIFICATION_UV)
+            monkeypatch.setenv("PATH", os.pathsep.join((str(uv.parent), os.defpath)))
+            lookup = json.loads(
+                live_egress_clock.registry.call(
+                    "resolve_executable",
+                    json.dumps({"name": [uv.name]}),
+                    interaction=live_egress_clock.interaction,
+                    instructions_manager=live_egress_clock.instructions,
+                )
+            )
+            assert lookup["ok"], lookup
+            grants = [item["grant_reference"] for item in lookup["result"]["executables"]]
+            shell = (
+                'SSL_CERT_FILE="$WORKSPACE_ROOT/fixture-ca.pem" '
+                f"{shlex.quote(str(uv))} --no-cache pip install "
+                '--python "$WORKSPACE_ROOT/.venv/bin/python"'
+            )
+        workers = []
+        for server in (index, artifacts):
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            workers.append(worker)
+        try:
+            result = live_egress_clock.call(
+                f'{shell} --index-url {index_origin}/simple --target "$WORKSPACE_ROOT/installed" '
+                "loop-egress-fixture==1.0.0",
+                egress_origins=[index_origin, artifact_origin],
+                executable_grant=grants,
+                read_roots=read_roots,
+                write_roots=[str(native_workspace)],
+                wait_seconds=30,
+            )
+            assert result["ok"], json.dumps(result)
+            assert result["result"]["boundary"] == "sandbox"
+            installed_file = native_workspace / "installed/loop_egress_fixture/__init__.py"
+            assert installed_file.read_bytes() == b'VALUE = "ok"\n'
+            assert (index.server_port, "/simple/loop-egress-fixture/") in transfers
+            assert (artifacts.server_port, f"/wheels/{wheel}") in transfers
+        finally:
+            for server, worker in zip((index, artifacts), workers, strict=True):
+                server.shutdown()
+                worker.join(timeout=3)
     live_egress_clock.host.run_host_command.assert_not_called()
 
 

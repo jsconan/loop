@@ -45,6 +45,7 @@ from loop import (
     ProcessBoundary,
     ProcessTarget,
     SessionTarget,
+    constants,
 )
 from loop.command_authorities import command_authorities
 from loop.execution.sandbox import SandboxRequest
@@ -54,6 +55,7 @@ from loop.permissions import (
     CommandInspection,
     CommandReviewStatus,
     LimitClassification,
+    NetworkOriginTarget,
     PermissionLoadFailure,
     PermissionNamespaceError,
     SandboxedCommandRule,
@@ -62,7 +64,8 @@ from loop.permissions import (
 )
 from loop.permissions import manager as manager_module
 from loop.permissions.managed import ManagedPolicyStore
-from loop.sandbox_catalog import SANDBOX_OPTIONS
+from loop.permissions.models import NetworkRequestFingerprint
+from loop.sandbox_catalog import SANDBOX_OPTIONS, WORKSPACE_SANDBOX_OPTIONS
 from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
 from loop.telemetry.policy import thaw
 from loop.utils import PathHolder, ShutdownRequested
@@ -324,6 +327,62 @@ def test_standalone_execution_retains_scratch_until_all_leases_settle(tmp_path):
         pass
     manager.close()
     assert not scratch.exists()
+
+
+def test_artifact_staging_is_outside_scratch_and_follows_a_protected_filesystem(
+    tmp_path, monkeypatch
+):
+    """Artifact publication uses only protected storage on the pinned destination device."""
+    namespace = tmp_path / "private"
+    scratch = namespace / "files"
+    scratch.mkdir(mode=0o700, parents=True)
+    with closing(PermissionManager(protected_host_roots=(namespace,))) as manager:
+        device = manager.temporary_directory.stat().st_dev
+        staging = manager.artifact_staging_directory(device)
+        assert staging.name == constants.APP_DIRECTORY.name
+        assert not staging.is_relative_to(manager.temporary_directory)
+        manager.bind_temporary_directory(PathHolder(scratch))
+        stat = Path.stat
+
+        def staging_device(path, *args, **kwargs):
+            """Model the manager's standalone area being on another device."""
+            if path == staging:
+                return SimpleNamespace(st_dev=device + 1)
+            return stat(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "stat", staging_device)
+            assert manager.artifact_staging_directory(device) == namespace
+            with pytest.raises(OSError, match="No protected artifact staging directory"):
+                manager.artifact_staging_directory(device + 2)
+
+
+def test_application_artifacts_keep_general_temporary_write_scope_eligible(tmp_path, monkeypatch):
+    """Keep unpublished bytes in already protected state without restricting unrelated paths."""
+    workspace, state, temporary = (
+        tmp_path / "workspace",
+        tmp_path / "state",
+        tmp_path / "temporary",
+    )
+    for directory in (workspace, state, temporary):
+        directory.mkdir(mode=0o700)
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    with pytest.raises(ValueError, match="beneath protected application storage"):
+        PermissionManager(
+            protected_host_roots=(state,),
+            artifact_staging_parent=temporary,
+        )
+    with closing(
+        PermissionManager(
+            workspace,
+            protected_host_roots=(state,),
+            artifact_staging_parent=state,
+        )
+    ) as manager:
+        staging = manager.artifact_staging_directory(state.stat().st_dev)
+        assert staging.is_relative_to(state)
+        assert manager.sandbox_write_root_limit(workspace, (temporary,)) is None
+        assert manager.sandbox_write_root_limit(workspace, (staging,)) is not None
 
 
 def test_bind_rejects_an_active_shared_command_authority(tmp_path):
@@ -2085,7 +2144,7 @@ def test_markerless_legacy_policy_migrates_missing_local_limit_as_deny(tmp_path)
 
     assert migrated.configuration.limits.deny_local_networks is True
     assert migrated.configuration.version == 10
-    assert migrated.configuration.backend_option_revisions.keys() == SANDBOX_OPTIONS.keys()
+    assert migrated.configuration.backend_option_revisions.keys() == WORKSPACE_SANDBOX_OPTIONS
     generation = migrated.configuration.namespace_generation
     assert path.with_name(f"{path.name}.{generation}.legacy.bak").read_bytes() == original
     assert any(
@@ -2475,7 +2534,7 @@ def test_marked_previous_workspace_schema_migrates_with_exact_backup(tmp_path, l
     migrated.require_policy_ready()
     assert migrated.configuration.version == 10
     assert migrated.configuration.namespace_generation == generation
-    assert migrated.configuration.backend_option_revisions.keys() == SANDBOX_OPTIONS.keys()
+    assert migrated.configuration.backend_option_revisions.keys() == WORKSPACE_SANDBOX_OPTIONS
     assert migrated.configuration.defaults[Action.FILESYSTEM_READ] is Decision.DENY
     assert not migrated.authorize_sandboxed_command(
         native_request(tmp_path, "pwd", read_roots=(), local_network=False), tool_id="run_command"
@@ -4128,6 +4187,20 @@ def test_host_gate_requires_trusted_setting_and_does_not_reset_with_policy(tmp_p
     manager.close()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_host_tool_availability_does_not_pause_an_active_egress_lease(tmp_path, enabled):
+    """Refreshing tool definitions stays read-only even while an installer settles."""
+    with closing(PermissionManager(tmp_path, allow_direct_host_execution=enabled)) as manager:
+        lease = Mock()
+        manager.bind_egress(manager.egress_policy_revision(), lease)
+
+        assert manager.host_tool_available("request_host_command") is enabled
+
+        lease.pause.assert_not_called()
+        lease.resume.assert_not_called()
+        lease.revoke_revision.assert_not_called()
+
+
 def test_revision_bound_host_rule_cancellation_during_policy_wait(tmp_path, policy_waits):
     """Cancelling a contended host approval leaves no remembered authority."""
     manager = PermissionManager(tmp_path)
@@ -4894,6 +4967,249 @@ def test_async_sandbox_approval_cancellation_settles_owned_work(tmp_path, cancel
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("choice", [None, *ApprovalChoice, "fail", "namespace", "changed"])
+def test_sandbox_origin_choices_use_existing_scope_and_preserve_live_authority(
+    tmp_path, monkeypatch, choice
+):
+    """Record human origin decisions and retain only exact rules and safe lease extensions."""
+    workspace_policy = tmp_path / "workspace.yaml"
+    user_policy = tmp_path / "user.yaml"
+    recorder = Mock()
+    manager = PermissionManager(
+        tmp_path,
+        configuration_path=workspace_policy,
+        user_configuration_path=user_policy,
+        recorder=recorder,
+    )
+    lease = Mock()
+    original = manager.egress_policy_revision()
+    manager.bind_egress(original, lease)
+    tool, origin = "run_command", "https://packages.example"
+    assert manager.sandbox_origin_review_policy(tool, origin, original).decision is Decision.ASK
+    selected = choice
+    if choice in {"fail", "namespace"}:
+
+        def refuse(_configuration, *, expired):
+            """Model a policy-store write failure without changing the configured policy."""
+            if choice == "namespace":
+                raise PermissionNamespaceError(workspace_policy, "Storage provenance changed.")
+            raise OSError("Policy cannot be stored")
+
+        monkeypatch.setattr(manager, "_persist", refuse)
+        selected = ApprovalChoice.WORKSPACE
+    elif choice == "changed":
+        manager.set_default(Action.NETWORK_REQUEST, Decision.DENY, scope=PolicyScope.SESSION)
+        selected = ApprovalChoice.ONCE
+    allowed = choice in {
+        ApprovalChoice.ONCE,
+        ApprovalChoice.SESSION,
+        ApprovalChoice.WORKSPACE,
+        ApprovalChoice.USER,
+    }
+    decision = manager.settle_sandbox_origin_review(tool, origin, original, selected)
+    if choice == "namespace":
+        assert decision.source == "persistence"
+        assert decision.reason.endswith("Repair the permission policy before retrying.")
+        recorder.record_authorization.assert_called_once_with(decision)
+    assert (decision.decision is Decision.ALLOW) is allowed
+    assert decision.prompted is (selected is not None)
+    assert decision.prompt == (f"Allow access to {origin}?" if selected is not None else None)
+    target = NetworkOriginTarget(origin=origin)
+    for scope, rules in (
+        (ApprovalChoice.SESSION, manager.session_rules),
+        (ApprovalChoice.WORKSPACE, manager.persistent_rules),
+        (ApprovalChoice.USER, manager.user_rules),
+    ):
+        assert [rule.target for rule in rules] == ([target] if choice is scope else [])
+    if allowed:
+        assert manager.try_egress_policy_revision(original) == original
+        lease.revoke_revision.assert_not_called()
+        if choice is not ApprovalChoice.ONCE:
+            assert (
+                manager.sandbox_origin_review_policy(tool, origin, original).decision
+                is Decision.ALLOW
+            )
+            assert (
+                manager.sandbox_origin_review_policy(
+                    tool, "https://other.example", original
+                ).decision
+                is Decision.ASK
+            )
+            assert (
+                manager.settle_sandbox_origin_review(tool, origin, original, None).decision
+                is Decision.ALLOW
+            )
+        manager.set_default(Action.NETWORK_REQUEST, Decision.DENY, scope=PolicyScope.SESSION)
+        lease.revoke_revision.assert_called_once()
+        assert manager.try_egress_policy_revision(original) != original
+    manager.close()
+
+
+@pytest.mark.parametrize("expiry", ["before", "pause", "storage", None])
+def test_origin_scope_is_committed_only_while_the_review_is_current(tmp_path, monkeypatch, expiry):
+    """Retirement leaves no durable origin rule and preserves unrelated egress."""
+    policy_path = tmp_path / "workspace.yaml"
+    with closing(PermissionManager(tmp_path, configuration_path=policy_path)) as manager:
+        revision = manager.egress_policy_revision()
+        lease = Mock()
+        manager.bind_egress(revision, lease)
+        origin = "https://packages.example"
+        storage_lock = manager._storage_lock
+        expired = expiry == "before"
+
+        @contextmanager
+        def lock(path):
+            """Retire the review just before the storage revision is checked."""
+            nonlocal expired
+            with storage_lock(path):
+                expired = expiry == "storage"
+                yield
+
+        def pause():
+            """Retire the review while pausing admission for unrelated leases."""
+            nonlocal expired
+            expired = expiry == "pause"
+            return True
+
+        lease.pause.side_effect = pause
+        monkeypatch.setattr(manager, "_storage_lock", lock)
+
+        result = manager.settle_sandbox_origin_review(
+            "run_command",
+            origin,
+            revision,
+            ApprovalChoice.WORKSPACE,
+            expired=lambda: expired,
+        )
+
+        if expiry is not None:
+            assert result.decision is Decision.DENY
+            assert result.source == "origin_review_expired"
+            assert result.installed_rule_ids == ()
+            assert manager.persistent_rules == ()
+            assert not policy_path.exists()
+        else:
+            assert result.decision is Decision.ALLOW
+            assert [rule.target.origin for rule in manager.persistent_rules] == [origin]
+        lease.revoke_revision.assert_not_called()
+        assert lease.resume.call_count == (expiry != "before")
+
+
+def test_origin_lookup_stops_waiting_for_a_revoking_policy_owner(tmp_path, monkeypatch):
+    """An expired origin lookup returns without waiting for the policy owner to unlock."""
+    with closing(PermissionManager(tmp_path)) as manager:
+        revision = manager.egress_policy_revision()
+        retired = Event()
+
+        def acquire(*, timeout):
+            """Retire the lease while a policy update owns the lock."""
+            assert 0 < timeout < 1
+            retired.set()
+            return False
+
+        lock = Mock()
+        lock.acquire.side_effect = acquire
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "_policy_lock", lock)
+            result = manager.settle_sandbox_origin_review(
+                "run_command",
+                "https://packages.example",
+                revision,
+                None,
+                defer_review=True,
+                expired=retired.is_set,
+            )
+
+        assert result.source == "origin_review_expired"
+        assert result.decision is Decision.DENY
+        lock.release.assert_not_called()
+
+
+def test_remembered_origin_reuse_and_hard_limits_are_recorded(tmp_path):
+    """Consecutive exact allows and duplicate approvals keep existing routes until a denial changes."""
+    recorder = Mock()
+    manager = PermissionManager(
+        tmp_path, configuration_path=tmp_path / "workspace.yaml", recorder=recorder
+    )
+    lease = Mock()
+    revision = manager.egress_policy_revision()
+    manager.bind_egress(revision, lease)
+    tool = "run_command"
+    hosts = ("https://packages.example", "https://artifacts.example")
+    for origin in (*hosts, hosts[0]):
+        assert (
+            manager.settle_sandbox_origin_review(
+                tool, origin, revision, ApprovalChoice.WORKSPACE
+            ).decision
+            is Decision.ALLOW
+        )
+    assert len(manager.persistent_rules) == 2
+    assert manager.egress_policy_revision() == revision + 2
+    assert manager.try_egress_policy_revision(revision) == revision
+    assert recorder.record_authorization.call_count == 3
+    lease.revoke_revision.assert_not_called()
+    assert manager.update_limit_values("network_origins", hosts[0], add=True)
+    lease.revoke_revision.assert_called_once()
+    decision = manager.sandbox_origin_review_policy(
+        tool, hosts[0], manager.egress_policy_revision()
+    )
+    assert decision.decision is Decision.DENY
+    assert decision.sources == ("boundary:mediated_egress",)
+    with pytest.raises(ValueError, match="requires an exact network origin"):
+        manager.add_rule(PermissionRule(decision=Decision.ALLOW), scope=ApprovalChoice.USER)
+    manager.close()
+
+
+def test_origin_approval_reports_saved_scope_after_failed_broker_ack(tmp_path):
+    """The active connection closes while a committed workspace decision remains available."""
+    recorder = Mock()
+    with closing(
+        PermissionManager(tmp_path, configuration_path=tmp_path / "policy.yaml", recorder=recorder)
+    ) as manager:
+        lease = Mock()
+        lease.resume.return_value = False
+        revision = manager.egress_policy_revision()
+        manager.bind_egress(revision, lease)
+        origin = "https://packages.example"
+        result = manager.settle_sandbox_origin_review(
+            "run_command", origin, revision, ApprovalChoice.WORKSPACE
+        )
+        assert result.decision is Decision.DENY
+        assert result.source == "egress_transition"
+        assert result.reason == "Origin approval saved. The connection could not continue."
+        assert result.installed_rule_ids == (manager.persistent_rules[0].id,)
+        assert result.prompted
+        assert result.prompt == f"Allow access to {origin}?"
+        recorder.record_authorization.assert_called_once_with(result)
+        lease.revoke_revision.assert_called_once()
+        assert (
+            manager.sandbox_origin_review_policy("run_command", origin, revision).decision
+            is Decision.DENY
+        )
+        assert (
+            manager.sandbox_origin_review_policy(
+                "run_command", origin, manager.egress_policy_revision()
+            ).decision
+            is Decision.ALLOW
+        )
+
+
+@pytest.mark.parametrize("yolo", [False, True])
+def test_unattended_origin_decision_requires_existing_authority(tmp_path, yolo):
+    """A broker distinguishes a pending human decision from an unattended deny."""
+    with closing(PermissionManager(tmp_path, yolo=yolo)) as manager:
+        arguments = ("run_command", "https://packages.example", manager.egress_policy_revision())
+        decision = manager.settle_sandbox_origin_review(*arguments, None, defer_review=True)
+        if yolo:
+            assert decision.decision is Decision.DENY
+            assert decision.policy.sources == ("mode:yolo",)
+        else:
+            assert decision is None
+            decision = manager.settle_sandbox_origin_review(*arguments, None)
+            assert decision.decision is Decision.DENY
+            assert decision.source == "headless"
+
+
 def test_native_network_still_requires_permission(tmp_path):
     """General network access stays outside the automatic workspace boundary."""
     manager = PermissionManager(tmp_path)
@@ -5152,6 +5468,20 @@ def test_sandbox_network_requires_enforceable_effective_limits(tmp_path):
     assert "network-origin limit" in manager.sandbox_network_limit("run_command")
     assert not manager.authorize_sandboxed_command(request, tool_id="run_command")
     assert interaction.prompt.call_count == 1
+
+
+def test_saved_origin_rule_keeps_general_network_grants_ineligible(tmp_path):
+    """A remembered mediated origin cannot become general native egress for that tool."""
+    tool, origin = "run_command", "https://packages.example"
+    manager = PermissionManager(tmp_path)
+    manager.set_limit("deny_private_networks", False, scope=PolicyScope.SESSION)
+    assert manager.sandbox_network_limit(tool) is None
+    original = manager.try_egress_policy_revision()
+    result = manager.settle_sandbox_origin_review(tool, origin, original, ApprovalChoice.SESSION)
+    assert result.decision is Decision.ALLOW
+    assert "origin" in manager.sandbox_network_limit(tool)
+    assert manager.sandbox_network_limit("another_tool") is None
+    assert manager.sandbox_origin_review_policy(tool, origin, original).decision is Decision.ALLOW
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -5913,9 +6243,16 @@ def test_recorded_similar_rule_requires_exact_consent_for_prepared_access(tmp_pa
     first = native_request(tmp_path, "git status")
     with closing(PermissionManager(tmp_path)) as initial:
         _, revision = initial.evaluate_with_revision(())
+        staging = initial.artifact_staging_directory(initial.temporary_directory.stat().st_dev)
         with initial.sandbox_attempt(first, revision, Event()) as bound:
             assert bound is not None
-            signature = bound.sandbox_command_signature(first.workspace_id)
+            durable = replace(
+                bound,
+                hard_denied_paths=tuple(
+                    path for path in bound.hard_denied_paths if path != staging
+                ),
+            )
+            signature = durable.sandbox_command_signature(first.workspace_id)
     configuration = UserPermissionConfiguration(
         sandboxed_command_rules=[
             SandboxedCommandRule(
@@ -6959,6 +7296,121 @@ def test_request_permission_displays_details_before_choices_and_proceed_prompt(t
     assert calls.mock_calls[1].args == ("Proceed?",)
 
 
+@pytest.mark.parametrize(
+    "moment", ["before", "pending", "late-answer", "accepted", "async-before", "async-late"]
+)
+def test_bounded_permission_review_never_remembers_a_stale_choice(tmp_path, moment):
+    """Time-limited questions retire with their owner and never save an answer after expiry."""
+    budget = [0.0 if moment in {"before", "async-before"} else 10.0]
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = PermissionManager(tmp_path, interaction=interaction)
+    operation = Operation(
+        tool_id="fetch_file",
+        action=Action.NETWORK_REQUEST,
+        target=NetworkTarget(url="https://files.example/item", origin="https://files.example"),
+    )
+
+    def scoped_prompt(_question, *, expired, intro, **_choices):
+        """Simulate a modal owned by the active authorization window."""
+        assert "https://files.example/item" in intro
+        assert not expired()
+        if moment == "accepted":
+            return ApprovalChoice.SESSION
+        budget[0] = 0.0
+        assert expired()
+        return "details" if moment == "pending" else ApprovalChoice.SESSION
+
+    async def late_answer(*_args, **_kwargs):
+        """Deliver a scoped answer after the owner's deadline."""
+        budget[0] = 0.0
+        return ApprovalChoice.SESSION
+
+    interaction.prompt_while = Mock(side_effect=scoped_prompt)
+    interaction.prompt_async.side_effect = late_answer
+    if moment.startswith("async-"):
+        result = asyncio.run(
+            manager.authorize_async((operation,), review_time_left=lambda: budget[0])
+        )
+    else:
+        result = manager.authorize((operation,), review_time_left=lambda: budget[0])
+    assert (result.decision is Decision.ALLOW) is (moment == "accepted")
+    assert bool(manager.session_rules) is (moment == "accepted")
+    assert interaction.prompt_while.call_count == (moment in {"pending", "late-answer", "accepted"})
+    assert interaction.prompt_async.await_count == (moment == "async-late")
+    interaction.prompt.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "expires_before_write"),
+    [
+        ("sync", False),
+        ("sync", True),
+        ("async", False),
+        ("async", True),
+        ("cancel-after-commit", False),
+    ],
+)
+def test_bounded_persistent_approval_checks_expiry_at_storage_boundary(
+    tmp_path, monkeypatch, mode, expires_before_write
+):
+    """Storage only commits live answers and reports any rule that already committed."""
+    budget = [10.0]
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt_while = Mock(return_value=ApprovalChoice.WORKSPACE)
+    interaction.prompt_async.return_value = ApprovalChoice.WORKSPACE
+    path = tmp_path / "permissions.yaml"
+    recorder = Mock()
+    manager = PermissionManager(tmp_path, configuration_path=path, interaction=interaction)
+    storage_lock = manager._storage_lock
+
+    @contextmanager
+    def lock(candidate_path):
+        """Expire the owner's budget just after acquiring or just before releasing storage."""
+        with storage_lock(candidate_path):
+            if expires_before_write:
+                budget[0] = 0.0
+            yield
+            budget[0] = 0.0
+
+    monkeypatch.setattr(manager, "_storage_lock", lock)
+    evaluate = manager.evaluate_async
+
+    async def evaluate_until_commit(operations):
+        """Simulate cancellation arriving during the policy check after an in-time commit."""
+        if path.exists():
+            raise asyncio.CancelledError()
+        return await evaluate(operations)
+
+    operations = (
+        operation(
+            Action.NETWORK_REQUEST,
+            target=NetworkTarget(url="https://files.example/item", origin="https://files.example"),
+        ),
+    )
+    options = {"review_time_left": lambda: budget[0], "recorder": recorder}
+    with closing(manager):
+        lease = Mock()
+        manager.bind_egress(manager.egress_policy_revision(), lease)
+        if mode == "sync":
+            result = manager.authorize(operations, **options)
+        elif mode == "cancel-after-commit":
+            monkeypatch.setattr(manager, "evaluate_async", evaluate_until_commit)
+            with pytest.raises(asyncio.CancelledError):
+                asyncio.run(manager.authorize_async(operations, **options))
+            result = recorder.record_authorization.call_args.args[0]
+        else:
+            result = asyncio.run(manager.authorize_async(operations, **options))
+        assert bool(manager.configuration.rules) is not expires_before_write
+        if expires_before_write:
+            lease.pause.assert_called_once()
+            lease.resume.assert_called_once()
+            lease.revoke_revision.assert_not_called()
+    assert path.exists() is not expires_before_write
+    assert (result.decision is Decision.DENY) is expires_before_write
+    assert bool(result.installed_rule_ids) is not expires_before_write
+    recorder.record_authorization.assert_called_once_with(result)
+
+
 def test_user_approval_persists_across_workspace_managers(tmp_path):
     """A remembered user approval authorizes its exact operation in another workspace."""
     user_path = tmp_path / "user" / "permissions.yaml"
@@ -7283,6 +7735,99 @@ def test_authorization_approves_one_complete_operation_set_and_records_policy(tm
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "scope", [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER]
+)
+def test_redirect_decision_records_keep_canonical_origin_and_exact_policy(
+    asynchronous, scope, tmp_path
+):
+    """A signed redirect is exact in policy without saving its URL in any scope or record."""
+    origin = "https://mirror.example"
+    exact = f"{origin}/private-path?signature=test-secret"
+    target = NetworkTarget(url=exact, origin=origin, display_origin_only=True)
+    planned = Operation(tool_id="fetch_file", action=Action.NETWORK_REQUEST, target=target)
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt.return_value = scope
+    interaction.prompt_async = AsyncMock(return_value=scope)
+    recorder = Mock()
+    audit_path = tmp_path / "audit.sqlite"
+    options = {
+        "configuration_path": tmp_path / "workspace.yaml",
+        "user_configuration_path": tmp_path / "user.yaml",
+    }
+    with closing(
+        PermissionManager(
+            tmp_path,
+            interaction=interaction,
+            recorder=recorder,
+            audit_path=audit_path,
+            workspace_id="workspace",
+            **options,
+        )
+    ) as manager:
+        result = (
+            asyncio.run(manager.authorize_async((planned,)))
+            if asynchronous
+            else manager.authorize((planned,))
+        )
+        assert result.operations[0].resource == exact
+        if scope is ApprovalChoice.SESSION:
+            (rule,) = manager.session_rules
+            stored = rule.model_dump_json()
+        else:
+            path = options[
+                "configuration_path"
+                if scope is ApprovalChoice.WORKSPACE
+                else "user_configuration_path"
+            ]
+            stored = path.read_text()
+            rule = PermissionRule.model_validate(load_yaml(stored)["rules"][0])
+        assert rule.target == NetworkRequestFingerprint.from_request(target)
+        assert "private-path" not in stored and "test-secret" not in stored
+        with ExitStack() as owners:
+            loaded = manager
+            if scope is not ApprovalChoice.SESSION:
+                loaded = owners.enter_context(closing(PermissionManager(tmp_path, **options)))
+            same = target.model_copy(update={"display_origin_only": False})
+            assert (
+                loaded.evaluate((planned.model_copy(update={"target": same}),)).decision
+                is Decision.ALLOW
+            )
+            for change in ({"url": f"{origin}/other"}, {"method": "POST"}, {"sends_body": True}):
+                altered = planned.model_copy(update={"target": target.model_copy(update=change)})
+                assert loaded.evaluate((altered,)).decision is Decision.ASK
+
+    record = recorder.record_authorization.call_args.args[0]
+    assert record.operations[0].resource == origin
+    assert origin in record.prompt
+    assert "private-path" not in record.model_dump_json()
+    with closing(sqlite3.connect(audit_path)) as connection:
+        row = connection.execute(
+            "SELECT payload_json FROM permission_audit_records WHERE event_name = ?",
+            ("permission.decided",),
+        ).fetchone()
+    assert row is not None
+    assert origin in row[0] and "test-secret" not in row[0]
+
+
+def test_artifact_publication_refuses_a_current_policy_recovery_state(tmp_path, monkeypatch):
+    """Existing permission cannot publish while the owning policy needs recovery."""
+    with closing(PermissionManager(tmp_path)) as manager:
+        target = manager.temporary_directory / "artifact"
+        creation = file_operation(Action.FILESYSTEM_CREATE, target)
+        recovery = PolicyDecision(
+            decision=Decision.DENY,
+            reason="Policy needs recovery.",
+            sources=("namespace:workspace:recovery_required",),
+        )
+        monkeypatch.setattr(manager, "_namespace_recovery_decision", lambda: recovery)
+        publish = Mock()
+        with pytest.raises(ProblemException, match="Policy needs recovery"):
+            manager.publish_artifact(target, (creation,), publish)
+        publish.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 def test_host_decision_records_omit_command_and_prompt(tmp_path, asynchronous):
     """Routine audit, trace, and session records retain decisions without host secrets."""
     audit_path = tmp_path / "audit.sqlite"
@@ -7542,14 +8087,14 @@ def test_async_remembered_approval_retries_after_concurrent_policy_update(tmp_pa
     pause_candidate = True
     candidate_writes = []
 
-    def delayed_candidate(path, configuration, revision):
+    def delayed_candidate(path, configuration, revision, expired):
         """Let one sync policy update commit before the async candidate is written."""
         nonlocal pause_candidate
         if pause_candidate:
             pause_candidate = False
             worker_started.set()
             release_worker.wait(timeout=2)
-        written = original_candidate(path, configuration, revision)
+        written = original_candidate(path, configuration, revision, expired)
         candidate_writes.append(written)
         return written
 
@@ -7660,9 +8205,9 @@ def test_async_remembered_approval_preserves_policy_changes_after_write(tmp_path
     original = manager._persist_configuration_candidate
     written = []
 
-    def write_then_update(path, configuration, revision):
+    def write_then_update(path, configuration, revision, expired):
         """Publish a restrictive update after the first candidate reaches disk."""
-        result = original(path, configuration, revision)
+        result = original(path, configuration, revision, expired)
         written.append(result)
         if len(written) == 1:
             manager.set_default(Action.FILESYSTEM_READ, Decision.DENY)
@@ -7698,9 +8243,9 @@ def test_async_remembered_approval_respects_deny_after_publication(tmp_path):
         target=NetworkTarget(url="https://example.com", origin="https://example.com"),
     )
 
-    def publish_then_deny(policy_path, configuration, revision):
+    def publish_then_deny(policy_path, configuration, revision, expired):
         """Install an explicit deny after the remembered approval is published."""
-        written = original(policy_path, configuration, revision)
+        written = original(policy_path, configuration, revision, expired)
         manager.add_rule(
             PermissionRule(
                 decision=Decision.DENY,
@@ -7737,14 +8282,14 @@ def test_async_remembered_approval_rechecks_a_new_deny_policy(tmp_path):
     original_candidate = manager._persist_configuration_candidate
     pause_candidate = True
 
-    def delayed_candidate(path, configuration, revision):
+    def delayed_candidate(path, configuration, revision, expired):
         """Commit an explicit deny while an approval snapshot is being written."""
         nonlocal pause_candidate
         if pause_candidate:
             pause_candidate = False
             worker_started.set()
             release_worker.wait(timeout=2)
-        return original_candidate(path, configuration, revision)
+        return original_candidate(path, configuration, revision, expired)
 
     manager._persist_configuration_candidate = delayed_candidate
     operation_set = (
@@ -7803,12 +8348,12 @@ def test_async_cancelled_stale_approval_does_not_retry_or_record_allow(tmp_path,
     original = manager._persist_configuration_candidate
     writes = []
 
-    def delayed_candidate(policy_path, configuration, revision):
+    def delayed_candidate(policy_path, configuration, revision, expired):
         """Pause the first candidate before its revision is checked."""
         if not writes:
             worker_started.set()
             assert release_worker.wait(timeout=3)
-        written = original(policy_path, configuration, revision)
+        written = original(policy_path, configuration, revision, expired)
         writes.append(written)
         return written
 
@@ -7939,7 +8484,7 @@ def test_async_remembered_approval_denies_when_policy_write_fails(tmp_path):
         interaction=interaction,
     )
 
-    def fail_persist(_path, _configuration, _revision):
+    def fail_persist(_path, _configuration, _revision, _expired):
         """Simulate an atomic policy-file write failure."""
         raise OSError("disk unavailable")
 
@@ -8071,9 +8616,9 @@ def test_async_remembered_approval_cancels_after_publication_while_policy_is_loc
     )
     original_candidate = manager._persist_configuration_candidate
 
-    def persist_then_hold_lock(path, configuration, revision):
+    def persist_then_hold_lock(path, configuration, revision, expired):
         """Acquire the policy lock in a peer thread after the worker publishes its snapshot."""
-        written = original_candidate(path, configuration, revision)
+        written = original_candidate(path, configuration, revision, expired)
 
         def hold_lock():
             """Hold the later policy check until the async caller has been cancelled."""
@@ -8158,9 +8703,9 @@ def test_async_remembered_approval_settles_cancelled_final_file_check(tmp_path):
     candidate = manager._persist_configuration_candidate
     boundary = manager._boundary_decision
 
-    def publish_candidate(policy_path, configuration, revision):
+    def publish_candidate(policy_path, configuration, revision, expired):
         """Mark completion of the real saved and published policy transaction."""
-        written = candidate(policy_path, configuration, revision)
+        written = candidate(policy_path, configuration, revision, expired)
         published.set()
         return written
 
@@ -8235,9 +8780,9 @@ def test_async_cancelled_final_check_settles_audit_after_repeated_cancellation(t
         manager._audit,
     )
 
-    def publish_candidate(policy_path, configuration, revision):
+    def publish_candidate(policy_path, configuration, revision, expired):
         """Mark the saved approval before its final policy check."""
-        written = candidate(policy_path, configuration, revision)
+        written = candidate(policy_path, configuration, revision, expired)
         published.set()
         return written
 
@@ -8310,9 +8855,9 @@ def test_async_recorder_failure_preserves_prior_cancellation(tmp_path, asynchron
     else:
         recorder.record_authorization.side_effect = failure
 
-    def publish_candidate(policy_path, configuration, revision):
+    def publish_candidate(policy_path, configuration, revision, expired):
         """Mark the saved rule before the final policy check."""
-        written = candidate(policy_path, configuration, revision)
+        written = candidate(policy_path, configuration, revision, expired)
         published.set()
         return written
 
@@ -8357,9 +8902,9 @@ def test_async_audit_failure_retains_note_on_first_cancellation(tmp_path):
     candidate, evaluate = manager._persist_configuration_candidate, manager.evaluate_async
     recorder = Mock()
 
-    def publish_candidate(path, configuration, revision):
+    def publish_candidate(path, configuration, revision, expired):
         """Mark the completed policy transaction."""
-        written = candidate(path, configuration, revision)
+        written = candidate(path, configuration, revision, expired)
         published.set()
         return written
 
@@ -8420,9 +8965,9 @@ def test_async_recorder_settles_during_second_cancellation(tmp_path, recorder_fa
     recorder = Mock()
     failure = OSError("private recorder detail")
 
-    def publish_candidate(path, configuration, revision):
+    def publish_candidate(path, configuration, revision, expired):
         """Mark the completed policy transaction."""
-        written = candidate(path, configuration, revision)
+        written = candidate(path, configuration, revision, expired)
         published.set()
         return written
 
@@ -8497,9 +9042,9 @@ def test_async_recorder_cancellation_retains_only_sanitized_notes(tmp_path, same
     recorder = Mock()
     recorder.record_authorization_async = AsyncMock(side_effect=later)
 
-    def publish_candidate(path, configuration, revision):
+    def publish_candidate(path, configuration, revision, expired):
         """Mark the completed policy transaction."""
-        written = candidate(path, configuration, revision)
+        written = candidate(path, configuration, revision, expired)
         published.set()
         return written
 
@@ -8573,9 +9118,9 @@ def test_sync_recorder_cancellation_cannot_forge_owned_diagnostics(tmp_path, con
     later.__cause__ = OSError("forged recorder cause")
     recorder = Mock()
 
-    def publish_candidate(path, configuration, revision):
+    def publish_candidate(path, configuration, revision, expired):
         """Mark the saved rule before the final policy check."""
-        written = candidate(path, configuration, revision)
+        written = candidate(path, configuration, revision, expired)
         published.set()
         return written
 
@@ -8641,9 +9186,9 @@ def test_audit_worker_cancellation_cannot_forge_owned_diagnostics(tmp_path):
     later.add_note("Permission audit also stopped with SecretToken123.")
     later.__cause__ = OSError("forged audit cause")
 
-    def publish_candidate(path, configuration, revision):
+    def publish_candidate(path, configuration, revision, expired):
         """Mark the saved rule before the final policy check."""
-        written = candidate(path, configuration, revision)
+        written = candidate(path, configuration, revision, expired)
         published.set()
         return written
 
@@ -8695,9 +9240,9 @@ def test_owned_cancellation_note_transfer_is_bounded_and_type_checked(tmp_path, 
 
     manager._audit_async = interrupted_audit
 
-    def publish_candidate(path, configuration, revision):
+    def publish_candidate(path, configuration, revision, expired):
         """Mark the completed policy transaction."""
-        written = candidate(path, configuration, revision)
+        written = candidate(path, configuration, revision, expired)
         published.set()
         return written
 
@@ -11037,6 +11582,15 @@ def test_permission_manager_configuration_path_and_recorder(tmp_path):
     assert in_memory.configuration_path is None
 
 
+def test_workspace_scope_for_limits_scope_to_the_bound_workspace(tmp_path):
+    """Nested paths use the bound workspace while external paths retain their own scope."""
+    manager = PermissionManager(tmp_path)
+
+    assert manager.workspace_scope_for(tmp_path / "nested") == tmp_path
+    assert manager.workspace_scope_for(tmp_path.parent) is None
+    assert PermissionManager().workspace_scope_for(tmp_path) is None
+
+
 def test_approval_prompt_anchors_a_workspace_rooted_target(tmp_path):
     """A prompt for the workspace root renders an explicit workspace anchor."""
     interaction = Mock(spec=Interaction)
@@ -11536,12 +12090,13 @@ def test_namespaced_policy_read_failure_requires_recovery(tmp_path, monkeypatch,
 
         return FailedReader()
 
-    monkeypatch.setattr(manager_module.os, "open", observe_open)
-    if operation == "fstat":
-        monkeypatch.setattr(manager_module.os, "fstat", inspect)
-    else:
-        monkeypatch.setattr(manager_module.os, "fdopen", open_stream)
-    manager.reload()
+    with monkeypatch.context() as patch:
+        patch.setattr(manager_module.os, "open", observe_open)
+        if operation == "fstat":
+            patch.setattr(manager_module.os, "fstat", inspect)
+        else:
+            patch.setattr(manager_module.os, "fdopen", open_stream)
+        manager.reload()
     with pytest.raises(PermissionNamespaceError, match="errno 5") as raised:
         manager.require_policy_ready()
     assert "synthetic-secret" not in str(raised.value)
@@ -11900,13 +12455,16 @@ def test_native_attempt_binds_current_hard_paths_and_cancels_on_tightening(tmp_p
 def test_managed_authority_loss_cancels_bound_native_attempt(tmp_path):
     """Managed hard paths are frozen and an invalid managed source requests active cleanup."""
     denied = tmp_path / "designated"
-    store = managed_store(tmp_path, hard_denied_paths=(str(denied),))
+    store = managed_store(
+        tmp_path, hard_denied_paths=(str(denied),), forbidden_backend_options=("http_proxy",)
+    )
     manager = PermissionManager(tmp_path, managed_policy_store=store)
     cancellation = Event()
     with manager.sandbox_attempt(
         native_request(tmp_path), manager.egress_policy_revision(), cancellation
     ) as bound:
         assert denied in bound.hard_denied_paths
+        assert bound.forbidden_backend_options == ("http_proxy",)
         (store.directory / "managed-policy.json").write_text("invalid")
         with pytest.raises(OSError, match="managed policy is unavailable"):
             manager.egress_policy_revision()

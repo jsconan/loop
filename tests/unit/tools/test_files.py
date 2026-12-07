@@ -138,11 +138,13 @@ def search_text(path, query, **options):
     )
 
 
-def list_folder(path, entry_type="all", recursive=False):
+def list_folder(path, entry_type="all", recursive=False, **options):
     """Dispatch the context-aware folder-listing tool."""
     result = tool_registry.call(
         "list_folder",
-        json.dumps({"path": str(path), "entry_type": entry_type, "recursive": recursive}),
+        json.dumps(
+            {"path": str(path), "entry_type": entry_type, "recursive": recursive, **options}
+        ),
         interaction=ConsoleInteraction(),
     )
     payload = json.loads(result)
@@ -188,6 +190,25 @@ def test_list_folder_recursively_returns_relative_paths(tmp_path):
         {"path": "nested/child.txt", "type": "file"},
         {"path": "nested/deeper", "type": "folder"},
         {"path": "root.txt", "type": "file"},
+    ]
+
+
+def test_list_folder_filters_visible_entry_spellings_with_git_globs(tmp_path):
+    """Globs narrow discovery by displayed name and keep ignore and hard policies in force."""
+    (tmp_path / ".gitignore").write_text("ignored.cfg\n", encoding="utf-8")
+    (tmp_path / ".env").touch()
+    (tmp_path / "ignored.cfg").touch()
+    ordinary = tmp_path / "payload.txt"
+    ordinary.touch()
+    configs = tmp_path / "config"
+    configs.mkdir()
+    (configs / "selected.cfg").touch()
+    (configs / "alias.cfg").symlink_to(ordinary)
+    (configs / "blocked.cfg").symlink_to(tmp_path / ".env")
+
+    assert list_folder(tmp_path, "files", recursive=True, include=["*.cfg", ".env"]) == [
+        {"path": "config/alias.cfg", "type": "file"},
+        {"path": "config/selected.cfg", "type": "file"},
     ]
 
 
@@ -237,6 +258,36 @@ def test_list_folder_rejects_ignored_folder_as_traversal_root(tmp_path):
 
     assert problem(git_result)["code"] == "tool.denied"
     assert problem(private_result)["code"] == "filesystem.path_ignored"
+
+
+def test_list_folder_rejects_descendants_of_an_ignored_nested_checkout(tmp_path):
+    """Selecting an inner repository path still applies the enclosing workspace rules."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".agentignore").write_text("generated/\n", encoding="utf-8")
+    nested = tmp_path / "generated" / "dependency"
+    (nested / ".git").mkdir(parents=True)
+    (nested / "src").mkdir()
+    (nested / "src" / "data.txt").touch()
+
+    result = list_folder(nested / "src")
+
+    assert problem(result)["code"] == "filesystem.path_ignored"
+
+
+def test_list_folder_inherits_workspace_ignores_inside_a_visible_nested_checkout(tmp_path):
+    """A visible inner checkout remains listable with both levels of ignore rules."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".agentignore").write_text("*.local\n", encoding="utf-8")
+    nested = tmp_path / "project"
+    (nested / ".git").mkdir(parents=True)
+    (nested / ".gitignore").write_text("*.cache\n", encoding="utf-8")
+    for name in ("generated.cache", "machine.local", "source.txt"):
+        (nested / name).touch()
+
+    assert list_folder(nested) == [
+        {"path": ".gitignore", "type": "file"},
+        {"path": "source.txt", "type": "file"},
+    ]
 
 
 def test_list_folder_retains_tool_level_ignored_path_protection(tmp_path):
@@ -719,8 +770,19 @@ def test_read_text_file_supports_line_pages_and_line_continuations(tmp_path):
     assert first["content"] == "one\ntwø\n"
     assert first["truncation_reason"] == "lines"
     assert first["next_start_line"] == 3
+    assert first["next_tool_call"] == {
+        "name": "read_text_file",
+        "arguments": {
+            "path": str(source),
+            "start_line": 3,
+            "start_byte": None,
+            "max_lines": 2,
+            "max_bytes": 100,
+        },
+    }
     assert second["content"] == "three\nfour\n"
     assert second["start_line"] == 3
+    assert "next_tool_call" not in second
 
 
 @pytest.mark.parametrize("start_byte", [None, 0])
@@ -768,6 +830,23 @@ def test_read_text_file_automatically_pages_oversized_lines(tmp_path):
     for name in ("start_line", "start_byte", "max_lines"):
         description = definition.parameters["properties"][name]["description"]
         assert "JSON null (unquoted)" in description
+
+
+def test_read_text_file_byte_page_supplies_arguments_that_can_be_replayed(tmp_path):
+    """A byte continuation can be sent as issued without conflicting line selectors."""
+    source = tmp_path / "content.txt"
+    source.write_text("first\nlater\n", encoding="utf-8")
+    first = json.loads(read_text_file(source, start_byte=0, max_bytes=6))
+    followup = first["next_tool_call"]
+
+    assert followup["arguments"]["start_line"] is None
+    assert followup["arguments"]["start_byte"] == 6
+    page = json.loads(
+        tool_registry.call(
+            followup["name"], json.dumps(followup["arguments"]), interaction=ConsoleInteraction()
+        )
+    )
+    assert page["result"]["content"] == "later\n"
 
 
 @pytest.mark.parametrize("spelling", ["None", "nOnE", "null", "NULL"])
@@ -1030,6 +1109,27 @@ def test_search_text_finds_literal_unicode_with_smart_case_and_context(tmp_path,
     assert engine.call_args.kwargs["context_lines"] == 1
 
 
+def test_search_text_accepts_twenty_context_lines(tmp_path):
+    """A public search can retrieve a wider neighborhood in the same tool call."""
+    source = tmp_path / "source.txt"
+    source.write_text("before\n" * 20 + "needle\n" + "after\n" * 20)
+    registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=PermissionManager(tmp_path))
+
+    result = json.loads(
+        registry.call(
+            "search_text",
+            json.dumps({"path": str(source), "query": "needle", "context_lines": 20}),
+        )
+    )
+
+    assert result["ok"]
+    assert not result["result"]["truncated"]
+    assert [row["line"] for row in result["result"]["matches"][0]["context"]] == [
+        *range(1, 21),
+        *range(22, 42),
+    ]
+
+
 def test_public_search_ignores_forged_virtual_environment_ripgrep(tmp_path, monkeypatch):
     """An unverified virtual environment helper cannot forge public search results."""
     source = tmp_path / "source.txt"
@@ -1260,6 +1360,20 @@ def test_search_text_skips_binary_and_ignored_content(tmp_path, monkeypatch):
     assert tmp_path / "ignored.txt" not in searched
     assert tmp_path / "binary.dat" not in searched
     assert tmp_path / "linked.txt" not in searched
+
+
+def test_search_text_rejects_files_inside_an_ignored_nested_checkout(tmp_path):
+    """An inner checkout cannot reopen model-facing search of excluded workspace data."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".agentignore").write_text("generated/\n", encoding="utf-8")
+    nested = tmp_path / "generated" / "dependency"
+    (nested / ".git").mkdir(parents=True)
+    data = nested / "data.txt"
+    data.write_text("local analysis data\n", encoding="utf-8")
+
+    result = search_text(data, "analysis")
+
+    assert problem(result)["code"] == "filesystem.path_ignored"
 
 
 def test_search_text_reports_empty_missing_invalid_and_unavailable_searches(tmp_path, monkeypatch):
@@ -2457,8 +2571,9 @@ def test_search_binds_a_symbolic_selection_to_its_authorized_identity(tmp_path, 
     assert "Could not search text" in caplog.text
 
 
-def test_cached_search_retains_its_original_symbolic_selection(tmp_path):
+def test_cached_search_retains_its_original_symbolic_selection(tmp_path, monkeypatch):
     """Cached provenance includes the authorized spelling as well as resolved file sources."""
+    monkeypatch.setattr(constants, "MAX_TOOL_RESULT_BYTES", 4096)
     source = tmp_path / "source"
     source.write_text(("needle " + '"' * 300 + "\n") * 100, encoding="utf-8")
     alias = tmp_path / "alias"

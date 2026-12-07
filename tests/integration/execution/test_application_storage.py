@@ -14,6 +14,7 @@ from loop import SessionManager, SQLiteSessionStore
 from loop.application.paths import ApplicationPaths
 from loop.execution import CommandExecutionService
 from loop.execution.sandbox import UnavailableSandboxBackend, select_sandbox_backend
+from loop.execution.sandbox.macos import backend as macos_backend
 from loop.execution.sandbox.macos.backend import MacOSSeatbeltBackend
 from loop.instructions import InstructionsManager, RuntimeEnvironment
 from loop.interaction import Interaction
@@ -37,6 +38,8 @@ def application_command(native_directory, request, monkeypatch):
             f"Set LOOP_NATIVE_{_NATIVE_PLATFORM}_TEST={_NATIVE_MODE} for native qualification"
         )
     root = native_directory("/private/tmp" if sys.platform == "darwin" else "/tmp")
+    if sys.platform == "darwin":
+        monkeypatch.setattr(macos_backend, "_PRIVATE_TEMP_ROOT", root)
     checkout = root / "checkout"
     checkout.mkdir()
     home = root / "home"

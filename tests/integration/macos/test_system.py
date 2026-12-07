@@ -248,12 +248,15 @@ def test_successful_command_keeps_buffered_denials_optional(
     output = result["result"]
     assert output["exit_code"] == 0
     assert output["stdout"]["content"] == output["stderr"]["content"] == ""
-    evidence = output["sandbox_diagnostics"]
+    assert "denial_candidates" not in output["sandbox_diagnostics"]
+    assert "candidate_note" not in output["sandbox_diagnostics"]
+    jobs = public_command.call(name="inspect_command_jobs")["result"]["jobs"]
+    evidence = jobs[0]["result"]["metadata"]["sandbox_diagnostics"]
     assert evidence["collection"] == ("available" if diagnostics == "live" else diagnostics)
     assert evidence["observations_may_be_incomplete"]
     if diagnostics == "live":
         assert evidence["denial_candidates"][0]["attribution"] == "unknown"
-        assert "do not establish failure" in evidence["candidate_note"]
+        assert "Include unattributed records only when requested." in evidence["candidate_note"]
     else:
         assert not evidence["denial_candidates"]
     assert (native_workspace / "count").read_text() == "x"
@@ -274,6 +277,11 @@ def test_public_command_reports_unverified_diagnostic_candidates(
         macos_backend.SeatbeltDiagnosticService,
         "monitor",
         lambda *_args: None if diagnostics == "unavailable" else monitor,
+    )
+    monkeypatch.setattr(
+        macos_backend.SeatbeltDiagnosticService,
+        "directory_probe_pending",
+        lambda _service: diagnostics == "live",
     )
     monkeypatch.setattr(
         macos_backend,
@@ -3057,11 +3065,16 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
         if full_project:
             assert uv_name in denial
         else:
-            missing_tool = {
+            denied_paths = {
                 f"make: {uv_name}: No such file or directory",
                 f"make: {uv_name}: Operation not permitted",
+                (
+                    f"  cause: failed to canonicalize path `{Path(sys.prefix).resolve()}/bin/python`: "
+                    "Operation not permitted (os error 1)"
+                ),
             }
-            assert missing_tool.intersection(denial.splitlines()), denial
+            assert denied_paths.intersection(denial.splitlines()), denial
+        assert not list(scratch.rglob(".coverage"))
         direct_test = (
             "tests/unit/agent/test_runner.py -k prepares_env_interpreter"
             if full_project

@@ -25,7 +25,7 @@ The platform integration suites are organized by behavior:
 | `macos/test_writers.py` | Detached fork/spawn confinement, retained mmap and SQLite WAL resources, native ACL rejection and distinct-account access controls |
 | `macos/test_system.py` | Public command dispatch, canonical paths across scripts/subprocesses/file tools, destination-aware redirection and Git authorization, sandbox-only refusal, scratch authority, small and large POSIX here-documents, output bounds and registration aliases |
 | `macos/test_command_jobs.py` | Public supervised continuation, live ordered output, session ownership, cancellation, interactive PTY controls, inner and foreign terminal isolation, descriptor receipt, and finite long-running commands |
-| `macos/test_mediated_egress.py` | Public macOS Unix-SOCKS mediation, cross-attempt confinement, routed HTTP(S) and Git clients, and client compatibility |
+| `macos/test_mediated_egress.py` | Public macOS Unix-SOCKS mediation, cross-attempt confinement, routed HTTP(S) and Git clients, cold uv and pip downloads from owned TLS endpoints, and TLS results and chains through native copy and legacy APIs |
 | `macos/test_search.py` | Public search, Unicode columns, regex, binary handling, result bounds, executable lookup and outside symlinks |
 | `linux/test_host.py` | Trusted host and installed-tool discovery |
 | `linux/test_seccomp.py` | Native ABI and seccomp behavior |

@@ -22,6 +22,8 @@ from .models import (
     Decision,
     HostCommandRule,
     LimitClassification,
+    NetworkOriginTarget,
+    NetworkRequestFingerprint,
     PermissionConfiguration,
     PermissionConfigurationError,
     PermissionLoadResult,
@@ -1012,6 +1014,7 @@ class PermissionCommands:
         context: CommandContext,
         arguments: tuple[str, ...],
     ) -> None:
+        """Create or remove the selected scoped rule."""
         manager = self._permission_manager
         if 3 <= len(arguments) <= 7 and arguments[0] == "add":
             _, raw_scope, raw_decision, *matchers = arguments
@@ -1019,13 +1022,22 @@ class PermissionCommands:
             raw_action = matchers[1] if len(matchers) >= 2 else "*"
             resource = matchers[2] if len(matchers) >= 3 else "*"
             description = matchers[3:]
-            scope = PolicyScope(raw_scope)
+            scope = (
+                ApprovalChoice.USER if raw_scope == ApprovalChoice.USER else PolicyScope(raw_scope)
+            )
+            action = None if raw_action == "*" else Action(raw_action)
+            target = (
+                NetworkOriginTarget(origin=resource.removeprefix("origin="))
+                if action is Action.NETWORK_REQUEST and resource.startswith("origin=")
+                else None
+            )
             rule = PermissionRule(
                 decision=Decision(raw_decision),
                 tool=tool,
-                action=None if raw_action == "*" else Action(raw_action),
-                resource=None if resource == "*" else resource,
+                action=action,
+                resource=None if target is not None or resource == "*" else resource,
                 description=description[0] if description else None,
+                target=target,
             )
             if (
                 self._is_broad_rule(rule)
@@ -1042,7 +1054,9 @@ class PermissionCommands:
             return
         if len(arguments) == 3 and arguments[0] == "remove":
             _, raw_scope, rule_id = arguments
-            scope = PolicyScope(raw_scope)
+            scope = (
+                ApprovalChoice.USER if raw_scope == ApprovalChoice.USER else PolicyScope(raw_scope)
+            )
             if manager.remove_rule(rule_id, scope=scope):
                 context.interaction.info(f"Removed {scope.value} permission rule {rule_id}.")
             else:
@@ -1055,17 +1069,21 @@ class PermissionCommands:
     @staticmethod
     def _is_broad_rule(rule: PermissionRule) -> bool:
         """Return whether any rule matcher selects every possible value."""
-        return rule.tool == "*" or rule.action is None or rule.resource is None
+        return (
+            rule.tool == "*"
+            or rule.action is None
+            or (rule.resource is None and rule.target is None)
+        )
 
     @staticmethod
-    def _broad_rule_prompt(rule: PermissionRule, scope: PolicyScope) -> str:
+    def _broad_rule_prompt(rule: PermissionRule, scope: PolicyScope | ApprovalChoice) -> str:
         """Describe a broad rule and its wildcard dimensions for confirmation."""
         wildcards = []
         if rule.tool == "*":
             wildcards.append("tool")
         if rule.action is None:
             wildcards.append("action")
-        if rule.resource is None:
+        if rule.resource is None and rule.target is None:
             wildcards.append("resource")
         return (
             f"This {scope.value} {rule.decision.value} rule matches every "
@@ -1108,7 +1126,11 @@ class PermissionCommands:
             exact = ""
             details = rule.description or ""
             if isinstance(rule, PermissionRule):
-                if rule.target is not None:
+                if isinstance(rule.target, NetworkOriginTarget):
+                    target = "origin=" + rule.target.origin
+                elif isinstance(rule.target, NetworkRequestFingerprint):
+                    target = f"Exact request to {rule.target.origin} (SHA-256 {rule.target.digest})"
+                elif rule.target is not None:
                     target = rule.target.model_dump_json(exclude_none=True)
                 if rule.tool_exact:
                     exact = " (exact)"
@@ -1346,26 +1368,31 @@ class PermissionCommands:
             values=decisions, children={item.value: tool for item in decisions}
         )
         scoped_decision = CommandCompletion(
-            values=scopes,
-            children={scope.value: decision for scope in PolicyScope},
+            values=approval_scopes,
+            children={scope.value: decision for scope in _APPROVAL_SCOPES},
         )
         rule = CommandCompletion(
             values=(
                 CompletionValue("list", "List rules in all scopes or one selected scope."),
-                CompletionValue("add", "Create a workspace or session policy rule."),
+                CompletionValue(
+                    "add", "Create a scoped policy rule. User rules need exact origins."
+                ),
                 CompletionValue("remove", "Remove an existing scoped rule by identifier."),
             ),
             children={
                 "list": CommandCompletion(values=approval_scopes),
                 "add": scoped_decision,
                 "remove": CommandCompletion(
-                    values=scopes,
+                    values=approval_scopes,
                     children={
                         PolicyScope.WORKSPACE.value: CommandCompletion(
                             provider=self._workspace_rule_values
                         ),
                         PolicyScope.SESSION.value: CommandCompletion(
                             provider=self._session_rule_values
+                        ),
+                        ApprovalChoice.USER.value: CommandCompletion(
+                            provider=self._user_rule_values
                         ),
                     },
                 ),
@@ -1794,6 +1821,10 @@ class PermissionCommands:
     def _session_rule_values(self) -> tuple[CompletionValue, ...]:
         return tuple(self._rule_value(rule) for rule in self._permission_manager.session_rules)
 
+    def _user_rule_values(self) -> tuple[CompletionValue, ...]:
+        """List identifiers of rules that can be removed from user policy."""
+        return tuple(self._rule_value(rule) for rule in self._permission_manager.user_rules)
+
     def _preset_values(self) -> tuple[CompletionValue, ...]:
         """Return completion values for the immutable preset catalog."""
         return tuple(
@@ -1925,8 +1956,9 @@ class PermissionCommands:
             "explain <tool> <action> <resource> | default set <workspace|session> <action> "
             "<decision> | default reset <workspace|session> <action> | "
             "default list [workspace|session] | rule add "
-            "<workspace|session> <decision> [tool|*] [action|*] [resource|*] [description] | "
-            "rule [list [workspace|user|session]] | rule remove <workspace|session> <rule-id> | "
+            "<workspace|user|session> <decision> [tool|*] [action|*] [resource|*] [description] | "
+            "rule [list [workspace|user|session]] | "
+            "rule remove <workspace|user|session> <rule-id> | "
             "sandbox list [workspace|user|session] | "
             "sandbox remove <session|workspace|user> <rule-id> | "
             "sandbox workspace-write [on|off] | "
@@ -1969,6 +2001,9 @@ class PermissionCommands:
             "## Change policy\n\n"
             "- Defaults choose allow, ask, or deny by action. Rules match tools, actions, "
             "and resources. Boundaries restrict reachable roots, origins, and host processes.\n"
+            "- `/permissions rule add user allow run_command network.request "
+            "origin=https://packages.example.org` saves one exact command destination. "
+            "Use `workspace` or `session` for narrower rules.\n"
             "- `/permissions preset diff workspace supervised` previews a preset replacement. "
             "Replacing defaults and rules requires confirmation.\n"
             "- `/permissions initialize user <identity>` requires an absent policy and backup "

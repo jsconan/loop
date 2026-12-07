@@ -944,9 +944,9 @@ def test_async_persistent_approval_is_visible_with_its_saved_revision(tmp_path, 
     release = threading.Event()
     original = manager._persist_configuration_candidate
 
-    def pause_completed_write(policy_path, configuration, revision):
+    def pause_completed_write(policy_path, configuration, revision, expired):
         """Hold the caller after the real worker has saved the policy."""
-        written = original(policy_path, configuration, revision)
+        written = original(policy_path, configuration, revision, expired)
         saved.set()
         if not release.wait(timeout=5):
             raise TimeoutError("The controlled policy observer did not finish.")

@@ -150,6 +150,50 @@ def test_get_agents_files_respects_nested_ignore_rules(tmp_path):
     assert get_agents_files(nested) == [(project / "AGENTS.md").resolve()]
 
 
+def test_get_agents_files_does_not_inspect_unrelated_generated_files(tmp_path, monkeypatch):
+    """An inaccessible generated file cannot prevent discovery of applicable instructions."""
+    source = tmp_path / "src"
+    source.mkdir()
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".agentignore").write_text("/generated/\n", encoding="utf-8")
+    generated = tmp_path / "generated" / "vendor"
+    generated.mkdir(parents=True)
+    packaged = generated / "AGENTS.md"
+    packaged.touch()
+    root = tmp_path / "AGENTS.md"
+    root.touch()
+    nested = source / "AGENTS.md"
+    nested.touch()
+    is_file = Path.is_file
+
+    def check_file(path, *args, **kwargs):
+        """Simulate an inaccessible generated file on a separate filesystem."""
+        if path == packaged:
+            raise PermissionError(path)
+        return is_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", check_file)
+
+    assert get_agents_files(source) == [root.resolve(), nested.resolve()]
+
+
+def test_get_agents_files_keeps_links_within_the_visible_project(tmp_path):
+    """Instruction aliases resolve inside the visible project and skip external data."""
+    project = tmp_path / "project"
+    nested = project / "src"
+    nested.mkdir(parents=True)
+    (project / ".git").mkdir()
+    local = project / "guidance.md"
+    local.touch()
+    external = tmp_path / "generated" / "AGENTS.md"
+    external.parent.mkdir()
+    external.touch()
+    (project / "AGENTS.md").symlink_to(local)
+    (nested / "AGENTS.md").symlink_to(external)
+
+    assert get_agents_files(nested) == [local.resolve()]
+
+
 def test_load_agents_instructions_accumulates_only_agents_files_in_scope(tmp_path):
     """Instructions accumulate in scope order and ignore other agent filenames."""
     project = tmp_path / "project"

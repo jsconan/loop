@@ -1,8 +1,10 @@
 """Define independently injectable mention capabilities."""
 
 import asyncio
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from mimetypes import guess_type
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from ..errors import Problem
 from ..instructions import InstructionsManager
 from ..instructions.models import SkillOperationError
 from ..models import ContextReference, ContextReferenceKind
+from ..permissions import Action, PermissionManager, PermissionNamespaceError
 from ..utils import (
     PathReference,
     content_identity,
@@ -151,6 +154,7 @@ class ProjectPathMentionHandler(MentionHandler):
     Args:
         working_directory (PathReference): Current project-directory reference.
         marker (str): Marker introducing project paths. Defaults to ``@``.
+        permission_manager (PermissionManager): Authority for attachment reads and listings.
         sync_blocking_runner (Callable[..., Any] | None): Bounded worker for synchronous UI
             completion. Defaults to direct traversal for standalone handlers.
         async_blocking_runner (Callable[..., Awaitable[Any]] | None): Bounded worker for async
@@ -158,6 +162,7 @@ class ProjectPathMentionHandler(MentionHandler):
     """
 
     _working_directory: PathReference
+    _permission_manager: PermissionManager
     _marker: str
     _completion_adapter: ProjectPathCompletionAdapter
     _async_blocking_runner: Callable[..., Awaitable[Any]] | None
@@ -167,10 +172,12 @@ class ProjectPathMentionHandler(MentionHandler):
         working_directory: PathReference,
         marker: str = constants.DEFAULT_PATH_MARKER,
         *,
+        permission_manager: PermissionManager,
         sync_blocking_runner: Callable[..., Any] | None = None,
         async_blocking_runner: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self._working_directory = working_directory
+        self._permission_manager = permission_manager
         self._marker = marker
         self._async_blocking_runner = async_blocking_runner
         self._completion_adapter = ProjectPathCompletionAdapter(
@@ -330,38 +337,45 @@ class ProjectPathMentionHandler(MentionHandler):
             raise ValueError("Working directory changed while resolving mentioned paths.")
         return self._build_references(sources, ignore_invalid=ignore_invalid)
 
-    @staticmethod
     def _read_mentioned_paths(
+        self,
         root: Path,
         values: tuple[str, ...],
         ignore_invalid: bool,
     ) -> tuple[tuple[ContextReferenceKind, str, str | bytes], ...]:
-        """Read bounded path snapshots using only detached inputs."""
+        """Read bounded snapshots within the selected directory and current file policy."""
         root = root.resolve()
+        scope = self._permission_manager.workspace_scope_for(root) or root
         sources = []
         resolved_paths = set()
         for value in dict.fromkeys(values):
             try:
-                path = (root / value.rstrip("/")).resolve()
+                requested = root / value.rstrip("/")
+                path = requested.resolve()
                 if not path.is_relative_to(root):
                     raise ValueError(f"Mentioned path '{value}' escapes the project.")
-                if not path.exists() or is_path_ignored(path, root):
+                if not path.exists() or is_path_ignored(path, scope, read_ignore=self._read_ignore):
                     raise ValueError(f"Mentioned path '{value}' is unavailable.")
                 if path in resolved_paths:
                     continue
                 if path.is_dir():
+                    allowed = partial(self._can_inspect, action=Action.FILESYSTEM_LIST)
+                    if not allowed(requested):
+                        raise PermissionError(f"Cannot attach directory '{value}'.")
                     content = "\n".join(
                         child.relative_to(path).as_posix() + ("/" if child.is_dir() else "")
-                        for child in iter_visible_paths(path)
+                        for child in iter_visible_paths(
+                            path,
+                            root=scope,
+                            read_ignore=self._read_ignore,
+                            allowed=allowed,
+                        )
                     )
+                    if not allowed(requested):
+                        raise PermissionError(f"Cannot attach directory '{value}'.")
                     kind = "directory"
                 elif path.is_file():
-                    if path.stat().st_size > constants.MAX_FETCH_BYTES:
-                        raise ValueError(
-                            f"Mentioned path '{value}' exceeds the "
-                            f"{constants.MAX_FETCH_BYTES}-byte snapshot limit."
-                        )
-                    encoded = path.read_bytes()
+                    encoded = self._read_snapshot(requested, path, value)
                     if b"\0" in encoded:
                         content = encoded
                     else:
@@ -378,6 +392,8 @@ class ProjectPathMentionHandler(MentionHandler):
                         f"Mentioned path '{value}' exceeds the "
                         f"{constants.MAX_FETCH_BYTES}-byte snapshot limit."
                     )
+            except PermissionNamespaceError as error:
+                raise PermissionError("Workspace file permissions are unavailable.") from error
             except (OSError, UnicodeError, ValueError):
                 if ignore_invalid:
                     continue
@@ -385,6 +401,42 @@ class ProjectPathMentionHandler(MentionHandler):
             resolved_paths.add(path)
             sources.append((kind, value, content))
         return tuple(sources)
+
+    def _can_inspect(self, path: Path, *, action: Action) -> bool:
+        """Apply the same read or listing policy as the matching file tool."""
+        return self._permission_manager.can_inspect_file(
+            path,
+            tool_id="list_folder" if action is Action.FILESYSTEM_LIST else "read_text_file",
+            action=action,
+            approved_root=None,
+        )
+
+    def _read_ignore(self, path: Path) -> str | None:
+        """Open an existing supporting ignore file through the normal read authority."""
+        if not path.is_file():
+            return None
+        _, descriptor = self._permission_manager.open_read_file(path)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+            return stream.read()
+
+    def _read_snapshot(self, requested: Path, expected: Path, value: str) -> bytes:
+        """Read the selected file without following a changed target or exceeding the limit."""
+        selected, descriptor = self._permission_manager.open_read_file(requested)
+        with os.fdopen(descriptor, "rb") as stream:
+            if selected != expected:
+                raise PermissionError(f"Mentioned path '{value}' changed while opening.")
+            limit = constants.MAX_FETCH_BYTES
+            if os.fstat(stream.fileno()).st_size > limit:
+                raise ValueError(
+                    f"Mentioned path '{value}' exceeds the {limit}-byte snapshot limit."
+                )
+            content = stream.read(limit + 1)
+        if requested.resolve() != expected or not self._can_inspect(
+            requested,
+            action=Action.FILESYSTEM_READ,
+        ):
+            raise PermissionError(f"Cannot attach file '{value}'.")
+        return content
 
     def _build_references(
         self,

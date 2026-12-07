@@ -1499,7 +1499,8 @@ def test_runtime_services_schema_tracks_current_backend_and_policy():
             {"type": "null"},
         ]
         assert "process_pools: Use process pools for parallel work" in field["description"]
-        assert "POSIX named semaphores for interprocess synchronization" in field["description"]
+        assert "private by default for compatible programs" in field["description"]
+        assert "raw host semaphore API" in field["description"]
         assert "runtime_services" in parameters["required"]
         permissions.requestable_sandbox_options.assert_called_once_with(service.backend_options)
         permissions.requestable_sandbox_options.return_value = ()

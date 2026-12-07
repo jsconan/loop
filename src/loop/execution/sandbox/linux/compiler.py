@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 from .... import constants
@@ -24,6 +25,8 @@ from .policy import payload_policy
 
 if TYPE_CHECKING:
     from ..contracts import SandboxRequest
+    from .outputs import OutputRole
+    from .paths import OutputIgnoreGuards
 
 _LOCK_RETRY_SECONDS = 0.01
 # One compiler lock, six retained parser/limiter/ABI pins at the uncompressed retry,
@@ -44,6 +47,9 @@ def compile_payload(
     compiler_lock: HostFile,
     *,
     cancelled: Callable[[], bool] | None = None,
+    cancel_event: Event | None = None,
+    ignore_guards: OutputIgnoreGuards | None = None,
+    output_role: OutputRole | None = None,
 ) -> bytes:
     """Serialize and strictly compile a current request within fixed operational limits.
 
@@ -65,6 +71,10 @@ def compile_payload(
         compiler_lock (HostFile): Host-authenticated installation-wide read-only lock inode.
         cancelled (Callable[[], bool] | None): Optional trusted cancellation check while waiting
             for the compiler lock; None does not check cancellation during the wait.
+        cancel_event (Event | None): Signal to stop abandoned preparation during compilation.
+        ignore_guards (OutputIgnoreGuards | None): Output guard proof bound to this profile,
+            or None for the recursive workspace guard.
+        output_role (OutputRole | None): Trusted workspace projection role, if provisioned.
 
     Returns:
         bytes: Nonempty compiled single-profile policy, at most one MiB.
@@ -77,7 +87,13 @@ def compile_payload(
             compilation, cancellation or output overflow prevents preparation.
     """
     source = payload_policy(
-        request, scratch, cache_lock, profile, runtime_roots=runtime_roots
+        request,
+        scratch,
+        cache_lock,
+        profile,
+        runtime_roots=runtime_roots,
+        ignore_guards=ignore_guards,
+        **({"output_role": output_role} if output_role is not None else {}),
     ).encode("utf-8")
 
     if len(source) > MAX_SOURCE_BYTES:
@@ -105,7 +121,10 @@ def compile_payload(
                     raise TimeoutError("Payload compilation deadline expired.") from error
                 time.sleep(min(_LOCK_RETRY_SECONDS, remaining))
         deadline = min(request.deadline, time.monotonic() + COMPILER_SECONDS)
-        compiled = compile_policy_source(source, deadline)
+        try:
+            compiled = compile_policy_source(source, deadline, cancel_event=cancel_event)
+        except InterruptedError as error:
+            raise CompilationCancelled("Payload compilation cancelled.") from error
         inputs.enter_context(compiler_lock.open_verified(deadline=deadline))
         if not request.paths_are_current():
             raise ValueError("Policy request authority changed during compilation.")

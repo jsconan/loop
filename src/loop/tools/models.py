@@ -16,6 +16,7 @@ class FileContentResult(BoundedTextContent):
     """Describe bounded text loaded from a local file."""
 
     path: str
+    next_tool_call: NotRequired[dict]
 
 
 class TextSearchResult(TypedDict):
@@ -32,3 +33,11 @@ class CachedContentResult(BoundedTextContent):
     source: str
     next_cursor: NotRequired[str]
     next_tool_call: NotRequired[dict]
+
+
+class FetchedFileResult(TypedDict):
+    """Describe a verified artifact written to private session scratch."""
+
+    path: str
+    sha256: str
+    size_bytes: int

@@ -28,6 +28,7 @@ from .constants import (
     INITIAL_USER_NAMESPACE_UID_MAP,
     NATIVE_CANCEL_FRAME,
     NATIVE_REQUEST_MAGIC,
+    OUTPUT_VIEW_FILENAME,
     PEER_CREDENTIALS_FORMAT,
     PEER_CREDENTIALS_SIZE,
     PROC_STATUS_PATH,
@@ -68,6 +69,9 @@ class GenerationAdmission:
         receiver (Path): Protected fixed receiver entry, using an ASCII installation path.
         slice_unit (HostFile): Authenticated immutable generation slice fragment.
         reservation (HostFile): Bound installation-wide retained-generation capacity record.
+        output_view (bool): Installed dispatcher owns the private backing-registration channel.
+        recorded_units (tuple[HostFile, HostFile, HostFile] | None): Authenticated slice, socket,
+            and service bindings recovered for retirement from a complete installation record.
     """
 
     generation: str
@@ -76,6 +80,8 @@ class GenerationAdmission:
     receiver: Path
     slice_unit: HostFile
     reservation: HostFile
+    output_view: bool = False
+    recorded_units: tuple[HostFile, HostFile, HostFile] | None = None
 
     def unit_sources(self) -> dict[str, str]:
         """Render fixed socket, ordinary service template and protected generation slice.
@@ -112,6 +118,18 @@ class GenerationAdmission:
         if self.slice_unit.path.name != prefix + SYSTEMD_SLICE_UNIT_SUFFIX:
             raise ValueError("Generation slice fragment differs from fixed authority.")
 
+        launch = (
+            f"{self.receiver.parent / OUTPUT_VIEW_FILENAME} dispatch {self.uid} {self.gid}"
+            if self.output_view
+            else (
+                f"{SETPRIV_PATH} --reuid={self.uid} --regid={self.gid} "
+                "--clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all "
+                f"--no-new-privs {SYSTEM_PYTHON_PATH} -I -B {self.receiver}"
+            )
+        )
+        capabilities = "CAP_SETUID CAP_SETGID CAP_SETPCAP"
+        if self.output_view:
+            capabilities += " CAP_SYS_ADMIN"
         return {
             prefix + SYSTEMD_SLICE_UNIT_SUFFIX: (
                 f"[Unit]\nDescription={constants.APP_DISPLAY_NAME} protected generation\n[Slice]\n"
@@ -130,9 +148,7 @@ class GenerationAdmission:
                 f"[Unit]\nDescription={constants.APP_DISPLAY_NAME} protected command receiver\n"
                 "[Service]\n"
                 "Type=exec\nExitType=main\n"
-                f"ExecStart={SETPRIV_PATH} --reuid={self.uid} --regid={self.gid} "
-                "--clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all "
-                f"--no-new-privs {SYSTEM_PYTHON_PATH} -I -B {self.receiver}\n"
+                f"ExecStart={launch}\n"
                 "User=0\nGroup=0\n"
                 f"Slice={prefix}{SYSTEMD_SLICE_UNIT_SUFFIX}\n"
                 "StandardInput=socket\nStandardOutput=socket\nStandardError=journal\n"
@@ -140,7 +156,7 @@ class GenerationAdmission:
                 "KillSignal=SIGKILL\nSendSIGKILL=yes\n"
                 "MemoryPressureWatch=off\n"
                 "NoNewPrivileges=yes\n"
-                "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP\n"
+                f"CapabilityBoundingSet={capabilities}\n"
                 "AmbientCapabilities=\n"
                 f"UMask={_RECEIVER_UMASK:04o}\nWorkingDirectory=/\n"
             ),
@@ -334,6 +350,7 @@ def receive_request(
         .split("ExecStart=", 1)[1]
         .split("\n", 1)[0]
     )
+    executable = command.split(" ", 1)[0]
     attest_units(
         files,
         {
@@ -345,7 +362,7 @@ def receive_request(
             },
             service: {
                 "ExecStart": (
-                    f"{{ path={SETPRIV_PATH} ; argv[]="
+                    f"{{ path={executable} ; argv[]="
                     + command
                     + " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; "
                     + "pid=0 ; code=(null) ; status=0/0 }"
@@ -362,7 +379,11 @@ def receive_request(
                 "KillSignal": "9",
                 "SendSIGKILL": "yes",
                 "MemoryPressureWatch": "off",
-                "CapabilityBoundingSet": "cap_setgid cap_setuid cap_setpcap",
+                "CapabilityBoundingSet": (
+                    "cap_setgid cap_setuid cap_setpcap cap_sys_admin"
+                    if config.output_view
+                    else "cap_setgid cap_setuid cap_setpcap"
+                ),
             },
         },
         deadline,

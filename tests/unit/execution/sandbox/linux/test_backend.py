@@ -18,6 +18,7 @@ from loop.execution.sandbox.contracts import (
     SandboxRequest,
 )
 from loop.execution.sandbox.linux import backend as linux
+from loop.execution.sandbox.linux import host
 from loop.execution.sandbox.linux import policy as linux_policy
 from loop.execution.sandbox.linux.constants import NATIVE_ALIAS_PATH, NATIVE_SCRATCH_PATH
 from loop.execution.sandbox.linux.policy import payload_profile
@@ -36,6 +37,7 @@ def _command_request(**fields):
 def backend(monkeypatch, tmp_path):
     """Isolate installed native collaborators and the shared monotonic budget."""
     monkeypatch.setattr(linux.time, "monotonic", lambda: 10)
+    monkeypatch.setattr(host, "SYSTEM_RUNTIME_DIRECTORY", tmp_path.parent / "runtime")
     socket = tmp_path / "admission.socket"
     monkeypatch.setattr(linux, "execution_authority", Mock(return_value=socket))
     monkeypatch.setattr(Path, "is_socket", lambda path: path == socket)
@@ -65,14 +67,15 @@ def test_backend_declares_nested_seccomp_without_advertising_namespace_controls(
 
 @pytest.mark.parametrize("write_file_support", [False, True])
 @pytest.mark.parametrize("shared_dependencies", [False, True])
+@pytest.mark.parametrize("live_review", [False, True])
 def test_backend_qualification_uses_installed_run_contract(
-    backend, monkeypatch, write_file_support, shared_dependencies
+    backend, monkeypatch, write_file_support, shared_dependencies, live_review
 ):
     """Generic selection probes Linux through the ordinary installed receiver path."""
     expected = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=1)
     run = Mock(return_value=expected)
     monkeypatch.setattr(backend, "run", run)
-    support = Mock(return_value=(write_file_support, shared_dependencies))
+    support = Mock(return_value=(write_file_support, shared_dependencies, live_review))
     monkeypatch.setattr(linux, "installed_optional_support", support)
     probe = Mock(spec=SandboxRequest)
     assert backend.qualification_probe(probe) is expected
@@ -81,6 +84,9 @@ def test_backend_qualification_uses_installed_run_contract(
     assert isinstance(backend.capabilities, frozenset)
     assert (SandboxCapability.WRITE_FILES in backend.capabilities) is write_file_support
     assert backend.backend_options == (("shared_dependencies",) if shared_dependencies else ())
+    assert backend.supports_live_origin_review is live_review
+    guidance = backend.capability_guidance[SandboxCapability.MEDIATED_EGRESS]
+    assert ("foreground command" in guidance) is live_review
     support.assert_called_once()
 
 
@@ -352,7 +358,9 @@ def test_backend_streaming_uses_only_original_authenticated_exchange(backend, tm
     assert arguments.kwargs["output_observer"] is observer
 
 
-@pytest.mark.parametrize("view", ["ordinary", "complete", "outside", "masked", "changed"])
+@pytest.mark.parametrize(
+    "view", ["ordinary", "complete", "outside", "masked", "changed", "protected"]
+)
 def test_linux_backend_infers_metadata_only_for_visible_unresolved_links(
     backend, tmp_path, monkeypatch, view
 ):
@@ -367,6 +375,8 @@ def test_linux_backend_infers_metadata_only_for_visible_unresolved_links(
     marker.write_text("owned data")
     if view in {"complete", "outside", "masked"}:
         os.link(marker, (masked if view == "masked" else workspace) / "link")
+    elif view == "protected":
+        (workspace / "AGENTS.md").hardlink_to(marker)
     request = SandboxRequest.create(
         source=":",
         cwd=workspace,
@@ -390,6 +400,146 @@ def test_linux_backend_infers_metadata_only_for_visible_unresolved_links(
         workspace.mkdir()
     expected = ("shared_dependencies",) if view == "outside" else ()
     assert backend.inferred_options(request) == expected
+    if view == "outside":
+        prepare = Mock(wraps=linux.prepare_paths)
+        monkeypatch.setattr(linux, "prepare_paths", prepare)
+        assert backend.inferred_options(request) == expected
+        prepare.assert_not_called()
+        marker.unlink()
+        assert backend.inferred_options(request) == ()
+        prepare.assert_called_once()
+
+
+def test_linux_backend_does_not_reuse_advisory_evidence_without_a_live_name(
+    backend, tmp_path, monkeypatch
+):
+    """Missing names and witness-free refusals use ordinary discovery."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    name = workspace / "file"
+    name.write_text("shared")
+    prepare = Mock(
+        side_effect=[
+            linux.IncompleteHardlinkAliases(witness=(name, name.stat())),
+            linux.IncompleteHardlinkAliases(),
+            None,
+        ]
+    )
+    request = SandboxRequest.create(
+        source=":",
+        cwd=workspace,
+        workspace=workspace,
+        scratch_root=scratch,
+        read_roots=(),
+        write_roots=(),
+        network=False,
+        environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(scratch)},
+        policy_version="linux-v1",
+        deadline=20,
+        workspace_id="workspace",
+    )
+    monkeypatch.setattr(linux, "runtime_read_roots", lambda: ())
+    monkeypatch.setattr(linux, "prepare_paths", prepare)
+    backend.backend_options = ("shared_dependencies",)
+    assert backend.inferred_options(request) == ("shared_dependencies",)
+    name.unlink()
+    assert backend.inferred_options(request) == ("shared_dependencies",)
+    assert backend.inferred_options(request) == ()
+    assert prepare.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "current",
+        "removed",
+        "single",
+        "changed",
+        "aliased",
+        "guarded",
+        "unrelated",
+        "symlink-name",
+        "outside-hint",
+        "protected-hint",
+        "peer-moved",
+    ],
+)
+def test_new_linux_backend_validates_a_saved_review_witness(backend, tmp_path, monkeypatch, case):
+    """A new backend only offers metadata review for a still-current visible inode."""
+    workspace = tmp_path / "project"
+    scratch = tmp_path / "scratch"
+    nested = workspace / "nested"
+    runtime = tmp_path / "runtime"
+    (runtime / "user" / str(os.getuid())).mkdir(mode=0o700, parents=True)
+    nested.mkdir(parents=True)
+    scratch.mkdir(mode=0o700)
+    external = tmp_path / "external"
+    external.mkdir()
+    outside = external / "peer"
+    outside.write_text("shared")
+    name = nested / "visible"
+    name.hardlink_to(outside)
+    monkeypatch.setattr(host, "SYSTEM_RUNTIME_DIRECTORY", runtime)
+    monkeypatch.setattr(linux, "runtime_read_roots", lambda: ())
+    request = SandboxRequest.create(
+        source=":",
+        cwd=workspace,
+        workspace=workspace,
+        scratch_root=scratch,
+        read_roots=(),
+        write_roots=(),
+        network=False,
+        environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(scratch)},
+        policy_version="linux-v1",
+        deadline=20,
+        workspace_id="workspace",
+    )
+    backend.backend_options = ("shared_dependencies",)
+    assert backend.inferred_options(request) == ("shared_dependencies",)
+    if case == "removed":
+        name.unlink()
+    elif case == "single":
+        outside.unlink()
+    elif case == "changed":
+        name.chmod(0o600)
+    elif case == "aliased":
+        moved = nested.rename(tmp_path / "outside-directory")
+        nested.symlink_to(moved, target_is_directory=True)
+    elif case == "guarded":
+        request = replace(request, hard_denied_paths=(nested,))
+    elif case == "unrelated":
+        request = replace(request, protected_host_roots=(tmp_path / "other-state",))
+    elif case == "symlink-name":
+        name.unlink()
+        name.symlink_to(outside)
+    elif case == "peer-moved":
+        initial = name.stat()
+        external.rename(nested / "arrived")
+        current = name.stat()
+        assert (initial.st_ino, initial.st_nlink, initial.st_ctime_ns) == (
+            current.st_ino,
+            current.st_nlink,
+            current.st_ctime_ns,
+        )
+    elif case in {"outside-hint", "protected-hint"}:
+        location = runtime / "user" / str(os.getuid()) / ".loop"
+        cache = next(location.glob("hardlink-review-*.json"))
+        state = json.loads(cache.read_text())
+        state[1] = str(outside if case == "outside-hint" else workspace / "AGENTS.md")
+        cache.write_text(json.dumps(state))
+    fresh = linux.LinuxNativeBackend(tmp_path / "management.json")
+    fresh.backend_options = backend.backend_options
+    prepared = Mock(wraps=linux.prepare_paths)
+    monkeypatch.setattr(linux, "prepare_paths", prepared)
+
+    assert fresh.inferred_options(request) == (
+        ("shared_dependencies",)
+        if case in {"current", "changed", "unrelated", "outside-hint", "protected-hint"}
+        else ()
+    )
+    assert prepared.call_count == (0 if case in {"current", "unrelated"} else 1)
 
 
 @pytest.mark.parametrize(
@@ -599,6 +749,41 @@ def test_backend_passes_exact_mediated_lease_to_original_transport(backend, tmp_
     assert arguments.args == (tmp_path / "management.json", b"request", 20)
     assert arguments.kwargs["egress_lease"].authority is authority
     assert arguments.kwargs["egress_lease"].revision == 7
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_backend_encodes_live_review_only_for_a_qualified_receiver(backend, tmp_path, available):
+    """Only the live lease attached to the authenticated exchange can answer origin queries."""
+    request = SandboxRequest.create(
+        source=":",
+        cwd=tmp_path,
+        workspace=tmp_path,
+        read_roots=(),
+        write_roots=(),
+        network=False,
+        environment={"PATH": "/usr/bin:/bin"},
+        policy_version=linux.NATIVE_POLICY_VERSION,
+        deadline=20,
+        workspace_id="fixture",
+    )
+    backend.supports_live_origin_review = available
+    result = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+    linux.exchange_installed_request.return_value = result.to_wire(request.attempt_id)
+    authority = Mock()
+    review = Mock()
+    actual = backend.run(
+        request, policy_authority=authority, approved_revision=7, review_origin=review
+    )
+    if available:
+        assert actual == result
+        args, kwargs = linux.exchange_installed_request.call_args
+        assert SandboxRequest.from_wire(args[1]).review_egress
+        assert kwargs["egress_lease"].authority is authority
+        assert kwargs["egress_lease"].revision == 7
+        assert not request.review_egress
+    else:
+        assert actual.outcome is SandboxOutcome.UNSUPPORTED
+        linux.exchange_installed_request.assert_not_called()
 
 
 @pytest.mark.parametrize("outcome", [SandboxOutcome.COMPLETED, SandboxOutcome.TIMED_OUT])

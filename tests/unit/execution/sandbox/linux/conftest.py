@@ -1,8 +1,10 @@
 """Provide shared protected-record fixtures for Linux sandbox unit suites."""
 
 import hashlib
+import os
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -73,9 +75,23 @@ def installation(tmp_path, monkeypatch, logical_admission_sources):
         record.chmod(0o444)
         return {"management.json": bind(record)}
 
+    original_lstat = Path.lstat
+
+    def installed_metadata(path):
+        """Return real metadata with administrator ownership for the owned fixture."""
+        details = original_lstat(path)
+        if not path.is_relative_to(tmp_path):
+            return details
+        fields = {name: getattr(details, name) for name in dir(details) if name.startswith("st_")}
+        fields["st_uid"] = 0
+        return SimpleNamespace(**fields)
+
     monkeypatch.setattr(linux_host, "bind_host_file", bind)
     monkeypatch.setattr(linux_management, "bind_host_file", bind)
     monkeypatch.setattr(linux_records, "bind_host_file", bind)
+    monkeypatch.setattr(linux_host, "protected_path", lambda path, **_: path.resolve(strict=True))
+    monkeypatch.setattr(Path, "lstat", installed_metadata)
+    monkeypatch.setattr(os, "listxattr", lambda _: [], raising=False)
     monkeypatch.setattr(linux_management, "stage_generation_files", stage)
     directory = tmp_path / "generation"
     directory.mkdir()

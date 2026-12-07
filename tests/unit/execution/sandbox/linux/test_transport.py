@@ -500,10 +500,14 @@ def test_mediated_transport_keeps_control_open_and_demultiplexes_acknowledgement
     """Route authenticated readiness, lease, pause, resume, and revision frames before JSON."""
     config, files, connection, *_ = transport
     revision = (7).to_bytes(8, "big")
+    origin = b"https://packages.example"
     connection.recv.side_effect = [
         b"E",
         b"h" + revision[:3],
         revision[3:] + b"p" + revision + b"u" + revision,
+        b"Q\x01",
+        bytes((len(origin),)) + origin[:8],
+        origin[8:],
         b"A" + revision + b"1" + b'{"result":',
         b' "COMPLETED"}',
         b"",
@@ -518,12 +522,16 @@ def test_mediated_transport_keeps_control_open_and_demultiplexes_acknowledgement
     lease.heartbeat_ack.assert_called_once_with(7)
     lease.pause_ack.assert_called_once_with(7)
     lease.resume_ack.assert_called_once_with(7)
+    lease.request_origin.assert_called_once_with(1, origin.decode("ascii"))
     lease.revision_ack.assert_called_once_with(7, True)
     lease.close.assert_called_once()
     connection.shutdown.assert_not_called()
 
 
-@pytest.mark.parametrize("control", [b"X", b"h", b"A" + b"\0" * 8 + b"x"])
+@pytest.mark.parametrize(
+    "control",
+    [b"X", b"h", b"A" + b"\0" * 8 + b"x", b"Q\x01\x00", b"Q\x01\x01\xff"],
+)
 def test_mediated_transport_rejects_invalid_control_and_closes_lease(transport, control):
     """Reject unknown and malformed control frames before accepting a native result."""
     config, files, connection, *_ = transport
@@ -531,7 +539,7 @@ def test_mediated_transport_rejects_invalid_control_and_closes_lease(transport, 
     lease = Mock()
     lease.healthy.return_value = True
 
-    with pytest.raises(ValueError, match="control|no response|acknowledgement"):
+    with pytest.raises(ValueError, match="control|no response|acknowledgement|origin query"):
         linux_transport.exchange_request(config, files, b"request", 20, egress_lease=lease)
     lease.close.assert_called_once()
 
@@ -565,14 +573,81 @@ def mediated_lease(monkeypatch):
     authority = Mock()
     authority.egress_policy_revision.return_value = 7
     connection = Mock()
+    connection.fileno.return_value = 1024
     connection.send.side_effect = lambda frame: len(frame)
-    monkeypatch.setattr(linux_transport.select, "select", lambda *_: ([], [connection], []))
+    poller = Mock()
+    poller.poll.return_value = [(connection.fileno(), linux_transport.select.POLLOUT)]
+    monkeypatch.setattr(linux_transport.select, "poll", Mock(return_value=poller))
     worker = Mock()
     monkeypatch.setattr(linux_transport.threading, "Thread", Mock(return_value=worker))
     clock = [10.0]
     monkeypatch.setattr(linux_transport.time, "monotonic", lambda: clock[0])
     lease = linux_transport.EgressLease(authority, 7)
     return lease, authority, connection, clock, worker
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_egress_lease_polls_a_high_descriptor_before_sending(mediated_lease, writable):
+    """The first heartbeat supports high descriptors and retains the writable deadline."""
+    lease, _authority, connection, _clock, _worker = mediated_lease
+    poller = linux_transport.select.poll.return_value
+    if writable:
+        lease.ready(connection)
+        connection.send.assert_called_once()
+    else:
+        poller.poll.return_value = []
+        with pytest.raises(TimeoutError, match="control send timed out"):
+            lease.ready(connection)
+        connection.send.assert_not_called()
+    poller.register.assert_called_once_with(connection, linux_transport.select.POLLOUT)
+    poller.poll.assert_called_once_with(2000)
+    lease.close()
+
+
+@pytest.mark.parametrize("case", ["allow", "deny", "closed", "send-failed"])
+def test_egress_lease_answers_one_query_on_its_own_control_channel(
+    mediated_lease, monkeypatch, case
+):
+    """The owner callback can wait independently and cannot outlive its lease authority."""
+    _, authority, connection, _, _ = mediated_lease
+    origin = "https://packages.example"
+    review = Mock(return_value=case != "deny")
+    lease = linux_transport.EgressLease(authority, 7, review_origin=review)
+    lease.ready(connection)
+    worker = Mock()
+    factory = Mock(return_value=worker)
+    monkeypatch.setattr(linux_transport.threading, "Thread", factory)
+    lease.request_origin(1, origin)
+    worker.start.assert_called_once()
+    review.assert_not_called()
+    if case == "closed":
+        lease.close()
+    elif case == "send-failed":
+        connection.send.side_effect = OSError("Closed control connection")
+    factory.call_args.kwargs["target"]()
+    assert review.call_args.args[:2] == (origin, 7)
+    if case in {"allow", "deny"}:
+        assert bytes(connection.send.call_args.args[0]) == bytes((ord("D"), 1, case == "allow"))
+    elif case == "closed":
+        assert connection.send.call_count == 1
+    else:
+        connection.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    with pytest.raises(ValueError, match="origin review query"):
+        lease.request_origin(1, "https://different.example")
+    with pytest.raises(ValueError, match="origin review query"):
+        lease.request_origin(2, origin)
+
+
+def test_egress_lease_rejects_unsolicited_and_noncanonical_queries(mediated_lease):
+    """An exact-origin lease has no prompt authority and live tickets are bounded and exact."""
+    lease, authority, *_ = mediated_lease
+    with pytest.raises(ValueError, match="origin review query"):
+        lease.request_origin(1, "https://packages.example")
+    live = linux_transport.EgressLease(authority, 7, review_origin=Mock())
+    with pytest.raises(ValueError, match="origin review query"):
+        live.request_origin(0, "https://packages.example")
+    with pytest.raises(ValueError, match="origin review query"):
+        live.request_origin(1, "https://PACKAGES.example")
 
 
 def test_egress_lease_binds_acknowledges_and_revokes_exact_revision(mediated_lease):

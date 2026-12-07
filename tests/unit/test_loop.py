@@ -208,7 +208,13 @@ def test_default_loop_rejects_duplicate_input_markers(
 
 def test_default_loop_rejects_conflicts_with_injected_mention_markers(tmp_path):
     """An injected handler's marker is reserved for mentions in the conversation."""
-    mentions = MentionManager((ProjectPathMentionHandler(PathHolder(tmp_path), marker="%"),))
+    mentions = MentionManager(
+        (
+            ProjectPathMentionHandler(
+                PathHolder(tmp_path), marker="%", permission_manager=PermissionManager(tmp_path)
+            ),
+        )
+    )
 
     with pytest.raises(ValueError, match="Command and mention markers must be distinct"):
         Loop.create_default(

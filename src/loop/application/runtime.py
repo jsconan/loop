@@ -262,6 +262,7 @@ class ApplicationRuntime:
                     paths.state_root,
                     paths.session_scratch,
                 ),
+                artifact_staging_parent=paths.state_root,
                 workspace_id=workspace.id,
                 namespace_catalog_path=paths.workspace_catalog,
                 bootstrap_pristine_policy=True,

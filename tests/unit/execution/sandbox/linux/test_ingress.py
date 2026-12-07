@@ -37,8 +37,8 @@ def worker(monkeypatch):
     monkeypatch.setattr(ingress.socket, "socket", factory)
     connection = Mock(return_value=upstream)
     monkeypatch.setattr(ingress.socket, "create_connection", connection)
-    selection = Mock(side_effect=lambda sockets, *_: ([sockets[0]], [], []))
-    monkeypatch.setattr(ingress.select, "select", selection)
+    selection = Mock(side_effect=lambda sockets, *_: [sockets[0]])
+    monkeypatch.setattr(ingress, "read_ready", selection)
     libc = Mock()
     libc.prctl.return_value = 0
     monkeypatch.setattr(ingress.ctypes, "CDLL", Mock(return_value=libc))
@@ -101,14 +101,14 @@ def test_worker_seals_before_fork_and_closes_payload_descriptor(worker, failure)
 def test_worker_relays_only_to_fixed_private_port_and_releases_handoff(worker, direction):
     """Close-on-exec is valid; accepted bytes never select the worker's upstream destination."""
     if direction == "upstream":
-        worker.selection.side_effect = lambda sockets, *_: ([sockets[-1]], [], [])
+        worker.selection.side_effect = lambda sockets, *_: [sockets[-1]]
     elif direction == "idle":
         worker.selection.side_effect = [
-            ([], [], []),
-            ([worker.channel], [], []),
-            ([worker.client], [], []),
-            ([worker.client], [], []),
-            ([worker.channel], [], []),
+            [],
+            [worker.channel],
+            [worker.client],
+            [worker.client],
+            [worker.channel],
         ]
     elif direction == "connect_error":
         worker.connection.side_effect = OSError("private service unavailable")

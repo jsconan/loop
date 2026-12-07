@@ -5,7 +5,7 @@ import runpy
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock, call
 
 import pytest
 
@@ -42,7 +42,9 @@ def receiver(tmp_path, monkeypatch, wire_restorer):
         ),
     )
     admitted = Mock(return_value=b"opaque private request")
-    admitted.side_effect = lambda *args: nullcontext((admitted.return_value, Mock()))
+    admitted.side_effect = lambda *args: nullcontext(
+        (admitted.return_value, Mock(), "bound generation")
+    )
     monkeypatch.setattr(linux_runtime, "receive_installed_request", admitted)
     restored = Mock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=17))
     monkeypatch.setattr(
@@ -59,7 +61,7 @@ def receiver(tmp_path, monkeypatch, wire_restorer):
 
 
 def test_receiver_forwards_typed_result_after_protected_admission(receiver, monkeypatch):
-    """Socket sendall forwards the entire result within the original remaining deadline."""
+    """Signal EOF only after forwarding the entire result within the delivery budget."""
     entry, admitted, restored = receiver
     connection = MagicMock()
     connection.__enter__.return_value = connection
@@ -71,13 +73,14 @@ def test_receiver_forwards_typed_result_after_protected_admission(receiver, monk
     module.main()
     admitted.assert_called_once_with(entry.parent / "management.json", 15)
     restored.assert_called_once_with(
-        entry.parent / "management.json", b"opaque private request", ANY
+        "bound generation", SandboxRequest.from_wire.return_value, b"opaque private request", ANY
     )
     factory.assert_called_once_with(1, module.socket.AF_UNIX, module.socket.SOCK_STREAM)
     connection.settimeout.assert_called_once_with(15)
     data = connection.sendall.call_args.args[0]
     assert json.loads(data)["result"]["exit_code"] == 17
     assert len(json.loads(data)["result"]["stdout"]) == 1000000
+    connection.assert_has_calls([call.sendall(data), call.shutdown(module.socket.SHUT_WR)])
     connection.__exit__.assert_called_once()
 
 
@@ -165,13 +168,13 @@ def test_receiver_invalid_authority_never_reports_admission(receiver, monkeypatc
 
 def test_receiver_invalid_request_never_reports_readiness(receiver, capsys):
     """A malformed or stale admitted request refuses before the fixed unavailable response."""
-    entry, admitted, restored = receiver
+    _entry, admitted, restored = receiver
     restored.side_effect = ValueError("request snapshot changed")
     with pytest.raises(ValueError, match="request snapshot changed"):
         module.main()
     admitted.assert_called_once()
     restored.assert_called_once_with(
-        entry.parent / "management.json", b"opaque private request", ANY
+        "bound generation", SandboxRequest.from_wire.return_value, b"opaque private request", ANY
     )
     assert capsys.readouterr().out == ""
 
@@ -226,6 +229,7 @@ def test_receiver_disconnect_does_not_retry_delivery(receiver, monkeypatch):
         module.main()
     executed.assert_called_once()
     connection.sendall.assert_called_once()
+    connection.shutdown.assert_not_called()
     connection.__exit__.assert_called_once()
 
 

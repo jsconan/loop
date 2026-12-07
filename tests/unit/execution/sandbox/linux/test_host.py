@@ -10,6 +10,7 @@ import stat
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -538,6 +539,82 @@ def test_host_file_closes_descriptor_on_caller_failure(binding):
     assert caught.value.errno == errno.EBADF
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["none", "fifo", "capability", "parent", "alias", "expired", "after-file", "deadline", "mode"],
+)
+def test_batch_verification_retains_leaf_and_parent_checks(installation, monkeypatch, change):
+    """Revalidate each original leaf under shared protected ancestry and within the deadline."""
+    _, (_, _, lock, compiler, *_rest) = installation
+    visits = []
+    deadline = 1.0
+    clock = deadline if change == "expired" else 0.0
+
+    def protected(path, *, directory):
+        """Observe parent verification and model removal or expiry after the files are checked."""
+        nonlocal clock
+        assert directory
+        visits.append(path)
+        if len(visits) == 2:
+            if change == "parent":
+                path.rename(path.with_name("former-generation"))
+                path.mkdir()
+            elif change == "alias":
+                return path.with_name("aliased-generation")
+            elif change == "deadline":
+                clock = deadline
+        return path
+
+    monkeypatch.setattr(linux_host, "protected_path", protected)
+    monkeypatch.setattr(linux_host.time, "monotonic", lambda: clock)
+    if change == "none":
+        linux_host.verify_host_files((lock, compiler, lock), deadline=deadline)
+        assert visits == [lock.path.parent, lock.path.parent]
+        return
+    if change == "fifo":
+        lock.path.unlink()
+        os.mkfifo(lock.path)
+        opened = Mock(side_effect=AssertionError("A replaced FIFO must never open."))
+        monkeypatch.setattr(os, "open", opened)
+        with pytest.raises(ValueError, match="Prepared native host authority changed"):
+            linux_host.verify_host_files((lock,), deadline=deadline)
+        opened.assert_not_called()
+        return
+    if change == "mode":
+        lock.path.chmod(0o666)
+        details = lock.path.stat()
+        identity = (
+            details.st_dev,
+            details.st_ino,
+            details.st_mode,
+            details.st_nlink,
+            details.st_size,
+            details.st_mtime_ns,
+            details.st_ctime_ns,
+        )
+        lock = replace(lock, identity=identity)
+        exception = pytest.raises(ValueError, match="Unsafe native host file")
+    elif change == "capability":
+        monkeypatch.setattr(os, "listxattr", lambda _: ["security.capability"])
+        exception = pytest.raises(ValueError, match="Unexpected native host file capabilities")
+    elif change in {"parent", "alias"}:
+        exception = pytest.raises(ValueError, match="generation ancestry changed")
+    else:
+        exception = pytest.raises(TimeoutError, match="Native host authority deadline expired")
+    if change == "after-file":
+
+        def finish_file(_descriptor):
+            """End the preparation budget as the last leaf check completes."""
+            nonlocal clock
+            clock = deadline
+            return []
+
+        monkeypatch.setattr(os, "listxattr", finish_file)
+    with exception:
+        bindings = (lock,) if change == "after-file" else (lock, compiler)
+        linux_host.verify_host_files(bindings, deadline=deadline)
+
+
 def test_bind_host_file_refuses_oversized_inputs(binding, monkeypatch):
     """Finite host-input hashing bounds reject an oversized regular file."""
     monkeypatch.setattr(linux_host, "_MAX_HOST_FILE_BYTES", 4)
@@ -827,9 +904,17 @@ def test_managed_bubblewrap_refuses_incomplete_compatibility(managed_helper, cas
     linux_host.os.close.assert_called_once_with(42)
 
 
-def test_reviewed_external_helper_requires_pinned_system_bytes(managed_helper, monkeypatch):
-    """Nonmanaged catalogs must still match a protected fixed system helper."""
-    helper = Mock(digest=hashlib.sha256(b"external").hexdigest())
+@pytest.mark.parametrize("older_managed", [False, True])
+def test_reviewed_external_helper_requires_pinned_system_bytes(
+    managed_helper, monkeypatch, older_managed
+):
+    """Host fallback must match the pinned installed helper, including a previous managed build."""
+    digest = hashlib.sha256(b"external").hexdigest()
+    if older_managed:
+        monkeypatch.setattr(
+            linux_host, "_OLDER_MANAGED_BUBBLEWRAP_DIGESTS", {"aarch64": frozenset({digest})}
+        )
+    helper = Mock(digest=digest)
     binding = Mock(return_value=helper)
     fixed = Mock()
     monkeypatch.setattr(linux_host, "discover_tool", binding)
@@ -1026,6 +1111,30 @@ def test_installation_files_binds_every_required_role_and_receipt(installed):
     for role, entry in installed.record["files"].items():
         assert files[role].path == Path(entry["path"])
         assert files[role].digest == entry["sha256"]
+
+
+@pytest.mark.parametrize("change", ["none", "limiter", "unit"])
+def test_boot_receipt_preflight_validates_durable_roles_before_unit_publication(installed, change):
+    """Boot can check all durable dependencies before recreating the two volatile unit files."""
+    units = {
+        role: linux_host.bind_host_file(Path(installed.record["files"][role]["path"]))
+        for role in ("socket_unit", "service_unit")
+    }
+    for bound in units.values():
+        bound.path.unlink()
+    if change == "limiter":
+        Path(installed.record["files"]["limiter"]["path"]).write_text("upgraded")
+    elif change == "unit":
+        installed.record["files"]["socket_unit"]["path"] += "-redirected"
+        installed.save()
+    if change == "none":
+        verified = linux_host.installation_files(installed.receipt, boot_units=units)
+        assert verified["socket_unit"] == units["socket_unit"]
+        with pytest.raises(FileNotFoundError):
+            linux_host.installation_files(installed.receipt)
+    else:
+        with pytest.raises(ValueError, match="differs from receipt authority"):
+            linux_host.installation_files(installed.receipt, boot_units=units)
 
 
 @pytest.mark.parametrize(
@@ -1240,6 +1349,7 @@ def test_compile_policy_source_preserves_binary_and_bounds_every_launch(policy_c
     assert policy_compiler.supervise.call_args.kwargs == {
         "stdout_limit": 1048576,
         "stderr_limit": 65536,
+        "cancel_event": None,
         "preserve_newlines": True,
     }
     for bound in (policy_compiler.parser, policy_compiler.limiter, policy_compiler.abi):
@@ -1321,7 +1431,6 @@ def test_compile_policy_source_refuses_unsafe_or_expired_preparation(policy_comp
     "result",
     [
         ProcessCapture(ProcessCaptureStatus.TIMED_OUT),
-        ProcessCapture(ProcessCaptureStatus.CANCELLED),
         ProcessCapture(ProcessCaptureStatus.UNAVAILABLE),
         ProcessCapture(ProcessCaptureStatus.COMPLETED, 1, "bytes"),
         ProcessCapture(ProcessCaptureStatus.COMPLETED, 0, ""),
@@ -1332,12 +1441,31 @@ def test_compile_policy_source_refuses_unsafe_or_expired_preparation(policy_comp
     ],
 )
 def test_compile_policy_source_refuses_failed_or_truncated_output(policy_compiler, result):
-    """Timeout, cancellation, diagnostics, errors and discarded bytes cannot become policy."""
+    """Timeout, diagnostics, errors and discarded bytes cannot become policy."""
     policy_compiler.result = result
     exception = TimeoutError if result.status is ProcessCaptureStatus.TIMED_OUT else OSError
     with pytest.raises(exception, match="deadline expired|compilation failed"):
         compile_source(policy_compiler)
     assert policy_compiler.process.stdout.closed and policy_compiler.process.stderr.closed
+
+
+@pytest.mark.parametrize("before_launch", [False, True])
+def test_compile_policy_source_stops_abandoned_work(policy_compiler, before_launch):
+    """An abandoned compiler refuses to spawn or propagates cancellation to its supervisor."""
+    cancelled = Event()
+    if before_launch:
+        cancelled.set()
+    policy_compiler.result = ProcessCapture(ProcessCaptureStatus.CANCELLED)
+    with pytest.raises(InterruptedError, match="Policy compilation cancelled"):
+        linux_host.compile_policy_source(
+            policy_compiler.source,
+            policy_compiler.deadline,
+            cancel_event=cancelled,
+        )
+    if before_launch:
+        policy_compiler.launch.assert_not_called()
+    else:
+        assert policy_compiler.supervise.call_args.kwargs["cancel_event"] is cancelled
 
 
 def test_compile_policy_source_preserves_shorter_caller_deadline(policy_compiler):

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from .... import constants
 from ....constants import NATIVE_FILE_READ_CHUNK_BYTES, NATIVE_INSTALLATION_DIRECTORY
-from ....permissions.protection import IncompleteHardlinkAliases
+from ....permissions.protection import IncompleteHardlinkAliases, open_alias_directory
 from ....sandbox_catalog import hardlink_source_paths, hardlink_sources_within_roots
 from ....utils.process import ProcessCapture, ProcessCaptureStatus, is_finite_deadline
 from ....utils.virtual_path import VirtualPath
@@ -42,6 +42,7 @@ from ..contracts import (
     SandboxOutcome,
     SandboxRequest,
 )
+from .alias_hints import AliasDirectoryHints, LinkWitness, review_scope
 from .commands import LinuxSandboxCommands
 from .constants import (
     INGRESS_PORT_ENVIRONMENT_VARIABLE,
@@ -81,6 +82,7 @@ _RECORD = NATIVE_INSTALLATION_DIRECTORY / MANAGEMENT_RECORD_NAME
 _MAX_SELECTED_FILE_DESCRIPTOR = 4096
 _BOOT_WAIT_SECONDS = 130.0
 _BOOT_POLL_SECONDS = 0.1
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _SEARCH_EXEC = """
 import fcntl,json,os,sys
 try:
@@ -115,19 +117,24 @@ class LinuxNativeBackend:
         Returns:
             dict[str, str]: Instructions for this backend's declared capabilities.
         """
+        egress = "Proxy-aware HTTP(S) clients use the private HTTP proxy automatically."
+        if self.supports_live_origin_review:
+            egress += (
+                " A foreground command in the active session can ask the user to approve an "
+                "exact origin as it connects."
+            )
         return {
             SandboxCapability.INGRESS: (
                 f"Start the service on 127.0.0.1:${INGRESS_PORT_ENVIRONMENT_VARIABLE} "
                 "in this command."
             ),
-            SandboxCapability.MEDIATED_EGRESS: (
-                "HTTP_PROXY and HTTPS_PROXY select the private HTTP proxy automatically. Use "
-                "proxy-aware HTTP(S) clients such as curl, Git or uv."
-            ),
+            SandboxCapability.MEDIATED_EGRESS: egress,
         }
 
     _record: Path
     _authority_seen: bool
+    _alias_requirement: tuple[str, LinkWitness] | None
+    supports_live_origin_review: bool
     capabilities = frozenset(
         {
             SandboxCapability.TERMINAL,
@@ -143,6 +150,8 @@ class LinuxNativeBackend:
     def __init__(self, record: Path = _RECORD) -> None:
         self._record = record
         self._authority_seen = False
+        self.supports_live_origin_review = False
+        self._alias_requirement = None
 
     def qualification_layout(self) -> QualificationProbeLayout:
         """Create an owned private parent for independently scoped Linux probes.
@@ -374,19 +383,72 @@ class LinuxNativeBackend:
         """
         if "shared_dependencies" not in self.backend_options or request.scratch_root is None:
             return ()
-        try:
-            strict = replace(
-                request,
-                deadline=min(
-                    request.deadline, time.monotonic() + constants.COMMAND_PREPARATION_SECONDS
-                ),
-            )
-            prepare_paths(strict, request.scratch_root, runtime_roots=self.system_read_roots)
-        except IncompleteHardlinkAliases:
+        view = review_scope(request)
+        recent = self._alias_requirement
+        if (
+            recent is not None
+            and recent[0] == view
+            and self._current_review_witness(request, recent[1])
+        ):
             return ("shared_dependencies",)
-        except (OSError, RuntimeError, ValueError):
-            pass
+        self._alias_requirement = None
+        workspace = request.workspace
+        with AliasDirectoryHints.open(workspace, ()) as hints:
+            saved = hints.review_witness(view) if hints is not None else None
+            if saved is not None and self._current_review_witness(request, saved):
+                self._alias_requirement = view, saved
+                return ("shared_dependencies",)
+            try:
+                strict = replace(
+                    request,
+                    deadline=min(
+                        request.deadline, time.monotonic() + constants.COMMAND_PREPARATION_SECONDS
+                    ),
+                )
+                prepare_paths(
+                    strict,
+                    request.scratch_root,
+                    runtime_roots=self.system_read_roots,
+                    advisory=True,
+                )
+            except IncompleteHardlinkAliases as error:
+                if error.witness is not None:
+                    path, details = error.witness
+                    witness = LinkWitness.observe(path, details, error.topology)
+                    self._alias_requirement = view, witness
+                    if hints is not None and path.is_relative_to(workspace):
+                        hints.store_review_witness(view, witness)
+                return ("shared_dependencies",)
+            except (OSError, RuntimeError, ValueError):
+                pass
         return ()
+
+    @staticmethod
+    def _current_review_witness(request: SandboxRequest, saved: LinkWitness) -> bool:
+        """Confirm the visible spelling and the topology that made peer review necessary."""
+        path = saved.path
+        roots = (request.workspace, *request.read_roots, *request.write_roots)
+        root = next((root for root in roots if path.is_relative_to(root)), None)
+        if (
+            not saved.fresh
+            or root is None
+            or path == root
+            or ".." in path.parts
+            or request.denies_path(path)
+        ):
+            return False
+        guarded = request.inventory_entry_guard(roots)
+        entry = path
+        while entry != root:
+            if guarded(entry.parent, entry.name):
+                return False
+            entry = entry.parent
+        try:
+            with open_alias_directory(path.parent, _DIRECTORY_FLAGS) as descriptor:
+                details = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
+        except (OSError, ValueError):
+            return False
+        return saved.matches(details) and saved.topology_is_current(roots)
 
     @property
     def policy_version(self) -> str:
@@ -543,7 +605,8 @@ class LinuxNativeBackend:
             return CommandProcessResult(
                 SandboxOutcome.STALE if self._authority_seen else SandboxOutcome.INVALID,
                 detail=(
-                    "Native Linux installation authority is unsafe or changed; use checked refresh."
+                    "Native Linux installation authority is unsafe or changed. "
+                    "Run /sandbox refresh in the Loop terminal before retrying commands."
                 ),
             )
 
@@ -568,7 +631,9 @@ class LinuxNativeBackend:
             request (SandboxRequest): Owned request whose denied effects were verified.
         """
         del request
-        write_files, shared_dependencies = installed_optional_support(self._record)
+        write_files, shared_dependencies, self.supports_live_origin_review = (
+            installed_optional_support(self._record)
+        )
         if write_files:
             self.capabilities |= {SandboxCapability.WRITE_FILES}
         self.backend_options = ("shared_dependencies",) if shared_dependencies else ()
@@ -582,6 +647,7 @@ class LinuxNativeBackend:
         approved_revision: int | None = None,
         output_observer: Callable[[str, str], None] | None = None,
         terminal_input: Callable[[], bytes | None] | None = None,
+        review_origin: Callable[[str, int, Event], bool] | None = None,
     ) -> CommandProcessResult:
         """Exchange one authorized request and restore only its original typed result.
 
@@ -595,6 +661,8 @@ class LinuxNativeBackend:
             output_observer (Callable[[str, str], None] | None): Optional bounded live output sink.
             terminal_input (Callable[[], bytes | None] | None): Next bounded terminal control
                 frame for the original interactive request.
+            review_origin (Callable[[str, int, Event], bool] | None): Live decision channel for
+                the foreground command owner.
 
         Returns:
             CommandProcessResult: Bounded exact outcome; failures never retry source.
@@ -617,10 +685,22 @@ class LinuxNativeBackend:
                 SandboxOutcome.INVALID,
                 detail="Interactive terminal requires its original bounded output channel.",
             )
+        if review_origin is not None and (
+            not self.supports_live_origin_review
+            or request.network
+            or request.terminal
+            or request.egress_origins
+            or request.ingress_port is not None
+        ):
+            return CommandProcessResult(
+                SandboxOutcome.UNSUPPORTED,
+                detail="Live origin review requires a scoped regular command.",
+            )
         egress_requested = (
             isinstance(request.egress_origins, tuple)
             and bool(request.egress_origins)
             or request.ingress_port is not None
+            or review_origin is not None
         )
         if request.terminal and egress_requested:
             return CommandProcessResult(
@@ -654,6 +734,8 @@ class LinuxNativeBackend:
                         SandboxOutcome.UNSUPPORTED, detail="Shared dependency scope is unavailable."
                     )
                 transport_request = replace(request, backend_options=())
+            if review_origin is not None:
+                transport_request = replace(transport_request, review_egress=True)
             if request.scratch_root is not None:
                 environment = request.shell_environment()
                 environment[OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE] = str(
@@ -699,7 +781,9 @@ class LinuxNativeBackend:
                 exchange_arguments["terminal_input"] = terminal_input
             if egress_requested:
                 exchange_arguments["egress_lease"] = EgressLease(
-                    policy_authority, approved_revision
+                    policy_authority,
+                    approved_revision,
+                    **({"review_origin": review_origin} if review_origin is not None else {}),
                 )
             if cancellation_event is not None and cancellation_event.is_set():
                 return CommandProcessResult(SandboxOutcome.CANCELLED)

@@ -50,6 +50,7 @@ def test_builtin_manifest_has_every_tool_in_deterministic_order():
         "control_command_terminal",
         "request_host_command",
         "fetch_content",
+        "fetch_file",
         "read_cached_content",
     ]
 

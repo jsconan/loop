@@ -56,7 +56,7 @@ def test_disconnect_guard_exits_receiver_on_hangup_or_ambiguous_event(
         target = factory.call_args.kwargs["target"]
         target()
 
-    poller.register.assert_called_once_with(
+    assert poller.register.call_args_list[0].args == (
         0,
         select.POLLHUP
         | select.POLLERR
@@ -64,6 +64,8 @@ def test_disconnect_guard_exits_receiver_on_hangup_or_ambiguous_event(
         | select.POLLIN
         | getattr(select, "POLLRDHUP", 0x2000),
     )
+    wake_reader, wake_mask = poller.register.call_args_list[1].args
+    assert wake_reader != 0 and wake_mask == select.POLLIN
     exit_receiver.assert_called_once_with(status)
     thread.join.assert_called_once_with(1)
 
@@ -86,6 +88,28 @@ def test_disconnect_guard_exits_on_watcher_failure(monkeypatch, error, control_c
     with linux_supervision.guard_client_disconnect(control_connection), pytest.raises(WatcherExit):
         factory.call_args.kwargs["target"]()
     exit_receiver.assert_called_once_with(1)
+
+
+def test_disconnect_guard_wakes_without_consuming_the_client_socket(
+    monkeypatch, control_connection
+):
+    """A local teardown notice stops polling without triggering receiver termination."""
+    poller = Mock()
+    poller.poll.side_effect = lambda _: [(poller.register.call_args.args[0], select.POLLHUP)]
+    monkeypatch.setattr(linux_supervision.select, "poll", Mock(return_value=poller))
+    thread = Mock()
+    thread.is_alive.return_value = False
+    factory = Mock(return_value=thread)
+    monkeypatch.setattr(linux_supervision.threading, "Thread", factory)
+    exit_receiver = Mock()
+    monkeypatch.setattr(linux_supervision.os, "_exit", exit_receiver)
+
+    with linux_supervision.guard_client_disconnect(control_connection):
+        factory.call_args.kwargs["target"]()
+
+    exit_receiver.assert_not_called()
+    control_connection.recv.assert_not_called()
+    thread.join.assert_called_once_with(1)
 
 
 def test_disconnect_guard_stops_without_reading_control(monkeypatch, control_connection):
@@ -411,7 +435,7 @@ def test_supervise_payload_bounds_even_a_nonconforming_kernel_stream(scope, monk
     stream.read.assert_called_once_with(65537)
 
 
-@pytest.mark.parametrize("event", ["idle", "disconnect", "error", "value", "live", "empty"])
+@pytest.mark.parametrize("event", ["idle", "disconnect", "error", "value", "live", "empty", "wake"])
 def test_supervise_payload_watches_full_disconnect_and_refuses_observation_loss(
     scope, monkeypatch, event
 ):
@@ -419,6 +443,8 @@ def test_supervise_payload_watches_full_disconnect_and_refuses_observation_loss(
     target = []
     poller = Mock()
     poller.poll.return_value = [(0, 16)]
+    if event == "wake":
+        poller.poll.side_effect = lambda _: [(poller.register.call_args.args[0], select.POLLHUP)]
     if event in {"error", "value"}:
         poller.register.side_effect = (
             OSError("poll failed") if event == "error" else ValueError("poll failed")
@@ -755,7 +781,7 @@ def test_terminal_reader_applies_pty_eof_only_to_owned_stdout(scope, monkeypatch
     assert observed == [(stdout, linux_supervision.errno.EIO), (stderr, None)]
 
 
-@pytest.mark.parametrize("control", [b"H", b"P", b"U", b"R"])
+@pytest.mark.parametrize("control", [b"H", b"P", b"U", b"R", b"D"])
 @pytest.mark.parametrize("allow", [True, False])
 def test_supervise_payload_mediates_exact_control_frames(scope, monkeypatch, control, allow):
     """The trusted receiver confirms only exact heartbeat, barrier, and revision outcomes."""
@@ -763,7 +789,7 @@ def test_supervise_payload_mediates_exact_control_frames(scope, monkeypatch, con
     poller.poll.return_value = [(0, select.POLLIN)]
     monkeypatch.setattr(linux_supervision.select, "poll", lambda: poller)
     revision = (8).to_bytes(8, "big")
-    frames = [control + revision]
+    frames = [control + (b"\x02\x01" if control == b"D" else revision)]
     if allow and control != b"R":
         frames.append(b"R" + (9).to_bytes(8, "big"))
     chunks = [part for frame in frames for part in (frame[:1], frame[1:])]
@@ -776,6 +802,7 @@ def test_supervise_payload_mediates_exact_control_frames(scope, monkeypatch, con
     mediator.pause.return_value = allow
     mediator.resume.return_value = allow
     mediator.accept_revision.return_value = allow
+    mediator.origin_decision.return_value = allow
 
     def create(*, target, daemon):
         """Run the receiver control watcher deterministically with synthetic frames."""
@@ -797,7 +824,7 @@ def test_supervise_payload_mediates_exact_control_frames(scope, monkeypatch, con
             )
             is scope.capture
         )
-        assert written.call_count == (1 if control == b"R" else 2)
+        assert written.call_count == (1 if control in (b"R", b"D") else 2)
     else:
         with pytest.raises(OSError, match="cancellation authority"):
             linux_supervision.supervise_payload(
@@ -807,6 +834,8 @@ def test_supervise_payload_mediates_exact_control_frames(scope, monkeypatch, con
             written.assert_called_once_with(0, b"A" + revision + b"0")
         else:
             written.assert_not_called()
+    if control == b"D":
+        mediator.origin_decision.assert_called_once_with(2, True)
 
 
 @pytest.mark.parametrize("confirmed", [True, False])

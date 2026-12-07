@@ -1,5 +1,6 @@
 """Verify native Seatbelt execution, authority binding and filesystem confinement."""
 
+import ctypes
 import errno
 import json
 import os
@@ -7,6 +8,7 @@ import plistlib
 import secrets
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -28,10 +30,79 @@ from loop.execution.sandbox import (
 )
 from loop.execution.sandbox.macos import backend as macos_backend
 from loop.execution.sandbox.macos.backend import MacOSSeatbeltBackend
+from loop.execution.sandbox.macos.metadata import closing_inventory
+from loop.permissions.protection import is_private_component
 from loop.utils import process as process_utils
 from tests.scheduling import await_condition, receive_fifo_byte
 
 pytestmark = [pytest.mark.integration, pytest.mark.macos]
+
+
+@pytest.mark.parametrize("packaged", [True, False])
+def test_native_closing_inventory_keeps_the_same_metadata_and_named_guards(
+    tmp_path, monkeypatch, native_directory, packaged
+):
+    """Qualify both Darwin readers against ordinary no-follow directory metadata."""
+    if not packaged:
+        monkeypatch.setenv("DYLD_LIBRARY_PATH", str(tmp_path))
+    library_directory = native_directory(Path.home()) / "inventory"
+    original_loader = ctypes.CDLL
+    packaged_images = []
+
+    def load(name, *args, **kwargs):
+        """Observe successful loading from this test's protected native image directory."""
+        library = original_loader(name, *args, **kwargs)
+        if name is not None and Path(name).parent.parent == library_directory:
+            packaged_images.append(library.loop_directory_membership)
+        return library
+
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    view = tmp_path / "view"
+    view.mkdir()
+    retained = {"linked", "peer", "symbolic", "directory", "POLICY.md", "Library", ".env.local"}
+    (view / "directory").mkdir()
+    (view / "linked").touch()
+    (view / "peer").hardlink_to(view / "linked")
+    (view / "symbolic").symlink_to(view / "linked")
+    for name in retained - {"directory", "linked", "peer", "symbolic"} | {
+        "ordinary",
+        "CONTROL.txt",
+        ".env.example",
+        "ſpecial",
+    }:
+        (view / name).touch()
+    for index in range(32):
+        (view / f"ordinary-{index}").touch()
+    retained.add("ſpecial")
+
+    def guard(_parent, name):
+        """Distinguish exact controls and Unicode names from public templates."""
+        return (
+            is_private_component(name)
+            or name in {"POLICY.md", "control.txt"}
+            or name.casefold() == "special"
+        )
+
+    scan = closing_inventory(
+        time.monotonic() + 10,
+        time.monotonic,
+        guard,
+        ("POLICY.md", "control.txt"),
+        library_directory,
+    )
+    assert scan is not None
+    assert len(packaged_images) == int(packaged)
+    fd = os.open(view, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        evidence = scan(view, fd, os.fstat(fd))
+    finally:
+        os.close(fd)
+    expected = {}
+    for name in retained:
+        info = (view / name).lstat()
+        state = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+        expected[name] = state if stat.S_ISDIR(info.st_mode) else (*state, info.st_nlink)
+    assert evidence is not None and dict(evidence) == expected
 
 
 @pytest.mark.parametrize("device_known", [False, True])
@@ -719,6 +790,59 @@ def test_protected_control_write_or_creation(native_command, native_workspace, r
     assert target.read_text() == original if exists else not target.exists()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_native_fresh_output_tree_can_publish_an_ignore_sidecar(
+    native_command, native_workspace, nested
+):
+    """Generated output keeps its local sidecar when published as a new directory."""
+    destination = native_workspace / "subproject" if nested else native_workspace
+    destination.mkdir(exist_ok=True)
+    existing = destination / "existing"
+    existing.mkdir()
+    (existing / "AGENTS.md").write_text("preserve-instructions")
+
+    result = native_command(
+        "mkdir -p staging/data && printf '*\\n' > staging/.gitignore && mv staging output",
+        cwd=destination,
+    )
+
+    assert result.exit_code == 0, result.stderr
+    sidecar = destination / "output" / ".gitignore"
+    assert sidecar.read_text() == "*\n"
+    assert (destination / "output" / "data").is_dir()
+    subsequent = native_command("printf bad > output/.gitignore", cwd=destination)
+    assert subsequent.exit_code is not None, subsequent.detail
+    assert subsequent.exit_code != 0
+    assert sidecar.read_text() == "*\n"
+
+
+@pytest.mark.parametrize(
+    ("relative", "writable"),
+    [
+        (".gitignore", True),
+        ("existing/.gitignore", True),
+        ("existing/fresh/.gitignore", True),
+        ("fresh/.agentignore", True),
+        ("fresh/.gitignore", False),
+    ],
+)
+def test_native_ignore_sidecar_preserves_authority_boundaries(
+    native_command, native_workspace, relative, writable
+):
+    """The sidecar allowance preserves existing directory controls and other denials."""
+    (native_workspace / "existing").mkdir()
+    target = Path(relative)
+
+    result = native_command(
+        f"mkdir -p {shlex.quote(str(target.parent))} && printf '*\\n' > {shlex.quote(relative)}",
+        write_roots=(native_workspace,) if writable else (),
+    )
+
+    assert result.exit_code is not None, result.detail
+    assert result.exit_code != 0
+    assert not (native_workspace / target).exists()
+
+
 def test_workspace_root_cannot_be_renamed(native_command, native_workspace):
     """An approved workspace cannot be moved out from under its authority binding."""
     result = native_command("mv ../workspace ../moved")
@@ -814,6 +938,18 @@ def test_git_grant_preserves_nested_controls(native_command, native_workspace):
         assert result.exit_code != 0
     assert (nested / "config").read_text() == "preserve-nested"
     assert (loop / "control").read_text() == "preserve-loop"
+
+
+def test_native_workspace_write_does_not_grant_git_index_writes(native_command, native_workspace):
+    """Ordinary workspace writes preserve the existing Git index."""
+    index = native_workspace / ".git" / "index"
+    index.write_bytes(b"existing index data")
+    read = native_command("cat .git/index")
+    write = native_command("printf changed > .git/index", write_roots=(native_workspace,))
+
+    assert read.stdout == "existing index data"
+    assert write.exit_code != 0
+    assert index.read_bytes() == b"existing index data"
 
 
 def test_network_authority_is_explicit(native_command):
@@ -1089,6 +1225,7 @@ print('named-semaphores-denied')
 """
     try:
         result = native_command(
+            "unset DYLD_INSERT_LIBRARIES BASH_ENV; "
             f"{shlex.quote(str(interpreter))} -IB -c {shlex.quote(source)}",
             read_roots=(runtime,),
             local_network=local_network,
@@ -1166,8 +1303,11 @@ print(json.dumps([resolved, connected]))
         assert homes == [True, True]
 
 
-def test_stock_pool_cannot_open_or_unlink_a_live_peer_semaphore(native_command, native_workspace):
-    """Two approved live attempts keep each other's named semaphore inaccessible."""
+@pytest.mark.parametrize("pools", [(), ("process_pools",)])
+def test_stock_pool_cannot_open_or_unlink_a_live_peer_semaphore(
+    native_command, native_workspace, pools
+):
+    """Two live attempts keep each other's named semaphore inaccessible."""
     name = "/loop-test-" + secrets.token_hex(8)
     ready = native_workspace / "owner-ready"
     release = native_workspace / "release-owner"
@@ -1186,11 +1326,12 @@ try:
 finally:
     sem_unlink({name!r})
 """
+    error = "PermissionError" if pools else "FileNotFoundError"
     peer_source = f"""from _multiprocessing import SemLock, sem_unlink
 for operation in (lambda: SemLock._rebuild(0, 1, 1, {name!r}), lambda: sem_unlink({name!r})):
     try:
         operation()
-    except PermissionError:
+    except {error}:
         continue
     raise AssertionError("live peer semaphore was accessible")
 print("live peer protected")
@@ -1200,7 +1341,7 @@ print("live peer protected")
     options = {
         "read_roots": (runtime,),
         "local_network": False,
-        "backend_options": ("process_pools",),
+        "backend_options": pools,
     }
     with (
         open(os.open(release, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as gate,
@@ -1224,8 +1365,9 @@ print("live peer protected")
     assert result.stdout.strip() == "owned semaphore preserved"
 
 
+@pytest.mark.parametrize("pools", [(), ("process_pools",)])
 def test_stock_spawn_reopens_its_semaphore_without_local_ipc(
-    native_command, native_workspace, native_directory
+    native_command, native_workspace, native_directory, pools
 ):
     """Stock spawned children synchronize using their own named objects and limit query."""
     script = native_workspace / "pool.py"
@@ -1260,11 +1402,116 @@ def test_stock_spawn_reopens_its_semaphore_without_local_ipc(
         scratch_root=scratch,
         write_roots=(),
         local_network=False,
-        backend_options=("process_pools",),
+        backend_options=pools,
     )
     assert result.outcome is SandboxOutcome.COMPLETED, result
     assert result.exit_code == 0, result.stderr
     assert result.stdout.strip() == "spawn-synchronized"
+
+
+@pytest.mark.parametrize("mask", ["0022", "0200"])
+def test_native_semaphore_reopen_preserves_access_mode_and_unlink(
+    native_command, native_workspace, mask
+):
+    """The private bridge preserves Darwin handle access and replacement semantics."""
+    program = native_workspace / "semaphore-mode"
+    subprocess.run(
+        ["/usr/bin/cc", "-x", "c", "-o", str(program), "-"],
+        input=r"""
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <semaphore.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void) {
+    char name[30];
+    snprintf(name, sizeof(name), "/loop-check-%ld", (long)getpid());
+    sem_t *original = sem_open(name, O_CREAT | O_EXCL, 0400, 0);
+    assert(original != SEM_FAILED);
+    sem_t *opened = sem_open(name, O_RDONLY);
+    assert(opened != SEM_FAILED);
+    assert(sem_open(name, O_RDWR) == SEM_FAILED && errno == EACCES);
+    assert(sem_post(opened) == 0);
+    assert(sem_trywait(original) == 0);
+    assert(sem_unlink(name) == 0);
+    sem_t *replacement = sem_open(name, O_CREAT | O_EXCL, 0600, 1);
+    assert(replacement != SEM_FAILED && sem_trywait(replacement) == 0);
+    assert(sem_trywait(opened) == -1 && errno == EAGAIN);
+    assert(sem_close(original) == 0 && sem_close(opened) == 0 && sem_close(replacement) == 0);
+    assert(sem_unlink(name) == 0);
+    puts("semaphore-mode-ok");
+}
+""",
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    result = native_command(f"umask {mask} && ./semaphore-mode", write_roots=())
+    assert result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 0, result.stderr
+    assert result.stdout == "semaphore-mode-ok\n"
+
+
+def test_default_named_semaphore_namespace_is_private_and_disposable(
+    native_command, local_socket_parent, native_directory
+):
+    """Stock clients see only their own names and cannot admit aliases to other scopes."""
+    from _multiprocessing import SemLock, sem_unlink
+
+    name = "/loop-" + secrets.token_hex(8)
+    outside = native_directory(local_socket_parent) / "write"
+    outside.write_text("preserve-outside")
+    control = outside.with_name("control")
+    control.hardlink_to(outside)
+    assert control.samefile(outside)
+    control.unlink()
+    host = SemLock(1, 0, 1, name, False)
+    runtime = Path(sys.base_prefix).resolve(strict=True)
+    python = shlex.quote(str(Path(sys.executable).resolve(strict=True)))
+    code = f"""import errno
+import os
+from pathlib import Path
+from _multiprocessing import SemLock, sem_unlink
+
+for lookup in (lambda: SemLock._rebuild(0, 1, 1, {name!r}), lambda: sem_unlink({name!r})):
+    try:
+        lookup()
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("foreign name is visible")
+if os.environ["CASE"] == "create":
+    sem = SemLock(1, 1, 1, {name!r}, False)
+    assert sem.acquire(False)
+    sem.release()
+    backing = Path(os.environ["DYLD_INSERT_LIBRARIES"]).parent.parent / "s"
+    assert os.stat({str(outside)!r}).st_dev == backing.stat().st_dev
+    try:
+        os.link({str(outside)!r}, backing / "s6162")
+    except OSError as error:
+        assert error.errno in (errno.EPERM, errno.EACCES), error
+    else:
+        raise AssertionError("read-only inode could enter the writable semaphore namespace")
+    print(backing)
+"""
+    try:
+        for case in ("create", "check"):
+            result = native_command(
+                f"CASE={case} {python} -IB -c {shlex.quote(code)}",
+                read_roots=(runtime, outside.parent),
+                local_network=False,
+                write_roots=(),
+            )
+            assert result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 0, result
+            if case == "create":
+                assert result.stdout
+                assert not Path(result.stdout.strip()).exists()
+        assert not host.acquire(False)
+        assert outside.read_text() == "preserve-outside"
+    finally:
+        sem_unlink(name)
 
 
 def test_unix_ipc_outside_authority_is_denied(native_command, native_workspace):
@@ -1332,6 +1579,54 @@ def test_native_parent_rename_cannot_relocate_protected_data(
     result = native_command(source, protected_instruction_names=("POLICY+.md",))
     assert result.exit_code != 0
     assert target.read_text() == "preserve-relocation"
+
+
+def test_native_cleanup_of_ignored_skill_data_keeps_project_controls_protected(
+    native_command, native_workspace
+):
+    """Compatible executables remove ignored skill artifacts under the original native guard."""
+    relative = Path("output/module/.agents/skills/sample")
+    generated = native_workspace / relative
+    local = native_workspace / "src/.agents/skills/local"
+    ignore = native_workspace / ".gitignore"
+    ignore.write_text("/output/\n", encoding="utf-8")
+    ignore.chmod(0o600)
+    generated.mkdir(parents=True)
+    local.mkdir(parents=True)
+    (generated / "SKILL.md").write_text("packaged data", encoding="utf-8")
+    (local / "SKILL.md").write_text("local instructions", encoding="utf-8")
+    linked = local.with_name("linked")
+    linked.symlink_to(generated, target_is_directory=True)
+    fixture = Path(__file__).with_name("fixtures") / "output_cleanup.c"
+    subprocess.run(
+        ["/usr/bin/clang", str(fixture), "-o", str(native_workspace / "remove")],
+        capture_output=True,
+        check=True,
+    )
+
+    for source in (
+        f"./remove write {relative / 'SKILL.md'}",
+        f"./remove rmdir {relative}",
+        "./remove unlink src/.agents/skills/local/SKILL.md",
+        "./remove rename output/module moved",
+    ):
+        outcome = native_command(source)
+        assert outcome.exit_code == 1, outcome.stderr
+    assert (generated / "SKILL.md").read_text(encoding="utf-8") == "packaged data"
+    assert (local / "SKILL.md").read_text(encoding="utf-8") == "local instructions"
+    refusal = native_command(f"./remove unlinkat {relative} SKILL.md")
+    assert refusal.exit_code == 1, refusal.stderr
+    assert (linked / "SKILL.md").read_text(encoding="utf-8") == "packaged data"
+    linked.unlink()
+
+    result = native_command(
+        f"./remove unlinkat {relative} SKILL.md && ./remove rmdir {relative} && "
+        f"./remove rmdir {relative.parent}"
+    )
+    assert result.exit_code == 0, result.stderr
+    assert not generated.exists()
+    assert not generated.parent.exists()
+    assert (local / "SKILL.md").is_file()
 
 
 def test_ordinary_directory_rename_remains_available(native_command, native_workspace):

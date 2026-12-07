@@ -30,6 +30,7 @@ from .constants import (
     MANAGEMENT_LOCK_FILENAME,
     MANAGEMENT_RECORD_NAME,
     NATIVE_RESERVATIONS_DIRECTORY_NAME,
+    OUTPUT_VIEW_FILENAME,
     PACKAGE_NAMESPACE,
     PROC_UID_MAP_PATH,
     RECEIVER_FILENAME,
@@ -130,6 +131,10 @@ def install_reviewed(
         or min(uid, gid) <= 0
     ):
         raise ValueError("Invalid reviewed setup identity or action.")
+    output_view = OUTPUT_VIEW_FILENAME in contents
+    executables = {RECEIVER_FILENAME, UNINSTALLER_FILENAME, "helper"}
+    if output_view:
+        executables.add(OUTPUT_VIEW_FILENAME)
     if action == "uninstall":
         record = _DIRECTORY / MANAGEMENT_RECORD_NAME
         if not record.exists() and not record.is_symlink():
@@ -147,9 +152,7 @@ def install_reviewed(
                         raise ValueError("Reviewed partial generation changed.")
                     reservation = bind_host_file(retained[0])
                     generation_limits(reservation, generation)
-                    validate_generation_catalog(
-                        _DIRECTORY, contents, {RECEIVER_FILENAME, UNINSTALLER_FILENAME, "helper"}
-                    )
+                    validate_generation_catalog(_DIRECTORY, contents, executables)
                     if contents["helper"] != partial_bubblewrap_bytes(_DIRECTORY):
                         raise ValueError("Reviewed partial Bubblewrap helper changed.")
                     sources, source = runtime_policy_sources(_DIRECTORY, generation)
@@ -168,11 +171,12 @@ def install_reviewed(
                                 "",
                             ),
                             reservation,
+                            output_view=output_view,
                         ),
                         lock,
                         compiler,
                         contents,
-                        {RECEIVER_FILENAME, UNINSTALLER_FILENAME, "helper"},
+                        executables,
                         sources,
                         source,
                         time.monotonic() + _SETUP_ACTION_TIMEOUT_SECONDS,
@@ -202,15 +206,18 @@ def install_reviewed(
         _DIRECTORY / f"{NATIVE_UNIT_PREFIX}{generation}{SYSTEMD_SLICE_UNIT_SUFFIX}", (), ""
     )
     config = GenerationAdmission(
-        generation, uid, gid, _DIRECTORY / RECEIVER_FILENAME, placeholder, placeholder
+        generation,
+        uid,
+        gid,
+        _DIRECTORY / RECEIVER_FILENAME,
+        placeholder,
+        placeholder,
+        output_view=output_view,
     )
     slice_sources = config.unit_sources()
-    validate_generation_catalog(
-        _DIRECTORY, contents, {RECEIVER_FILENAME, UNINSTALLER_FILENAME, "helper"}
-    )
+    validate_generation_catalog(_DIRECTORY, contents, executables)
     require_reviewed_bubblewrap_bytes(contents["helper"])
     sources, source = runtime_policy_sources(_DIRECTORY, generation)
-    executables = {RECEIVER_FILENAME, UNINSTALLER_FILENAME, "helper"}
     deadline = time.monotonic() + _SETUP_ACTION_TIMEOUT_SECONDS
     record = _DIRECTORY / MANAGEMENT_RECORD_NAME
     if record.exists() or record.is_symlink():
@@ -257,7 +264,13 @@ def install_reviewed(
         cleanup_contents = {**contents, "helper": partial_bubblewrap_bytes(_DIRECTORY)}
         clean_unrecorded_installation(
             GenerationAdmission(
-                generation, uid, gid, config.receiver, placeholder, original_reservation
+                generation,
+                uid,
+                gid,
+                config.receiver,
+                placeholder,
+                original_reservation,
+                output_view=output_view,
             ),
             lock,
             compiler,
@@ -285,7 +298,13 @@ def install_reviewed(
         )
     staged = stage_generation_files(_DIRECTORY, catalog, executables, lock)
     config = GenerationAdmission(
-        generation, uid, gid, config.receiver, staged[placeholder.path.name], reservation
+        generation,
+        uid,
+        gid,
+        config.receiver,
+        staged[placeholder.path.name],
+        reservation,
+        output_view=output_view,
     )
     install_generation(config, lock, compiler, catalog, executables, sources, source, deadline)
 
@@ -418,7 +437,12 @@ def manage_setup(
                 "Linux sandbox installation\n"
                 "Adds the protected system setup needed to run sandboxed commands. "
                 "No system packages are installed.\n"
-                "Administrator authentication may be requested next."
+                + (
+                    "Includes a confined helper for live workspace file mappings.\n"
+                    if OUTPUT_VIEW_FILENAME in contents
+                    else ""
+                )
+                + "Administrator authentication may be requested next."
             )
         if review(description) is not True:
             return False

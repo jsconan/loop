@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from html import escape
 from pathlib import Path
@@ -12,7 +12,15 @@ from typing import Self
 from uuid import uuid4
 
 from .. import constants
-from ..utils import YAMLError, base64_encode, read_bounded_text, sha256_digest
+from ..permissions.protection import is_private_component
+from ..utils import (
+    YAMLError,
+    base64_encode,
+    find_project_root,
+    is_path_ignored,
+    read_bounded_text,
+    sha256_digest,
+)
 from .models import (
     Skill,
     SkillActivationResponse,
@@ -29,6 +37,45 @@ from .models import (
     SkillSummary,
 )
 from .utils import get_skill_directories, read_instruction_body, read_instruction_frontmatter
+
+
+def _skill_definitions(
+    directory: Path,
+    workspace: Path,
+    diagnostics: list[str] | None = None,
+    *,
+    explicitly_selected: bool = False,
+) -> Iterator[Path]:
+    """Resolve visible definitions before either discovery or fingerprinting reads them."""
+    user_scope = (
+        explicitly_selected or directory == Path.home() / constants.DEFAULT_SKILLS_DIRECTORY
+    )
+    for location in sorted(directory.glob(f"*/{constants.DEFAULT_SKILL_FILENAME}")):
+        try:
+            target = location.resolve()
+        except (OSError, RuntimeError) as error:
+            if diagnostics is not None:
+                diagnostics.append(f"Skipped '{location}': {error}")
+            continue
+        project_target = target.is_relative_to(workspace)
+        private_path = target.relative_to(workspace) if project_target else target
+        if (project_target or not user_scope) and any(
+            is_private_component(part) for part in private_path.parts
+        ):
+            continue
+        if project_target:
+            scope = next(
+                (
+                    parent.parent.parent
+                    for parent in target.parents
+                    if parent.parent.parent.is_relative_to(workspace)
+                    and parent.match(f"*/{constants.DEFAULT_SKILLS_DIRECTORY}")
+                ),
+                target,
+            )
+            if is_path_ignored(scope, root=workspace):
+                continue
+        yield target
 
 
 def _read_skill_instructions(location: Path) -> str:
@@ -193,6 +240,8 @@ class SkillManager:
         cls,
         working_directory: Path | str,
         skill_directories: list[Path] | None = None,
+        *,
+        workspace_root: Path | None = None,
     ) -> Self:
         """Discover available skills while reading only their YAML metadata.
 
@@ -201,11 +250,13 @@ class SkillManager:
             skill_directories (list[Path] | None): Explicit skill roots in descending precedence
                 order. When omitted, repository scopes are searched from the working directory
                 outward, followed by the user root from the Agent Skills convention.
+            workspace_root (Path | None): Bound outer workspace for checking resolved definitions.
 
         Returns:
             SkillManager: A manager containing valid skill metadata and discovery diagnostics.
         """
         working_directory = Path(working_directory).resolve()
+        workspace = workspace_root or find_project_root(working_directory) or working_directory
         if skill_directories is not None:
             directories = skill_directories
         else:
@@ -216,9 +267,13 @@ class SkillManager:
         for directory in directories:
             if not directory.is_dir():
                 continue
-            for location in sorted(directory.glob(f"*/{constants.DEFAULT_SKILL_FILENAME}")):
+            for location in _skill_definitions(
+                directory,
+                workspace,
+                diagnostics,
+                explicitly_selected=skill_directories is not None,
+            ):
                 try:
-                    location = location.resolve()
                     metadata = read_instruction_frontmatter(
                         location, required_fields=("name", "description")
                     )
@@ -229,20 +284,27 @@ class SkillManager:
         return cls(skills, diagnostics)
 
     @staticmethod
-    def discovery_signature(working_directory: Path | str) -> tuple:
+    def discovery_signature(
+        working_directory: Path | str,
+        *,
+        workspace_root: Path | None = None,
+    ) -> tuple:
         """Return a content-aware fingerprint of discoverable skill definitions.
 
         Args:
             working_directory (Path | str): Directory whose skill scopes should be fingerprinted.
+            workspace_root (Path | None): Bound outer workspace for checking resolved definitions.
 
         Returns:
             tuple: Stable fingerprint of skill roots and instruction files.
         """
+        starting_point = Path(working_directory).resolve()
+        workspace = workspace_root or find_project_root(starting_point) or starting_point
         paths = []
-        for directory in get_skill_directories(Path(working_directory).resolve()):
+        for directory in get_skill_directories(starting_point):
             paths.append(directory)
             if directory.is_dir():
-                paths.extend(sorted(directory.glob(f"*/{constants.DEFAULT_SKILL_FILENAME}")))
+                paths.extend(_skill_definitions(directory, workspace))
         fingerprints = []
         for path in paths:
             try:
@@ -260,6 +322,8 @@ class SkillManager:
         cls,
         working_directory: Path | str,
         active_identities: Iterable[tuple[str, str]],
+        *,
+        workspace_root: Path | None = None,
     ) -> Self:
         """Rediscover skills and restore only unchanged active definitions.
 
@@ -267,12 +331,13 @@ class SkillManager:
             working_directory (Path | str): Directory whose skill scopes should apply.
             active_identities (Iterable[tuple[str, str]]): Previously active names paired with
                 canonical instruction locations.
+            workspace_root (Path | None): Bound outer workspace for checking resolved definitions.
 
         Returns:
             SkillManager: Refreshed manager with matching definitions reactivated and lifecycle
                 diagnostics retained.
         """
-        manager = cls.discover(working_directory)
+        manager = cls.discover(working_directory, workspace_root=workspace_root)
         manager.restore(active_identities, refresh=True)
         return manager
 

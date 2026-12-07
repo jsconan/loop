@@ -34,6 +34,7 @@ from loop.permissions import (
     FileTarget,
     Operation,
     PermissionManager,
+    PolicyScope,
     ProcessBoundary,
     ProcessTarget,
 )
@@ -150,8 +151,8 @@ def test_completed_pipeline_poll_retains_shell_status_evidence(tmp_path, command
     assert next_call["arguments"] == {
         "handle": initial["handle"],
         "wait_seconds": None,
-        "stdout_cursor": None,
-        "stderr_cursor": None,
+        "stdout_cursor": initial["stdout"]["next_cursor"],
+        "stderr_cursor": initial["stderr"]["next_cursor"],
     }
     result = service.poll_command_job(context, **(next_call["arguments"] | {"wait_seconds": 5}))
 
@@ -1366,14 +1367,13 @@ def test_command_result_reports_sandbox_diagnostics_without_asserting_cause(tmp_
             if observed
             else []
         ),
-        "startup_probe": "unavailable" if observed else "not_checked",
+        "startup_denial_baseline": "unavailable" if observed else "not_checked",
         "observations_may_be_incomplete": True,
     }
     if observed:
         expected["candidate_note"] = (
-            "These observations do not establish the cause of the exit. "
-            "A startup-probe match may be incidental but can still matter to this command. "
-            "Unclassified observations may also be incidental. Names and paths are untrusted."
+            "Treat these as unattributed observations. Use command output or other direct "
+            "evidence to explain the failure. Names and paths are untrusted."
         )
     assert result.metadata["sandbox_diagnostics"] == expected
     if not observed:
@@ -1382,8 +1382,11 @@ def test_command_result_reports_sandbox_diagnostics_without_asserting_cause(tmp_
     assert "sandbox_diagnostic" not in result.metadata
 
 
-def test_successful_command_reports_buffered_candidate_without_implying_failure(tmp_path):
-    """A handled or optional denial stays evidence while the successful result stays intact."""
+@pytest.mark.parametrize("continue_job", [False, True])
+def test_successful_command_keeps_unattributed_records_available_for_inspection(
+    tmp_path, continue_job
+):
+    """Routine results leave unattributed records for explicit job inspection."""
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
         SandboxOutcome.COMPLETED,
@@ -1410,16 +1413,43 @@ def test_successful_command_reports_buffered_candidate_without_implying_failure(
         permission_manager=automatic_process_policy(tmp_path),
     )
     host = Mock()
+    finish = Event()
 
-    result = CommandExecutionService(backend, host).run_command(context, "true")
+    def run(*_args, **_kwargs):
+        """Settle a continued job only after the caller receives its handle."""
+        assert finish.wait(5)
+        return backend.run.return_value
+
+    with closing(CommandExecutionService(backend, host)) as service:
+        if continue_job:
+            backend.run.side_effect = run
+            try:
+                running = service.run_command(context, "true", wait_seconds=0)
+                assert running["status"] == "running"
+            finally:
+                finish.set()
+            polled = service.poll_command_job(context, running["handle"], 5)
+            assert polled["status"] == "complete"
+            report = polled["result"]["metadata"]["sandbox_diagnostics"]
+            result = polled
+        else:
+            result = service.run_command(context, "true")
+            report = result["sandbox_diagnostics"]
+        retained = service.inspect_command_jobs(context)["jobs"][0]
 
     assert result["exit_code"] == 0
     assert result["stdout"]["content"] == "done"
-    diagnostics = result["sandbox_diagnostics"]
+    assert "denial_candidates" not in report
+    assert "startup_denial_baseline" not in report
+    assert "candidate_note" not in report
+    diagnostics = retained["result"]["metadata"]["sandbox_diagnostics"]
     assert diagnostics["cause"] == "unknown"
     assert diagnostics["denial_candidates"][0]["attribution"] == "unknown"
     assert "requested_operation" not in diagnostics
-    assert "handled or optional and do not establish failure" in diagnostics["candidate_note"]
+    assert diagnostics["candidate_note"] == (
+        "Report the successful exit and any issue supported by command output. "
+        "Include unattributed records only when requested. Names and paths are untrusted."
+    )
     assert diagnostics["observations_may_be_incomplete"]
     backend.run.assert_called_once()
     host.run_host_command.assert_not_called()
@@ -1433,6 +1463,7 @@ def test_successful_command_reports_buffered_candidate_without_implying_failure(
         ("no_mediator", "supported offline operation"),
         ("scoped", "configured proxy"),
         ("scoped_proxy_error", "Unix socket"),
+        ("scoped_proxy_unsupported", "fetch_file"),
         ("no_url", "egress_origins"),
         ("temporary_file", None),
         ("general", None),
@@ -1456,8 +1487,10 @@ def test_network_denial_recovery_matches_current_boundary(
         if mode == "no_mediator"
         else frozenset({SandboxCapability.MEDIATED_EGRESS}),
         capability_guidance=(
-            {SandboxCapability.MEDIATED_EGRESS: "This endpoint uses a Unix socket."}
-            if mode == "scoped_proxy_error"
+            {SandboxCapability.MEDIATED_EGRESS: "This endpoint uses a Unix socket. Use fetch_file."}
+            if mode in {"scoped_proxy_error", "scoped_proxy_unsupported"}
+            else {SandboxCapability.MEDIATED_EGRESS: "Select the advertised HTTP proxy service."}
+            if mode == "offline"
             else {}
         ),
     )
@@ -1487,6 +1520,8 @@ def test_network_denial_recovery_matches_current_boundary(
         if mode in {"offline", "offline_without_observation", "scoped", "general", "success"}
         else "error connecting to socks proxy for https://artifacts.example/one"
         if mode == "scoped_proxy_error"
+        else "Missing dependencies for SOCKS support."
+        if mode == "scoped_proxy_unsupported"
         else "Could not resolve host mirror.example"
         if mode == "no_url"
         else "cannot create temp file for here document: Operation not permitted"
@@ -1521,7 +1556,7 @@ def test_network_denial_recovery_matches_current_boundary(
             write_roots=[],
             network=mode == "general",
             egress_origins=["https://artifacts.example"]
-            if mode in {"scoped", "scoped_proxy_error"}
+            if mode in {"scoped", "scoped_proxy_error", "scoped_proxy_unsupported"}
             else None,
         )
 
@@ -1535,8 +1570,12 @@ def test_network_denial_recovery_matches_current_boundary(
         assert "recovery" not in diagnostics
     else:
         assert expected in diagnostics["recovery"]["network"]
+        if mode == "offline":
+            assert "Select the advertised HTTP proxy service." in diagnostics["recovery"]["network"]
         if mode == "scoped_proxy_error":
             assert diagnostics["recovery"]["reported_origins"] == ["https://artifacts.example"]
+        elif mode == "scoped_proxy_unsupported":
+            assert "reported_origins" not in diagnostics["recovery"]
         elif mode in {"no_mediator", "no_url"}:
             assert ("egress_origins" in diagnostics["recovery"]["network"]) == (mode == "no_url")
             assert "reported_origins" not in diagnostics["recovery"]
@@ -1551,7 +1590,18 @@ def test_network_denial_recovery_matches_current_boundary(
     host.run_host_command.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["available", "unavailable", "requested", "failure", "closed"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "available",
+        "unavailable",
+        "requested",
+        "failure",
+        "closed",
+        "reported",
+        "reported_unavailable",
+    ],
+)
 def test_named_service_denial_reports_reviewable_service_even_after_fallback(
     enrolled_command_permissions, monkeypatch, mode
 ):
@@ -1561,7 +1611,7 @@ def test_named_service_denial_reports_reviewable_service_even_after_fallback(
     backend = Mock(backend_options=("process_pools",), system_read_roots=())
     interaction = Mock()
     interaction.prompt.return_value = "approve"
-    if mode == "unavailable":
+    if mode in {"unavailable", "reported_unavailable"}:
         monkeypatch.setattr(manager, "requestable_sandbox_options", lambda _options: ())
     elif mode == "closed":
         monkeypatch.setattr(
@@ -1569,15 +1619,21 @@ def test_named_service_denial_reports_reviewable_service_even_after_fallback(
             "requestable_sandbox_options",
             Mock(side_effect=RuntimeError("Policy owner is unavailable.")),
         )
-    denial = "3 duplicate reports for Sandbox: child(12) deny(1) ipc-posix-sem-create <external>"
+    reported = mode.startswith("reported")
+    denial = (
+        ""
+        if reported
+        else "3 duplicate reports for Sandbox: child(12) deny(1) ipc-posix-sem-create <external>"
+    )
+    warning = "Warning: Operation not permitted. Workers will operate in serial mode."
     backend.run.return_value = CommandProcessResult(
         SandboxOutcome.COMPLETED,
         exit_code=73 if mode == "failure" else 0,
-        stdout="serial fallback",
+        stdout=f"preview\n{warning}\nsummary" if reported else "serial fallback",
         stderr="sem_open: Operation not permitted" if mode == "failure" else "",
         observed_denial=denial,
-        diagnostic_status="available",
-        diagnostic_source="macos-kernel-log",
+        diagnostic_status="unknown" if reported else "available",
+        diagnostic_source="unknown" if reported else "macos-kernel-log",
     )
     context = ToolContext(
         interaction,
@@ -1602,18 +1658,28 @@ def test_named_service_denial_reports_reviewable_service_even_after_fallback(
             write_roots=[],
             backend_options=("process_pools",) if mode == "requested" else (),
         )
+        native_observations = service.inspect_command_jobs(context)["jobs"][0]["result"][
+            "metadata"
+        ]["sandbox_diagnostics"]
 
     output = result.metadata if mode == "failure" else result
-    assert output["stdout"]["content"] == "serial fallback"
     diagnostics = output["sandbox_diagnostics"]
-    assert diagnostics["denial_candidates"][0]["operation"] == "ipc-posix-sem-create"
+    if reported:
+        assert native_observations["denial_candidates"] == []
+        assert diagnostics["collection"] == "unknown"
+        assert "permission error" in diagnostics["recovery"]["parallel_fallback"]
+    else:
+        assert output["stdout"]["content"] == "serial fallback"
+        assert native_observations["denial_candidates"][0]["operation"] == "ipc-posix-sem-create"
     assert diagnostics["cause"] == "unknown"
-    if mode in {"available", "failure"}:
+    if mode in {"available", "failure", "reported"}:
         recovery = diagnostics["recovery"]["runtime_services"]
         assert recovery["available"] == ["process_pools"]
         assert recovery["arguments_to_merge"] == {"runtime_services": ["process_pools"]}
         assert "network" not in diagnostics["recovery"]
         assert "retry" not in output["write_scope"]
+    elif mode == "reported_unavailable":
+        assert "runtime_services" not in diagnostics["recovery"]
     else:
         assert "recovery" not in diagnostics
     backend.run.assert_called_once()
@@ -1919,16 +1985,28 @@ def enrolled_command_permissions(tmp_path):
 @pytest.mark.parametrize(
     "enrolled", [(), ("account_lookup",), ("process_pools",), ("account_lookup", "process_pools")]
 )
+@pytest.mark.parametrize("linked", [False, True])
 def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
-    enrolled_command_permissions, enrolled
+    enrolled_command_permissions, enrolled, linked, monkeypatch
 ):
-    """Prepare the owner's runtime services without expanding the default write scope."""
+    """Prepare owner-enabled services within the selected command's filesystem scope."""
     workspace, permissions = enrolled_command_permissions
     for name in enrolled:
         permissions.set_sandbox_option(name, True)
     program = workspace / "checks"
-    program.write_text("#!/bin/sh\nexit 0\n")
-    program.chmod(0o700)
+    if linked:
+        target = workspace.parent / "runtime" / "checks"
+        target.parent.mkdir()
+        target.write_bytes(b"\x7fELF")
+        target.chmod(0o700)
+        program.symlink_to(target)
+        system_read_roots = (target.parent,)
+    else:
+        program.write_text("#!/bin/sh\nexit 0\n")
+        program.chmod(0o700)
+        system_read_roots = ()
+    discover_installations = Mock(wraps=execution_facade.linked_project_installations)
+    monkeypatch.setattr(execution_facade, "linked_project_installations", discover_installations)
     choices = []
 
     def approve(question, *, index, **kwargs):
@@ -1938,7 +2016,9 @@ def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
 
     interaction = Mock()
     interaction.prompt.side_effect = approve
-    backend = Mock(backend_options=("account_lookup", "process_pools"), system_read_roots=())
+    backend = Mock(
+        backend_options=("account_lookup", "process_pools"), system_read_roots=system_read_roots
+    )
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     context = ToolContext(
         interaction,
@@ -1964,6 +2044,8 @@ def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
     request = backend.run.call_args.args[0]
     assert request.backend_options == enrolled
     assert request.write_roots == () and not request.network and not request.git_create
+    if linked:
+        discover_installations.assert_not_called()
     assert len(choices) == 1 and set(choices[0]) == {
         "deny",
         "approve",
@@ -2019,7 +2101,7 @@ def test_command_candidates_keep_startup_matches_and_unclassified_denials(tmp_pa
     diagnostics = result.metadata["sandbox_diagnostics"]
     assert result.code == "process.nonzero_exit"
     assert diagnostics["cause"] == "unknown"
-    assert diagnostics["startup_probe"] == "observed"
+    assert diagnostics["startup_denial_baseline"] == "observed"
     assert diagnostics["observations_may_be_incomplete"]
     assert diagnostics["denial_candidates"] == [
         {
@@ -2039,7 +2121,10 @@ def test_command_candidates_keep_startup_matches_and_unclassified_denials(tmp_pa
             "truncated": False,
         },
     ]
-    assert "may be incidental but can still matter" in diagnostics["candidate_note"]
+    assert diagnostics["candidate_note"].endswith(
+        "A baseline match compares records from separate runs. Use independent evidence to "
+        "attribute its timing or impact."
+    )
     backend.run.assert_called_once()
     host.run_host_command.assert_not_called()
 
@@ -2083,7 +2168,7 @@ def test_linux_journal_candidates_are_redacted_unclassified_and_bounded(tmp_path
     result = CommandExecutionService(backend, Mock()).run_command(context, "exit 7")
 
     diagnostic = result.metadata["sandbox_diagnostics"]
-    assert diagnostic["startup_probe"] == "unavailable"
+    assert diagnostic["startup_denial_baseline"] == "unavailable"
     assert diagnostic["source"] == "linux-kernel-journal"
     assert diagnostic["denial_candidates"] == [
         {
@@ -2454,12 +2539,14 @@ def test_model_diagnostic_hides_ungranted_external_denial_path(tmp_path, monkeyp
         instructions_manager=instructions,
     )
 
-    result = CommandExecutionService(backend, Mock()).run_command(context, "true")
+    with closing(CommandExecutionService(backend, Mock())) as service:
+        result = service.run_command(context, "true")
+        snapshot = service.inspect_command_jobs(context)["jobs"][0]["result"]["metadata"]
 
     assert result["stdout"]["content"] == "exact-file-only"
-    assert result["sandbox_diagnostics"]["denial_candidates"][0]["observation"] == expected
+    assert snapshot["sandbox_diagnostics"]["denial_candidates"][0]["observation"] == expected
     assert trace.call_args.kwargs["payload_factory"]()["observed_denials"] == [expected]
-    assert str(resource) not in json.dumps(result)
+    assert str(resource) not in json.dumps(snapshot)
 
 
 @pytest.mark.parametrize(
@@ -3540,7 +3627,14 @@ def test_makefile_candidate_already_in_system_scope_needs_no_extra_grant(tmp_pat
 
 @pytest.mark.parametrize("decision", ["approve", "deny"])
 @pytest.mark.parametrize("policy_case", ["new", "default_saved", "custom_saved"])
-@pytest.mark.parametrize("command", ["/usr/bin/make test", "/usr/bin/make test 2>&1 | tail -200"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/usr/bin/make test",
+        "/usr/bin/make test 2>&1 | tail -200",
+        'REPORT="$LOOP_OUTPUT_DIR/report" /usr/bin/make test',
+    ],
+)
 def test_makefile_candidate_requests_scoped_authority_in_original_call(
     tmp_path, monkeypatch, decision, policy_case, command
 ):
@@ -5819,16 +5913,14 @@ def test_command_output_is_preserved_in_preview_and_continuation_storage(
         ),
     )
     service = CommandExecutionService(backend, Mock())
-    result = service.run_command(
-        ToolContext(
-            None,
-            "run_command",
-            instructions_manager=instructions,
-            operations=(operation,),
-            permission_manager=permissions,
-        ),
-        command,
+    context = ToolContext(
+        None,
+        "run_command",
+        instructions_manager=instructions,
+        operations=(operation,),
+        permission_manager=permissions,
     )
+    result = service.run_command(context, command)
     assert backend.run.call_args.args[0].execution_source == command
     for name in ("stdout", "stderr"):
         stream = result[name]
@@ -5836,6 +5928,12 @@ def test_command_output_is_preserved_in_preview_and_continuation_storage(
         assert stream["decoding_loss"] == "none"
         cached = cached_path(stream["handle"])[0].read_bytes().decode("utf-8")
         assert cached == raw
+        misplaced = service.read_command_output(
+            context, stream["handle"], name, stream["next_cursor"]
+        )
+        assert misplaced.metadata["next_tool_call"] == stream["next_tool_call"]
+        wrong_cursor = service.read_command_output(context, stream["handle"], name, "invalid")
+        assert not wrong_cursor.metadata
 
 
 def test_unmanaged_scratch_is_refused_before_command_launch(tmp_path):
@@ -6341,9 +6439,10 @@ def test_command_job_service_binds_reads_and_cancellation_to_session(tmp_path):
     assert service.inspect_command_jobs(first_context)["jobs"][0]["handle"] == job.handle
     assert service.inspect_command_jobs(second_context)["jobs"] == []
     assert service.read_command_output(first_context, job.handle, "stdout")["content"] == "ready"
-    assert service.read_command_output(second_context, job.handle, "stdout").code == (
-        "command_job.unavailable"
-    )
+    unavailable = service.read_command_output(second_context, job.handle, "stdout")
+    assert unavailable.code == "command_job.unavailable"
+    assert unavailable.operation == "read_command_output"
+    assert "exact next_tool_call from the stream result" in unavailable.detail
     assert service.read_command_output(first_context, job.handle, "stdout", "invalid").code == (
         "command_output.invalid_read"
     )
@@ -6364,7 +6463,7 @@ def test_command_job_poll_wait_is_independent_of_initial_wait_and_uses_shared_ca
     """Polling uses its own default while both wait operations share the configured cap."""
     service = CommandExecutionService(Mock(), Mock())
     context = ToolContext(None, "poll_command_job", permission_manager=PermissionManager(tmp_path))
-    job = Mock(spec=CommandJob)
+    job = Mock(spec=CommandJob, origin_review_tool=None)
     service._jobs.get = Mock(return_value=job)
 
     context.settings.command_default_poll_wait_seconds = 20
@@ -6415,7 +6514,7 @@ def test_command_job_poll_forwards_per_stream_cursors(tmp_path):
     """Each stream resumes from the cursor returned by its prior poll page."""
     service = CommandExecutionService(Mock(), Mock())
     context = ToolContext(None, "poll_command_job", permission_manager=PermissionManager(tmp_path))
-    job = Mock(spec=CommandJob)
+    job = Mock(spec=CommandJob, origin_review_tool=None)
     service._jobs.get = Mock(return_value=job)
     service.poll_command_job(
         context,
@@ -6640,6 +6739,163 @@ def test_command_refuses_a_stopped_origin_before_reserving_a_worker(
 
     assert service.run_command(context, ":", wait_seconds=0).code == "sandbox.cancelled"
     assert not service._jobs.has_active()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "approve",
+        "details",
+        "refuse",
+        "policy-deny",
+        "changed",
+        "background",
+        "known",
+        "closed",
+        "expired-before",
+        "expired-after",
+        "policy-replaced",
+        "approval-warning",
+    ],
+)
+def test_command_handles_live_origin_requests_without_replaying_the_process(
+    command_session, command_operation, monkeypatch, mode
+):
+    """One foreground command uses policy-bound origin approval on its original call."""
+    sessions, permissions = command_session
+    scoped = mode == "expired-after"
+    interaction = Mock(spec=["prompt", "info", "warning"] + (["prompt_while"] if scoped else []))
+    backend = Mock(supports_live_origin_review=True)
+    origin = "https://packages.example"
+    stopping = Event()
+    lease = Mock()
+    origin_audit = Mock(wraps=permissions.record_sandbox_origin_review)
+    monkeypatch.setattr(permissions, "record_sandbox_origin_review", origin_audit)
+    if mode == "known":
+        permissions.set_default(Action.NETWORK_REQUEST, Decision.ALLOW, scope=PolicyScope.SESSION)
+        monkeypatch.setattr(execution_facade, "MAX_ORIGIN_REVIEWS", 1)
+    if mode == "policy-deny":
+        permissions.set_default(Action.NETWORK_REQUEST, Decision.DENY, scope=PolicyScope.SESSION)
+    if mode == "details":
+        choices_seen = []
+    if mode in {"expired-before", "policy-replaced"}:
+        evaluate = permissions.sandbox_origin_review_policy
+
+        def recheck(*args):
+            """Change the lease or policy while the job's request reaches its owner."""
+            if mode == "expired-before":
+                stopping.set()
+            else:
+                permissions.set_default(
+                    Action.NETWORK_REQUEST, Decision.DENY, scope=PolicyScope.SESSION
+                )
+            return evaluate(*args)
+
+        monkeypatch.setattr(permissions, "sandbox_origin_review_policy", recheck)
+
+    def prompt(_prompt, *, choices, **kwargs):
+        """Choose the origin verdict and optionally change the approval revision."""
+        assert _prompt == "Allow this origin?"
+        assert "once" in choices and "session" in choices
+        intro = f"Command requests access to {origin}."
+        if scoped:
+            assert kwargs["intro"] == intro
+            assert kwargs["recorded_question"] == f"Allow access to {origin}?"
+            interaction.info.assert_not_called()
+        else:
+            assert interaction.info.call_args.args[0].startswith(intro)
+        if mode == "details":
+            choices_seen.append(choices["details"])
+            if len(choices_seen) == 1:
+                return "details"
+        if mode == "changed":
+            permissions.set_default(
+                Action.NETWORK_REQUEST, Decision.DENY, scope=PolicyScope.SESSION
+            )
+        if mode == "expired-after":
+            assert not kwargs["expired"]()
+            stopping.set()
+            assert kwargs["expired"]()
+        if mode == "approval-warning":
+            return ApprovalChoice.SESSION
+        return ApprovalChoice.DENY if mode == "refuse" else ApprovalChoice.ONCE
+
+    def native(_request, *, review_origin=None, approved_revision=None, **_kwargs):
+        """Report the verdict obtained by one un-replayed native attempt."""
+        if mode == "background":
+            assert review_origin is None
+        else:
+            if mode == "closed":
+                stopping.set()
+            if mode == "approval-warning":
+                lease.resume.return_value = False
+                permissions.bind_egress(approved_revision, lease)
+            allow = mode in {"approve", "details", "known"}
+            assert review_origin(origin, approved_revision, stopping) is allow
+            assert review_origin(origin, approved_revision, stopping) is allow
+            if mode == "known":
+                assert not review_origin("https://other.example", approved_revision, stopping)
+            if mode in {"known", "policy-deny"}:
+                origin_audit.assert_not_called()
+            if mode == "approval-warning":
+                permissions.unbind_egress(lease)
+        if mode == "refuse":
+            return CommandProcessResult(
+                SandboxOutcome.COMPLETED,
+                exit_code=1,
+                stderr="Tunnel connection failed: 403 Forbidden",
+            )
+        return CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+
+    backend.run.side_effect = native
+    interaction.prompt.side_effect = prompt
+    if scoped:
+        interaction.prompt_while.side_effect = prompt
+    context = ToolContext(
+        interaction,
+        "run_command",
+        operations=(command_operation,),
+        permission_manager=permissions,
+        session_manager=sessions,
+    )
+    service = CommandExecutionService(backend, Mock())
+    try:
+        result = service.run_command(context, ":", wait_seconds=0 if mode == "background" else 5)
+        if "handle" in result:
+            result = service.poll_command_job(context, result["handle"], wait_seconds=5)
+        if mode == "refuse":
+            assert result.metadata["exit_code"] == 1
+            assert (
+                "used live origin review"
+                in result.metadata["sandbox_diagnostics"]["recovery"]["network"]
+            )
+        else:
+            assert result["exit_code"] == 0
+        backend.run.assert_called_once()
+        if mode == "known":
+            native_options = backend.run.call_args.kwargs
+            assert not native_options["review_origin"](
+                origin, native_options["approved_revision"], stopping
+            )
+        if mode in {"known", "policy-deny"}:
+            origin_audit.assert_called_once()
+            assert origin_audit.call_args.args[0].decision is (
+                Decision.ALLOW if mode == "known" else Decision.DENY
+            )
+        if mode == "details":
+            assert choices_seen == ["Show full scope", "Show reduced scope"]
+        elif mode == "expired-after":
+            interaction.prompt_while.assert_called_once()
+        else:
+            assert interaction.prompt.call_count == (
+                mode in {"approve", "refuse", "changed", "approval-warning"}
+            )
+        if mode == "approval-warning":
+            interaction.warning.assert_called_once_with(
+                "Origin approval saved. The connection could not continue."
+            )
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize(
@@ -7302,6 +7558,7 @@ def test_project_launcher_prepares_only_active_eligible_installations(
         "explicit",
         "ambiguous",
         "linked-runner",
+        "native-launcher",
     ],
 )
 def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
@@ -7322,7 +7579,10 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
     tool = local / "tool"
     tool.symlink_to(stable / "bin/tool")
     command = local / "check"
-    command.write_text("#!/bin/sh\n:" if selection == "unrelated" else f"#!{tool}\n:")
+    if selection == "native-launcher":
+        command.write_bytes(b"\x7fELF\0" * (65 * 1024))
+    else:
+        command.write_text("#!/bin/sh\n:" if selection == "unrelated" else f"#!{tool}\n:")
     command.chmod(0o700)
     external = runtime.parent / f"{tmp_path.name}-tools"
     external.mkdir()
@@ -7395,7 +7655,8 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
     assert approved.source == source
     expected = (
         (runtime,)
-        if selection in {"literal", "compound", "direct-later", "explicit", "linked-runner"}
+        if selection
+        in {"literal", "compound", "direct-later", "explicit", "linked-runner", "native-launcher"}
         else ()
     )
     assert approved.read_roots == (

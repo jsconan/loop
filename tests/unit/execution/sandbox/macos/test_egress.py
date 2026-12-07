@@ -13,7 +13,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from loop.execution.sandbox.macos import egress
+from loop.execution.sandbox import http_proxy
+from loop.execution.sandbox.macos import egress, trust
 
 HTTP_ORIGIN = "http://example.com"
 HTTPS_ORIGIN = "https://example.com"
@@ -38,7 +39,12 @@ def broker(tmp_path, monkeypatch):
     authority = Mock()
     authority.try_egress_policy_revision.return_value = 7
     request = SimpleNamespace(
-        ingress_port=None, egress_origins=(HTTP_ORIGIN, HTTPS_ORIGIN), network=False, deadline=30.0
+        ingress_port=None,
+        egress_origins=(HTTP_ORIGIN, HTTPS_ORIGIN),
+        network=False,
+        deadline=30.0,
+        backend_options=(),
+        forbidden_backend_options=(),
     )
     owner = egress.MacOSNetworkBroker(request, tmp_path / "proxy.sock", authority, 7)
     owner.__enter__()
@@ -83,6 +89,7 @@ def test_broker_bounds_stalled_resolutions_across_closed_instances(tmp_path, mon
     replies = [threading.Event() for _ in clients]
     for listener, client, reply in zip(listeners, clients, replies):
         client.recv.side_effect = [
+            b"\x05",
             b"\x05\x01",
             b"\x00",
             b"\x05\x01\x00\x03",
@@ -99,12 +106,12 @@ def test_broker_bounds_stalled_resolutions_across_closed_instances(tmp_path, mon
         )[1]
         ready[listener].set()
 
-    def select_listeners(readers, _writers, _errors, timeout):
+    def select_listeners(readers, timeout):
         """Signal only mocked listeners with a pending synthetic client."""
         listener = readers[0]
-        return ([listener] if ready[listener].wait(timeout) else [], [], [])
+        return [listener] if ready[listener].wait(timeout) else []
 
-    monkeypatch.setattr(egress.select, "select", select_listeners)
+    monkeypatch.setattr(egress, "read_ready", select_listeners)
     monkeypatch.setattr(egress.socket, "socket", Mock(side_effect=listeners))
     authority = Mock()
     authority.try_egress_policy_revision.return_value = 7
@@ -113,6 +120,7 @@ def test_broker_bounds_stalled_resolutions_across_closed_instances(tmp_path, mon
         egress_origins=(HTTP_ORIGIN,),
         network=False,
         deadline=time.monotonic() + 10,
+        backend_options=(),
     )
     owners = [
         egress.MacOSNetworkBroker(request, tmp_path / f"{n}.sock", authority, 7) for n in range(3)
@@ -166,6 +174,29 @@ def test_broker_binds_and_settles_policy_lifecycle(broker):
     assert owner.close()
     clock[0] = 31.0
     assert not owner.allow_new()
+
+
+@pytest.mark.parametrize("resumed", [True, False])
+def test_existing_origin_waits_through_policy_transition(broker, monkeypatch, resumed):
+    """An approved fetch waits for resume and closes on revocation before DNS."""
+    owner, *_ = broker
+    origin = owner.request.egress_origins[0]
+    resolver = Mock(return_value=[])
+    monkeypatch.setattr(egress.socket, "getaddrinfo", resolver)
+    assert owner.pause()
+
+    def transition(ready, *, timeout):
+        """Settle a controlled policy pause while a route is waiting."""
+        assert 0 < timeout <= egress.AUTHORITY_SECONDS
+        assert not ready()
+        resolver.assert_not_called()
+        assert owner.resume() if resumed else owner.revoke_revision(8)
+        assert ready()
+
+    monkeypatch.setattr(owner._lock, "wait_for", transition)
+    assert owner.connect(origin) is None
+    assert resolver.call_count == resumed
+    owner.__exit__(None, None, None)
 
 
 def test_broker_cannot_resume_an_expired_policy_lease(broker):
@@ -384,7 +415,16 @@ def test_broker_watchdog_closes_after_unexpected_authority_error(broker):
 
 @pytest.mark.parametrize(
     "case",
-    ["missing-listener", "idle", "accept-error", "rejected", "saturated", "worker", "start-error"],
+    [
+        "missing-listener",
+        "idle",
+        "accept-error",
+        "rejected",
+        "saturated",
+        "worker",
+        "start-error",
+        "policy-paused",
+    ],
 )
 def test_broker_accepts_only_bounded_owned_clients(broker, monkeypatch, case):
     """Listener failures and admission limits close clients without orphaned workers."""
@@ -397,9 +437,9 @@ def test_broker_accepts_only_bounded_owned_clients(broker, monkeypatch, case):
         return
     monkeypatch.setattr(owner, "active", Mock(side_effect=[True, False]))
     monkeypatch.setattr(
-        egress.select,
-        "select",
-        Mock(return_value=([], [], []) if case == "idle" else ([listener], [], [])),
+        egress,
+        "read_ready",
+        Mock(return_value=[] if case == "idle" else [listener]),
     )
     client = Mock()
     listener.accept.return_value = (client, "")
@@ -413,10 +453,15 @@ def test_broker_accepts_only_bounded_owned_clients(broker, monkeypatch, case):
             worker.is_alive.return_value = False
     if case == "start-error":
         thread.return_value.start.side_effect = RuntimeError("cannot start")
+    if case == "policy-paused":
+        assert owner.pause()
+        thread.return_value.start.reset_mock()
     owner._accept()
     assert not owner.allow_new()
     if case in {"rejected", "saturated", "start-error"}:
         client.close.assert_called()
+    if case == "policy-paused":
+        thread.return_value.start.assert_called_once()
     owner.__exit__(None, None, None)
 
 
@@ -454,12 +499,117 @@ def test_broker_matches_only_one_canonical_socks_origin(broker):
 def test_broker_refuses_ambiguous_and_invalid_socks_names(broker):
     """A host-port shared across schemes or malformed name is rejected."""
     owner, *_ = broker
-    owner.request.egress_origins = ("http://example.com:8443", "https://example.com:8443")
+    owner._origins = {"http://example.com:8443", "https://example.com:8443"}
     connection = Mock()
     connection.recv.side_effect = [b"\x0b", b"example.com", b"\x20\xfb"]
     assert owner._origin(3, connection) is None
     connection.recv.side_effect = [b"\x03", b"a!b", b"\x00\x50"]
     assert owner._origin(3, connection) is None
+    owner.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("origin", "mode", "asked"),
+    [
+        ("https://packages.example", "allow", True),
+        ("http://packages.example", "allow", True),
+        ("https://packages.example", "refuse", True),
+        ("https://packages.example", "revoked", True),
+        ("https://localhost", "allow", False),
+        ("https://app.localhost", "allow", False),
+        ("http://127.0.0.1", "allow", False),
+        ("https://[2606:4700:4700::1111]", "allow", False),
+        ("https://1.1.1.1", "allow", True),
+        ("http://intranet", "allow", False),
+        ("invalid-origin", "allow", False),
+    ],
+)
+def test_live_origin_review_precedes_dns_and_binds_the_exact_origin(
+    broker, monkeypatch, origin, mode, asked
+):
+    """Only approved public candidates reach the resolver under the current lease."""
+    owner, *_ = broker
+    review = Mock(return_value=mode != "refuse")
+    resolver = Mock(return_value=[])
+    owner._review_origin = review
+    monkeypatch.setattr(egress.socket, "getaddrinfo", resolver)
+    if mode == "revoked":
+        monkeypatch.setattr(owner, "allow_new", Mock(side_effect=(True, False)))
+
+    assert owner.connect(origin) is None
+
+    assert review.call_count == asked
+    approved = asked and mode == "allow"
+    assert resolver.call_count == approved
+    assert (origin in owner._origins) == approved
+    if approved and origin.startswith("https:"):
+        assert origin.removeprefix("https://") in owner._tls_hosts
+    if approved:
+        assert owner.connect(origin) is None
+        review.assert_called_once_with(origin, 7, owner._stopping)
+    owner.__exit__(None, None, None)
+    assert owner._stopping.is_set()
+
+
+def test_live_mediator_limits_even_destinations_approved_without_a_prompt(broker, monkeypatch):
+    """Policy-only approvals consume the same native admission capacity as prompted ones."""
+    owner, *_ = broker
+    review = Mock(return_value=True)
+    owner._review_origin = review
+    monkeypatch.setattr(egress, "MAX_ORIGIN_REVIEWS", len(owner.request.egress_origins) + 1)
+    resolver = Mock(return_value=[])
+    monkeypatch.setattr(egress.socket, "getaddrinfo", resolver)
+
+    assert owner.connect("https://first.example") is None
+    assert owner.connect("https://second.example") is None
+    assert owner.connect("https://first.example") is None
+    assert review.call_count == 1
+    assert resolver.call_count == 2
+    owner.__exit__(None, None, None)
+
+
+def test_live_mediator_rechecks_capacity_after_waiting_for_an_owner(broker, monkeypatch):
+    """A different live connection can consume the last slot during an interactive review."""
+    owner, *_ = broker
+    monkeypatch.setattr(egress, "MAX_ORIGIN_REVIEWS", len(owner.request.egress_origins) + 1)
+    resolver = Mock(return_value=[])
+    monkeypatch.setattr(egress.socket, "getaddrinfo", resolver)
+
+    def review(origin, _revision, _stopping):
+        """Admit another scope while the first one is awaiting approval."""
+        if origin == "https://first.example":
+            assert owner.connect("https://second.example") is None
+        return True
+
+    owner._review_origin = review
+    assert owner.connect("https://first.example") is None
+    assert resolver.call_count == 1
+    assert resolver.call_args.args[0] == "second.example"
+    owner.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("port", "host", "origin"),
+    [
+        (80, b"example.org", "http://example.org"),
+        (443, b"example.org", "https://example.org"),
+        (443, b"invalid!", None),
+        (8443, b"example.org", None),
+    ],
+)
+def test_socks_live_review_identifies_only_standard_http_or_https_ports(broker, port, host, origin):
+    """An unlisted SOCKS port without an unambiguous scheme cannot request a new origin."""
+    owner, *_ = broker
+    owner._review_origin = Mock()
+    pinned = "https://example.com:8443"
+    owner._origins.add(pinned)
+    connection = Mock()
+    connection.recv.side_effect = [bytes((len(host),)), host, port.to_bytes(2, "big")]
+
+    assert owner._origin(3, connection) == origin
+    connection.recv.side_effect = [b"\x0b", b"example.com", (8443).to_bytes(2, "big")]
+    assert owner._origin(3, connection) == pinned
+    owner._review_origin.assert_not_called()
     owner.__exit__(None, None, None)
 
 
@@ -493,7 +643,7 @@ def test_route_check_requires_one_external_kernel_route(monkeypatch, route, allo
         "run",
         Mock(return_value=SimpleNamespace(stdout=route.encode("ascii"))),
     )
-    assert egress._external_route(ipaddress.IPv4Address("11.0.0.2")) is allowed
+    assert egress.has_public_route(ipaddress.IPv4Address("11.0.0.2")) is allowed
 
 
 def test_route_check_ignores_non_field_lines(monkeypatch):
@@ -510,7 +660,25 @@ def test_route_check_ignores_non_field_lines(monkeypatch):
             stdout=b"route to: 11.0.0.2\ninterface: en0\nflags: <UP>\nno colon here\n"
         ),
     )
-    assert egress._external_route(ipaddress.IPv4Address("11.0.0.2"))
+    assert egress.has_public_route(ipaddress.IPv4Address("11.0.0.2"))
+
+
+def test_route_check_queries_the_numeric_ipv6_destination(monkeypatch):
+    """Use the IPv6 route table and accept equivalent destination spellings."""
+    monkeypatch.setattr(
+        egress.os,
+        "lstat",
+        lambda _path: SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o555),
+    )
+    probe = Mock(
+        return_value=SimpleNamespace(
+            stdout=b"route to: 2001:4860:0:0:0:0:0:1\ninterface: en0\nflags: <UP,GATEWAY>\n",
+        )
+    )
+    monkeypatch.setattr(egress.subprocess, "run", probe)
+    assert egress.has_public_route(ipaddress.IPv6Address("2001:4860::1"))
+    assert probe.call_args.args[0][-2:] == ["-inet6", "2001:4860::1"]
+    assert probe.call_args.kwargs["env"] == {}
 
 
 @pytest.mark.parametrize("case", ["ownership", "large", "encoding", "route-error"])
@@ -523,7 +691,7 @@ def test_route_check_fails_closed_on_untrusted_or_unreadable_routes(monkeypatch,
     if case == "route-error":
         run.side_effect = OSError("route unavailable")
     monkeypatch.setattr(egress.subprocess, "run", run)
-    assert not egress._external_route(ipaddress.IPv4Address("11.0.0.2"))
+    assert not egress.has_public_route(ipaddress.IPv4Address("11.0.0.2"))
 
 
 @pytest.mark.parametrize(
@@ -542,7 +710,7 @@ def test_broker_connects_only_to_checked_numeric_public_routes(broker, monkeypat
             "getaddrinfo",
             Mock(return_value=[(family, socket.SOCK_STREAM, 6, "", (address, 80))]),
         )
-    monkeypatch.setattr(egress, "_external_route", lambda _address: case != "route")
+    monkeypatch.setattr(egress, "has_public_route", lambda _address: case != "route")
     upstream = Mock()
     if case == "socket":
         monkeypatch.setattr(egress.socket, "socket", Mock(side_effect=OSError("socket")))
@@ -552,7 +720,7 @@ def test_broker_connects_only_to_checked_numeric_public_routes(broker, monkeypat
         upstream.connect.side_effect = OSError("refused")
     if case == "revoked":
         monkeypatch.setattr(owner, "allow_new", Mock(side_effect=[True, True, False]))
-    assert owner._connect(HTTP_ORIGIN) is None
+    assert owner.connect(HTTP_ORIGIN) is None
     owner.__exit__(None, None, None)
 
 
@@ -567,12 +735,12 @@ def test_broker_connects_to_first_allowed_answer(broker, monkeypatch):
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("11.0.0.2", 80)),
         ],
     )
-    monkeypatch.setattr(egress, "_external_route", lambda _address: True)
+    monkeypatch.setattr(egress, "has_public_route", lambda _address: True)
     upstream = Mock()
     monkeypatch.setattr(egress.socket, "socket", Mock(return_value=upstream))
-    assert owner._connect(HTTP_ORIGIN) is upstream
+    assert owner.connect(HTTP_ORIGIN) is upstream
     upstream.connect.assert_called_once_with(("11.0.0.2", 80))
-    owner._release(upstream)
+    owner.release(upstream)
     owner.__exit__(None, None, None)
 
 
@@ -582,7 +750,7 @@ def test_broker_refuses_stale_or_invalid_numeric_admission(broker, monkeypatch, 
     owner, _listener, _authority, _clock, _thread = broker
     if case == "inactive":
         owner.pause()
-        assert owner._connect(HTTP_ORIGIN) is None
+        assert owner.connect(HTTP_ORIGIN) is None
         owner.__exit__(None, None, None)
         return
     address = "not-an-ip" if case == "invalid-answer" else "11.0.0.2"
@@ -591,14 +759,14 @@ def test_broker_refuses_stale_or_invalid_numeric_admission(broker, monkeypatch, 
         "getaddrinfo",
         lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 80))],
     )
-    monkeypatch.setattr(egress, "_external_route", lambda _address: True)
+    monkeypatch.setattr(egress, "has_public_route", lambda _address: True)
     upstream = Mock()
     monkeypatch.setattr(egress.socket, "socket", Mock(return_value=upstream))
     if case == "post-dns":
         monkeypatch.setattr(owner, "allow_new", Mock(side_effect=[True, False]))
     if case == "capacity":
         monkeypatch.setattr(owner, "_track", Mock(return_value=False))
-    assert owner._connect(HTTP_ORIGIN) is None
+    assert owner.connect(HTTP_ORIGIN) is None
     owner.__exit__(None, None, None)
 
 
@@ -627,7 +795,7 @@ def test_http_handler_forwards_only_one_checked_request(monkeypatch):
     handler.connection = Mock()
     handler.server = Mock()
     handler.server.active.return_value = True
-    monkeypatch.setattr(egress.select, "select", lambda *_args: ([handler.upstream], [], []))
+    monkeypatch.setattr(http_proxy, "read_ready", lambda *_args: [handler.upstream])
     handler._forward()
     sent = b"".join(call.args[0] for call in handler.upstream.sendall.call_args_list)
     assert sent.startswith(b"POST /item?x=1 HTTP/1.1\r\n")
@@ -673,7 +841,7 @@ def test_http_handler_rejects_ambiguous_visible_requests(case):
     elif case == "encoding":
         handler.headers.add_header("Content-Length", "1x")
     elif case == "length":
-        handler.headers.add_header("Content-Length", str(egress.MAX_BODY_BYTES + 1))
+        handler.headers.add_header("Content-Length", str(16 * 1024 * 1024 + 1))
     elif case == "post":
         handler.command = "POST"
     elif case == "transfer":
@@ -722,6 +890,7 @@ def test_http_handler_stops_when_client_body_is_short(monkeypatch):
     handler.headers.add_header("Content-Length", "4")
     handler.rfile = BytesIO(b"")
     handler.upstream = Mock()
+    handler.connection = Mock()
     handler.server = Mock()
     handler.server.active.return_value = True
     handler._forward()
@@ -739,6 +908,7 @@ def test_http_handler_stops_when_authority_ends_during_body():
     handler.headers.add_header("Content-Length", "4")
     handler.rfile = BytesIO(b"body")
     handler.upstream = Mock()
+    handler.connection = Mock()
     handler.server = Mock()
     handler.server.active.return_value = False
     handler._forward()
@@ -759,7 +929,7 @@ def test_http_handler_waits_for_response_and_checks_authority(monkeypatch):
     handler.connection = Mock()
     handler.server = Mock()
     handler.server.active.side_effect = [True, False]
-    monkeypatch.setattr(egress.select, "select", lambda *_args: ([], [], []))
+    monkeypatch.setattr(http_proxy, "read_ready", lambda *_args: [])
     handler._forward()
     handler.upstream.recv.assert_not_called()
 
@@ -778,7 +948,7 @@ def test_http_handler_forwards_head_without_body(monkeypatch):
     handler.connection = Mock()
     handler.server = Mock()
     handler.server.active.return_value = True
-    monkeypatch.setattr(egress.select, "select", lambda *_args: ([handler.upstream], [], []))
+    monkeypatch.setattr(http_proxy, "read_ready", lambda *_args: [handler.upstream])
     handler._forward()
     sent = b"".join(call.args[0] for call in handler.upstream.sendall.call_args_list)
     assert b"Content-Length" not in sent
@@ -794,6 +964,8 @@ def test_http_handler_stops_on_forwarding_error(monkeypatch):
     handler.headers = Message()
     handler.headers.add_header("Host", "example.com")
     handler.upstream = Mock()
+    handler.connection = Mock()
+    handler.rfile = BytesIO()
     handler.upstream.sendall.side_effect = OSError("closed")
     handler.server = Mock()
     handler._forward()
@@ -804,10 +976,28 @@ def test_socks_server_refuses_invalid_handshake(broker):
     """A client without SOCKS5 no-auth cannot reach an upstream transport."""
     owner, *_ = broker
     client = Mock()
-    client.recv.side_effect = [b"\x05\x01", b"\x02"]
+    client.recv.side_effect = [b"\x05", b"\x05\x01", b"\x02"]
     owner._serve(client)
     client.sendall.assert_called_once_with(b"\x05\xff")
     owner.__exit__(None, None, None)
+
+
+def test_standard_http_uses_the_same_unix_listener_and_approved_origins(broker, monkeypatch):
+    """Use the HTTP parser for this attempt and refuse unrelated destinations before DNS."""
+    owner, *_ = broker
+    client = Mock()
+    client.recv.return_value = b"C"
+    parser = Mock()
+    resolve = Mock()
+    monkeypatch.setattr(egress, "ProxyHandler", parser)
+    monkeypatch.setattr(egress.socket, "getaddrinfo", resolve)
+
+    owner._serve(client)
+
+    parser.assert_called_once_with(client, ("localhost", 0), owner)
+    client.close.assert_called_once()
+    assert owner.connect("https://other.example") is None
+    resolve.assert_not_called()
 
 
 def test_socks_server_does_not_forward_ungranted_target(broker, monkeypatch):
@@ -815,6 +1005,7 @@ def test_socks_server_does_not_forward_ungranted_target(broker, monkeypatch):
     owner, *_ = broker
     client = Mock()
     client.recv.side_effect = [
+        b"\x05",
         b"\x05\x01",
         b"\x00",
         b"\x05\x01\x00\x03",
@@ -822,7 +1013,7 @@ def test_socks_server_does_not_forward_ungranted_target(broker, monkeypatch):
         b"example.com",
         b"\x00\x50",
     ]
-    monkeypatch.setattr(owner, "_connect", lambda _origin: None)
+    monkeypatch.setattr(owner, "connect", lambda _origin: None)
     owner._serve(client)
     assert client.sendall.call_args_list[-1].args[0][1] == 2
     owner.__exit__(None, None, None)
@@ -835,6 +1026,7 @@ def test_socks_server_dispatches_checked_http_or_https(broker, monkeypatch, sche
     client = Mock()
     port = b"\x00\x50" if scheme == "http" else b"\x01\xbb"
     client.recv.side_effect = [
+        b"\x05",
         b"\x05\x01",
         b"\x00",
         b"\x05\x01\x00\x03",
@@ -843,16 +1035,16 @@ def test_socks_server_dispatches_checked_http_or_https(broker, monkeypatch, sche
         port,
     ]
     upstream = Mock()
-    monkeypatch.setattr(owner, "_connect", lambda _origin: upstream)
+    monkeypatch.setattr(owner, "connect", lambda _origin: upstream)
     http = Mock()
     relay = Mock()
     monkeypatch.setattr(egress, "SocksHttpHandler", http)
-    monkeypatch.setattr(owner, "_relay", relay)
+    monkeypatch.setattr(egress, "relay_tunnel", relay)
     owner._serve(client)
     if scheme == "http":
         http.assert_called_once()
     else:
-        relay.assert_called_once_with(client, upstream)
+        relay.assert_called_once_with(client, upstream, owner.active)
     owner.__exit__(None, None, None)
 
 
@@ -860,10 +1052,10 @@ def test_socks_server_rejects_invalid_command_and_truncated_frame(broker):
     """Malformed SOCKS command frames close without any network authority."""
     owner, *_ = broker
     client = Mock()
-    client.recv.side_effect = [b"\x05\x01", b"\x00", b"\x05\x02\x00\x03"]
+    client.recv.side_effect = [b"\x05", b"\x05\x01", b"\x00", b"\x05\x02\x00\x03"]
     owner._serve(client)
     client.sendall.assert_called_once_with(b"\x05\x00")
-    client.recv.side_effect = [b"\x05\x01", b""]
+    client.recv.side_effect = [b"\x05", b"\x05\x01", b""]
     owner._serve(client)
     owner.__exit__(None, None, None)
 
@@ -872,38 +1064,180 @@ def test_socks_server_rejects_unknown_destination_type(broker):
     """An unsupported SOCKS address type cannot reach a checked upstream."""
     owner, *_ = broker
     client = Mock()
-    client.recv.side_effect = [b"\x05\x01", b"\x00", b"\x05\x01\x00\x04"]
+    client.recv.side_effect = [b"\x05", b"\x05\x01", b"\x00", b"\x05\x01\x00\x04"]
     owner._serve(client)
     assert client.sendall.call_args_list[-1].args[0][1] == 2
     owner.__exit__(None, None, None)
 
 
-def test_https_relay_forwards_both_directions_and_stops_on_error(broker, monkeypatch):
-    """Opaque data crosses only the active tunnel's two owned descriptors."""
+@pytest.mark.parametrize("count", [0, 17])
+def test_socks_server_rejects_an_invalid_method_count(broker, count):
+    """The version discriminator retains the original bounded SOCKS greeting."""
     owner, *_ = broker
-    client, upstream = Mock(), Mock()
-    client.recv.return_value = b"request"
-    upstream.recv.return_value = b"reply"
-    monkeypatch.setattr(owner, "active", Mock(side_effect=[True, False]))
-    monkeypatch.setattr(egress.select, "select", lambda *_args: ([client, upstream], [], []))
-    owner._relay(client, upstream)
-    upstream.sendall.assert_called_once_with(b"request")
-    client.sendall.assert_called_once_with(b"reply")
-    monkeypatch.setattr(owner, "active", Mock(return_value=True))
-    monkeypatch.setattr(egress.select, "select", Mock(side_effect=OSError("closed")))
-    owner._relay(client, upstream)
-    owner.__exit__(None, None, None)
+    client = Mock()
+    client.recv.side_effect = [b"\x05", bytes((5, count))]
+
+    owner._serve(client)
+
+    client.sendall.assert_called_once_with(b"\x05\xff")
+    client.close.assert_called_once()
 
 
-def test_https_relay_stops_at_eof(broker, monkeypatch):
-    """An opaque tunnel exits when either covered side closes."""
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "approved",
+        "eof",
+        "size",
+        "short",
+        "closed",
+        "saturated",
+        "paused_pending",
+        "revoked",
+        "expired",
+        "managed_deny",
+    ],
+)
+@pytest.mark.parametrize("kind", sorted(trust.TLS_REQUESTS))
+def test_tls_relay_checks_frame_bounds_and_the_attempt_lease(broker, monkeypatch, mode, kind):
+    """Only complete, authorized TLS requests can receive verdicts or copied evidence."""
     owner, *_ = broker
-    client, upstream = Mock(), Mock()
-    client.recv.return_value = b""
-    monkeypatch.setattr(egress.select, "select", lambda *_args: ([client], [], []))
-    owner._relay(client, upstream)
-    upstream.sendall.assert_not_called()
-    owner.__exit__(None, None, None)
+    client = Mock()
+    data = b"bounded certificate request"
+    size = egress.MAX_TLS_REQUEST_BYTES + 1 if mode == "size" else len(data)
+    client.recv.side_effect = (
+        [b""]
+        if mode == "eof"
+        else [
+            kind,
+            kind + size.to_bytes(4, "big"),
+            b"" if mode == "short" else data,
+        ]
+    )
+    verifier = Mock(return_value=b"verdict")
+    slots = Mock()
+    slots.acquire.return_value = mode != "saturated"
+    monkeypatch.setattr(egress, "verify_tls_request", verifier)
+    monkeypatch.setattr(egress, "_TRUST_SLOTS", slots)
+    gate = (
+        Mock(side_effect=[True, False])
+        if mode == "paused_pending"
+        else Mock(return_value=mode != "closed")
+    )
+    monkeypatch.setattr(owner, "allow_new", gate)
+    monkeypatch.setattr(owner, "active", lambda: mode != "revoked")
+    if mode == "expired":
+        monkeypatch.setattr(
+            egress.time, "monotonic", Mock(side_effect=[0, *([egress.AUTHORITY_SECONDS] * 2)])
+        )
+    if mode == "managed_deny":
+        owner.request.forbidden_backend_options = ("http_proxy",)
+
+    owner._serve(client)
+
+    if mode in {"approved", "revoked", "expired"}:
+        verifier.assert_called_once()
+        assert verifier.call_args.args == (data, frozenset({"example.com"}))
+        assert verifier.call_args.kwargs["kind"] == kind
+        assert verifier.call_args.kwargs["preliminary_current"]() is (mode == "approved")
+        slots.release.assert_called_once()
+    else:
+        verifier.assert_not_called()
+        if mode == "paused_pending":
+            slots.acquire.assert_not_called()
+            slots.release.assert_not_called()
+    if mode == "approved" or (mode == "expired" and kind == trust.TLS_VERIFICATION_REQUEST):
+        client.sendall.assert_called_once_with(b"verdict")
+    else:
+        client.sendall.assert_not_called()
+    client.close.assert_called_once()
+
+
+def test_cached_tls_chain_survives_slot_contention_under_the_current_lease(broker, monkeypatch):
+    """Reuse a disclosed chain for identical inputs throughout a short current lease."""
+    owner, *_ = broker
+    kind = trust.TLS_CHAIN_REQUEST
+    reply = b"\x00\x00\x00\x04ders"
+    verifier = Mock(return_value=reply)
+    slots = Mock()
+    slots.acquire.side_effect = [True, True, False, False, False]
+    now = Mock(return_value=0)
+    allowed = Mock(return_value=True)
+    monkeypatch.setattr(egress.time, "monotonic", now)
+    monkeypatch.setattr(egress, "verify_tls_request", verifier)
+    monkeypatch.setattr(egress, "_TRUST_SLOTS", slots)
+    monkeypatch.setattr(owner, "allow_new", allowed)
+    monkeypatch.setattr(owner, "active", lambda: True)
+
+    def request(data):
+        """Read an inspection response on a separate broker connection."""
+        client = Mock()
+        client.recv.side_effect = [kind, kind + len(data).to_bytes(4, "big"), data]
+        owner._serve(client)
+        return client.sendall
+
+    request(b"same").assert_called_once_with(reply)
+    request(b"coexisting").assert_called_once_with(reply)
+    request(b"same").assert_called_once_with(reply)
+    request(b"changed").assert_not_called()
+    allowed.side_effect = [True, False]
+    request(b"same").assert_not_called()
+    allowed.reset_mock()
+
+    def resume_at_expiry(*, wait):
+        """Advance across the freshness deadline at the final wait for policy."""
+        assert wait
+        if allowed.call_count == 2:
+            now.return_value = egress.AUTHORITY_SECONDS
+        return True
+
+    allowed.side_effect = resume_at_expiry
+    request(b"same").assert_not_called()
+    assert [evaluation.args[0] for evaluation in verifier.call_args_list] == [
+        b"same",
+        b"coexisting",
+    ]
+    assert slots.release.call_count == 2
+
+
+def test_tls_chain_cache_bounds_retention_and_discards_evidence_on_close(broker, monkeypatch):
+    """The broker retains only a bounded set of recent disclosures during its own lifetime."""
+    owner, *_ = broker
+    kind = trust.TLS_CHAIN_REQUEST
+    reply = b"\x00\x00\x00\x04ders"
+    slots = Mock()
+    slots.acquire.side_effect = [True, True, True, False, True]
+    monkeypatch.setattr(egress, "_MAX_RETAINED_TLS_CHAINS", 2)
+    monkeypatch.setattr(egress, "_TRUST_SLOTS", slots)
+    monkeypatch.setattr(egress, "verify_tls_request", Mock(return_value=reply))
+    active = owner.active
+
+    def close_after_check():
+        """Close after a worker observes a current lease, before it can retain the result."""
+        current = active()
+        owner.close()
+        return current
+
+    for data, disclosed in (
+        (b"first", True),
+        (b"second", True),
+        (b"third", True),
+        (b"first", False),
+        (b"second", True),
+        (b"closing", False),
+        (b"third", False),
+    ):
+        if data == b"closing":
+            monkeypatch.setattr(owner, "active", close_after_check)
+        client = Mock()
+        client.recv.side_effect = [kind, kind + len(data).to_bytes(4, "big"), data]
+        owner._serve(client)
+        if disclosed:
+            client.sendall.assert_called_once_with(reply)
+        else:
+            client.sendall.assert_not_called()
+
+    assert slots.release.call_count == 4
 
 
 @pytest.fixture
@@ -1010,8 +1344,8 @@ def test_ingress_connector_relays_only_bound_foreground_bytes(ingress, monkeypat
     monkeypatch.setattr(egress.subprocess, "Popen", spawn)
     listener.accept.return_value = (client, None)
     # Run the accept callback once to obtain the actual worker target without private access.
-    selected = Mock(side_effect=[([listener], [], []), OSError("listener stopped")])
-    monkeypatch.setattr(egress.select, "select", selected)
+    selected = Mock(side_effect=[[listener], OSError("listener stopped")])
+    monkeypatch.setattr(egress, "read_ready", selected)
     worker = thread.return_value
 
     def serve_now():
@@ -1029,13 +1363,13 @@ def test_ingress_connector_relays_only_bound_foreground_bytes(ingress, monkeypat
             else [b"request", b""]
         )
         rounds = [
-            ([client], [], []),
-            ([client], [], []),
-            ([connector.stdout], [], []),
-            ([connector.stdout], [], []),
+            [client],
+            [client],
+            [connector.stdout],
+            [connector.stdout],
         ]
         with monkeypatch.context() as io_patch:
-            io_patch.setattr(egress.select, "select", Mock(side_effect=rounds))
+            io_patch.setattr(egress, "read_ready", Mock(side_effect=rounds))
             if mode == "cancelled-read-fails":
 
                 def cancel_and_fail(*_args):

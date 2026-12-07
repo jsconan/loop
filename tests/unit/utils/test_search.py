@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from loop import constants
 from loop.utils.process import ProcessCapture, ProcessCaptureStatus
 from loop.utils.search import ripgrep_path, search_text_paths
 
@@ -58,6 +59,8 @@ def test_search_text_paths_matches_unicode_context_and_case(tmp_path):
     isolated.write_text("match\n", encoding="utf-8")
     no_context, _ = search_text_paths([isolated], "match", root=tmp_path, context_lines=1)
     assert "context" not in no_context[0]
+    mixed, _ = search_text_paths([source, isolated], "match", root=tmp_path, context_lines=1)
+    assert mixed[0]["path"] == "isolated.txt" and "context" not in mixed[0]
 
 
 def test_search_text_paths_regex_and_limits(tmp_path):
@@ -261,6 +264,10 @@ def test_native_literal_search_binds_selected_fds_unicode_context_and_case(tmp_p
     assert search_text_paths(
         [source], "needle", root=tmp_path, context_lines=1, max_bytes=1, native_runner=run
     ) == ([], True)
+    limited, truncated = search_text_paths(
+        [source], "needle", root=tmp_path, context_lines=1, max_bytes=128, native_runner=run
+    )
+    assert truncated and limited[0]["context"] == [{"line": 1, "text": "before"}]
     sensitive, _ = search_text_paths(
         [source],
         "needle",
@@ -271,6 +278,83 @@ def test_native_literal_search_binds_selected_fds_unicode_context_and_case(tmp_p
     )
     assert sensitive[0]["column"] == 3
     assert "--case-sensitive" in invocations[-1][0]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_search_reserves_result_bytes_for_matches_and_counts_shared_context(tmp_path, native):
+    """Both matchers prioritize matches and charge each emitted copy of a neighboring line."""
+    source = tmp_path / "source.txt"
+    source.write_text("needle\nshared\nneedle\n")
+
+    def run(_arguments, descriptors, _deadline):
+        """Supply the shared line once in the native event stream."""
+        events = [
+            {
+                "type": "context" if line == "shared" else "match",
+                "data": {
+                    "path": {"text": f"/dev/fd/{descriptors[0]}"},
+                    "line_number": number,
+                    "lines": {"text": line},
+                    "submatches": [{"start": 0}],
+                },
+            }
+            for number, line in enumerate(("needle", "shared", "needle"), 1)
+        ]
+        return ProcessCapture(
+            ProcessCaptureStatus.COMPLETED,
+            exit_code=0,
+            stdout="\n".join(json.dumps(event) for event in events),
+        )
+
+    matches, truncated = search_text_paths(
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=1,
+        max_bytes=200,
+        native_runner=run if native else None,
+    )
+
+    assert truncated
+    assert [match["line"] for match in matches] == [1, 3]
+    assert matches[0]["context"] == [{"line": 2, "text": "shared"}]
+    assert "context" not in matches[1]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_search_context_counts_json_escaping(tmp_path, native):
+    """Both matchers keep escaped context within the serialized result byte budget."""
+    source = tmp_path / 'quote " and symbol 🦉.txt'
+    lines = ["needle", *['"\\🦉' * 300] * 20]
+    source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def run(_arguments, descriptors, _deadline):
+        """Supply the actual text as a synthetic native search result."""
+        events = [
+            {
+                "type": "match" if number == 1 else "context",
+                "data": {
+                    "path": {"text": f"/dev/fd/{descriptors[0]}"},
+                    "line_number": number,
+                    "lines": {"text": line},
+                    "submatches": [{"start": 0}],
+                },
+            }
+            for number, line in enumerate(lines, 1)
+        ]
+        return ProcessCapture(
+            ProcessCaptureStatus.COMPLETED,
+            exit_code=0,
+            stdout="\n".join(json.dumps(event) for event in events),
+        )
+
+    matches, truncated = search_text_paths(
+        [source], "needle", root=tmp_path, context_lines=20, native_runner=run if native else None
+    )
+    assert truncated and len(matches) == 1
+    assert matches[0]["text"] == "needle"
+    assert 0 < len(matches[0]["context"]) < 20
+    assert len(json.dumps(matches).encode()) <= constants.MAX_TOOL_CONTENT_BYTES
 
 
 def test_native_literal_search_falls_back_and_reports_output_limits(tmp_path):

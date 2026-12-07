@@ -1,7 +1,9 @@
 """Select integration checks only on supported platforms and isolate native helpers."""
 
 import importlib
+import os
 import platform
+import secrets
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -18,6 +20,21 @@ def supported_platform(request):
         pytest.skip("requires Linux")
     if system not in {"Darwin", "Linux"}:
         pytest.skip("native integration checks support macOS and Linux")
+
+
+@pytest.fixture(autouse=True)
+def owned_native_runtime(supported_platform, monkeypatch, tmp_path, native_directory):
+    """Keep client-side native metadata and attempt services inside disposable storage."""
+    if platform.system() == "Darwin":
+        backend = importlib.import_module("loop.execution.sandbox.macos.backend")
+        attempts = native_directory("/private/tmp", name="lt" + secrets.token_hex(6))
+        monkeypatch.setattr(backend, "_inventory_library_directory", lambda: tmp_path)
+        monkeypatch.setattr(backend, "_PRIVATE_TEMP_ROOT", attempts)
+    else:
+        host = importlib.import_module("loop.execution.sandbox.linux.host")
+        runtime = tmp_path.parent / "native-runtime"
+        (runtime / "user" / str(os.getuid())).mkdir(parents=True, mode=0o700)
+        monkeypatch.setattr(host, "SYSTEM_RUNTIME_DIRECTORY", runtime)
 
 
 @pytest.fixture
@@ -64,6 +81,7 @@ def process_boundary(monkeypatch):
     monkeypatch.setattr(coordinator.subprocess, "Popen", Mock(return_value=process))
     monkeypatch.setattr(supervisor.os, "killpg", kill)
     monkeypatch.setattr(supervisor.os, "waitid", waitid, raising=False)
+    monkeypatch.setattr(supervisor.os, "pidfd_open", None, raising=False)
     monkeypatch.setattr(supervisor.os, "close", close)
     return SimpleNamespace(
         process=process,

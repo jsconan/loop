@@ -5,9 +5,10 @@ from __future__ import annotations
 import array
 import ctypes
 import os
-import select
 import socket
 import threading
+
+from ....utils.process import read_ready
 
 _MAX_CLIENTS = 64
 _POLL_SECONDS = 0.1
@@ -54,13 +55,13 @@ def _serve(channel: socket.socket, port: int) -> None:
             client.settimeout(_TIMEOUT_SECONDS)
             with socket.create_connection((_LOCALHOST, port), timeout=_TIMEOUT_SECONDS) as upstream:
                 while not stopped.is_set():
-                    ready, _, _ = select.select([client, upstream], [], [], _POLL_SECONDS)
+                    ready = read_ready((client, upstream), _POLL_SECONDS)
                     for source in ready:
                         data = source.recv(65536)
                         if not data:
                             return
                         (upstream if source is client else client).sendall(data)
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             client.close()
@@ -73,7 +74,7 @@ def _serve(channel: socket.socket, port: int) -> None:
 
     try:
         while True:
-            if not select.select([channel], [], [], _POLL_SECONDS)[0]:
+            if not read_ready((channel,), _POLL_SECONDS):
                 continue
             data, controls, flags, _ = channel.recvmsg(
                 5, socket.CMSG_SPACE(array.array("i").itemsize), socket.MSG_CMSG_CLOEXEC

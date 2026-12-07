@@ -12,19 +12,22 @@ from typing import TYPE_CHECKING, Literal
 from ..errors import Problem, ProblemException
 from ..interaction import Interaction, require_async_interaction
 from ..models import SandboxEnvironment
-from ..utils import VirtualPath, content_digest
+from ..utils import VirtualPath
 from .models import ToolRuntimeSettings
 
 if TYPE_CHECKING:
     from ..execution import CommandExecutionService
     from ..execution.sandbox import SandboxRequest
     from ..instructions import InstructionsManager
-    from ..permissions import OperationPlan, Operations, PermissionManager
+    from ..permissions import AuthorizationResult, OperationPlan, Operations, PermissionManager
     from ..permissions.manager import EgressRevocationLease
     from ..session import SessionManager
 
-AdditionalAuthorizer = Callable[[dict[str, object]], "OperationPlan"]
-AdditionalAuthorizerAsync = Callable[[dict[str, object]], Awaitable["OperationPlan"]]
+type ApprovalTimeLeft = Callable[[], float] | None
+AdditionalAuthorizer = Callable[[dict[str, object], ApprovalTimeLeft], "OperationPlan"]
+AdditionalAuthorizerAsync = Callable[
+    [dict[str, object], ApprovalTimeLeft], Awaitable["OperationPlan"]
+]
 
 
 @dataclass(frozen=True)
@@ -34,12 +37,17 @@ class CommandEgressAuthority:
     Args:
         bind (Callable[[int, EgressRevocationLease], None]): Bind an approved lease.
         unbind (Callable[[EgressRevocationLease], None]): Remove a settled lease.
-        revision (Callable[[], int | None]): Check the active policy revision.
+        revision (Callable[[int | None], int | None]): Check the lease-compatible policy revision.
+        settle_origin (Callable[..., AuthorizationResult | None]): Resolve a requested origin
+            while retaining the original permission authority across job handoff.
+        record_origin (Callable[[AuthorizationResult], None]): Record the attempt's policy decision.
     """
 
     bind: Callable[[int, EgressRevocationLease], None]
     unbind: Callable[[EgressRevocationLease], None]
-    revision: Callable[[], int | None]
+    revision: Callable[[int | None], int | None]
+    settle_origin: Callable[..., AuthorizationResult | None]
+    record_origin: Callable[[AuthorizationResult], None]
 
     def bind_egress(self, revision: int, lease: EgressRevocationLease) -> None:
         """Bind an egress lease to its approved policy revision.
@@ -61,8 +69,11 @@ class CommandEgressAuthority:
         """
         self.unbind(lease)
 
-    def try_egress_policy_revision(self) -> int | None:
+    def try_egress_policy_revision(self, revision: int | None = None) -> int | None:
         """Check the policy revision without blocking an update.
+
+        Args:
+            revision (int | None): The revision originally approving the active lease.
 
         Returns:
             int | None: Current revision, or None while an update holds the authority.
@@ -70,7 +81,7 @@ class CommandEgressAuthority:
         Raises:
             OSError: Required managed authority is unavailable or revocation is uncertain.
         """
-        return self.revision()
+        return self.revision(revision)
 
 
 def _confirmation_decision(value: object, tool_name: str) -> bool:
@@ -236,14 +247,14 @@ class ToolContext:
         """
         self.read_versions[handle] = None
 
-    def record_file_version(self, path: Path, content: str) -> None:
+    def record_file_version(self, path: Path, version: str) -> None:
         """Record the exact content committed by a successful file mutation.
 
         Args:
             path (Path): Canonical destination used by the executor.
-            content (str): Complete UTF-8 content committed by this call.
+            version (str): Complete committed content digest in ``sha256:<hex>`` format.
         """
-        self.file_versions[self.display_path(path)] = content_digest(content)
+        self.file_versions[self.display_path(path)] = version
 
     def record_file_removal(self, path: Path) -> None:
         """Record a path successfully removed by a model mutation.
@@ -354,12 +365,19 @@ class ToolContext:
             await interaction.confirm_async(message, default=default), self.tool_name
         )
 
-    def authorize_additional(self, arguments: dict[str, object]) -> OperationPlan:
+    def authorize_additional(
+        self,
+        arguments: dict[str, object],
+        *,
+        review_time_left: ApprovalTimeLeft = None,
+    ) -> OperationPlan:
         """Plan and authorize effects discovered during this tool invocation.
 
         Args:
             arguments (dict[str, object]): Raw replacement arguments for the current registered
                 tool's operation planner.
+            review_time_left (ApprovalTimeLeft): Thread-safe remaining seconds for a bounded
+                review. Zero retires the question. None uses the ordinary prompt lifetime.
 
         Returns:
             OperationPlan: Canonical plan authorized for execution.
@@ -393,14 +411,21 @@ class ToolContext:
                     operation=self.tool_name,
                 )
             )
-        return self.additional_authorizer(arguments)
+        return self.additional_authorizer(arguments, review_time_left)
 
-    async def authorize_additional_async(self, arguments: dict[str, object]) -> OperationPlan:
+    async def authorize_additional_async(
+        self,
+        arguments: dict[str, object],
+        *,
+        review_time_left: ApprovalTimeLeft = None,
+    ) -> OperationPlan:
         """Authorize runtime-discovered effects through the async registry path.
 
         Args:
             arguments (dict[str, object]): Raw replacement arguments for the current registered
                 tool's operation planner.
+            review_time_left (ApprovalTimeLeft): Thread-safe remaining seconds for a bounded
+                review. Zero retires the question. None uses the ordinary prompt lifetime.
 
         Returns:
             OperationPlan: Canonical plan authorized for execution.
@@ -408,6 +433,7 @@ class ToolContext:
         Raises:
             ProblemException: If runtime authorization is unavailable or the plan is denied.
             ValueError: If the additional arguments cannot produce a valid operation plan.
+            TimeoutError: If a bounded approval window expires.
             asyncio.CancelledError: If asynchronous authorization is cancelled.
         """
         if self.additional_authorizer_async is None:
@@ -423,4 +449,4 @@ class ToolContext:
                     operation=self.tool_name,
                 )
             )
-        return await self.additional_authorizer_async(arguments)
+        return await self.additional_authorizer_async(arguments, review_time_left)

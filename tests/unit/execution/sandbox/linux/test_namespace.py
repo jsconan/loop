@@ -7,9 +7,10 @@ from unittest.mock import ANY, Mock
 import pytest
 
 from loop.execution.sandbox.linux import namespace as linux_namespace
+from loop.execution.sandbox.linux import seccomp as linux_seccomp
 
 
-def _namespace_arguments(request, scratch, *, empty_mask):
+def _namespace_arguments(request, scratch, *, empty_mask, settle_preparation=None):
     """Build the namespace with a fixed trusted helper and control tail."""
     return linux_namespace.namespace_arguments(
         request,
@@ -19,6 +20,8 @@ def _namespace_arguments(request, scratch, *, empty_mask):
         bootstrap=("--ro-bind-fd", "8", "/control", "/trusted/entry"),
         environment={"LC_ALL": "C"},
         transient_descriptors=14,
+        descriptor_program=linux_seccomp.descriptor_filter,
+        settle_preparation=settle_preparation,
     )
 
 
@@ -29,9 +32,9 @@ def preparation(monkeypatch):
     monkeypatch.setattr(linux_namespace, "runtime_read_files", lambda **_kwargs: ())
     monkeypatch.setattr(linux_namespace.os, "O_PATH", 1, raising=False)
     request = Mock(network=False, deadline=20, cwd=Path("/work/sub"), path_roots=())
-    mounts = Mock(return_value=nullcontext((("--bind-fd", "4", "/work"), (4,), request)))
+    mounts = Mock(return_value=nullcontext((("--bind-fd", "4", "/work"), (4,), request, 0)))
     monkeypatch.setattr(linux_namespace, "mount_arguments", mounts)
-    monkeypatch.setattr(linux_namespace, "descriptor_filter", Mock(return_value=b"filter"))
+    monkeypatch.setattr(linux_seccomp, "descriptor_filter", Mock(return_value=b"filter"))
     monkeypatch.setattr(linux_namespace.time, "monotonic", lambda: 10)
     stream = Mock()
     stream.write.return_value = 6
@@ -49,8 +52,9 @@ def test_namespace_fixed_boundary_and_original_grants(preparation, network):
     request, mounts, stream, context = preparation
     request.network = network
     with _namespace_arguments(request, Path("/scratch"), empty_mask=9) as result:
-        arguments, descriptors, mounted_request = result
+        arguments, descriptors, mounted_request, grouped = result
         assert mounted_request is request
+        assert grouped == 0
         assert arguments == (
             "--unshare-user",
             "--uid",
@@ -93,30 +97,44 @@ def test_namespace_fixed_boundary_and_original_grants(preparation, network):
         skip_path_roots=(),
         skip_executable_roots=(),
         runtime_roots=(),
+        observe_ignore_guards=None,
+        projected_workspace=False,
     )
     stream.write.assert_called_once_with(b"filter")
     stream.seek.assert_called_once_with(0)
 
 
+@pytest.mark.parametrize("parallel", [False, True])
 def test_namespace_measures_the_complete_launch_with_mirrored_and_fixed_bind_fds(
-    preparation, monkeypatch
+    preparation, monkeypatch, parallel
 ):
     """Account for the actual bootstrap tail, environment and every pending descriptor duplicate."""
     request, mounts, _, _ = preparation
     scratch = Path("/scratch")
+    settled = Mock()
     measured = Mock()
+    calls = Mock()
+    calls.attach_mock(settled, "settled")
+    calls.attach_mock(measured, "measured")
     monkeypatch.setattr(linux_namespace.MountBudget, "measure", measured)
     fixed = ("--bind-fd", "4", "/scratch", "--ro-bind-fd", "4", "/mirror")
 
     def prepare(*_args, measure, **_kwargs):
         """Measure the fixed filesystem fragment before returning mounts."""
         assert measure(fixed) is measured.return_value
-        return nullcontext((fixed, (4,), request))
+        return nullcontext((fixed, (4,), request, 0))
 
     mounts.side_effect = prepare
     monkeypatch.setattr(linux_namespace.os, "dup", Mock(return_value=23))
     monkeypatch.setattr(linux_namespace.os, "close", Mock())
-    with _namespace_arguments(request, scratch, empty_mask=9) as (arguments, _, _):
+    with _namespace_arguments(
+        request, scratch, empty_mask=9, settle_preparation=settled if parallel else None
+    ) as (
+        arguments,
+        _,
+        _,
+        _,
+    ):
         emitted = list(arguments)
         emitted[emitted.index("/mirror") - 1] = "4"
         measured.assert_called_once_with(
@@ -132,6 +150,9 @@ def test_namespace_measures_the_complete_launch_with_mirrored_and_fixed_bind_fds
             ("4",),
             14,
         )
+        assert [call[0] for call in calls.mock_calls] == (
+            ["settled", "measured"] if parallel else ["measured"]
+        )
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -139,7 +160,12 @@ def test_namespace_owns_distinct_repeated_mount_sources(preparation, monkeypatch
     """Repeated bind sources receive distinct descriptors and are closed on every exit."""
     request, mounts, _, _ = preparation
     mounts.return_value = nullcontext(
-        (("--bind-fd", "4", "/a", "--ro-bind-fd", "4", "/b", "--bind-fd", "4", "/c"), (4,), request)
+        (
+            ("--bind-fd", "4", "/a", "--ro-bind-fd", "4", "/b", "--bind-fd", "4", "/c"),
+            (4,),
+            request,
+            0,
+        )
     )
     duplicate = Mock(side_effect=[20, OSError("descriptor limit")] if failure else [20, 21])
     close = Mock()
@@ -156,6 +182,7 @@ def test_namespace_owns_distinct_repeated_mount_sources(preparation, monkeypatch
     with _namespace_arguments(request, Path("/scratch"), empty_mask=9) as (
         arguments,
         descriptors,
+        _,
         _,
     ):
         assert arguments[arguments.index("--bind-fd") :][:9] == (
@@ -181,7 +208,7 @@ def test_namespace_failure_closes_owned_resources(preparation, monkeypatch, fail
     if failure == "paths":
         mounts.side_effect = ValueError("unsafe paths")
     elif failure == "filter":
-        linux_namespace.descriptor_filter.side_effect = OSError("filter refused")
+        linux_seccomp.descriptor_filter.side_effect = OSError("filter refused")
     elif failure == "write":
         stream.write.return_value = 0
     elif failure == "deadline":
@@ -265,6 +292,7 @@ def test_runtime_sources_are_pinned_readonly_and_closed(preparation, monkeypatch
             arguments,
             descriptors,
             _,
+            _,
         ):
             assert arguments[
                 arguments.index("--ro-bind-fd") : arguments.index("--ro-bind-fd") + 6
@@ -310,6 +338,7 @@ def test_runtime_path_alias_is_recreated_when_request_mount_is_skipped(
         arguments,
         _,
         _,
+        _,
     ):
         assert arguments.count("--symlink") == 1
         index = arguments.index("--symlink")
@@ -321,6 +350,8 @@ def test_runtime_path_alias_is_recreated_when_request_mount_is_skipped(
         measure=ANY,
         skip_path_roots=(spelling,),
         skip_executable_roots=(canonical,),
+        observe_ignore_guards=None,
+        projected_workspace=False,
         runtime_roots=(spelling, canonical),
     )
 
@@ -358,6 +389,7 @@ def test_runtime_path_root_without_alias_adds_no_symlink(preparation, monkeypatc
 
     with _namespace_arguments(request, Path("/scratch"), empty_mask=9) as (
         arguments,
+        _,
         _,
         _,
     ):
@@ -908,7 +940,7 @@ def test_namespace_pins_system_data_at_exact_readonly_destinations(preparation, 
         lambda **_kwargs: ((Path("/etc/resolv.conf"), authority),),
     )
     with _namespace_arguments(request, Path("/scratch"), empty_mask=9) as result:
-        arguments, descriptors, mounted_request = result
+        arguments, descriptors, mounted_request, _ = result
         assert mounted_request is request
         assert arguments[arguments.index("--ro-bind-fd") :][:3] == (
             "--ro-bind-fd",

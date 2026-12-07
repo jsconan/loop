@@ -178,30 +178,164 @@ def test_job_poll_returns_when_completion_wakes_it(monkeypatch):
 
 
 def test_job_poll_cursors_return_only_new_output_pages():
-    """Per-stream cursors continue after prior poll output without repeating text."""
+    """The suggested poll carries both stream cursors and returns only new output."""
     job = jobs.CommandJob("session", 3600.0)
     job.admitted()
     job.publish("stdout", "first")
+    job.publish("stderr", "started")
     first = job.poll(0)
-    cursor = first["stdout"]["next_cursor"]
+    continuation = first["next_tool_call"]
 
     job.publish("stdout", "second")
-    second = job.poll(0, stdout_cursor=cursor)
+    job.publish("stderr", "settled")
+    second = job.poll(
+        0,
+        stdout_cursor=continuation["arguments"]["stdout_cursor"],
+        stderr_cursor=continuation["arguments"]["stderr_cursor"],
+    )
 
+    assert continuation == {
+        "name": "poll_command_job",
+        "arguments": {
+            "handle": first["handle"],
+            "wait_seconds": None,
+            "stdout_cursor": first["stdout"]["next_cursor"],
+            "stderr_cursor": first["stderr"]["next_cursor"],
+        },
+    }
+    assert "cursor_errors" not in second
     assert first["stdout"]["content"] == "first"
     assert second["stdout"]["content"] == "second"
     assert second["stdout"]["start_byte"] == len("first")
+    assert second["stderr"]["content"] == "settled"
+    assert second["stderr"]["start_byte"] == len("started")
+
+
+@pytest.mark.parametrize("outcome", ["approved", "denied", "cancel", "broker-stopping"])
+def test_job_routes_origin_reviews_to_its_owner_after_handoff(outcome):
+    """The owner can settle a later connection on the original command job."""
+    origin = "https://packages.example"
+    stopping = Event()
+    job = jobs.CommandJob("session", 3600.0)
+    assert not job.request_origin_review(origin, 4, stopping)
+    job.enable_origin_reviews("run_command")
+    job.handoff()
+    verdicts = []
+
+    def connect():
+        """Finish the native attempt after its last destination settles."""
+        verdicts.append(job.request_origin_review(origin, 4, stopping))
+        job.complete({"exit_code": int(not verdicts[-1])})
+
+    def settle(destination, revision, expired):
+        """Observe the exact origin and retire only the selected request when needed."""
+        assert (destination, revision) == (origin, 4)
+        assert not expired()
+        if outcome == "cancel":
+            job.cancel()
+        elif outcome == "broker-stopping":
+            stopping.set()
+        assert expired() is (outcome in {"cancel", "broker-stopping"})
+        return outcome != "denied"
+
+    worker = Thread(target=connect)
+    worker.start()
+    try:
+        job.poll(2, review_origin=settle)
+    finally:
+        worker.join(timeout=2)
+    assert verdicts == [outcome == "approved"]
+
+
+@pytest.mark.parametrize("end", ["finished", "timeout", "cancelled"])
+def test_foreground_wait_services_an_origin_without_counting_user_review(monkeypatch, end):
+    """The foreground wait accounts for review separately from its ordinary wait budget."""
+    job = jobs.CommandJob("session", 3600.0)
+    job.enable_origin_reviews("run_command")
+    clock = [0.0]
+    stop = Event() if end == "cancelled" else None
+    stopping = Event()
+    requested = [("https://packages.example", 7), ("https://mirror.example", 7)]
+    calls = []
+
+    def connect():
+        """Queue two destinations before the native attempt settles."""
+        for origin, revision in requested:
+            if not job.request_origin_review(origin, revision, stopping):
+                return
+        if end == "finished":
+            job.complete({"exit_code": 0})
+        elif end == "cancelled":
+            stop.set()
+        else:
+            clock[0] += 3
+        job.publish("stdout", "settled")
+
+    def approve(origin, revision, expired):
+        """Consume more than the ordinary wait budget in a human prompt."""
+        calls.append((origin, revision))
+        clock[0] += 10
+        assert not expired()
+        return True
+
+    monkeypatch.setattr(jobs.time, "monotonic", lambda: clock[0])
+    worker = Thread(target=connect, daemon=True)
+    worker.start()
+    try:
+        job.wait(2, stop, review_origin=approve)
+    finally:
+        stopping.set()
+        worker.join(timeout=2)
+
+    assert calls == requested
+    assert job.origin_review_tool == "run_command"
+
+
+def test_interrupted_poll_leaves_same_origin_open_for_a_later_owner():
+    """Cancelling status input keeps a detached command's pending origin live."""
+    job = jobs.CommandJob("session", 3600.0)
+    job.enable_origin_reviews("run_command")
+    job.handoff()
+    argument = ("https://packages.example", 4)
+    stopping = Event()
+    interrupted = Event()
+    verdicts = []
+
+    def connect():
+        """Publish the attempt's result after its sole destination is settled."""
+        verdicts.append(job.request_origin_review(*argument, stopping))
+        job.complete({"exit_code": int(not verdicts[-1])})
+
+    def abandon(origin, revision, expired):
+        """Revoke only the first poll's approval input."""
+        assert (origin, revision) == argument
+        interrupted.set()
+        assert expired()
+        return False
+
+    worker = Thread(target=connect, daemon=True)
+    worker.start()
+    try:
+        job.poll(2, cancellation_event=interrupted, review_origin=abandon)
+        later = Mock(return_value=True)
+        job.poll(2, review_origin=later)
+    finally:
+        stopping.set()
+        worker.join(timeout=2)
+    assert later.call_args.args[:2] == argument
+    assert verdicts == [True]
 
 
 @pytest.mark.parametrize("complete", [False, True])
-def test_job_poll_pages_fit_the_tool_result_budget(complete):
+@pytest.mark.parametrize("stream_bytes", [5_000, 10_000])
+def test_job_poll_pages_fit_the_tool_result_budget(complete, stream_bytes):
     """Even control-heavy streams keep readable pages within the result budget."""
     from loop.constants import MAX_TOOL_CONTENT_BYTES, MAX_TOOL_RESULT_BYTES
 
     job = jobs.CommandJob("session", 3600.0)
     job.admitted()
-    job.publish("stdout", "\x01" * 10_000)
-    job.publish("stderr", "\x02" * 10_000)
+    job.publish("stdout", "\x01" * stream_bytes + "stdout summary\n")
+    job.publish("stderr", "\x02" * stream_bytes + "stderr summary\n")
     if complete:
         job.complete({stream: job.stream_result(stream, 0) for stream in ("stdout", "stderr")})
 
@@ -212,6 +346,8 @@ def test_job_poll_pages_fit_the_tool_result_budget(complete):
     assert 0 < status["stderr"]["included_bytes"] < status["stderr"]["captured_bytes"]
     for stream in ("stdout", "stderr"):
         page = status[stream]
+        if complete:
+            assert page["tail"]["content"].endswith(f"{stream} summary\n")
         follow = page["next_tool_call"]
         assert follow["name"] == "read_command_output"
         assert follow["arguments"] == {
@@ -224,14 +360,20 @@ def test_job_poll_pages_fit_the_tool_result_budget(complete):
         assert "handle" not in page
 
 
-def test_job_poll_reduces_page_to_zero_when_the_envelope_budget_is_too_small(monkeypatch):
+@pytest.mark.parametrize("with_tail", [False, True])
+def test_job_poll_reduces_page_to_zero_when_the_envelope_budget_is_too_small(
+    monkeypatch, with_tail
+):
     """A zero-byte poll page keeps its cursor when no content fits the result envelope."""
-    monkeypatch.setattr(jobs.constants, "MAX_TOOL_RESULT_BYTES", 128)
-    monkeypatch.setattr(jobs.constants, "MAX_TOOL_CONTENT_BYTES", 1)
     job = jobs.CommandJob("session", 3600.0)
     job.admitted()
-    job.publish("stdout", "x")
-    job.complete({"exit_code": 0})
+    job.publish("stdout", "x" * (10_000 if with_tail else 1))
+    result = {"exit_code": 0}
+    if with_tail:
+        result["stdout"] = job.stream_result("stdout", 0)
+    job.complete(result)
+    monkeypatch.setattr(jobs.constants, "MAX_TOOL_RESULT_BYTES", 128)
+    monkeypatch.setattr(jobs.constants, "MAX_TOOL_CONTENT_BYTES", 1)
 
     status = job.status_with_output()
 

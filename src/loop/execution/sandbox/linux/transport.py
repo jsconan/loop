@@ -28,6 +28,7 @@ from ....constants import (
     NATIVE_RESULT_DELIVERY_SECONDS,
     NATIVE_UNIT_PREFIX,
 )
+from ....utils.network import MAX_ORIGIN_BYTES, MAX_ORIGIN_REVIEWS, normalize_egress_origin
 from .admission import MAX_FRAME_BYTES, GenerationAdmission
 from .constants import (
     NATIVE_CANCEL_FRAME,
@@ -62,6 +63,8 @@ class EgressLease:
     Args:
         authority (PermissionManager): Manager that approved the exact attempt revision.
         revision (int): Policy revision captured with that approval.
+        review_origin (Callable[[str, int, Event], bool] | None): Foreground owner review,
+            which can wait independently of the transport heartbeat and acknowledgements.
     """
 
     authority: PermissionManager
@@ -81,8 +84,16 @@ class EgressLease:
     _timely_confirmed: bool
     _ack_at: float | None
     _bound: bool
+    _review_origin: Callable[[str, int, Event], bool] | None
+    _reviewed: dict[int, str]
 
-    def __init__(self, authority: PermissionManager, revision: int) -> None:
+    def __init__(
+        self,
+        authority: PermissionManager,
+        revision: int,
+        *,
+        review_origin: Callable[[str, int, Event], bool] | None = None,
+    ) -> None:
         self.authority = authority
         self.revision = revision
         self._connection = None
@@ -100,6 +111,8 @@ class EgressLease:
         self._timely_confirmed = False
         self._ack_at = None
         self._bound = False
+        self._review_origin = review_origin
+        self._reviewed = {}
 
     def ready(self, connection: socket.socket) -> None:
         """Bind policy before sending the first heartbeat that opens the mediator route.
@@ -136,6 +149,39 @@ class EgressLease:
         if revision != self.revision:
             raise ValueError("Mediated egress heartbeat acknowledgement differs.")
         self._last_ack = time.monotonic()
+
+    def request_origin(self, ticket: int, origin: str) -> None:
+        """Deliver one authenticated native query without blocking control-frame reads.
+
+        Args:
+            ticket (int): Unique receiver-assigned ticket within the attempt.
+            origin (str): Exact normalized ASCII destination authority.
+
+        Raises:
+            ValueError: Review was not requested or the receiver sent an invalid query.
+        """
+        review = self._review_origin
+        if (
+            review is None
+            or not 1 <= ticket <= MAX_ORIGIN_REVIEWS
+            or ticket in self._reviewed
+            or origin in self._reviewed.values()
+            or origin != normalize_egress_origin(origin)
+        ):
+            raise ValueError("Invalid native origin review query.")
+        self._reviewed[ticket] = origin
+
+        def reply() -> None:
+            """Return the owner decision only while the matching lease is live."""
+            try:
+                allowed = review(origin, self.revision, self._stopped)
+                with self._lock:
+                    if not self._stopped.is_set() and not self._revoked:
+                        self._write_frame(bytes((ord("D"), ticket, int(allowed is True))))
+            except (OSError, ValueError):
+                self._fail()
+
+        threading.Thread(target=reply, daemon=True).start()
 
     def revision_ack(self, revision: int, confirmed: bool) -> None:
         """Settle only the pending exact revision after receiver closure confirmation.
@@ -275,11 +321,13 @@ class EgressLease:
         connection = self._connection
         if connection is None:
             raise OSError("Mediated egress control socket is unavailable.")
+        writable = select.poll()
+        writable.register(connection, select.POLLOUT)
         deadline = time.monotonic() + _EGRESS_CONTROL_SECONDS
         remaining = memoryview(frame)
         while remaining:
             allowance = deadline - time.monotonic()
-            if allowance <= 0 or not select.select([], [connection], [], allowance)[1]:
+            if allowance <= 0 or not writable.poll(math.ceil(allowance * 1000)):
                 raise TimeoutError("Mediated egress control send timed out.")
             count = connection.send(remaining)
             if count <= 0:
@@ -291,7 +339,7 @@ class EgressLease:
         while not self._stopped.wait(_EGRESS_HEARTBEAT_SECONDS):
             try:
                 if not self._revoked:
-                    current = self.authority.try_egress_policy_revision()
+                    current = self.authority.try_egress_policy_revision(self.revision)
                     if current is not None:
                         self._last_policy_check = time.monotonic()
                         if current != self.revision:
@@ -333,16 +381,20 @@ def _authority(config: GenerationAdmission, files: dict[str, HostFile], deadline
     if files["receiver"].path != config.receiver:
         raise ValueError("Transport receiver differs from original generation authority.")
     prefix = NATIVE_UNIT_PREFIX + config.generation
-    for bound, name in (
+    units = (
         (config.slice_unit, prefix + SYSTEMD_SLICE_UNIT_SUFFIX),
         (files["socket_unit"], prefix + SYSTEMD_SOCKET_UNIT_SUFFIX),
         (files["service_unit"], prefix + SYSTEMD_SERVICE_TEMPLATE_SUFFIX),
-    ):
+    )
+    for bound, name in units:
         _remaining(deadline)
         with bound.open_verified(deadline=deadline) as descriptor:
             if os.pread(descriptor, MAX_NATIVE_UNIT_BYTES + 1, 0) != sources[name].encode():
                 raise ValueError("Transport unit differs from original generation authority.")
-    for bound in files.values():
+    verified = {bound for bound, _ in units}
+    for bound in dict.fromkeys(files.values()):
+        if bound in verified:
+            continue
         _remaining(deadline)
         with bound.open_verified(deadline=deadline):
             pass
@@ -560,6 +612,20 @@ def exchange_request(
                                 break
                             egress_lease.heartbeat_ack(int.from_bytes(controls[1:9], "big"))
                             del controls[:9]
+                        elif marker == ord("Q") and ready and egress_lease is not None:
+                            if len(controls) < 3:
+                                break
+                            size = controls[2]
+                            if not 0 < size <= MAX_ORIGIN_BYTES:
+                                raise ValueError("Invalid native origin query size.")
+                            if len(controls) < 3 + size:
+                                break
+                            try:
+                                origin = controls[3 : 3 + size].decode("ascii")
+                            except UnicodeError as error:
+                                raise ValueError("Invalid native origin query text.") from error
+                            egress_lease.request_origin(controls[1], origin)
+                            del controls[: 3 + size]
                         elif marker in (ord("p"), ord("u")) and ready and egress_lease is not None:
                             if len(controls) < 9:
                                 break

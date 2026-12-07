@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
@@ -15,7 +14,6 @@ from enum import StrEnum
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
-from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from ... import constants
@@ -28,6 +26,7 @@ from ...permissions.protection import (
 )
 from ...utils.hashing import sha256_digest
 from ...utils.json import load_unique_json
+from ...utils.network import normalize_egress_origin
 from ...utils.process import is_finite_deadline
 from .constants import MINIMAL_SYSTEM_PATH, PATH_ENVIRONMENT_VARIABLE, TMPDIR_ENVIRONMENT_VARIABLE
 
@@ -68,6 +67,7 @@ NATIVE_REQUEST_FEATURES = (
     "workspace-executable-identities-v1",
     "system-executable-alias-v1",
     "mediated-egress-v1",
+    "live-origin-review-v1",
     "owned-terminal-v1",
     "sandbox-local-network-v1",
     "live-output-beyond-capture-v1",
@@ -85,6 +85,7 @@ NATIVE_REQUEST_OPTIONAL_FIELDS = (
     "hardlink_source_identities",
     "workspace_executable_identities",
     "egress_origins",
+    "review_egress",
     "stream_output",
     "runtime_timeout",
     "cleanup_proof",
@@ -127,6 +128,7 @@ NATIVE_REQUEST_FIELDS = (
     "scratch_root",
     "scratch_data",
     "egress_origins",
+    "review_egress",
     "stream_output",
     "runtime_timeout",
     "cleanup_proof",
@@ -139,65 +141,6 @@ NATIVE_REQUEST_FIELDS = (
     "write_files",
     "_write_file_identities",
 )
-
-
-def normalize_egress_origin(value: str) -> str:
-    """Return one unambiguous HTTP or HTTPS origin for mediated egress.
-
-    Args:
-        value (str): Absolute origin with an optional explicit TCP port.
-
-    Returns:
-        str: Lowercase ASCII origin with a canonical IP address or DNS name.
-
-    Raises:
-        ValueError: The spelling is ambiguous, contains request data, or is unsupported.
-    """
-    if not isinstance(value, str) or not value.isascii() or len(value) > 255:
-        raise ValueError("Mediated egress requires a bounded ASCII HTTP(S) origin.")
-    try:
-        parsed = urlsplit(value)
-        port = parsed.port
-        host = parsed.hostname
-    except ValueError as error:
-        raise ValueError("Invalid mediated egress origin.") from error
-    if (
-        parsed.scheme not in {"http", "https"}
-        or host is None
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path
-        or parsed.query
-        or parsed.fragment
-        or not parsed.netloc
-        or value != value.strip()
-        or "%" in host
-        or (port is not None and not 1 <= port <= 65535)
-    ):
-        raise ValueError("Mediated egress requires an HTTP(S) origin without credentials or path.")
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        if (
-            host.endswith(".")
-            or len(host) > 253
-            or any(
-                not 1 <= len(label) <= 63
-                or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label) is None
-                for label in host.split(".")
-            )
-            or re.fullmatch(r"[0-9.]+", host) is not None
-        ):
-            raise ValueError("Mediated egress host is ambiguous.") from None
-        normalized = host.lower()
-    else:
-        normalized = f"[{address.compressed}]" if address.version == 6 else str(address)
-    expected = f"{parsed.scheme}://{normalized}"
-    if port is not None and port != (80 if parsed.scheme == "http" else 443):
-        expected += f":{port}"
-    if value.lower() != expected:
-        raise ValueError("Mediated egress origin must use its canonical spelling.")
-    return expected
 
 
 def _generated_environment_values(
@@ -492,6 +435,7 @@ class SandboxRequest:
         scratch_root (Path | None): Explicit session-owned physical root matching TMPDIR.
         scratch_data (bool): Permit ordinary names only in a fresh agent-data generation.
         egress_origins (tuple[str, ...]): Canonical HTTP(S) origins for one mediated attempt.
+        review_egress (bool): Wait for exact origins over the trusted native control channel.
         stream_output (bool): Whether authenticated native transport may send bounded live output.
         runtime_timeout (float | None): Command runtime budget renewed after native launch; None
             retains the original single absolute deadline for direct backend callers.
@@ -502,6 +446,8 @@ class SandboxRequest:
         local_network (bool): Permit attempt-local loopback when the platform qualifies it.
         backend_options (tuple[str, ...]): Explicitly selected optional native authorities.
         reviewed_backend_options (tuple[str, ...]): Resources bound for review of this attempt.
+        forbidden_backend_options (tuple[str, ...]): Frozen administrator limits on backend
+            features that are otherwise implicit in an approved scope.
         hard_denied_paths (tuple[Path, ...]): Frozen exact hard read/write denials from trusted
             policy.
         protected_host_roots (tuple[Path, ...]): Application control roots denied except for the
@@ -557,7 +503,9 @@ class SandboxRequest:
     _write_file_identities: tuple[tuple[Path, tuple[int, int] | None], ...] = ()
     backend_options: tuple[str, ...] = ()
     reviewed_backend_options: tuple[str, ...] = ()
+    forbidden_backend_options: tuple[str, ...] = ()
     hardlink_source_identities: tuple[DirectoryIdentity, ...] = ()
+    review_egress: bool = False
 
     @property
     def hardlink_sources(self) -> tuple[Path, ...]:
@@ -639,6 +587,22 @@ class SandboxRequest:
         """
         return protected_workspace_paths(self.protected_instruction_names)
 
+    def inventory_control_names(self) -> frozenset[str]:
+        """Return the candidate basenames for explicit inventory policy boundaries.
+
+        Returns:
+            frozenset[str]: Instruction, control and explicitly denied basenames.
+        """
+        protection = self.protected_paths
+        return frozenset(
+            (
+                *protection.instruction_names,
+                *protection.files,
+                *(Path(name).name for name in protection.directories),
+                *(path.name for path in (*self.hard_denied_paths, *self.protected_host_roots)),
+            )
+        )
+
     def inventory_entry_guard(self, roots: tuple[Path, ...]) -> Callable[[Path, str], bool]:
         """Bind the native policy's named entry evidence for the alias inventory.
 
@@ -650,6 +614,7 @@ class SandboxRequest:
                 that may introduce protected mounts, masks or ancestor rules.
         """
         controls = self.protected_paths.named_entry_guard(self.workspace)
+        candidates = self.inventory_control_names()
         denied: dict[str, set[Path]] = {}
         for path in (*self.hard_denied_paths, *self.protected_host_roots):
             denied.setdefault(path.name, set()).add(path.parent)
@@ -660,8 +625,8 @@ class SandboxRequest:
         def guards(parent: Path, name: str) -> bool:
             """Retain named policy boundaries independently of their entry types."""
             return (
-                parent in denied.get(name, ())
-                or controls(parent, name)
+                name in candidates
+                and (parent in denied.get(name, ()) or controls(parent, name))
                 or is_private_component(name)
                 and any(parent.is_relative_to(root) for root in private_roots)
             )
@@ -736,6 +701,7 @@ class SandboxRequest:
         scratch_root: Path | None = None,
         scratch_data: bool = False,
         egress_origins: tuple[str, ...] = (),
+        review_egress: bool = False,
         stream_output: bool = False,
         runtime_timeout: float | None = None,
         cleanup_proof: bool = False,
@@ -761,6 +727,7 @@ class SandboxRequest:
             write_files (tuple[Path, ...]): Exact writable workspace files or future file paths.
             network (bool): Explicit general egress grant.
             egress_origins (tuple[str, ...]): Exact mediated HTTP(S) origins, or empty for none.
+            review_egress (bool): Use live exact origin review over authenticated native transport.
             stream_output (bool): Request bounded live output over native transport.
             runtime_timeout (float | None): Positive finite runtime seconds after native launch,
                 or None for the original absolute deadline.
@@ -993,6 +960,10 @@ class SandboxRequest:
             raise ValueError("Invalid mediated egress origin grant.")
         if not isinstance(stream_output, bool):
             raise TypeError("Native output streaming flag must be a boolean.")
+        if not isinstance(review_egress, bool):
+            raise TypeError("Native live origin review flag must be a boolean.")
+        if review_egress and (network or egress_origins or ingress_port is not None or terminal):
+            raise ValueError("Live origin review requires a scoped regular command.")
         if not isinstance(cleanup_proof, bool):
             raise TypeError("Native cleanup proof flag must be a boolean.")
         if not isinstance(terminal, bool):
@@ -1053,6 +1024,7 @@ class SandboxRequest:
             hardlink_source_identities=tuple(
                 DirectoryIdentity.capture(path) for path in hardlink_sources
             ),
+            review_egress=review_egress,
         )
 
     def directory_matches_descriptor(self, path: Path, descriptor: int) -> bool:
@@ -1233,6 +1205,7 @@ class SandboxRequest:
             del value["hardlink_source_identities"]
         del value["policy_read_roots"]
         del value["backend_options"], value["reviewed_backend_options"]
+        del value["forbidden_backend_options"]
         if not self.write_files:
             del value["write_files"]
             del value["_write_file_identities"]
@@ -1242,6 +1215,8 @@ class SandboxRequest:
             del value["ingress_port"]
         if not self.egress_origins:
             del value["egress_origins"]
+        if not self.review_egress:
+            del value["review_egress"]
         if not self.stream_output:
             del value["stream_output"]
         if self.runtime_timeout is None:
@@ -1333,6 +1308,7 @@ class SandboxRequest:
         value.setdefault("write_files", [])
         value.setdefault("workspace_executable_identities", [])
         value.setdefault("egress_origins", [])
+        value.setdefault("review_egress", False)
         value.setdefault("stream_output", False)
         value.setdefault("runtime_timeout", None)
         value.setdefault("cleanup_proof", False)
@@ -1359,6 +1335,7 @@ class SandboxRequest:
                 "git_create",
                 "scratch_data",
                 "stream_output",
+                "review_egress",
                 "cleanup_proof",
                 "terminal",
                 "local_network",
@@ -1415,6 +1392,7 @@ class SandboxRequest:
             **paths,
             network=value["network"],
             egress_origins=tuple(_wire_text(origin) for origin in value["egress_origins"]),
+            review_egress=value["review_egress"],
             git_create=value["git_create"],
             deadline=deadline,
             read_context=value["read_context"],
@@ -1642,7 +1620,7 @@ class CommandProcessResult:
         stderr (str): Bounded captured stderr.
         stdout_discarded (int | None): Characters discarded, or unknown if draining stopped.
         stderr_discarded (int | None): Characters discarded, or unknown if draining stopped.
-        detail (str): Diagnostic for a sandbox failure.
+        detail (str): Diagnostic for a sandbox failure or effective native scope.
         observed_denial (str): Bounded OS denial evidence observed during a shell attempt.
             Backends can encode multiple records; none establishes why the shell exited.
         possible_effects (bool): Whether the attempt may have changed state before failure.

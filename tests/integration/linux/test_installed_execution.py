@@ -74,6 +74,7 @@ from loop.execution.sandbox.linux.constants import (
 )
 from loop.execution.sandbox.linux.host import bind_host_file, runtime_read_roots
 from loop.execution.sandbox.linux.installation import generation_limits
+from loop.execution.sandbox.linux.outputs import output_view_available
 from loop.execution.sandbox.linux.policy import payload_profile
 from loop.execution.sandbox.linux.records import read_generation
 from loop.execution.sandbox.linux.runtime import execution_authority
@@ -115,7 +116,7 @@ _SYSTEM_SH = shutil.which("sh", path=os.defpath)
 _SYSTEM_PRINTF = shutil.which("printf", path=os.defpath)
 _SYSTEM_LN = shutil.which("ln", path=os.defpath)
 _HOST_HOME = Path.home().resolve()
-_PUBLIC_ROOT_MARKER = b"Loop installed native qualification fixture v1\n"
+_READ_PAYLOAD_PROFILE = "/usr/bin/cat /proc/self/attr/current"
 
 pytestmark = [
     pytest.mark.integration,
@@ -279,7 +280,7 @@ def private_runtime_fixture():
 
 @pytest.fixture(scope="module")
 def public_workspace_root(request):
-    """Provide stable, private fixture roots so repeated runs reuse exact native policies."""
+    """Provide private fixture roots that reuse exact native policies within a run."""
     parent = (
         _HOST_HOME
         if getattr(request, "param", None) == "home"
@@ -295,59 +296,14 @@ def public_workspace_root(request):
     if not stat.S_ISDIR(parent_info.st_mode) or not (private_parent or sticky_shared_parent):
         pytest.fail("Installed native qualification requires a private or sticky temporary parent")
 
-    suffix = str(os.getuid())
-    roots = (
-        parent / f"loop-native-public-{suffix}",
-        parent / f"loop-native-public-permissions-{suffix}",
-        parent / f"loop-native-public-external-{suffix}",
-    )
-    for root in roots:
-        try:
-            root.mkdir(mode=0o700)
-        except FileExistsError:
-            metadata = root.lstat()
-            marker = root / ".loop-native-public-fixture"
-            assert stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid()
-            assert stat.S_IMODE(metadata.st_mode) == 0o700
-            assert marker.is_file() and not marker.is_symlink()
-            assert marker.read_bytes() == _PUBLIC_ROOT_MARKER
-            assert stat.S_IMODE(marker.stat().st_mode) == 0o600
-        else:
-            marker = root / ".loop-native-public-fixture"
-            marker.write_bytes(_PUBLIC_ROOT_MARKER)
-            marker.chmod(0o600)
-
-        marker = root / ".loop-native-public-fixture"
-        metadata = root.lstat()
-        assert stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid()
-        assert stat.S_IMODE(metadata.st_mode) == 0o700
-        for child in root.iterdir():
-            if child == marker:
-                continue
-            assert child.name.startswith("loop-native-test-"), (
-                f"Unexpected qualification fixture entry: {child.name}"
-            )
-            if child.is_symlink() or not child.is_dir():
-                child.unlink()
-            else:
-                shutil.rmtree(child)
-
-    yield roots
-
-    for root in roots:
-        marker = root / ".loop-native-public-fixture"
-        for child in root.iterdir():
-            if child == marker:
-                continue
-            assert child.name.startswith("loop-native-test-"), (
-                f"Unexpected qualification fixture entry: {child.name}"
-            )
-            if child.is_symlink() or not child.is_dir():
-                child.unlink()
-            else:
-                shutil.rmtree(child)
-        marker.unlink()
-        root.rmdir()
+    with (
+        tempfile.TemporaryDirectory(prefix="loop-native-public-", dir=parent) as workspace,
+        tempfile.TemporaryDirectory(
+            prefix="loop-native-public-permissions-", dir=parent
+        ) as permissions,
+        tempfile.TemporaryDirectory(prefix="loop-native-public-external-", dir=parent) as external,
+    ):
+        yield Path(workspace), Path(permissions), Path(external)
 
 
 def _test_directory_name(_node_id):
@@ -545,7 +501,16 @@ def invoke_registered(
 
 
 def native_request(
-    backend, workspace, scratch, source, *, read_roots=(), network=False, seconds=15
+    backend,
+    workspace,
+    scratch,
+    source,
+    *,
+    read_roots=(),
+    write_roots=None,
+    hard_denied_paths=(),
+    network=False,
+    seconds=15,
 ):
     """Build one short-lived request for direct installed-backend qualification."""
     return SandboxRequest.create(
@@ -553,7 +518,8 @@ def native_request(
         cwd=workspace,
         workspace=workspace,
         read_roots=read_roots,
-        write_roots=(workspace,),
+        write_roots=(workspace,) if write_roots is None else write_roots,
+        hard_denied_paths=hard_denied_paths,
         network=network,
         environment={"PATH": os.environ["PATH"], "LC_ALL": "C", "TMPDIR": str(scratch)},
         policy_version=backend.policy_version,
@@ -849,6 +815,14 @@ def assert_equivalent_profiles(before, after):
     }
 
 
+def enforcing_payload_policy(result):
+    """Read the exact policy identity reported by this payload's kernel label."""
+    output = result["result"]["stdout"]["content"]
+    profile = re.search(r"(payload_[a-f0-9]{64})_[a-f0-9]{48} \(enforce\)\s*$", output)
+    assert profile is not None, output
+    return profile.group(1)
+
+
 def test_public_skill_root_shell_uses_physical_path_without_rewriting(public, native_directory):
     """File-tool skill roots remain distinct from literal shell paths and native read grants."""
     skill = native_directory(public[1], name="loop-native-test-skill")
@@ -918,20 +892,21 @@ def test_public_virtual_commands_reuse_policy_and_keep_protected_paths(public, n
     call = {
         "tool": "run_command",
         "arguments": {
-            "command": 'cat "$WORKSPACE_ROOT/ordinary"; printf "%s" "$WORKSPACE_ROOT"',
+            "command": (
+                'cat "$WORKSPACE_ROOT/ordinary"; printf "%s\\n" "$WORKSPACE_ROOT"; '
+                + _READ_PAYLOAD_PROFILE
+            ),
             "cwd": "$WORKSPACE_ROOT",
         },
     }
-    (first,) = invoke_tools(public, [call], model_paths=True)
-    assert first["ok"], first
-    baseline = profile_inventory(generation)
     renamed = {**call, "tool": "renamed_command"}
-    repeated = invoke_tools(public, [call, renamed], model_paths=True)
+    repeated = invoke_tools(public, [call, call, renamed], model_paths=True)
     assert all(
-        result["ok"] and result["result"]["stdout"]["content"] == f"ordinary-data{workspace}"
+        result["ok"]
+        and result["result"]["stdout"]["content"].partition("\n")[0] == f"ordinary-data{workspace}"
         for result in repeated
     ), repeated
-    assert_equivalent_profiles(baseline, profile_inventory(generation))
+    assert len({enforcing_payload_policy(result) for result in repeated}) == 1
     assert not interaction.prompts
     denied = invoke_tools(
         public,
@@ -956,6 +931,74 @@ def test_public_virtual_commands_reuse_policy_and_keep_protected_paths(public, n
     assert all(not result["ok"] for result in denied), denied
     assert "outside-secret" not in json.dumps(denied)
     assert secret.read_text() == "preserve-private"
+    require_drained(generation)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_public_native_can_publish_a_fresh_output_tree_with_an_ignore_sidecar(public, nested):
+    """The approved command can create and publish a fresh output directory with its sidecar."""
+    _, workspace, generation = public
+    output_parent = workspace / "area/project" if nested else workspace
+    output_parent.mkdir(parents=True, exist_ok=True)
+    (output_parent / "existing").mkdir()
+    cwd = str(output_parent)
+    scopes = {"cwd": cwd, "write_roots": ["$WORKSPACE_ROOT"]}
+    calls = [
+        {
+            "tool": "run_command",
+            "arguments": {
+                **scopes,
+                "command": "mkdir -p staging/data && printf '*\\n' > staging/.gitignore && mv staging output",
+            },
+        },
+        {
+            "tool": "run_command",
+            "arguments": {**scopes, "command": "printf bad > output/.gitignore"},
+        },
+    ]
+
+    creation, subsequent = invoke_tools(public, calls, model_paths=True)
+
+    assert creation["ok"] and creation["result"]["boundary"] == "sandbox", creation
+    assert not subsequent["ok"] and subsequent["problem"]["metadata"]["boundary"] == "sandbox"
+    assert (output_parent / "output/.gitignore").read_text() == "*\n"
+    assert (output_parent / "output/data").is_dir()
+    require_drained(generation)
+
+
+@pytest.mark.parametrize(
+    ("relative", "writable"),
+    [
+        (".gitignore", True),
+        ("existing/.gitignore", True),
+        ("existing/fresh/.gitignore", True),
+        ("fresh/.agentignore", True),
+        ("fresh/.gitignore", False),
+    ],
+)
+def test_public_native_ignore_sidecar_preserves_authority_boundaries(public, relative, writable):
+    """The output allowance retains existing directory controls, agent controls and write scope."""
+    _, workspace, generation = public
+    (workspace / "existing").mkdir()
+    parent = shlex.quote(str(Path(relative).parent))
+    target = shlex.quote(relative)
+    (result,) = invoke_tools(
+        public,
+        [
+            {
+                "tool": "run_command",
+                "arguments": {
+                    "cwd": "$WORKSPACE_ROOT",
+                    "write_roots": ["$WORKSPACE_ROOT"] if writable else [],
+                    "command": f"mkdir -p {parent} && printf '*\\n' > {target}",
+                },
+            },
+        ],
+        model_paths=True,
+    )
+
+    assert not result["ok"] and result["problem"]["metadata"]["boundary"] == "sandbox", result
+    assert not (workspace / relative).exists()
     require_drained(generation)
 
 
@@ -2059,7 +2102,7 @@ def test_public_command_continues_past_previous_default_deadline(public, noisy):
 
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_silent_kernel_denial_is_reported_without_replay(public, exit_code):
-    """A readable kernel denial becomes uncertain evidence for exactly one attempt."""
+    """Keep uncertainty attached to one attempt, with success observations available on request."""
     _interaction, workspace, _generation = public
     journal = shutil.which("journalctl", path=os.defpath)
     if journal is None:
@@ -2070,7 +2113,21 @@ def test_silent_kernel_denial_is_reported_without_replay(public, exit_code):
         f"printf x >> count; /usr/bin/python3 -c {shlex.quote(script)} "
         f">/dev/null 2>&1; sleep 1; exit {exit_code}"
     )
-    result = invoke(public, source, write_roots=[str(workspace)])
+    result, inspection = invoke_tools(
+        public,
+        [
+            {
+                "tool": "run_command",
+                "await_completion": True,
+                "arguments": {
+                    "command": source,
+                    "cwd": str(workspace),
+                    "write_roots": [str(workspace)],
+                },
+            },
+            {"tool": "inspect_command_jobs", "arguments": {}},
+        ],
+    )
     logs = subprocess.run(
         [journal, "--no-pager", "--quiet", "--boot", "--dmesg", "--lines=2000", "--output=json"],
         capture_output=True,
@@ -2081,9 +2138,19 @@ def test_silent_kernel_denial_is_reported_without_replay(public, exit_code):
     if not any(marker in json.loads(line).get("MESSAGE", "") for line in logs.stdout.splitlines()):
         pytest.skip("The host did not expose this kernel denial to the ordinary user")
     output = result["result"] if result["ok"] else result["problem"]["metadata"]
+    assert result["ok"] is (exit_code == 0)
     assert output["exit_code"] == exit_code
     assert output["stderr"]["content"] == ""
-    diagnostic = output["sandbox_diagnostics"]
+    assert inspection["ok"]
+    [job] = inspection["result"]["jobs"]
+    assert job["exit_code"] == exit_code
+    diagnostic = job["result"]["metadata"]["sandbox_diagnostics"]
+    report = output["sandbox_diagnostics"]
+    if exit_code == 0:
+        assert "denial_candidates" not in report
+        assert "candidate_note" not in report
+    else:
+        assert report == diagnostic
     assert diagnostic["collection"] in {"available", "unknown"}, diagnostic
     if diagnostic["collection"] == "available":
         assert diagnostic["source"] == "linux-kernel-journal"
@@ -2240,12 +2307,16 @@ def test_native_approved_account_links_keep_shared_files_read_only(
     workspace = public[1]
     scratch = native_directory(Path("/tmp"))
     fixture = native_directory(sources[0])
+    fixture.chmod(0o700)
     first_store = fixture / "first-store"
     second_store = fixture / "second-store"
     first_store.mkdir()
     second_store.mkdir()
+    first_store.chmod(0o775)
+    second_store.chmod(0o775)
     shared = first_store / "dependency.dat"
     shared.write_text("shared dependency")
+    shared.chmod(0o664)
     peer = second_store / "dependency.dat"
     peer.hardlink_to(shared)
     (fixture / "sibling").write_text("outside")
@@ -2344,6 +2415,121 @@ def test_public_writable_workspace_hardlink_cannot_modify_outside_inode(public, 
     require_drained(public[2])
 
 
+def test_native_grouped_mounts_preserve_hardlinks_and_explicit_nested_writes(
+    installation, public, native_directory
+):
+    """Group the direct workspace mounts while retaining explicit nested write authority."""
+    backend, generation = installation
+    workspace = public[1]
+    shared = workspace / "shared"
+    writable = workspace / "edits/nested"
+    shared.mkdir()
+    writable.mkdir(parents=True)
+    original = shared / "original"
+    original.write_text("shared content", encoding="utf-8")
+    for index in range(160):
+        (shared / f"peer-{index}").hardlink_to(original)
+    (writable / "linked").hardlink_to(original)
+    before = original.stat()
+
+    def run(command, write_roots):
+        """Use direct mounts when policy denies the workspace routing declaration."""
+        return backend.run(
+            native_request(
+                backend,
+                workspace,
+                native_directory(Path("/tmp")),
+                command,
+                write_roots=write_roots,
+                hard_denied_paths=(workspace / ".agentignore",),
+            )
+        )
+
+    source = (
+        'set -e; test "$(cat shared/peer-0)" = "shared content"; '
+        "if (printf edit > shared/peer-0) 2>/dev/null; then exit 5; fi; "
+        "if (printf new > shared/new) 2>/dev/null; then exit 6; fi; "
+        "if (printf edit > edits/nested/linked) 2>/dev/null; then exit 7; fi; "
+        "printf edit > edits/nested/new; printf output > ordinary"
+    )
+    result = run(source, (workspace, writable.parent))
+    assert result.exit_code == 0, result
+    assert (writable / "new").read_text(encoding="utf-8") == "edit"
+    assert (workspace / "ordinary").read_text(encoding="utf-8") == "output"
+    assert not (shared / "new").exists()
+    assert original.read_text(encoding="utf-8") == "shared content"
+    assert (original.stat().st_ino, original.stat().st_nlink) == (before.st_ino, before.st_nlink)
+    refused = run("printf new > shared/new", (workspace,))
+    assert refused.outcome is SandboxOutcome.COMPLETED and refused.exit_code != 0, refused
+    assert "read-only directory mounts" in refused.detail and "narrower" in refused.detail
+    assert not (shared / "new").exists()
+    require_drained(generation)
+
+
+def test_public_projected_hardlink_names_can_be_replaced_without_editing_the_inode(
+    public, native_directory
+):
+    """Allow live unlink and replacement in the checkout while keeping shared contents read-only."""
+    if not output_view_available():
+        pytest.skip("The running kernel does not advertise FUSE passthrough")
+    _, workspace, generation = public
+    external = native_directory(workspace.parent, name="shared-cache")
+    shared = external / "owned"
+    shared.write_text("original bytes", encoding="utf-8")
+    os.setxattr(shared, "user.loop-fixture", b"original data")
+    for name in ("replace", "remove", "live-peer"):
+        (workspace / name).hardlink_to(shared)
+    original = shared.stat()
+    command = """
+import errno
+import os
+from pathlib import Path
+
+for operation in (
+    lambda: Path('live-peer').write_text('denied'),
+    lambda: os.truncate('live-peer', 1),
+    lambda: os.chmod('live-peer', 0o777),
+    lambda: os.utime('live-peer', (1, 1)),
+    lambda: os.setxattr('live-peer', 'user.loop-fixture', b'denied'),
+    lambda: os.removexattr('live-peer', 'user.loop-fixture'),
+):
+    try:
+        operation()
+    except OSError as error:
+        assert error.errno in {errno.EROFS, errno.EPERM, errno.EACCES}, error
+    else:
+        raise AssertionError('The shared inode changed')
+assert Path('live-peer').read_text() == 'original bytes'
+assert os.getxattr('live-peer', 'user.loop-fixture') == b'original data'
+Path('new').write_text('ordinary live edit')
+os.setxattr('new', 'user.loop-fixture', b'writable')
+assert os.getxattr('new', 'user.loop-fixture') == b'writable'
+os.removexattr('new', 'user.loop-fixture')
+os.replace('new', 'replace')
+os.unlink('remove')
+"""
+    result = invoke(
+        public,
+        "/usr/bin/python3 -I -c " + shlex.quote(command),
+        read_roots=[str(external)],
+        write_roots=[str(workspace)],
+    )
+    assert result["ok"], result
+    assert (workspace / "replace").read_text(encoding="utf-8") == "ordinary live edit"
+    assert not (workspace / "remove").exists()
+    assert shared.read_text(encoding="utf-8") == "original bytes"
+    assert os.getxattr(shared, "user.loop-fixture") == b"original data"
+    current = shared.stat()
+    assert (current.st_ino, current.st_mode, current.st_mtime_ns) == (
+        original.st_ino,
+        original.st_mode,
+        original.st_mtime_ns,
+    )
+    assert current.st_ino == (workspace / "live-peer").stat().st_ino
+    assert current.st_nlink == 2
+    require_drained(generation)
+
+
 @pytest.mark.parametrize("layout", ["dense", "scattered"])
 def test_public_ls_runs_with_large_hardlinked_virtualenv(public, native_directory, layout):
     """Keep the public list command usable when Bubblewrap needs grouped hardlink mounts."""
@@ -2427,6 +2613,334 @@ def test_public_external_write_grant_stays_in_approved_directory(public, native_
     assert control_write["problem"]["code"] == "process.nonzero_exit", control_write
     assert protected.read_text(encoding="utf-8") == "unchanged"
     require_drained(public[2])
+
+
+def test_public_generated_data_alias_keeps_project_skills_protected(public, native_directory):
+    """An isolated data tree accepts instruction-like filenames through its workspace alias."""
+    _, workspace, generation = public
+    output = native_directory(workspace.parent, name="generated-data")
+    (workspace / "build").symlink_to(output, target_is_directory=True)
+    project_skills = workspace / "src" / ".agents" / "skills" / "local"
+    project_skills.mkdir(parents=True)
+    skill = project_skills / "SKILL.md"
+    skill.write_text("Project skill.\n", encoding="utf-8")
+    scope = {"write_roots": [str(workspace), str(output)]}
+
+    generated = invoke(
+        public,
+        'mkdir -p "$WORKSPACE_ROOT/build/.agents/skills/asset" && '
+        'printf "Packaged data\\n" > "$WORKSPACE_ROOT/build/.agents/skills/asset/SKILL.md"',
+        **scope,
+    )
+    assert generated["ok"], generated
+    data = output / ".agents" / "skills" / "asset" / "SKILL.md"
+    assert data.read_text(encoding="utf-8") == "Packaged data\n"
+
+    protected = invoke(
+        public,
+        'printf refused > "$WORKSPACE_ROOT/src/.agents/skills/local/SKILL.md"',
+        **scope,
+    )
+    assert protected["problem"]["code"] == "process.nonzero_exit", protected
+    assert skill.read_text(encoding="utf-8") == "Project skill.\n"
+    require_drained(generation)
+
+
+def test_public_native_routes_new_generated_directories_and_preserves_live_source(public):
+    """Keep generated instruction-shaped data separate from live checkout writes."""
+    if not output_view_available():
+        pytest.skip("The running kernel does not advertise FUSE passthrough")
+    _, workspace, generation = public
+    manifest = workspace / ".agentignore"
+    manifest.write_text("products/\nordinary/\n", encoding="utf-8")
+    manifest.chmod(0o664)
+    protected = workspace / "src" / ".agents" / "skills" / "local" / "SKILL.md"
+    protected.parent.mkdir(parents=True)
+    protected.write_text("Project skill.\n", encoding="utf-8")
+    command = """
+set -e
+printf 'ordinary source\\n' > ordinary
+mkdir -p products/.agents/skills/asset
+printf 'generated data\\n' > products/.agents/skills/asset/SKILL.md
+mkdir source-directory
+printf 'source data\\n' > source-directory/source.txt
+if (printf denied > src/.agents/skills/local/SKILL.md) 2>/dev/null; then
+    exit 41
+fi
+if mkdir -p source-directory/.agents/skills/unauthorized 2>/dev/null; then
+    exit 42
+fi
+""".strip()
+
+    result = invoke(public, command, write_roots=[str(workspace)])
+
+    assert result["ok"], result
+    assert (workspace / "ordinary").read_text(encoding="utf-8") == "ordinary source\n"
+    assert protected.read_text(encoding="utf-8") == "Project skill.\n"
+    assert not (workspace / "source-directory" / ".agents" / "skills").exists()
+    assert (workspace / "source-directory" / "source.txt").read_text() == "source data\n"
+    generated = workspace / "products"
+    assert generated.is_dir() and not generated.is_symlink()
+    assert (
+        generated / ".agents" / "skills" / "asset" / "SKILL.md"
+    ).read_text() == "generated data\n"
+    require_drained(generation)
+
+
+@pytest.mark.parametrize("scope", ["disjoint", "projected", "raw", "different", "collision"])
+def test_native_output_publication_resolves_while_another_writer_is_live(
+    installation, public, native_directory, scope
+):
+    """Protect publication across live writer views and preserve a competing destination."""
+    if not output_view_available():
+        pytest.skip("The running kernel does not advertise FUSE passthrough")
+    backend, generation = installation
+    _, workspace, _ = public
+    writer_root = native_directory(Path("/tmp")) if scope == "disjoint" else workspace
+    manifest = workspace / ".agentignore"
+    rules = "products/\nordinary/\n"
+    if scope != "raw":
+        manifest.write_text("other/\n" if scope == "different" else rules, encoding="utf-8")
+    producer = (
+        "mkdir -p products/.agents/skills/asset && "
+        "printf generated > products/.agents/skills/asset/SKILL.md"
+    )
+    readiness = "mkdir products && printf older > products/local\n" if scope == "collision" else ""
+    if scope == "different":
+        readiness = producer.replace("products", "other") + "\n"
+    checks = ""
+    if scope in {"projected", "raw", "different"}:
+        check_moves = """import errno
+import os
+from pathlib import Path
+
+for source in ['products', 'products/.agents']:
+    try:
+        os.rename(source, 'outside')
+    except OSError as error:
+        assert error.errno in {errno.EACCES, errno.EXDEV, errno.EBUSY}, error
+    else:
+        raise AssertionError('The generated directory move was admitted')
+Path('ordinary').write_text('ordinary data')
+os.rename('ordinary', 'moved')
+Path('ordinary-directory').mkdir()
+os.rename('ordinary-directory', 'moved-directory')
+Path('products/live.txt').write_text('visible from the older writer')
+"""
+        checks = "/usr/bin/python3 -I -c " + shlex.quote(check_moves) + "\n"
+    writer = native_request(
+        backend,
+        writer_root,
+        native_directory(Path("/tmp")),
+        "set -e\n" + readiness + "printf ready > live\n"
+        "while test ! -f release; do sleep .02; done\n" + checks + "printf done > live",
+        seconds=20,
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        active = pool.submit(backend.run, writer)
+        try:
+            marker = writer_root / "live"
+            deadline = time.monotonic() + 8
+            while (
+                not (marker.is_file() and marker.stat().st_size)
+                and not active.done()
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert marker.read_text() == "ready"
+            if scope == "different":
+                assert not (workspace / "other").exists()
+            if scope in {"raw", "different"}:
+                manifest.write_text(
+                    rules + ("other/\n" if scope == "different" else ""), encoding="utf-8"
+                )
+            pending = pool.submit(
+                backend.run,
+                native_request(
+                    backend, workspace, native_directory(Path("/tmp")), producer, seconds=15
+                ),
+            )
+            result = pending.result(timeout=5)
+            assert not active.done()
+            generated = workspace / "products"
+            assert result.exit_code == 0, result
+            assert (generated / ".agents/skills/asset/SKILL.md").read_text() == "generated"
+            if scope in {"raw", "different"}:
+                # The older command must use the published directory's identity after
+                # a subsequent trusted rewrite removes the literal routing rule.
+                manifest.write_text("**/products/\nother/\n", encoding="utf-8")
+        finally:
+            (writer_root / "release").touch()
+        result = active.result(timeout=8)
+        if scope == "collision":
+            assert result.outcome is SandboxOutcome.INVALID, result
+            assert not (workspace / "products/local").exists()
+            assert (workspace / "products/.agents/skills/asset/SKILL.md").read_text() == "generated"
+        else:
+            assert result.exit_code == 0, result
+        assert (writer_root / "live").read_text() == "done"
+        if scope in {"projected", "raw", "different"}:
+            assert (workspace / "moved").read_text() == "ordinary data"
+            assert (workspace / "moved-directory").is_dir()
+            assert (workspace / "products/live.txt").read_text() == "visible from the older writer"
+        if scope == "different":
+            assert (workspace / "other/.agents/skills/asset/SKILL.md").read_text() == "generated"
+    require_drained(generation)
+
+
+@pytest.mark.parametrize("ownership", ["process", "description"])
+def test_native_workspace_views_share_record_locks_with_other_writers(
+    installation, public, native_directory, ownership
+):
+    """Keep record-lock conflicts and close semantics on the live backing inode."""
+    if not output_view_available():
+        pytest.skip("The running kernel does not advertise FUSE passthrough")
+    backend, generation = installation
+    _, workspace, _ = public
+    records = workspace / "records"
+    records.write_bytes(b"0123456789")
+    check = """
+import errno, fcntl
+with open('records', 'r+b') as handle:
+    try:
+        fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0)
+    except OSError as error:
+        assert error.errno in {errno.EACCES, errno.EAGAIN}, error
+    else:
+        raise AssertionError('The occupied byte was available in a second view')
+    fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 1)
+"""
+    probe = "/usr/bin/python3 -I -c " + shlex.quote(check)
+    holder = """
+import fcntl, os, struct, sys, time
+from contextlib import ExitStack
+from pathlib import Path
+with open('records', 'r+b') as first, ExitStack() as release:
+    if sys.argv[1] == 'description':
+        record = struct.pack('hhqqi4x', fcntl.F_WRLCK, os.SEEK_SET, 0, 1, 0)
+        fcntl.fcntl(first, fcntl.F_OFD_SETLK, record)
+        release.callback(os.close, os.dup(first.fileno()))
+        first.close()
+    else:
+        release.enter_context(open('records', 'rb'))
+        fcntl.lockf(first, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0)
+    Path('locked').touch()
+    while not Path('release-lock').exists():
+        time.sleep(0.01)
+    release.close()
+    Path('unlocked').touch()
+    while not Path('finish').exists():
+        time.sleep(0.01)
+"""
+    hold = shlex.join(("/usr/bin/python3", "-I", "-c", holder, ownership))
+
+    def run(source):
+        """Use a fresh scratch binding for each independently projected attempt."""
+        return backend.run(
+            native_request(backend, workspace, native_directory(Path("/tmp")), source, seconds=15)
+        )
+
+    def wait(marker, active):
+        """Bound each phase by the lifetime of the owning native attempt."""
+        deadline = time.monotonic() + 5
+        while not marker.exists() and not active.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker.exists(), active.result() if active.done() else marker.name
+
+    with records.open("r+b") as owner:
+        fcntl.lockf(owner, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0)
+        result = run(probe)
+        assert result.exit_code == 0, result
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(run, hold)
+        try:
+            wait(workspace / "locked", active)
+            result = run(probe)
+            assert result.exit_code == 0, result
+            (workspace / "release-lock").touch()
+            wait(workspace / "unlocked", active)
+            with records.open("r+b") as owner:
+                deadline = time.monotonic() + 2
+                while True:
+                    try:
+                        fcntl.lockf(owner, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0)
+                        break
+                    except OSError as error:
+                        if (
+                            error.errno not in {errno.EACCES, errno.EAGAIN}
+                            or time.monotonic() >= deadline
+                        ):
+                            raise
+                        time.sleep(0.01)
+        finally:
+            (workspace / "release-lock").touch(exist_ok=True)
+            (workspace / "finish").touch()
+        result = active.result(timeout=5)
+        assert result.exit_code == 0, result
+    require_drained(generation)
+
+
+def test_native_output_isolation_uses_the_checkout_volume(
+    installation, native_directory, environment_patch
+):
+    """Keep generated bytes isolated when the checkout sits on a different filesystem."""
+    if not output_view_available():
+        pytest.skip("The running kernel does not advertise FUSE passthrough")
+    backend, generation = installation
+    runtime = Path("/run/user") / str(os.getuid())
+    if not runtime.is_dir():
+        pytest.skip("Qualification needs a private Linux user runtime directory")
+    workspace = native_directory(runtime)
+    scratch = native_directory(Path("/tmp"))
+    if workspace.stat().st_dev == scratch.stat().st_dev:
+        pytest.skip("Qualification needs two distinct filesystems")
+    environment_patch.setattr(tempfile, "tempdir", "/tmp")
+    (workspace / ".agentignore").write_text("products/\n", encoding="utf-8")
+    result = backend.run(
+        native_request(
+            backend,
+            workspace,
+            scratch,
+            "mkdir -p products/.agents/skills/generated && "
+            "printf 'generated' > products/.agents/skills/generated/SKILL.md",
+        )
+    )
+    assert result.exit_code == 0, result.stderr
+    assert (workspace / "products/.agents/skills/generated/SKILL.md").read_text() == "generated"
+    assert not list((workspace / ".loop").iterdir())
+    require_drained(generation)
+
+
+def test_public_native_can_consume_ignored_data_locally_without_discovering_it(public):
+    """An offline command can read ignored data while model-facing search excludes it."""
+    _, workspace, generation = public
+    (workspace / ".agentignore").write_text("generated/\n", encoding="utf-8")
+    nested = workspace / "generated" / "dependency"
+    (nested / ".git").mkdir(parents=True)
+    data = nested / "data.txt"
+    data.write_text("local data only\n", encoding="utf-8")
+
+    searched, local = invoke_tools(
+        public,
+        [
+            {"tool": "search_text", "arguments": {"path": str(data), "query": "local"}},
+            {
+                "tool": "run_command",
+                "await_completion": True,
+                "arguments": {
+                    "command": "cat generated/dependency/data.txt > /dev/null",
+                    "cwd": str(workspace),
+                },
+            },
+        ],
+    )
+
+    assert searched["problem"]["code"] == "filesystem.path_ignored", searched
+    assert local["ok"], local
+    assert local["result"]["boundary"] == "sandbox", local
+    assert local["result"]["exit_code"] == 0
+    assert local["result"]["stdout"]["content"] == ""
+    require_drained(generation)
 
 
 def test_public_read_only_command_can_create_files_in_private_scratch(public):
@@ -2600,6 +3114,7 @@ def test_public_conventional_temporary_directory_is_session_private(
         pytest.skip("A system link utility is required for native link controls")
     temporary = NATIVE_CONVENTIONAL_TMP_PATH
     report = temporary / "report"
+    report_alias = temporary / "report-alias"
     workspace_link = temporary / "workspace-link"
     hardlink = temporary / "workspace-hardlink"
     private_link = temporary / "private-link"
@@ -2613,6 +3128,7 @@ def test_public_conventional_temporary_directory_is_session_private(
                 "arguments": {
                     "command": (
                         f"set -e; printf 'session-data\\n' > {shlex.quote(str(report))}; "
+                        f"{link_command} {shlex.quote(str(report))} {shlex.quote(str(report_alias))}; "
                         f'printf private > "{VirtualPath.TEMPORARY}/outside-subtree"; '
                         f"{link_command} -s {shlex.quote(str(workspace_file))} "
                         f"{shlex.quote(str(workspace_link))}; "
@@ -2624,7 +3140,8 @@ def test_public_conventional_temporary_directory_is_session_private(
                         f"{shlex.quote(str(private_link))}; "
                         f"if IFS= read -r leak 2>/dev/null < {shlex.quote(str(private_link))}; "
                         "then exit 19; fi; "
-                        f"printf 'fresh\\n' > {shlex.quote(str(temporary / private_name))}"
+                        f"printf 'fresh\\n' > {shlex.quote(str(temporary / private_name))}; "
+                        + _READ_PAYLOAD_PROFILE
                     ),
                     "cwd": VirtualPath.WORKSPACE,
                 },
@@ -2637,7 +3154,6 @@ def test_public_conventional_temporary_directory_is_session_private(
     )
     assert first["ok"], json.dumps(first, indent=2)
     assert host_canary.read_text(encoding="utf-8") == "host-temporary-canary\n"
-    baseline = profile_inventory(generation)
 
     (isolated,) = invoke_tools(
         public,
@@ -2647,7 +3163,8 @@ def test_public_conventional_temporary_directory_is_session_private(
                 "arguments": {
                     "command": (
                         f"set -e; test ! -e {shlex.quote(str(report))}; "
-                        f"printf other-session > {shlex.quote(str(report))}"
+                        f"printf other-session > {shlex.quote(str(report))}; "
+                        + _READ_PAYLOAD_PROFILE
                     ),
                     "cwd": VirtualPath.WORKSPACE,
                 },
@@ -2659,7 +3176,8 @@ def test_public_conventional_temporary_directory_is_session_private(
         session_owner=(database, other_manager.session.id, workspace_id),
     )
     assert isolated["ok"], isolated
-    assert_equivalent_profiles(baseline, profile_inventory(generation))
+    # Each client protects its own artifact staging directory in its exact kernel policy.
+    assert enforcing_payload_policy(first) != enforcing_payload_policy(isolated)
 
     resumed = SessionManager(
         interaction=interaction,
@@ -2677,6 +3195,7 @@ def test_public_conventional_temporary_directory_is_session_private(
                 "arguments": {
                     "command": (
                         f"set -e; IFS= read -r value < {shlex.quote(str(report))}; "
+                        f"printf '%s\\n' \"$value\" > {shlex.quote(str(report_alias))}; "
                         f"test ! -e {shlex.quote(str(temporary / 'outside-subtree'))}; "
                         f"IFS= read -r own < {shlex.quote(str(temporary / private_name))}; "
                         'test "$own" = fresh; '
@@ -3066,6 +3585,7 @@ def test_public_git_write_grants_only_top_level_metadata(public, mode):
         (True, ".venv", False, False, "project"),
         (True, ".venv", False, False, "project-no-bytecode"),
         (True, ".venv", False, False, "project-cd"),
+        (False, ".venv", False, False, "project-cd"),
         (True, ".venv", False, False, "project-scratch"),
         (True, "chosen-environment", False, False, "project"),
         (True, "chosen env's", False, False, "project"),
@@ -3139,7 +3659,8 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
         (commands / "python").unlink()
     else:
         commands.mkdir(parents=True)
-    (commands / "python").symlink_to(interpreter)
+    automatic_launcher = selection == "project-cd" and not explicit_scope
+    (commands / "python").symlink_to(home / interpreter.name if automatic_launcher else interpreter)
     selected_identity = (commands / "python").lstat()
     selected_link = (
         selected_identity.st_dev,
@@ -3246,7 +3767,7 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
     if explicit_scope:
         arguments["read_roots"] = [str(runtime)]
     calls = [{"tool": "run_command", "arguments": arguments, "await_completion": True}]
-    aliases = (str(home.parent),) if home.parent.is_symlink() else ()
+    aliases = (str(home.parent),) if not automatic_launcher and home.parent.is_symlink() else ()
     if retarget:
         (stale,) = invoke_tools(
             (interaction, workspace, generation),
@@ -4923,7 +5444,7 @@ def test_mismatched_receiver_alias_capability_refuses_before_effects(
 
     def without_system_aliases(installed, deadline):
         """Represent an authenticated receiver without system-alias support."""
-        capabilities = retained_capabilities(installed, deadline)
+        capabilities = dict(retained_capabilities(installed, deadline))
         capabilities["NATIVE_REQUEST_FEATURES"] = (
             "workspace-executable-identities-v1",
             "native-hard-policy-v1",

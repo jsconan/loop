@@ -15,10 +15,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import NamedTuple
 
 from .... import constants
@@ -37,6 +38,7 @@ from .constants import (
     MANAGEMENT_LOCK_FILENAME,
     PROC_UID_MAP_PATH,
     SYSTEM_COMMAND_PATH,
+    SYSTEM_RUNTIME_DIRECTORY,
     UNSAFE_HOST_PATH_MODE_BITS,
 )
 
@@ -86,19 +88,22 @@ _MANAGED_BUBBLEWRAP = {
     "x86_64": (
         "amd64",
         62,
-        80424,
-        "5d1f77a455d3a5cc1a45bdbf2e23b89cbd7b33e640dd9ae3b5ce2573d133889e",
+        84352,
+        "263a40b4dca7b24d47c05bf2f64d05093dbefa8577c556c9a185040a173bf7b8",
     ),
     "aarch64": (
         "arm64",
         183,
-        133624,
-        "e2a3e04708d2b6d7dbb536671375643c717bf799e3bdb83ee524a00c1a82a0f7",
+        133552,
+        "b4d224e59b242f9f638631cd61a07c95d9465aeaef1ddc25e540e22d2ea35dee",
     ),
 }
 # Retain prior reviewed digests here when the download manifest advances, so a protected
 # compatible generation remains usable until an actual security invalidation requires refresh.
-_OLDER_MANAGED_BUBBLEWRAP_DIGESTS: dict[str, frozenset[str]] = {}
+_OLDER_MANAGED_BUBBLEWRAP_DIGESTS = {
+    "x86_64": frozenset({"5d1f77a455d3a5cc1a45bdbf2e23b89cbd7b33e640dd9ae3b5ce2573d133889e"}),
+    "aarch64": frozenset({"e2a3e04708d2b6d7dbb536671375643c717bf799e3bdb83ee524a00c1a82a0f7"}),
+}
 
 
 def publish_volatile_file(directory: Path, name: str, data: bytes) -> None:
@@ -174,6 +179,45 @@ RUNTIME_READ_FILES = tuple(
         "/etc/ssl/cert.pem",
     )
 )
+
+
+@contextmanager
+def native_runtime_directory() -> Generator[int | None, None, None]:
+    """Open Loop's owner-only directory in the Linux user runtime filesystem.
+
+    Yields:
+        int | None: A borrowed directory descriptor when authenticated storage is available.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        runtime = os.open(SYSTEM_RUNTIME_DIRECTORY / "user" / str(os.getuid()), flags)
+    except OSError:
+        yield None
+        return
+    descriptor = None
+    try:
+        details = os.fstat(runtime)
+        if details.st_uid == os.getuid() and stat.S_IMODE(details.st_mode) == 0o700:
+            try:
+                os.mkdir(constants.APP_DIRECTORY, mode=0o700, dir_fd=runtime)
+            except FileExistsError:
+                pass
+            descriptor = os.open(constants.APP_DIRECTORY, flags, dir_fd=runtime)
+            details = os.fstat(descriptor)
+            if details.st_uid != os.getuid() or stat.S_IMODE(details.st_mode) != 0o700:
+                os.close(descriptor)
+                descriptor = None
+    except OSError:
+        if descriptor is not None:
+            os.close(descriptor)
+        descriptor = None
+    finally:
+        os.close(runtime)
+    try:
+        yield descriptor
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def protected_path(
@@ -580,7 +624,10 @@ class HostFile:
         """
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("Native host authority deadline expired.")
-        descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        descriptor = os.open(
+            self.path,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        )
         try:
             if (
                 _identity(os.fstat(descriptor)) != self.identity
@@ -623,6 +670,56 @@ def bind_host_file(
         lambda spelling: protected_path(spelling, system_elevation=system_elevation),
         deadline=deadline,
     )
+
+
+def verify_host_files(
+    bindings: Iterable[HostFile],
+    *,
+    deadline: float | None = None,
+) -> None:
+    """Revalidate original canonical files under protected parents in one verification pass.
+
+    Args:
+        bindings (Iterable[HostFile]): Original file identities and digests from a protected
+            installation record.
+        deadline (float | None): Optional absolute monotonic bound for revalidation.
+
+    Raises:
+        ValueError: A file, protected parent, or recorded authority differs.
+        TimeoutError: The verification deadline expires.
+        OSError: An original path or descriptor cannot be inspected.
+    """
+    parents: dict[Path, os.stat_result] = {}
+    for bound in dict.fromkeys(bindings):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Native host authority deadline expired.")
+        parent = bound.path.parent
+        if parent not in parents:
+            if protected_path(parent, directory=True) != parent:
+                raise ValueError("Installed native generation ancestry changed.")
+            parents[parent] = parent.lstat()
+        details = bound.path.lstat()
+        if _identity(details) != bound.identity:
+            raise ValueError("Prepared native host authority changed.")
+        if (
+            details.st_uid != 0
+            or not stat.S_ISREG(details.st_mode)
+            or details.st_nlink != 1
+            or details.st_mode & UNSAFE_HOST_PATH_MODE_BITS
+        ):
+            raise ValueError("Unsafe native host file.")
+        with bound.open_verified(deadline=deadline) as descriptor:
+            if "security.capability" in os.listxattr(descriptor):
+                raise ValueError("Unexpected native host file capabilities.")
+    for parent, original in parents.items():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Native host authority deadline expired.")
+        if protected_path(parent, directory=True) != parent or not os.path.samestat(
+            original, parent.lstat()
+        ):
+            raise ValueError("Installed native generation ancestry changed.")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("Native host authority deadline expired.")
 
 
 def _bind_file(
@@ -683,12 +780,19 @@ def discover_tool(name: str, *, deadline: float | None = None) -> HostFile:
     raise OSError(f"Installed {name} is unavailable.")
 
 
-def require_fixed_bubblewrap(helper: HostFile, *, deadline: float | None = None) -> None:
+def require_fixed_bubblewrap(
+    helper: HostFile,
+    *,
+    deadline: float | None = None,
+) -> tuple[int, int, int]:
     """Require an authenticated Bubblewrap release with safe setup-symlink resolution.
 
     Args:
         helper (HostFile): Protected, pinned Bubblewrap executable selected for native use.
         deadline (float | None): Optional absolute deadline shared with native preparation.
+
+    Returns:
+        tuple[int, int, int]: Verified Bubblewrap major, minor and patch release.
 
     Raises:
         ValueError: The executable does not report a fixed upstream version.
@@ -697,7 +801,7 @@ def require_fixed_bubblewrap(helper: HostFile, *, deadline: float | None = None)
     """
     deadline = _bubblewrap_deadline(deadline)
     with helper.open_verified(deadline=deadline) as descriptor:
-        _require_bubblewrap_version(descriptor, deadline)
+        return _require_bubblewrap_version(descriptor, deadline)
 
 
 def _bubblewrap_deadline(deadline: float | None) -> float:
@@ -709,7 +813,7 @@ def _bubblewrap_deadline(deadline: float | None) -> float:
     return bound
 
 
-def _require_bubblewrap_version(descriptor: int, deadline: float) -> None:
+def _require_bubblewrap_version(descriptor: int, deadline: float) -> tuple[int, int, int]:
     """Execute only a pinned descriptor and require an unambiguous fixed release."""
     process = subprocess.Popen(
         [f"/proc/self/fd/{descriptor}", "--version"],
@@ -738,16 +842,25 @@ def _require_bubblewrap_version(descriptor: int, deadline: float) -> None:
         or result.stderr_discarded
     ):
         raise OSError("Protected Bubblewrap version inspection failed.")
-    version = re.fullmatch(r"bubblewrap ([0-9]+)\.([0-9]+)\.([0-9]+)\n?", result.stdout)
-    if (
-        version is None
-        or tuple(int(part) for part in version.groups()) < _MIN_FIXED_BUBBLEWRAP_VERSION
-    ):
+    match = re.fullmatch(r"bubblewrap ([0-9]+)\.([0-9]+)\.([0-9]+)\n?", result.stdout)
+    if match is None:
         raise ValueError("Bubblewrap 0.12.0 or newer is required for secure sandbox setup.")
+    major, minor, patch = map(int, match.groups())
+    version = major, minor, patch
+    if version < _MIN_FIXED_BUBBLEWRAP_VERSION:
+        raise ValueError("Bubblewrap 0.12.0 or newer is required for secure sandbox setup.")
+    return version
 
 
-def _managed_bubblewrap_identity() -> ManagedBubblewrapIdentity:
-    """Select only the two reviewed Ubuntu 24.04 ELF targets."""
+def managed_bubblewrap_identity() -> ManagedBubblewrapIdentity:
+    """Select only the two reviewed Ubuntu 24.04 ELF targets.
+
+    Returns:
+        ManagedBubblewrapIdentity: Qualified native helper identity for the host.
+
+    Raises:
+        OSError: The host release or architecture has no qualified helper.
+    """
     release = platform.freedesktop_os_release()
     selected = _MANAGED_BUBBLEWRAP.get(platform.machine())
     if (
@@ -770,7 +883,7 @@ def is_managed_bubblewrap(digest: str) -> bool:
         bool: Whether the digest is the reviewed binary for this Ubuntu 24.04 architecture.
     """
     try:
-        current = _managed_bubblewrap_identity().digest
+        current = managed_bubblewrap_identity().digest
         return digest == current or digest in _OLDER_MANAGED_BUBBLEWRAP_DIGESTS.get(
             platform.machine(), frozenset()
         )
@@ -780,7 +893,7 @@ def is_managed_bubblewrap(digest: str) -> bool:
 
 def _verify_managed_bubblewrap(data: bytes, *, deadline: float | None = None) -> None:
     """Check reviewed bytes, ELF architecture and executable host compatibility."""
-    identity = _managed_bubblewrap_identity()
+    identity = managed_bubblewrap_identity()
     if (
         len(data) != identity.size
         or hashlib.sha256(data).hexdigest() != identity.digest
@@ -804,7 +917,7 @@ def require_managed_bubblewrap_bytes(data: bytes) -> None:
     """Validate downloaded executable bytes and host ABI before setup.
 
     Args:
-        data (bytes): Exact executable extracted from a reviewed Ubuntu archive package.
+        data (bytes): Exact executable extracted from a reviewed archive package.
 
     Raises:
         ValueError: Reviewed artifact bytes or architecture differ.
@@ -825,12 +938,13 @@ def require_reviewed_bubblewrap_bytes(data: bytes) -> None:
         OSError: No fixed protected host or qualified managed helper matches the bytes.
         TimeoutError: Compatibility inspection expires.
     """
-    if is_managed_bubblewrap(hashlib.sha256(data).hexdigest()):
+    digest = hashlib.sha256(data).hexdigest()
+    if is_managed_bubblewrap(digest) and digest == managed_bubblewrap_identity().digest:
         _verify_managed_bubblewrap(data)
         return
     helper = discover_tool("bwrap")
     require_fixed_bubblewrap(helper)
-    if hashlib.sha256(data).hexdigest() != helper.digest:
+    if digest != helper.digest:
         raise ValueError("Reviewed system helper changed.")
 
 
@@ -856,10 +970,7 @@ def partial_bubblewrap_bytes(directory: Path) -> bytes:
         data = os.pread(descriptor, bound.identity[4] + 1, 0)
     if len(data) != bound.identity[4] or hashlib.sha256(data).hexdigest() != bound.digest:
         raise ValueError("Partial Bubblewrap helper changed during read.")
-    if (
-        is_managed_bubblewrap(bound.digest)
-        and bound.digest != _managed_bubblewrap_identity().digest
-    ):
+    if is_managed_bubblewrap(bound.digest) and bound.digest != managed_bubblewrap_identity().digest:
         require_fixed_bubblewrap(bound)
     else:
         require_reviewed_bubblewrap_bytes(data)
@@ -893,20 +1004,29 @@ def apparmor_library() -> HostFile:
     raise OSError("Installed libapparmor is unavailable.")
 
 
-def installation_files(receipt: Path, *, deadline: float | None = None) -> dict[str, HostFile]:
+def installation_files(
+    receipt: Path,
+    *,
+    deadline: float | None = None,
+    boot_units: Mapping[str, HostFile] | None = None,
+) -> dict[str, HostFile]:
     """Authenticate installed artifacts against one protected, bounded receipt.
 
     Call in the initial host view, using the management owner's fixed receipt location.
     A receipt is administrator authority, never model/request data. Its exact schema is
     {"schema": 1, "files": {role: {"path": absolute_spelling, "sha256": digest}}}.
     Every required role must be present, with no extras, aliases to another role or missing
-    bytes. Bind the receipt itself too, so later setup can revalidate it after decisions.
+    bytes. Boot preflight alone may compare unit roles to their saved management bindings
+    before the volatile unit files are recreated. It must recheck the complete live receipt
+    after publication. Bind the receipt itself too for later revalidation.
     Successful authentication proves installed file identity only; loaded policy, systemd
     admission and an operational transition still need their own checks before readiness.
 
     Args:
         receipt (Path): Fixed administrator-owned installation receipt, at most 64 KiB.
         deadline (float | None): Optional absolute monotonic bound for artifact authentication.
+        boot_units (Mapping[str, HostFile] | None): Saved socket and service unit authority
+            for boot preflight, or None to authenticate the complete live receipt.
 
     Returns:
         dict[str, HostFile]: Exact receipt and bound helper, parser, limiter, library, bootstrap,
@@ -926,6 +1046,7 @@ def installation_files(receipt: Path, *, deadline: float | None = None) -> dict[
         raise ValueError("Installation receipt exceeds its bound.")
 
     record = load_unique_json(contents, duplicate_message="Duplicate installation receipt field.")
+    volatile_unit_roles = {"socket_unit", "service_unit"}
     roles = {
         "helper",
         "parser",
@@ -935,8 +1056,7 @@ def installation_files(receipt: Path, *, deadline: float | None = None) -> dict[
         "receiver",
         "compiler_lock",
         "cache_lock",
-        "socket_unit",
-        "service_unit",
+        *volatile_unit_roles,
     }
     if (
         not isinstance(record, dict)
@@ -961,9 +1081,14 @@ def installation_files(receipt: Path, *, deadline: float | None = None) -> dict[
         ):
             raise ValueError("Invalid installation artifact record.")
 
-        bound = bind_host_file(Path(entry["path"]), deadline=deadline)
+        if boot_units is not None and role in volatile_unit_roles:
+            bound = boot_units[role]
+            if bound.path != Path(entry["path"]):
+                raise ValueError("Boot unit path differs from receipt authority.")
+        else:
+            bound = bind_host_file(Path(entry["path"]), deadline=deadline)
         if bound.digest != entry["sha256"] or bound.identity[:2] in identities:
-            raise ValueError("Installed artifact differs from receipt authority.")
+            raise ValueError(f"Installed artifact differs from receipt authority: {role}.")
 
         if (
             role in {"helper", "parser", "limiter", "receiver"}
@@ -980,9 +1105,10 @@ def installation_files(receipt: Path, *, deadline: float | None = None) -> dict[
         files[role] = bound
         identities.add(bound.identity[:2])
     with authority.open_verified(deadline=deadline):
-        for bound in files.values():
-            with bound.open_verified(deadline=deadline):
-                pass
+        for role, bound in files.items():
+            if boot_units is None or role not in volatile_unit_roles:
+                with bound.open_verified(deadline=deadline):
+                    pass
     return files
 
 
@@ -1016,7 +1142,13 @@ def read_policy_bytes(path: Path, limit: int) -> bytes:
     return data
 
 
-def compile_policy_source(source: bytes, deadline: float, *, names: bool = False) -> bytes:
+def compile_policy_source(
+    source: bytes,
+    deadline: float,
+    *,
+    names: bool = False,
+    cancel_event: Event | None = None,
+) -> bytes:
     """Compile bounded trusted source or enumerate its profiles without loading policy.
 
     The caller must serialize preparation under its authenticated installation or compiler lock.
@@ -1031,6 +1163,7 @@ def compile_policy_source(source: bytes, deadline: float, *, names: bool = False
         source (bytes): Nonempty administrator-generated policy source, at most 64 KiB.
         deadline (float): Absolute monotonic budget, capped to five seconds.
         names (bool): Enumerate profile names instead of compiling bytes; defaults to False.
+        cancel_event (Event | None): Signal to stop abandoned compilation.
 
     Returns:
         bytes: Nonempty exact parser output with byte-preserving transport.
@@ -1038,7 +1171,8 @@ def compile_policy_source(source: bytes, deadline: float, *, names: bool = False
     Raises:
         ValueError: Source or protected host input authority is invalid or changes.
         TimeoutError: The compilation budget expires.
-        OSError: Native discovery, diagnostics, cancellation, overflow or compilation fails.
+        InterruptedError: The compilation owner withdrew the request.
+        OSError: Native discovery, diagnostics, overflow or compilation fails.
     """
     if not isinstance(source, bytes) or not 0 < len(source) <= MAX_SOURCE_BYTES:
         raise ValueError("Policy source exceeds the preparation bound.")
@@ -1058,6 +1192,8 @@ def compile_policy_source(source: bytes, deadline: float, *, names: bool = False
         uncompressed = False
         while True:
             stream.seek(0)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Policy compilation cancelled.")
             if time.monotonic() >= deadline:
                 raise TimeoutError("Policy compilation deadline expired.")
 
@@ -1099,8 +1235,11 @@ def compile_policy_source(source: bytes, deadline: float, *, names: bool = False
                 deadline,
                 stdout_limit=MAX_COMPILED_BYTES,
                 stderr_limit=MAX_DIAGNOSTIC_BYTES,
+                cancel_event=cancel_event,
                 preserve_newlines=True,
             )
+            if result.status is ProcessCaptureStatus.CANCELLED:
+                raise InterruptedError("Policy compilation cancelled.")
             if result.status is ProcessCaptureStatus.TIMED_OUT:
                 raise TimeoutError("Policy compilation deadline expired.")
 

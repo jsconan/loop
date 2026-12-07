@@ -1,5 +1,6 @@
 """Verify host qualification selects only a working built-in sandbox."""
 
+import ipaddress
 import os
 import platform
 from pathlib import Path
@@ -15,6 +16,44 @@ from loop.execution.sandbox import (
 )
 from loop.execution.sandbox.linux.backend import LinuxNativeBackend
 from loop.execution.sandbox.macos.backend import MacOSSeatbeltBackend
+
+
+@pytest.mark.parametrize("host", ["Linux", "Darwin", "Windows"])
+def test_direct_web_route_uses_the_host_backend(monkeypatch, host):
+    """Qualify genuine public IPv6 on supported hosts and fail closed elsewhere."""
+    qualified = Mock(return_value=True)
+    load = Mock(return_value=Mock(has_public_route=qualified))
+    monkeypatch.setattr(selection, "import_module", load)
+    monkeypatch.setattr(selection.platform, "system", lambda: host)
+    address = "2001:4860::1"
+
+    assert selection.public_network_route(address) is (host != "Windows")
+    if host == "Windows":
+        load.assert_not_called()
+    else:
+        backend = ".linux.egress" if host == "Linux" else ".macos.egress"
+        load.assert_called_once_with(backend, selection.__package__)
+        qualified.assert_called_once_with(ipaddress.IPv6Address(address))
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "224.0.0.1",
+        "::ffff:8.8.8.8",
+        "2002:808:808::",
+        "2001::1",
+        "64:ff9b::808:808",
+        "64:ff9b:1::1",
+    ],
+)
+def test_direct_web_route_rejects_nonpublic_or_translated_addresses(monkeypatch, address):
+    """Unsafe address forms cannot reach the route backend."""
+    load = Mock()
+    monkeypatch.setattr(selection, "import_module", load)
+    assert not selection.public_network_route(address)
+    load.assert_not_called()
 
 
 def _native() -> Mock:

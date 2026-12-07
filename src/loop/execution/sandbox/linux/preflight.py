@@ -109,6 +109,7 @@ def attest_units(
         inputs.enter_context(tool.open_verified(deadline=deadline))
         for bound in files.values():
             inputs.enter_context(bound.open_verified(deadline=deadline))
+        unit_properties = {}
         for kind, bound in roles.items():
             candidates = [name for name in expectations if name.endswith("." + kind)]
             if len(candidates) != 1:
@@ -146,25 +147,37 @@ def attest_units(
                 )
             if any(key in expected and expected[key] != value for key, value in invariant.items()):
                 raise ValueError("Fixed unit expectations weaken required invariants.")
-            wanted = expected | invariant
-            output = _run(
-                [
-                    str(tool.path),
-                    "--system",
-                    "--no-pager",
-                    "show",
-                    "--property=" + ",".join(sorted(wanted)),
-                    "--",
-                    name,
-                ],
-                deadline,
-            )
+            unit_properties[name] = expected | invariant
+
+        properties = set().union(*unit_properties.values())
+        output = _run(
+            [
+                str(tool.path),
+                "--system",
+                "--no-pager",
+                "show",
+                "--property=" + ",".join(sorted(properties)),
+                "--",
+                *unit_properties,
+            ],
+            deadline,
+        )
+        seen = set()
+        for section in output.strip("\n").split("\n\n"):
             actual = {}
-            for line in output.splitlines():
+            for line in section.splitlines():
                 key, separator, value = line.partition("=")
                 if not separator or key in actual:
                     raise ValueError("Ambiguous loaded unit properties.")
                 actual[key] = value
+            name = actual.get("Id")
+            if name not in unit_properties or name in seen:
+                raise ValueError("Ambiguous loaded unit properties.")
+            seen.add(name)
+            wanted = unit_properties[name]
+            # The manager applies the union to both units. Keep each unit's own requirements.
+            for key in properties - wanted.keys():
+                actual.pop(key, None)
             # ExecStart reports per-process timestamps and exit metadata as well as authority.
             # Compare the complete fixed command while normalizing only that manager suffix.
             if "ExecStart" in actual:
@@ -175,7 +188,7 @@ def attest_units(
                     actual["ExecStart"],
                 )
             if (
-                expected.get("MemoryPressureWatch") == "off"
+                wanted.get("MemoryPressureWatch") == "off"
                 and actual.get("MemoryPressureWatch") == "no"
             ):
                 actual["MemoryPressureWatch"] = "off"
@@ -188,5 +201,7 @@ def attest_units(
                     + ", ".join(differences)
                     + "."
                 )
+        if seen != unit_properties.keys():
+            raise ValueError("Missing loaded unit properties.")
         for bound in (tool, *files.values()):
             inputs.enter_context(bound.open_verified(deadline=deadline))

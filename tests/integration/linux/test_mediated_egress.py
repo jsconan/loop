@@ -11,21 +11,33 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
 
-from loop import Action, Decision, PermissionManager, ToolRegistry
+from loop import (
+    Action,
+    ApprovalChoice,
+    Decision,
+    PermissionManager,
+    PolicyScope,
+    SessionManager,
+    ToolRegistry,
+)
 from loop.constants import NATIVE_INSTALLATION_DIRECTORY
 from loop.execution import CommandExecutionService
+from loop.execution.sandbox import select_sandbox_backend
 from loop.execution.sandbox.linux.backend import LinuxNativeBackend
 from loop.execution.sandbox.linux.runtime import execution_authority
 from loop.execution.sandbox.linux.transport import EgressLease
 from loop.interaction.interaction import Interaction
-from loop.tools.system import run_command
+from loop.tools.system import poll_command_job, run_command
 
 pytestmark = [pytest.mark.integration, pytest.mark.e2e, pytest.mark.linux]
+_INSTALLED = os.environ.get("LOOP_NATIVE_LINUX_TEST") == "installed"
 _ORIGIN = os.environ.get("LOOP_NATIVE_EGRESS_FIXTURE_ORIGIN")
 _HTTPS_ORIGIN = os.environ.get("LOOP_NATIVE_EGRESS_HTTPS_FIXTURE_ORIGIN")
 _MIXED_DNS_ORIGIN = os.environ.get("LOOP_NATIVE_EGRESS_MIXED_DNS_ORIGIN")
@@ -157,18 +169,26 @@ print(json.dumps(checks, sort_keys=True))
 
 
 def test_local_and_mediated_egress_share_one_isolated_attempt(registry):
-    """Combined authority permits owned loopback TCP and only approved external HTTP."""
+    """A proxy-aware client can reach both its own loopback server and the approved origin."""
     tools, workspace, _manager = registry
     source = f"""
-import socket, urllib.request
-with socket.socket() as server:
-    server.bind(('127.0.0.1', 0))
-    server.listen(1)
-    with socket.socket() as client:
-        client.connect(server.getsockname())
-        with server.accept()[0] as peer:
-            client.sendall(b'local')
-            print(peer.recv(5).decode())
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+import urllib.request
+class Local(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'local')
+with HTTPServer(('127.0.0.1', 0), Local) as server:
+    server.timeout = 6
+    thread = Thread(target=server.handle_request)
+    thread.start()
+    try:
+        print(urllib.request.urlopen('http://127.0.0.1:%s/' % server.server_port, timeout=5)
+              .read().decode())
+    finally:
+        thread.join()
 print(urllib.request.urlopen('{_ORIGIN}/', timeout=8).read().decode().strip())
 """
     result = _call(tools, workspace, "python3 -I -c " + shlex.quote(source), [_ORIGIN])
@@ -238,6 +258,74 @@ def test_interactive_scoped_approval_uses_the_same_public_dispatch(registry):
         assert interaction.prompt.call_count >= 1
     finally:
         tools.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not _INSTALLED, reason="Requires installed Linux")
+def test_installed_egress_resumes_origin_review_after_interrupted_poll(tmp_path):
+    """The installed proxy keeps its original connection awaiting the next poll owner."""
+    execution_authority(NATIVE_INSTALLATION_DIRECTORY / "management.json")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    origin = "https://packages.invalid"
+    interrupted = Event()
+    approvals = []
+    interaction = Mock(spec=Interaction)
+    sessions = SessionManager(interaction=interaction)
+    backend = select_sandbox_backend()
+    assert isinstance(backend, LinuxNativeBackend) and backend.supports_live_origin_review
+
+    def prompt(message, *, choices, **_options):
+        """Interrupt the first status prompt and explicitly deny the second."""
+        if message != "Allow this origin?":
+            assert "approve" in choices, message
+            return "approve"
+        assert f"Command requests access to {origin}." in interaction.info.call_args.args[0]
+        approvals.append(message)
+        if len(approvals) == 1:
+            interrupted.set()
+            return ApprovalChoice.SESSION
+        return ApprovalChoice.DENY
+
+    interaction.prompt.side_effect = prompt
+    with closing(PermissionManager(workspace, interaction=interaction)) as manager:
+        manager.bind_temporary_directory(sessions.temporary_directory)
+        manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
+        with closing(
+            ToolRegistry(
+                [run_command, poll_command_job],
+                interaction=interaction,
+                permission_manager=manager,
+                execution_service=CommandExecutionService(backend, RefusingHost()),
+                session_manager=sessions,
+            )
+        ) as tools:
+            gate = manager.temporary_directory / "origin-gate"
+            with gate.open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                command = f'flock -w 8 "$TMPDIR/origin-gate" curl -fsS --max-time 8 {origin}/'
+                started = json.loads(
+                    tools.call(
+                        "run_command",
+                        json.dumps(
+                            {
+                                "command": command,
+                                "cwd": str(workspace),
+                                "wait_seconds": 0.01,
+                            }
+                        ),
+                    )
+                )
+                assert started["ok"] and started["result"]["status"] == "running", started
+            arguments = json.dumps({"handle": started["result"]["handle"], "wait_seconds": 6})
+            abandoned = tools.call("poll_command_job", arguments, cancellation_event=interrupted)
+            assert interrupted.is_set() and len(approvals) == 1, abandoned
+            assert manager.session_rules == ()
+            completed = json.loads(tools.call("poll_command_job", arguments))
+
+    result = completed["result"]
+    assert result["status"] == "complete" and result["boundary"] == "sandbox", completed
+    assert result["exit_code"] != 0 and "403" in result["stderr"]["content"]
+    assert len(approvals) == 2
 
 
 def test_owned_https_connect_uses_approved_opaque_tunnel(registry):

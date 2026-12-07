@@ -438,11 +438,19 @@ def test_schema_diagnostics_resolve_mapping_keys_values_and_list_items():
         ),
         (
             {"kind": "synthetic-secret"},
-            'field "kind" must select one of "file", "network", "network_access", "network_ingress", "process", "session"',
+            (
+                'field "kind" must select one of "file", "network", "network_access", '
+                '"network_ingress", "network_origin", "network_request_fingerprint", '
+                '"process", "session"'
+            ),
         ),
         (
             {"path": "/x"},
-            'field "kind" must select one of "file", "network", "network_access", "network_ingress", "process", "session"',
+            (
+                'field "kind" must select one of "file", "network", "network_access", '
+                '"network_ingress", "network_origin", "network_request_fingerprint", '
+                '"process", "session"'
+            ),
         ),
     ],
 )
@@ -478,7 +486,10 @@ def test_schema_diagnostics_redact_forged_union_context(kind):
     )
     detail = safe_error_detail(error, PermissionConfiguration)
     assert 'field "kind"' in detail
-    assert '"file", "network", "network_access", "network_ingress", "process", "session"' in detail
+    assert (
+        '"file", "network", "network_access", "network_ingress", '
+        '"network_origin", "network_request_fingerprint", "process", "session"' in detail
+    )
     assert "synthetic-secret" not in detail
 
 

@@ -66,6 +66,7 @@ def deterministic_reader(monkeypatch):
         event = MagicMock()
         event.wait.return_value = False
         event.set.side_effect = lambda: setattr(event.wait, "return_value", True)
+        event.is_set.side_effect = lambda: event.wait.return_value
         return event
 
     def thread_factory(*, target, daemon):
@@ -238,6 +239,35 @@ def test_live_monitor_bounds_the_number_of_candidates(monkeypatch):
         monitor.close()
 
 
+def test_live_monitor_retains_runtime_service_denial_through_later_noise(monkeypatch):
+    """Keep distinct early runtime-service evidence through more than a buffer of later denials."""
+    process = StreamProcess()
+    monkeypatch.setattr(macos.subprocess, "Popen", MagicMock(return_value=process))
+    monitor = macos.DenialMonitor(101)
+    tag = "LOOP_SBX_" + "a" * 32
+    try:
+        monitor.register(tag)
+        operation = "ipc-posix-sem-create"
+        process.send(record(tag, eventMessage=f"Sandbox: app deny(1) {operation} /one\n{tag}"))
+        for number in range(40):
+            process.send(
+                record(tag, eventMessage=f"Sandbox: app deny(1) file-read-data /{number}\n{tag}")
+            )
+        fingerprints = monitor.fingerprints(tag)
+        assert len(fingerprints) == 32
+        assert (operation, "/one") in fingerprints
+        assert ("file-read-data", "/0") not in fingerprints
+        assert operation in (monitor.denial(tag, 101, all_records=True) or "")
+        for number in range(32):
+            process.send(
+                record(tag, eventMessage=f"Sandbox: app deny(1) {operation} /{number}\n{tag}")
+            )
+        process.send(record(tag, eventMessage=f"Sandbox: app deny(1) file-read-data /noise\n{tag}"))
+        assert ("file-read-data", "/noise") not in monitor.fingerprints(tag)
+    finally:
+        monitor.close()
+
+
 def test_live_monitor_orders_startup_matches_after_other_observations(monkeypatch):
     """An unclassified read is not crowded out by higher-priority startup observations."""
     process = StreamProcess()
@@ -354,6 +384,50 @@ def test_monitor_service_returns_no_stream_after_operational_startup_failure(mon
     assert service.monitor(100) is None
     assert process.killed
     service.close()
+
+
+def test_verified_owner_lets_a_restarted_stream_become_ready_without_waiting(monkeypatch):
+    """A slow log stream can recover while independently qualified commands run."""
+    process = StreamProcess(header=False)
+    spawn = MagicMock(return_value=process)
+    monkeypatch.setattr(macos.subprocess, "Popen", spawn)
+    service = macos.SeatbeltDiagnosticService()
+    assert not service.parent_verified()
+    service.mark_parent_verified()
+    try:
+        assert service.monitor(101) is None
+        assert not process.killed
+        assert service.monitor(101) is None
+        process.send(b"[]\n")
+        monitor = service.monitor(101)
+        assert monitor is not None
+        assert monitor.available
+        spawn.assert_called_once()
+    finally:
+        service.close()
+    assert process.killed
+
+
+def test_verified_owner_replaces_a_stream_that_never_becomes_ready(monkeypatch):
+    """An unready background stream can be replaced after its startup budget."""
+    clock = 100
+    monkeypatch.setattr(macos.time, "monotonic", lambda: clock)
+    stalled = StreamProcess(header=False)
+    next_stream = StreamProcess()
+    spawn = MagicMock(return_value=stalled)
+    monkeypatch.setattr(macos.subprocess, "Popen", spawn)
+    service = macos.SeatbeltDiagnosticService()
+    assert not service.parent_verified()
+    service.mark_parent_verified()
+    try:
+        assert service.monitor(101) is None
+        clock += macos._DENIAL_STREAM_STARTUP_SECONDS
+        spawn.return_value = next_stream
+        assert service.monitor(clock + 1) is not None
+        assert stalled.killed
+        assert not next_stream.killed
+    finally:
+        service.close()
 
 
 def test_monitor_service_does_not_ignore_spawn_veto(monkeypatch):

@@ -15,6 +15,7 @@ import pytest
 
 from loop.execution.sandbox.contracts import SandboxRequest
 from loop.execution.sandbox.linux import bootstrap as linux_bootstrap
+from loop.execution.sandbox.linux import outputs as linux_outputs
 from loop.execution.sandbox.linux.resources import payload as module
 
 
@@ -30,7 +31,11 @@ def payload(monkeypatch, tmp_path):
         "from_wire",
         Mock(
             return_value=SimpleNamespace(
-                ingress_port=None, terminal=False, egress_origins=(), local_network=True
+                ingress_port=None,
+                terminal=False,
+                egress_origins=(),
+                review_egress=False,
+                local_network=True,
             )
         ),
     )
@@ -75,11 +80,72 @@ def test_payload_enters_bound_setup_and_replaces_private_input(payload):
     assert args.kwargs["reservation"].path == Path("/trusted/control")
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_payload_confines_its_filesystem_worker_before_command(payload, monkeypatch, stale):
+    """Keep the worker's policy and mount descriptors inside the trusted setup phase."""
+    request = SandboxRequest.create(
+        source="true",
+        cwd=payload.parent,
+        workspace=payload.parent,
+        read_roots=(),
+        write_roots=(payload.parent,),
+        network=False,
+        environment={},
+        policy_version="test",
+        workspace_id="test",
+        deadline=10,
+    )
+    SandboxRequest.from_wire.return_value = request
+    value = json.loads(module.sys.stdin.buffer.getvalue())
+    value["output_view"] = {
+        "names": ["build"],
+        "registration": 12,
+        "profile": "payload_worker",
+        "compiled": base64.b64encode(b"worker policy").decode(),
+        "deadline": 9,
+    }
+    module.sys.stdin.buffer = io.BytesIO(json.dumps(value).encode())
+    enter_worker = Mock()
+    enter_command = Mock()
+    monkeypatch.setattr(linux_bootstrap, "activate_payload", enter_worker)
+
+    def project(prepared, names, registration, confine, activate):
+        """Check the preparation deadline and dispatch each trusted activation."""
+        assert prepared.deadline == 9
+        assert (names, registration) == (["build"], 12)
+        confine((11, 12, 13))
+        activate(14)
+
+    def execute(_request, *_args, project, **_options):
+        """Hand the native activation callback to the bound projection."""
+        project(enter_command)
+
+    monkeypatch.setattr(linux_outputs, "project_workspace", project)
+    linux_bootstrap.execute_payload.side_effect = execute
+
+    if stale:
+        monkeypatch.setattr(SandboxRequest, "paths_are_current", lambda _: False)
+        with pytest.raises(
+            ValueError, match="authority changed before entering the filesystem worker"
+        ):
+            module.main()
+        enter_worker.assert_not_called()
+        enter_command.assert_not_called()
+        return
+
+    module.main()
+
+    assert enter_worker.call_args.args[3:5] == ("payload_worker", b"worker policy")
+    assert enter_worker.call_args.kwargs["output_descriptors"] == (11, 12, 13)
+    linux_bootstrap.enter_bootstrap.assert_called_once()
+    enter_command.assert_called_once_with(14)
+
+
 @pytest.mark.parametrize("session_leader", [False, True])
 def test_payload_attaches_only_its_receiver_owned_terminal(payload, monkeypatch, session_leader):
     """The inherited slave becomes stdin and the process's own controlling terminal."""
     SandboxRequest.from_wire.return_value = SimpleNamespace(
-        ingress_port=None, terminal=True, egress_origins=(), local_network=True
+        ingress_port=None, terminal=True, egress_origins=(), review_egress=False, local_network=True
     )
     module.os.isatty.side_effect = lambda fd: fd in (1, 2)
     module.os.getpid.return_value = 13
@@ -100,7 +166,7 @@ def test_payload_attaches_only_its_receiver_owned_terminal(payload, monkeypatch,
 def test_payload_refuses_missing_receiver_terminal_slave(payload, missing):
     """A missing slave aborts before stdin binding or source execution."""
     SandboxRequest.from_wire.return_value = SimpleNamespace(
-        ingress_port=None, terminal=True, egress_origins=(), local_network=True
+        ingress_port=None, terminal=True, egress_origins=(), review_egress=False, local_network=True
     )
     module.os.isatty.side_effect = lambda fd: fd != missing
     with pytest.raises(ValueError, match="receiver-owned terminal"):
@@ -110,7 +176,7 @@ def test_payload_refuses_missing_receiver_terminal_slave(payload, missing):
 
 
 @pytest.mark.parametrize(
-    "case", ["valid", "missing", "boolean", "stdio", "not-socket", "unexpected"]
+    "case", ["valid", "live", "missing", "boolean", "stdio", "not-socket", "unexpected"]
 )
 def test_payload_requires_one_bound_socket_only_for_mediated_attempts(payload, monkeypatch, case):
     """The protected handoff rejects absent, forged, or extra proxy descriptors."""
@@ -120,14 +186,15 @@ def test_payload_requires_one_bound_socket_only_for_mediated_attempts(payload, m
     monkeypatch.setattr(module.sys, "stdin", Mock(buffer=io.BytesIO(json.dumps(value).encode())))
     SandboxRequest.from_wire.return_value = SimpleNamespace(
         ingress_port=None,
-        egress_origins=() if case == "unexpected" else ("http://example.com",),
+        egress_origins=() if case in {"live", "unexpected"} else ("http://example.com",),
+        review_egress=case == "live",
         terminal=False,
         local_network=True,
     )
     module.os.fstat.return_value = SimpleNamespace(
         st_mode=(stat.S_IFREG if case == "not-socket" else stat.S_IFSOCK) | 0o600
     )
-    if case == "valid":
+    if case in {"valid", "live"}:
         module.main()
         assert linux_bootstrap.execute_payload.call_args.kwargs["egress_descriptor"] == 9
         module.os.fstat.assert_called_once_with(9)
@@ -150,6 +217,7 @@ def test_payload_requires_filter_exactly_for_local_deny(payload, monkeypatch, ca
         ingress_port=None,
         terminal=False,
         egress_origins=(),
+        review_egress=False,
         local_network=case == "unexpected",
     )
     if case == "valid":
@@ -230,6 +298,7 @@ def test_payload_requires_full_descriptor_filter_for_ingress(payload, monkeypatc
         ingress_port=8123 if ingress else None,
         terminal=False,
         egress_origins=(),
+        review_egress=False,
         local_network=True,
     )
     module.os.fstat.return_value = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600)

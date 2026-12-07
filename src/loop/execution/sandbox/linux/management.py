@@ -70,6 +70,7 @@ from .host import (
 )
 from .installation import (
     _UNIT_DIRECTORY,
+    GenerationLifecycle,
     _administration,
     _attachment_entry,
     _attest_attachment,
@@ -91,6 +92,7 @@ from .installation import (
     load_generation_policy,
     provision_generation_units,
     provision_receipt,
+    retirement_unit_digests,
     stage_generation_files,
     validate_generation_catalog,
 )
@@ -111,16 +113,17 @@ _NATIVE_RECORD = NATIVE_INSTALLATION_DIRECTORY / _RECORD
 _BOOT_UNIT_DIRECTORY = Path("/etc/systemd/system")
 
 
-def _boot_unit_source(directory: Path) -> bytes:
+def _boot_unit_source(directory: Path, *, legacy: bool = False) -> bytes:
     """Render the fixed root-owned systemd service for the installed recovery entry."""
     if re.fullmatch(r"/[A-Za-z0-9_./ -]+", str(directory)) is None or ".." in directory.parts:
         raise ValueError("Invalid installed boot entry directory.")
     entry = str(directory / BOOT_FILENAME)
     if " " in entry:
         entry = f'"{entry}"'
+    retry_limit = "" if legacy else "StartLimitIntervalSec=10min\nStartLimitBurst=3\n"
     return (
         f"[Unit]\nDescription={constants.APP_DISPLAY_NAME} sandbox boot activation\n"
-        "After=apparmor.service\n"
+        f"After=apparmor.service\n{retry_limit}"
         "[Service]\nType=oneshot\n"
         f"ExecStart={SYSTEM_PYTHON_PATH} -I -B {entry}\n"
         "RemainAfterExit=yes\nRestart=on-failure\nRestartSec=5s\n"
@@ -147,11 +150,13 @@ def boot_activation_state(directory: Path, deadline: float) -> str:
     with unit.open_verified(deadline=deadline) as descriptor:
         if stat.S_IMODE(unit.identity[2]) != constants.READ_ONLY_FILE_MODE or os.pread(
             descriptor, MAX_NATIVE_UNIT_BYTES + 1, 0
-        ) != _boot_unit_source(directory):
+        ) not in {_boot_unit_source(directory), _boot_unit_source(directory, legacy=True)}:
             raise ValueError("Boot unit differs from fixed authority.")
     tool = bind_host_file(SYSTEMCTL_PATH, deadline=deadline)
     output = _manager(
-        tool, ["show", "--all", "--property=ActiveState,Job", "--", BOOT_SERVICE_NAME], deadline
+        tool,
+        ["show", "--all", "--property=ActiveState,SubState,Job", "--", BOOT_SERVICE_NAME],
+        deadline,
     )
     fields = {}
     for line in output.splitlines():
@@ -159,11 +164,13 @@ def boot_activation_state(directory: Path, deadline: float) -> str:
         if not separator or key in fields:
             raise ValueError("Ambiguous boot activation state.")
         fields[key] = value
-    if fields.keys() != {"ActiveState", "Job"}:
+    if fields.keys() != {"ActiveState", "SubState", "Job"}:
         raise ValueError("Ambiguous boot activation state.")
     state = fields["ActiveState"]
     if state not in {"active", "activating", "inactive", "deactivating", "reloading", "failed"}:
         raise ValueError("Ambiguous boot activation state.")
+    if fields["SubState"] in {"auto-restart", "auto-restart-queued"}:
+        return "failed"
     if state == "inactive" and fields["Job"]:
         return "activating"
     return state
@@ -222,8 +229,14 @@ def _install_boot_unit(directory: Path, lock: HostFile, deadline: float) -> None
         _manager(tool, ["daemon-reload"], deadline)
 
 
-def _remove_boot_unit(directory: Path, lock: HostFile, deadline: float) -> None:
-    """Remove only the exact fixed boot service and its owned enablement link."""
+def _remove_boot_unit(
+    directory: Path,
+    lock: HostFile,
+    deadline: float,
+    *,
+    stop_only: bool = False,
+) -> None:
+    """Stop the authenticated boot service and optionally remove its owned files."""
     unit = _BOOT_UNIT_DIRECTORY / BOOT_SERVICE_NAME
     wants = _BOOT_UNIT_DIRECTORY / "multi-user.target.wants"
     link = wants / BOOT_SERVICE_NAME
@@ -243,16 +256,18 @@ def _remove_boot_unit(directory: Path, lock: HostFile, deadline: float) -> None:
             with bound.open_verified(deadline=deadline) as descriptor:
                 if stat.S_IMODE(bound.identity[2]) != constants.READ_ONLY_FILE_MODE or os.pread(
                     descriptor, MAX_NATIVE_UNIT_BYTES + 1, 0
-                ) != _boot_unit_source(directory):
+                ) not in {_boot_unit_source(directory), _boot_unit_source(directory, legacy=True)}:
                     raise ValueError("Boot unit differs from fixed authority.")
             tool = bind_host_file(SYSTEMCTL_PATH, deadline=deadline)
             _manager(tool, ["stop", "--", BOOT_SERVICE_NAME], deadline)
+            if stop_only:
+                return
             if link.is_symlink():
                 link.unlink()
             with bound.open_verified(deadline=deadline):
                 unit.unlink()
             _manager(tool, ["daemon-reload"], deadline)
-        elif link.is_symlink():
+        elif link.is_symlink() and not stop_only:
             link.unlink()
 
 
@@ -458,11 +473,13 @@ def recover_boot_generation(record: Path, deadline: float) -> None:
             )
         ):
             raise ValueError("Durable boot installation authority is incomplete or changed.")
+        receipt_path = record.parent / RECEIPT_FILENAME
+        installation_files(receipt_path, deadline=deadline, boot_units=installed.files)
         units = _provision_generation_units(
             installed.config, installed.lock, nullcontext(), boot_recovery=True
         )
         config = replace(installed.config, slice_unit=units["slice_unit"])
-        receipt = installation_files(record.parent / RECEIPT_FILENAME, deadline=deadline)
+        receipt = installation_files(receipt_path, deadline=deadline)
         if any(
             receipt[role] != units[role] for role in ("receiver", "socket_unit", "service_unit")
         ):
@@ -577,6 +594,81 @@ def uninstall_authority(record: Path) -> tuple[HostFile, HostFile]:
     return authority, entry if entry.path.exists() else authority
 
 
+def _discard_unactivated_boot_units(
+    installed: GenerationLifecycle,
+    authority: HostFile,
+    deadline: float,
+) -> None:
+    """Remove only exact boot fragments which have no active policy or admission."""
+    config = installed.config
+    slice_unit = config.slice_unit
+    socket_unit = installed.files["socket_unit"]
+    service = installed.files["service_unit"]
+    units = (slice_unit, socket_unit, service)
+    with (
+        _administration(installed.lock),
+        authority.open_verified(deadline=deadline),
+        ExitStack() as pins,
+    ):
+        policy, device = _policy_root()
+        namespace = policy / "namespaces" / config.generation
+        prefix = NATIVE_UNIT_PREFIX + config.generation
+        if (
+            namespace.exists()
+            or namespace.is_symlink()
+            or _attachment_entry(policy, device, prefix) is not None
+        ):
+            return
+        # A normal retirement already withdrew its helper and uses ordered teardown.
+        if not installed.helper.path.exists():
+            return
+        helper = bind_host_file(installed.helper.path, deadline=deadline)
+        if stat.S_IMODE(helper.identity[2]) == constants.READ_ONLY_FILE_MODE:
+            return
+        if helper != installed.helper:
+            raise ValueError("Unactivated boot helper differs from original authority.")
+        expected = retirement_unit_digests(config, service)
+        present = []
+        for unit in units:
+            path = unit.path
+            if (
+                path.parent != _UNIT_DIRECTORY
+                or path.name not in expected
+                or unit.digest != expected[path.name]
+                or stat.S_IMODE(unit.identity[2]) != constants.READ_ONLY_FILE_MODE
+            ):
+                raise ValueError("Unactivated boot unit differs from original authority.")
+            if path.exists() or path.is_symlink():
+                pins.enter_context(unit.open_verified(deadline=deadline))
+                present.append(unit)
+        tool = bind_host_file(SYSTEMCTL_PATH, deadline=deadline)
+        _manager(tool, ["daemon-reload"], deadline)
+        if not present:
+            # A previous attempt can lose its final reload after deleting the fragments.
+            return
+        listener = SYSTEM_RUNTIME_DIRECTORY / socket_unit.path.name
+        if (
+            listener.exists()
+            or listener.is_symlink()
+            or _manager(tool, ["list-jobs", "--no-legend", "--", prefix + "*"], deadline).strip()
+            or attest_idle_generation_instances(tool, config, service, deadline)
+        ):
+            raise ValueError("Unactivated boot admission is not idle; authority retained.")
+        _recursive_idle(CGROUP_ROOT / slice_unit.path.name, absent=True)
+        for unit in (slice_unit, socket_unit):
+            state = _unit_state(tool, unit, deadline, removed=unit not in present)
+            if (
+                state[SYSTEMD_ACTIVE_STATE_PROPERTY] != "inactive"
+                or state[SYSTEMD_SUB_STATE_PROPERTY] != "dead"
+                or state[SYSTEMD_CONTROL_GROUP_PROPERTY]
+            ):
+                raise ValueError("Unactivated boot tracking is not idle; authority retained.")
+        for unit in present:
+            with unit.open_verified(deadline=deadline):
+                unit.path.unlink()
+        _manager(tool, ["daemon-reload"], deadline)
+
+
 def uninstall_generation(record: Path, deadline: float) -> None:
     """Retry exact idle generation removal from the original record and native state.
 
@@ -591,18 +683,12 @@ def uninstall_generation(record: Path, deadline: float) -> None:
         OSError: Live membership, contention or checked teardown prevents completion.
     """
     installed, authority = read_generation(record, partial=True, deadline=deadline)
-    marker = SYSTEM_RUNTIME_DIRECTORY / f"{NATIVE_UNIT_PREFIX}{installed.config.generation}.boot"
-    boot_marker = (
-        bind_host_file(marker, deadline=deadline)
-        if marker.exists() or marker.is_symlink()
-        else None
-    )
+    _remove_boot_unit(record.parent, installed.lock, deadline, stop_only=True)
+    if installed.boot_marker is None:
+        _discard_unactivated_boot_units(installed, authority, deadline)
     installed.retire(authority, deadline)
     cleanup_deadline = max(deadline, time.monotonic() + NATIVE_MANAGEMENT_TIMEOUT_SECONDS)
     _remove_boot_unit(record.parent, installed.lock, cleanup_deadline)
-    if boot_marker is not None:
-        with boot_marker.open_verified(deadline=cleanup_deadline):
-            marker.unlink()
 
 
 def verify_uninstalled(root: Path, deadline: float) -> None:
@@ -684,6 +770,8 @@ def verify_uninstalled(root: Path, deadline: float) -> None:
         is not None
     ):
         raise ValueError("Native listener remains.")
+    if next(SYSTEM_RUNTIME_DIRECTORY.glob(prefix + "*.boot"), None) is not None:
+        raise ValueError("Native boot binding remains.")
     policy, device = _policy_root()
     namespaces = policy / "namespaces"
     _policy_directory(namespaces, policy, device)
@@ -1308,6 +1396,8 @@ def _managed_settings(generation: str | None) -> list[str]:
         ]
     prefix = NATIVE_UNIT_PREFIX + generation
     settings = []
+    template = SYSTEMD_SERVICE_TEMPLATE_SUFFIX
+    inspection_state = "inactive (inspection instance)"
     try:
         tool = bind_host_file(SYSTEMCTL_PATH)
         with tool.open_verified():
@@ -1339,23 +1429,20 @@ def _managed_settings(generation: str | None) -> list[str]:
                     field: value if re.fullmatch(r"[a-z-]{1,32}", value) else "unknown"
                     for field, value in properties.items()
                 }
-                active = (
-                    "active"
-                    if suffix != SYSTEMD_SERVICE_TEMPLATE_SUFFIX
-                    else "inactive (inspection instance)"
-                )
+                active = inspection_state if suffix == template else "active"
                 enabled = "static"
                 settings.append(
                     f"  {kind}: {state}; {name}; inspected={inspected}; "
                     f"expected load=loaded active={active} "
-                    f"enablement={enabled}; observed load={observed.get(SYSTEMD_LOAD_STATE_PROPERTY, 'unknown')} "
+                    f"enablement={enabled}; "
+                    f"observed load={observed.get(SYSTEMD_LOAD_STATE_PROPERTY, 'unknown')} "
                     f"active={observed.get(SYSTEMD_ACTIVE_STATE_PROPERTY, 'unknown')} "
                     f"enablement={observed.get('UnitFileState', 'unknown')}"
                 )
     except (OSError, ValueError, TimeoutError):
         settings = [
             f"  {kind}: unknown; {prefix}{suffix}; expected load=loaded "
-            f"active={'inactive (inspection instance)' if suffix == SYSTEMD_SERVICE_TEMPLATE_SUFFIX else 'active'} "
+            f"active={inspection_state if suffix == template else 'active'} "
             "enablement=static; "
             "observed load=unknown active=unknown enablement=unknown"
             for kind, suffix in zip(
@@ -1571,6 +1658,7 @@ def install_generation(
         config.receiver,
         published["slice_unit"],
         config.reservation,
+        output_view=config.output_view,
     )
     files = {role: published[role] for role in ("receiver", "socket_unit", "service_unit")}
     installed = provision_receipt(

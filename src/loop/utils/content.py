@@ -117,6 +117,24 @@ def decode_content_cursor(cursor: str, handle: str) -> int:
     Raises:
         ValueError: If the cursor is malformed, unsupported, or belongs to another handle.
     """
+    cursor_handle, start_byte = parse_content_cursor(cursor)
+    if cursor_handle != handle:
+        raise ValueError("Invalid cached content cursor.")
+    return start_byte
+
+
+def parse_content_cursor(cursor: str) -> tuple[str, int]:
+    """Recover the opaque cached-content capability and byte offset from a cursor.
+
+    Args:
+        cursor (str): Opaque cursor previously returned for cached content.
+
+    Returns:
+        tuple[str, int]: Canonical content handle and nonnegative byte offset.
+
+    Raises:
+        ValueError: The cursor is malformed or unsupported.
+    """
     try:
         padding = "=" * (-len(cursor) % 4)
         payload = base64.b64decode(cursor + padding, altchars=b"-_", validate=True)
@@ -124,15 +142,16 @@ def decode_content_cursor(cursor: str, handle: str) -> int:
         version, cursor_handle, start_byte = value
         if (
             version != 1
-            or cursor_handle != handle
+            or not isinstance(cursor_handle, str)
             or not isinstance(start_byte, int)
             or isinstance(start_byte, bool)
             or start_byte < 0
         ):
             raise ValueError
+        validate_content_handle(cursor_handle)
     except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
         raise ValueError("Invalid cached content cursor.") from exc
-    return start_byte
+    return cursor_handle, start_byte
 
 
 def cached_content_continuation(handle: str, start_byte: int) -> dict:
@@ -321,8 +340,9 @@ class _ContentSpool:
         page = self.read_page(None, max_bytes)
         return page["content"]
 
-    def read_tail(self, max_bytes: int) -> dict:
+    def read_tail(self, max_bytes: int = _COMMAND_TAIL_BYTES) -> dict:
         """Read a bounded UTF-8 suffix and report its exact byte range."""
+        max_bytes = min(max_bytes, _COMMAND_TAIL_BYTES)
         with self._lock:
             size = self._size_bytes
             start = max(0, size - max_bytes - 4)
@@ -351,13 +371,19 @@ class _ContentSpool:
             "discarded_characters": 0 if capture_complete else None,
             "decoding_loss": "none" if capture_complete and not self.has_replacement else "unknown",
         }
+        if capture_complete and captured > included:
+            result = {
+                "tail": self.read_tail(),
+                "continuation": "Read the final output in tail. "
+                "Use next_tool_call only if more detail is needed.",
+                **result,
+            }
         if included < captured or not capture_complete:
             result.update(
-                continuation="Use next_tool_call for the remaining output.",
                 **cached_content_continuation(self.handle, included),
             )
-            if capture_complete and captured > included:
-                result["tail"] = self.read_tail(_COMMAND_TAIL_BYTES)
+        if not capture_complete:
+            result["continuation"] = "Use next_tool_call for the remaining output."
         return result
 
     def discard(self) -> None:
@@ -548,11 +574,22 @@ def _bound_file_result(output: str, source: str) -> tuple[str, str] | None:
     page.pop("next_start_line", None)
     page["truncated"] = True
     page["truncation_reason"] = "result_limit"
+    previous_call = page.get("next_tool_call")
+    previous_arguments = previous_call.get("arguments") if isinstance(previous_call, dict) else None
+    arguments = {"path": path, "start_line": None, "start_byte": start}
+    if isinstance(previous_arguments, dict):
+        arguments.update(
+            (key, previous_arguments[key])
+            for key in ("max_lines", "max_bytes")
+            if key in previous_arguments
+        )
+    page["next_tool_call"] = {"name": "read_text_file", "arguments": arguments}
     low, high, best = 1, len(content), None
     while low <= high:
         middle = (low + high) // 2
         text = content[:middle]
         included = len(text.encode("utf-8"))
+        arguments["start_byte"] = start + included
         page.update(
             content=text,
             included_bytes=included,

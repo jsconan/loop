@@ -52,8 +52,11 @@ def compile_request(state):
 def test_compile_payload_serializes_and_revalidates(compiler):
     """Shared bounded compilation runs under the installation compiler lock with exact source."""
     assert compile_request(compiler) == b"compiled"
-    compiler.compile.assert_called_once_with(compiler.source.encode(), 15)
-    assert compiler.render.call_args.kwargs == {"runtime_roots": (Path("/usr"),)}
+    compiler.compile.assert_called_once_with(compiler.source.encode(), 15, cancel_event=None)
+    assert compiler.render.call_args.kwargs == {
+        "runtime_roots": (Path("/usr"),),
+        "ignore_guards": None,
+    }
     compiler.flock.assert_called_once_with(
         99, linux_compiler.fcntl.LOCK_EX | linux_compiler.fcntl.LOCK_NB
     )
@@ -104,7 +107,9 @@ def test_compile_payload_observes_cancellation_while_waiting(compiler, cancelled
     check.assert_called_once_with()
 
 
-@pytest.mark.parametrize("cause", ["source", "lock", "expired", "drift", "request", "compile"])
+@pytest.mark.parametrize(
+    "cause", ["source", "lock", "expired", "drift", "request", "compile", "cancel"]
+)
 def test_compile_payload_refuses_unsafe_preparation(compiler, cause):
     """Unsafe or stale authority and failed preparation never return usable compiled policy."""
     exception, message = ValueError, "bound|read-only|changed"
@@ -119,6 +124,9 @@ def test_compile_payload_refuses_unsafe_preparation(compiler, cause):
         compiler.lock.open_verified.side_effect = ValueError("authority changed")
     elif cause == "request":
         compiler.request.paths_are_current.return_value = False
+    elif cause == "cancel":
+        compiler.compile.side_effect = InterruptedError("Policy compilation cancelled.")
+        exception, message = linux_compiler.CompilationCancelled, "compilation cancelled"
     else:
         compiler.compile.side_effect = OSError("compilation failed")
         exception, message = OSError, "compilation failed"

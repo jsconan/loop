@@ -24,8 +24,11 @@ import termios
 import threading
 import time
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from functools import lru_cache
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, NamedTuple, cast
 
@@ -33,6 +36,7 @@ from .... import constants
 from ....permissions.protection import (
     ENVIRONMENT_TEMPLATE_SUFFIXES,
     PRIVATE_READ_COMPONENTS,
+    DirectoryOpening,
     HardlinkInventory,
     IncompleteHardlinkAliases,
     is_environment_value,
@@ -68,8 +72,16 @@ from ..contracts import (
     SandboxOutcome,
     SandboxRequest,
 )
+from .cleanup import (
+    CLEANUP_ENVIRONMENT_VARIABLE,
+    CLEANUP_SOCKET_NAME,
+    CLEANUP_TOKEN_NAME,
+    OutputCleanup,
+)
+from .compat import HTTP_PROXY_SERVICE, prepare_proxy_bridge
 from .egress import MacOSNetworkBroker
 from .ingress import INGRESS_SOCKET_ENVIRONMENT_VARIABLE
+from .metadata import closing_inventory, directory_inventory
 from .synchronization import SynchronizationBroker
 
 if TYPE_CHECKING:
@@ -86,20 +98,27 @@ _SERVICE_DENIAL_OPERATIONS = frozenset(
 _PAYLOAD_SHELL = "/bin/dash"
 _SHELL_STARTED_TAG = "LOOP_SHELL_STARTED"
 _SHELL_STARTED = f"{_SHELL_STARTED_TAG}\n"
-_SHELL_WRAPPER = (
+_SHELL_WRAPPER_PREFIX = (
     f"{constants.SHELL_PRINT_BUILTIN} '{_SHELL_STARTED_TAG}\\n'; exec "
     f"{_PAYLOAD_SHELL} {constants.SHELL_COMMAND_OPTION} "
-    '"$1"'
 )
-_POLICY_VERSION = "macos-seatbelt-v6"
+_SHELL_WRAPPER = _SHELL_WRAPPER_PREFIX + '"$1"'
+_POLICY_VERSION = "macos-seatbelt-v7"
 _PRIVATE_TEMP_ROOT = Path("/private/tmp")
+_ATTEMPT_RUNTIME_PREFIX = "loop-run-"
+_NATIVE_POOLS_SERVICE = "process_pools"
 _LOCAL_SOCKET_DIRECTORY_ENVIRONMENT_VARIABLE = "LOOP_LOCAL_SOCKET_DIR"
 _SYNCHRONIZATION_SOCKET_ENVIRONMENT_VARIABLE = "LOOP_SYNC_SOCKET"
 _LOCAL_SOCKET_VOLUME_SECTORS = 16384
 _LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS = 30
+_EGRESS_PROBE_POLL_SECONDS = 0.025
 _LOCAL_SOCKET_REGISTRY_CHARS = 256 * 1024
 _LOCAL_SOCKET_REGISTRY_NODES = 128
 _SYSTEM_READ_ROOTS = system_paths("darwin")
+_PACKAGE_CA_BUNDLES = (
+    Path("/opt/homebrew/etc/ca-certificates/cert.pem"),
+    Path("/usr/local/etc/ca-certificates/cert.pem"),
+)
 _MANAGED_TOOLCHAIN_PREFIXES = package_stores("darwin")
 _MAX_RECEIPT_BYTES = 128 * 1024
 _LOG_LIMIT = 64 * 1024
@@ -109,9 +128,16 @@ _MAX_DENIAL_RECORDS = 32
 _DENIAL_STREAM_STARTUP_SECONDS = 2.0
 _DENIAL_RECORD_WAIT_SECONDS = 0.15
 _DENIAL_STREAM_SHUTDOWN_SECONDS = 1.0
-_DENIAL_LOG_WAIT_SECONDS = 0.15
+_DENIAL_LOG_WAIT_SECONDS = 0.05
+_QUIET_DENIAL_LOG_WAIT_SECONDS = 0.04
+_OPTIONAL_DIAGNOSTIC_OVERHEAD_SECONDS = 0.88
+_RUNTIME_OPENING_SECONDS = 1.0
+_RUNTIME_OPENING_DIRECTORIES = 16_384
 _DENIAL_LOG_ATTEMPTS = 3
-_DENIAL_LOG_RETRY_SECONDS = 0.025
+_DENIAL_LOG_RETRY_SECONDS = 0.01
+_ENVIRONMENT_REGEX_BRANCHES = 6
+_GROUPED_REGEX_SOURCE_BYTES = 512
+_OUTPUT_GUARD_SOURCE_BYTES = 16 * 1024
 _MAX_DIAGNOSTIC_CHARS = 500
 _MAX_DIAGNOSTIC_RESULT_CHARS = 2000
 _MAX_DIAGNOSTIC_CANDIDATES = 4
@@ -241,6 +267,7 @@ def _spawn_terminal(
     profile: str,
     environment: dict[str, str],
     terminal: OwnedTerminal,
+    shell_wrapper: str = _SHELL_WRAPPER,
 ) -> subprocess.Popen[str]:
     """Start the trusted controlling-TTY bootstrap before applying Seatbelt."""
     payload = json.dumps(environment, ensure_ascii=True, separators=(",", ":")).encode()
@@ -279,7 +306,7 @@ def _spawn_terminal(
                     profile,
                     constants.SHELL_COMMAND_PATH,
                     constants.SHELL_COMMAND_OPTION,
-                    "exec 2>&1; " + _SHELL_WRAPPER,
+                    "exec 2>&1; " + shell_wrapper,
                     "loop-shell",
                     request.execution_source,
                 ],
@@ -676,20 +703,26 @@ def _mount_local_socket_volume(deadline: float) -> LocalSocketVolume:
 
 
 class DenialMonitor:
-    """Keep one bounded live kernel-denial stream for concurrent command attempts."""
+    """Keep one bounded live kernel-denial stream for concurrent command attempts.
+
+    Args:
+        deadline (float | None): Initial readiness deadline, or None to start without waiting.
+    """
 
     _process: subprocess.Popen[bytes]
     _reader: threading.Thread
     _ready: threading.Event
-    _available: bool
+    _closed: bool
+    _startup_deadline: float
     _lock: threading.Lock
     _pending: dict[str, tuple[threading.Event, list[tuple[int, str]]]]
 
-    def __init__(self, deadline: float) -> None:
+    def __init__(self, deadline: float | None) -> None:
         self._lock = threading.Lock()
         self._pending = {}
         self._ready = threading.Event()
-        self._available = False
+        self._closed = False
+        self._startup_deadline = time.monotonic() + _DENIAL_STREAM_STARTUP_SECONDS
         self._process = subprocess.Popen(
             [
                 "/usr/bin/log",
@@ -706,15 +739,11 @@ class DenialMonitor:
         )
         self._reader = threading.Thread(target=self._consume, daemon=True)
         self._reader.start()
-        if not self._ready.wait(
-            max(0, min(_DENIAL_STREAM_STARTUP_SECONDS, deadline - time.monotonic()))
+        if deadline is not None and (
+            not self._ready.wait(max(0, min(self._startup_deadline, deadline) - time.monotonic()))
+            or self._process.poll() is not None
         ):
             self.close()
-            return
-        if self._process.poll() is not None:
-            self.close()
-            return
-        self._available = True
 
     @property
     def available(self) -> bool:
@@ -723,11 +752,16 @@ class DenialMonitor:
         Returns:
             bool: True when the live stream reached readiness and remained running.
         """
-        return self._available
+        return self._ready.is_set() and self.healthy()
 
     def healthy(self) -> bool:
         """Report whether the log process and its reader are still active."""
-        return self._process.poll() is None and self._reader.is_alive()
+        return (
+            not self._closed
+            and self._process.poll() is None
+            and self._reader.is_alive()
+            and (self._ready.is_set() or time.monotonic() < self._startup_deadline)
+        )
 
     def register(self, tag: str) -> bool:
         """Track an exact attempt tag, or report that the stream has stopped."""
@@ -796,12 +830,14 @@ class DenialMonitor:
 
     def close(self) -> None:
         """Stop the managed log process and bound reader cleanup."""
-        self._available = False
+        if self._closed:
+            return
         if self._process.poll() is None:
             self._process.kill()
         self._process.wait(timeout=_DENIAL_STREAM_SHUTDOWN_SECONDS)
         cast(BinaryIO, self._process.stdout).close()
         self._reader.join(timeout=_DENIAL_STREAM_SHUTDOWN_SECONDS)
+        self._closed = True
 
     def _consume(self) -> None:
         """Validate only tagged kernel records while discarding all other log content."""
@@ -832,8 +868,7 @@ class DenialMonitor:
                 with self._lock:
                     pending = self._pending.get(tag)
                     if pending is not None:
-                        pending[1].append(denial)
-                        del pending[1][:-_MAX_DENIAL_RECORDS]
+                        _retain_denial(pending[1], denial)
                         pending[0].set()
         except (OSError, ValueError):
             pass
@@ -865,13 +900,13 @@ class SeatbeltDiagnosticService:
         self._lock = threading.Lock()
 
     def monitor(self, deadline: float) -> DenialMonitor | None:
-        """Return a healthy shared stream for this process, starting it when needed.
+        """Return a ready shared stream, starting it when needed.
 
         Args:
-            deadline (float): Monotonic startup deadline.
+            deadline (float): Monotonic startup deadline for initial qualification.
 
         Returns:
-            DenialMonitor | None: Live monitor, or None when the stream failed to become ready.
+            DenialMonitor | None: Live monitor, or None while collection is unavailable.
         """
         with self._lock:
             pid = os.getpid()
@@ -882,15 +917,13 @@ class SeatbeltDiagnosticService:
                 self._directory_probe_attempts = 0
                 self._startup_denials = set()
                 self._pid = pid
-            if self._monitor is not None and self._monitor.healthy():
-                return self._monitor
-            if self._monitor is not None:
+            if self._monitor is not None and not self._monitor.healthy():
                 self._monitor.close()
-            self._monitor = DenialMonitor(deadline)
-            if self._monitor.available is False:
                 self._monitor = None
-                return None
-            return self._monitor
+            if self._monitor is None:
+                # Restart optional observation without putting readiness on the launch path.
+                self._monitor = DenialMonitor(None if self._verified_pid == pid else deadline)
+            return self._monitor if self._monitor.available else None
 
     def parent_verified(self) -> bool:
         """Return whether this process passed the Seatbelt launch probe.
@@ -1125,13 +1158,63 @@ def _request_failure(request: SandboxRequest) -> CommandProcessResult | None:
     return None
 
 
+class _WorkspaceGuards(NamedTuple):
+    """Carry immovable ancestors and closed output-directory boundaries into Seatbelt."""
+
+    rename_anchors: tuple[Path, ...] = ()
+    output_roots: tuple[tuple[Path, tuple[Path, ...]], ...] = ()
+    skill_directories: tuple[Path, ...] = ()
+    control_aliases: tuple[Path, ...] = ()
+
+
+_EMPTY_WORKSPACE_GUARDS = _WorkspaceGuards()
+
+
+def _read_runtime_openings(deadline: float) -> dict[Path, DirectoryOpening]:
+    """Prepare bounded metadata hints for the established read-only runtime preset."""
+    openings = {}
+    remaining = _RUNTIME_OPENING_DIRECTORIES
+
+    def observe(root: Path, parent: Path, name: str, details: os.stat_result) -> None:
+        """Leave guarded aliases to the full live policy classification."""
+        if stat.S_ISLNK(details.st_mode) and any(
+            map(is_private_component, (parent / name).relative_to(root).parts)
+        ):
+            raise ValueError("An installed runtime contains a private alias.")
+
+    try:
+        roots = installed_paths("darwin")
+    except (OSError, RuntimeError):
+        return openings
+    for root in roots:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            if not root.is_dir() or root.resolve(strict=True) != root:
+                continue
+            with HardlinkInventory.open(
+                deadline,
+                guarded_entry=lambda _parent, name: is_private_component(name),
+                directory_entries=directory_inventory(deadline, time.monotonic),
+            ) as inventory:
+                inventory.scan((root,), observe)
+                opening = inventory.directory_opening(root)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if opening is not None and len(opening.records) <= remaining:
+            openings[root] = opening
+            remaining -= len(opening.records)
+    return openings
+
+
 def _inspect_granted_roots(
     roots: tuple[Path, ...],
     deadline: float,
     *,
     request: SandboxRequest | None = None,
     scratch: Path | None = None,
-) -> tuple[Path, ...]:
+    runtime_openings: dict[Path, DirectoryOpening] | None = None,
+) -> _WorkspaceGuards:
     """Build the alias view and protected ancestor rules from the same stable observations."""
     workspace = request.workspace if request is not None else None
     writable = (
@@ -1147,6 +1230,15 @@ def _inspect_granted_roots(
         )
         for root in roots
     )
+    denied_roots = (
+        tuple(
+            (root, root.parent)
+            for root in (*request.hard_denied_paths, *request.protected_host_roots)
+            if any(root.is_relative_to(scope) or scope.is_relative_to(root) for scope in roots)
+        )
+        if request is not None
+        else ()
+    )
     protection = request.protected_paths if request is not None else None
     control_files = (
         frozenset((*protection.instruction_names, *protection.files)) if protection else frozenset()
@@ -1157,70 +1249,138 @@ def _inspect_granted_roots(
         else None
     )
     anchors: set[Path] = set()
+    skill_directories: set[Path] = set()
+    control_aliases: set[Path] = set()
+    skill_parent, skill_name = constants.DEFAULT_SKILLS_DIRECTORY.parts
     refused: str | None = None
+    openings = {
+        root: opening
+        for root, opening in (runtime_openings or {}).copy().items()
+        if root in roots
+        and not any(
+            owner is not None and (root.is_relative_to(owner) or owner.is_relative_to(root))
+            for owner in guarded
+        )
+        and not any(
+            root.is_relative_to(denied) or denied.is_relative_to(root) for denied, _ in denied_roots
+        )
+    }
+    used_openings = False
 
-    def observe(_walk_root: Path, path: Path, details: os.stat_result) -> None:
+    @lru_cache(maxsize=256)
+    def parent_scopes(parent: Path) -> tuple[bool, tuple[tuple[Path, bool, bool, bool], ...]]:
+        """Compile policy facts shared by physical siblings during this admission."""
+        parts = parent.parts
+        check_denied = any(
+            parent == above or parent.is_relative_to(root) for root, above in denied_roots
+        )
+        active = tuple(
+            (
+                root,
+                guard,
+                ordinary,
+                not ordinary and any(map(is_private_component, parts[len(prefix) :])),
+            )
+            for root, prefix, guard, ordinary in scopes
+            if parts[: len(prefix)] == prefix
+        )
+        return check_denied, active
+
+    def observe(_walk_root: Path, parent: Path, name: str, details: os.stat_result) -> None:
         """Classify a physical entry in every encompassing grant."""
         nonlocal refused
         symbolic = stat.S_ISLNK(details.st_mode)
         linked = stat.S_ISREG(details.st_mode) and details.st_nlink > 1
         alias = symbolic or linked
-        parts = path.parts
-        private_name = is_private_component(parts[-1])
-        denied = request is not None and request.denies_path(path)
-        for root, prefix, guard, ordinary in scopes:
-            if (
-                (not guard and not alias)
-                or len(parts) <= len(prefix)
-                or parts[: len(prefix)] != prefix
-            ):
+        if request is None and not alias:
+            return
+        private_name = is_private_component(name)
+        control_name = control_entry is not None and control_entry(parent, name)
+        if not (alias or private_name or control_name or denied_roots):
+            return
+        check_denied, active = parent_scopes(parent)
+        denied = check_denied and request is not None and request.denies_path(parent / name)
+        for root, guard, ordinary, private_ancestor in active:
+            if not guard and not alias:
                 continue
             private_entry = denied or (private_name and not ordinary)
-            hard_alias = alias and (
-                private_entry
-                or not ordinary
-                and any(is_private_component(part) for part in parts[len(prefix) : -1])
-            )
-            if linked and (
-                hard_alias
-                or root == workspace
-                and protection is not None
-                and (
-                    not control_files.isdisjoint(parts[len(prefix) :])
-                    or protection.protects_directory(path.relative_to(root))
-                )
-            ):
-                refused = refused or f"Granted root contains an unsafe hardlinked file: {path}"
+            hard_alias = alias and (private_entry or private_ancestor)
+            if linked:
+                path = parent / name
+                if hard_alias or (
+                    root == workspace
+                    and protection is not None
+                    and (
+                        not control_files.isdisjoint(path.relative_to(root).parts)
+                        or protection.protects_directory(path.relative_to(root))
+                    )
+                ):
+                    refused = refused or f"Granted root contains an unsafe hardlinked file: {path}"
             if symbolic and hard_alias:
                 refused = refused or "Granted root contains a hard-protected symlink."
             if not guard:
                 continue
             protected = private_entry
-            if root == workspace and control_entry is not None:
-                protected |= control_entry(path.parent, parts[-1])
+            if root == workspace:
+                protected |= control_name
+                if symbolic and (
+                    control_name
+                    or name.casefold() == skill_parent
+                    or any(
+                        part.casefold() == skill_parent for part in parent.parts[len(root.parts) :]
+                    )
+                ):
+                    control_aliases.add(parent / name)
             if protected:
-                anchor = path if stat.S_ISDIR(details.st_mode) else path.parent
+                anchor = parent / name if stat.S_ISDIR(details.st_mode) else parent
+                if (
+                    root == workspace
+                    and name == skill_name
+                    and parent.name == skill_parent
+                    and stat.S_ISDIR(details.st_mode)
+                ):
+                    skill_directories.add(anchor)
                 while anchor != root:
                     anchors.add(anchor)
                     anchor = anchor.parent
 
     def snapshot() -> None:
         """Discard the native classifications whenever the alias evidence must be rebuilt."""
-        nonlocal refused
+        nonlocal refused, used_openings
         anchors.clear()
+        skill_directories.clear()
+        control_aliases.clear()
         refused = None
-        inventory.scan(roots, observe)
+        if used_openings and runtime_openings is not None:
+            for root in openings:
+                runtime_openings.pop(root, None)
+            openings.clear()
+        inventory.scan(roots, observe, **({"openings": openings} if openings else {}))
+        used_openings = bool(openings)
 
-    entry_guard = request.inventory_entry_guard(roots) if request is not None else None
+    entry_guard = None
+    closing_membership = None
+    if request is not None:
+        entry_guard = request.inventory_entry_guard(roots)
+        closing_membership = closing_inventory(
+            deadline,
+            time.monotonic,
+            entry_guard,
+            request.inventory_control_names(),
+            _inventory_library_directory(),
+        )
     reusable_rename = request.inventory_rename_guard(roots) if request is not None else None
     with HardlinkInventory.open(
         deadline,
         scratch,
         guarded_entry=entry_guard,
         reusable_rename=reusable_rename,
+        directory_entries=directory_inventory(deadline, time.monotonic),
+        defer_regular_metadata=True,
+        closing_membership=closing_membership,
     ) as inventory:
         inventory.capture(snapshot)
-        for names, _, complete in inventory.groups():
+        for names, _, complete, _ in inventory.groups():
             if not complete:
                 raise IncompleteHardlinkAliases()
             if request is None:
@@ -1233,7 +1393,7 @@ def _inspect_granted_roots(
                     {
                         path in request.write_files
                         or any(path.is_relative_to(root) for root in writable)
-                        for path in names
+                        for path in map(Path, names)
                     }
                 )
                 > 1
@@ -1241,7 +1401,21 @@ def _inspect_granted_roots(
                 raise ValueError("Hardlink aliases cross approved read/write scopes.")
         if refused is not None:
             raise ValueError(refused)
-    return tuple(sorted(anchors))
+        outputs = ()
+        if request is not None and protection is not None:
+            outputs = tuple(
+                (root, inventory.child_directories(root))
+                for root in dict.fromkeys((request.cwd, *request.write_roots))
+                if root.is_relative_to(request.workspace)
+                and not protection.protects_directory(root.relative_to(request.workspace))
+                and any(root.is_relative_to(writable_root) for writable_root in request.write_roots)
+            )
+    return _WorkspaceGuards(
+        tuple(sorted(anchors)),
+        outputs,
+        tuple(sorted(skill_directories)),
+        tuple(sorted(control_aliases)),
+    )
 
 
 def _trusted_home() -> Path:
@@ -1254,6 +1428,11 @@ def _trusted_home() -> Path:
     if not home.is_dir() or details.st_uid != os.getuid():
         raise ValueError("Current account home directory is unsafe.")
     return home
+
+
+def _inventory_library_directory() -> Path:
+    """Keep host native code beneath a protected, stable account directory."""
+    return _trusted_home() / constants.APP_DIRECTORY
 
 
 def _search_roots(request: SandboxRequest) -> tuple[tuple[Path, Path], ...]:
@@ -1322,17 +1501,45 @@ def _exact_executable_reads(request: SandboxRequest) -> tuple[Path, ...]:
     return tuple(sorted(paths))
 
 
+def _package_ca_rules(request: SandboxRequest) -> str:
+    """Permit usable public trust bundles by exact file name, without their directory."""
+    rules = []
+    for path in _PACKAGE_CA_BUNDLES:
+        if request.denies_path(path):
+            continue
+        try:
+            details = path.lstat()
+            if (
+                not stat.S_ISREG(details.st_mode)
+                or details.st_nlink != 1
+                or details.st_uid not in (0, os.getuid())
+                or details.st_mode & constants.GROUP_AND_OTHER_WRITE_MODE_MASK
+                or path.resolve(strict=True) != path
+            ):
+                continue
+        except (OSError, RuntimeError):
+            continue
+        rules.append(
+            f"(allow file-read* (require-all (literal {_literal(path)}) (vnode-type REGULAR-FILE)))"
+        )
+    return "\n".join(rules)
+
+
 def _profile(
     request: SandboxRequest,
     scratch: Path,
     tag: str,
-    rename_anchors: tuple[Path, ...] = (),
+    guards: _WorkspaceGuards = _EMPTY_WORKSPACE_GUARDS,
     *,
     owned_scratch: bool = False,
     system_directory: Path | None = None,
     local_socket_directory: Path | None = None,
     egress_socket: Path | None = None,
+    proxy_library: Path | None = None,
     synchronization_socket: Path | None = None,
+    runtime_directory: Path | None = None,
+    semaphore_directory: Path | None = None,
+    cleanup_socket: Path | None = None,
     terminal_slave: Path | None = None,
 ) -> str:
     """Build the reviewed Seatbelt profile from bound roots only."""
@@ -1396,7 +1603,7 @@ def _profile(
         else ""
     )
     protected_sockets = tuple(
-        path for path in (egress_socket, synchronization_socket) if path is not None
+        path for path in (egress_socket, synchronization_socket, cleanup_socket) if path is not None
     )
     search_metadata = (
         " ".join(f"(literal {_literal(path)})" for path in sorted(ancestors, key=str))
@@ -1444,10 +1651,24 @@ def _profile(
         if git_granted and directory == constants.GIT_DIRECTORY.as_posix():
             prefix = "[^/]+/([^/]*/)*"
         protected_patterns.append(f"^{workspace_pattern}/{prefix}{re.escape(directory)}(/[^/]*)*$")
-    protected_patterns.extend(
-        f"^{workspace_pattern}/([^/]*/)*{re.escape(file)}$" for file in protection.files
-    )
-    protected = " ".join(_regex(pattern) for pattern in protected_patterns)
+    protected_files = []
+    for file in protection.files:
+        pattern = _regex(f"^{workspace_pattern}/([^/]*/)*{re.escape(file)}$")
+        if file == constants.GIT_IGNORE_FILENAME and guards.output_roots:
+            # A generated sidecar cannot change the root ignore rules or enter a subtree
+            # already present at admission. Existing control ancestors stay immovable.
+            outputs = []
+            for root, children in guards.output_roots:
+                exclusions = " ".join(f"(subpath {_literal(child)})" for child in children)
+                outputs.append(
+                    f"(require-all (subpath {_literal(root)}) "
+                    f"(require-not (require-any (literal {_literal(root / file)}) {exclusions})))"
+                )
+            output_filter = " ".join(outputs)
+            if len(output_filter.encode("utf-8")) <= _OUTPUT_GUARD_SOURCE_BYTES:
+                pattern = f"(require-all {pattern} (require-not (require-any {output_filter})))"
+        protected_files.append(pattern)
+    protected = " ".join((*map(_regex, protected_patterns), *protected_files))
     private_names = (
         "("
         + "|".join(
@@ -1503,13 +1724,18 @@ def _profile(
     environment_roots = tuple(private_roots)
     if confined_scratch and not owned_scratch and not request.scratch_data:
         environment_roots += (scratch,)
-    environment_names = environment_value_patterns()
+    environment_names = tuple(batched(environment_value_patterns(), _ENVIRONMENT_REGEX_BRANCHES))
     environment_filters = []
     for root in environment_roots:
         prefix = re.escape(str(root).rstrip("/"))
-        match = " ".join(
-            _regex(f"^{prefix}/([^/]*/)*{pattern}(/[^/]*)*$") for pattern in environment_names
-        )
+        filters = []
+        for names in environment_names:
+            grouped = _regex(f"^{prefix}/([^/]*/)*({'|'.join(names)})(/[^/]*)*$")
+            if len(grouped.encode("utf-8")) <= _GROUPED_REGEX_SOURCE_BYTES:
+                filters.append(grouped)
+            else:
+                filters.extend(_regex(f"^{prefix}/([^/]*/)*{name}(/[^/]*)*$") for name in names)
+        match = " ".join(filters)
         if confined_scratch and root != scratch:
             excluded = f"(require-not (subpath {_literal(scratch)}))"
             match = f"(require-all (require-any {match}) {excluded})"
@@ -1549,6 +1775,28 @@ def _profile(
         )
         anchors = " ".join(f"(literal {_literal(path)})" for path in endpoint.parent.parents)
         hard_rules.append(f'(deny file-write-unlink {anchors} (with message "{tag}"))')
+    random_part = "[a-z0-9_]" * 8
+    reserved_runtime = _regex(
+        f"^{re.escape(str(_PRIVATE_TEMP_ROOT))}/{_ATTEMPT_RUNTIME_PREFIX}{random_part}(/|$)"
+    )
+    foreign_runtime = (
+        f"(require-all {reserved_runtime} (require-not (subpath {_literal(runtime_directory)})))"
+        if runtime_directory is not None
+        else reserved_runtime
+    )
+    hard_rules.append(
+        f'(deny file-read* file-write* process-exec {foreign_runtime} (with message "{tag}"))'
+    )
+    if runtime_directory is not None:
+        anchors = " ".join(
+            f"(literal {_literal(path)})"
+            for path in (runtime_directory, *runtime_directory.parents)
+        )
+        hard_rules.append(f'(deny file-write-unlink {anchors} (with message "{tag}"))')
+    if proxy_library is not None:
+        hard_rules.append(
+            f'(deny file-write* (subpath {_literal(proxy_library.parent)}) (with message "{tag}"))'
+        )
     hard_denials = "\n".join(hard_rules)
     scratch_ancestors = " ".join(f"(literal {_literal(path)})" for path in scratch.parents)
     private_metadata = (
@@ -1561,6 +1809,36 @@ def _profile(
         if system_directory is not None
         else ""
     )
+    proxy_library_rule = (
+        "(allow file-read* file-map-executable "
+        f"(require-all (literal {_literal(proxy_library)}) (vnode-type REGULAR-FILE)))\n"
+        "(allow file-read* "
+        f"(require-all (literal {_literal(proxy_library.with_suffix('.sh'))}) "
+        "(vnode-type REGULAR-FILE)))"
+        if proxy_library is not None
+        else ""
+    )
+    if cleanup_socket is not None:
+        token = _literal(cleanup_socket.with_name(CLEANUP_TOKEN_NAME))
+        proxy_library_rule += (
+            f"\n(allow file-read* (require-all (literal {token}) (vnode-type REGULAR-FILE)))"
+        )
+    semaphore_rules = ""
+    if semaphore_directory is not None:
+        path = _literal(semaphore_directory)
+        regular = "(vnode-type REGULAR-FILE)"
+        names = _regex(f"^{re.escape(str(semaphore_directory))}/[st][0-9a-f]+$")
+        temporary = _regex(f"^{re.escape(str(semaphore_directory))}/t" + "[0-9a-f]" * 32 + "$")
+        # A new vnode might not yet have a type. Existing aliases and non-regular nodes
+        # receive no read, data-write or mapping authority through this namespace.
+        semaphore_rules = (
+            f"(allow file-read* (require-all (literal {path}) (vnode-type DIRECTORY)))\n"
+            f"(allow file-read* file-write-data (require-all {names} {regular}))\n"
+            f"(allow file-write-mode (require-all {temporary} {regular}))\n"
+            f"(allow file-write-create file-write-unlink {names})\n"
+            f"(deny file-write* (require-all (subpath {path}) (require-not {names})) "
+            f'(with message "{tag}"))'
+        )
     if request.network:
         network = "(allow network*)"
     else:
@@ -1584,9 +1862,9 @@ def _profile(
         )
     rename_rule = (
         "(deny file-write-unlink "
-        + " ".join(f"(literal {_literal(path)})" for path in rename_anchors)
+        + " ".join(f"(literal {_literal(path)})" for path in guards.rename_anchors)
         + f' (with message "{tag}"))'
-        if rename_anchors
+        if guards.rename_anchors
         else ""
     )
     terminal_rules = (
@@ -1613,12 +1891,12 @@ def _profile(
         if "account_lookup" in request.backend_options
         else ""
     )
-    process_pools = (
-        "(allow ipc-posix-sem (semaphore-owner same-sandbox))\n"
-        '(allow sysctl-read (sysctl-name "kern.sysv.semmns"))'
-        if "process_pools" in request.backend_options
-        else ""
-    )
+    native_pools = _NATIVE_POOLS_SERVICE in request.backend_options
+    process_pools = ()
+    if native_pools:
+        process_pools += ("(allow ipc-posix-sem (semaphore-owner same-sandbox))",)
+    if native_pools or semaphore_directory is not None:
+        process_pools += ('(allow sysctl-read (sysctl-name "kern.sysv.semmns"))',)
     # The directory helper returns shared host temporary paths; denying it lets compatible
     # native tools fall back to the bound TMPDIR without granting shared-directory access.
     return f"""(version 1)
@@ -1627,19 +1905,22 @@ def _profile(
 (allow signal (target same-sandbox))
 (allow process-info* (target same-sandbox))
 {account_lookup}
-{process_pools}
+{os.linesep.join(process_pools)}
 (allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.proc.")
   (sysctl-name-prefix "kern.os") (sysctl-name "kern.argmax")
   (sysctl-name "kern.hostname") (sysctl-name "kern.maxfilesperproc")
   (sysctl-name "kern.maxproc") (sysctl-name "kern.version")
   (sysctl-name "vm.loadavg"))
 (allow file-read* process-exec {read_rules})
+{_package_ca_rules(request)}
+{proxy_library_rule}
 (allow file-read-data (literal "/"))
 {system_directory_rule}
 {search_metadata_rule}
 (deny file-read-data process-exec {private_data_reads} (with message "{tag}"))
 (deny file-read-metadata {private_metadata} (with errno ENOENT) (with message "{tag}"))
 (allow file-write* {write_rules})
+{semaphore_rules}
 (allow file-write-data (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))
 (deny file-write* {protected} (with message "{tag}"))
 (deny file-write* {private_reads} (with message "{tag}"))
@@ -1673,11 +1954,30 @@ def _denial_priority(record: str) -> int | None:
     if len(matches) != 1:
         return 1
     operation = matches[0].group(1)
-    if operation.startswith("network-") or operation in _SERVICE_DENIAL_OPERATIONS:
+    if operation in _SERVICE_DENIAL_OPERATIONS:
+        return 4
+    if operation.startswith("network-"):
         return 3
     if operation.startswith("file-write"):
         return 2
     return 1
+
+
+def _retain_denial(records: list[tuple[int, str]], denial: tuple[int, str]) -> None:
+    """Keep distinct high-priority events through bursts of incidental observations."""
+    fingerprint = _denial_fingerprint(denial[1])
+    for index, previous in enumerate(records):
+        if previous == denial or (
+            fingerprint is not None and _denial_fingerprint(previous[1]) == fingerprint
+        ):
+            del records[index]
+            break
+    if len(records) == _MAX_DENIAL_RECORDS:
+        oldest_lowest = min(range(len(records)), key=lambda index: records[index][0])
+        if records[oldest_lowest][0] > denial[0]:
+            return
+        del records[oldest_lowest]
+    records.append(denial)
 
 
 def _denial_records(value: str) -> tuple[str, ...]:
@@ -1801,8 +2101,7 @@ def _read_denial_from_log(
     startup_denials: frozenset[tuple[str, str]] = frozenset(),
 ) -> str | None:
     """Read one bounded kernel-log snapshot for this exact Seatbelt attempt."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
+    if time.monotonic() >= deadline:
         return None
     predicate = (
         f'processID == 0 AND eventMessage CONTAINS "{tag}" AND eventMessage CONTAINS "Sandbox:"'
@@ -1829,13 +2128,12 @@ def _read_denial_from_log(
     try:
         if process.stdout is None:
             return None
-        limit = time.monotonic() + remaining
         buffered = b""
         seen = 0
         records = []
-        while time.monotonic() < limit and seen < _LOG_LIMIT:
+        while time.monotonic() < deadline and seen < _LOG_LIMIT:
             readable, _, _ = select.select(
-                [process.stdout], [], [], max(0, limit - time.monotonic())
+                [process.stdout], [], [], max(0, deadline - time.monotonic())
             )
             if not readable:
                 break
@@ -1855,8 +2153,7 @@ def _read_denial_from_log(
                 denial = _denial_record(event, tag)
                 if denial is None:
                     continue
-                records.append(denial)
-                del records[:-_MAX_DENIAL_RECORDS]
+                _retain_denial(records, denial)
         return _join_denials(records, startup_denials)
     except (OSError, ValueError):
         return None
@@ -1929,21 +2226,24 @@ class MacOSSeatbeltBackend:
                 "Use a separate command for general networking."
             ),
             SandboxCapability.MEDIATED_EGRESS: (
-                "Proxy environment variables select the private Unix SOCKS endpoint "
-                "automatically. Clients must support SOCKS over a Unix socket. Otherwise, "
-                "stage approved inputs with a compatible client and consume the files offline."
+                "A foreground command in the active session can ask the user to approve an exact "
+                "origin as it connects. Use egress_origins to pin a destination list or to "
+                "authorize background commands. Compatible clients use a private HTTP proxy "
+                "and scoped system certificate checks. Protected system clients can use Unix SOCKS."
             ),
         }
 
     _diagnostics: SeatbeltDiagnosticService
     _owns_diagnostics: bool
     _enforcement_verified_pid: int | None
+    _runtime_openings: dict[Path, DirectoryOpening]
     _local_volume_lock: threading.Lock
     _local_volume: LocalSocketVolume | None
     _pending_local_attachment: LocalSocketAttachmentError | None
     _local_volume_users: int
     _local_volume_closed: bool
     capabilities: frozenset[SandboxCapability] = frozenset()
+    supports_live_origin_review = True
     backend_options = tuple(sandbox_options("darwin"))
     requestable_capabilities = frozenset(
         {
@@ -1960,6 +2260,7 @@ class MacOSSeatbeltBackend:
         self._diagnostics = diagnostics or SeatbeltDiagnosticService()
         self._owns_diagnostics = diagnostics is None
         self._enforcement_verified_pid = None
+        self._runtime_openings = {}
         self._local_volume_lock = threading.Lock()
         self._local_volume = None
         self._pending_local_attachment = None
@@ -2005,7 +2306,7 @@ class MacOSSeatbeltBackend:
         """Report no preflight failure before native macOS enforcement is probed."""
 
     def close(self) -> None:
-        """Close owned diagnostics and eject the socket volume after its active uses settle.
+        """Close owned preparation and diagnostics, then retire the socket volume.
 
         Raises:
             OSError: The owned volume cannot be safely verified or ejected.
@@ -2075,10 +2376,14 @@ class MacOSSeatbeltBackend:
             pass
         return False
 
-    def _qualify_mediated_egress(self, request: SandboxRequest) -> bool:
+    def _qualify_mediated_egress(
+        self,
+        request: SandboxRequest,
+        cancelled: Callable[[], bool],
+    ) -> bool:
         """Probe the sealed mount-free endpoint before activating an approved broker."""
         scratch_value = request.shell_environment().get(TMPDIR_ENVIRONMENT_VARIABLE)
-        if scratch_value is None:
+        if scratch_value is None or cancelled() or time.monotonic() >= request.deadline:
             return False
         scratch = Path(scratch_value)
         try:
@@ -2135,17 +2440,34 @@ class MacOSSeatbeltBackend:
                     "($!{EPERM} || $!{EACCES}) or die 'direct-dns uncertain'; "
                     "} elsif (!$!{EPERM} && !$!{EACCES}) { die $!; }"
                 )
-                result = subprocess.run(
+                if cancelled() or time.monotonic() >= request.deadline:
+                    return False
+                process = subprocess.Popen(
                     [_LAUNCHER, "-p", profile, "/usr/bin/perl", "-MSocket", "-e", source],
                     cwd=request.cwd,
                     env=request.shell_environment(),
-                    capture_output=True,
-                    timeout=_LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS,
-                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
-                if result.returncode == 0:
-                    self.capabilities = self.capabilities | {SandboxCapability.MEDIATED_EGRESS}
-                    return True
+                try:
+                    while not cancelled():
+                        remaining = request.deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        try:
+                            if process.wait(timeout=min(remaining, _EGRESS_PROBE_POLL_SECONDS)):
+                                return False
+                        except subprocess.TimeoutExpired:
+                            continue
+                        if cancelled():
+                            return False
+                        self.capabilities |= {SandboxCapability.MEDIATED_EGRESS}
+                        return True
+                finally:
+                    if process.returncode is None:
+                        kill_process_group(process)
+                        process.wait(timeout=constants.COMMAND_CLEANUP_WAIT_SECONDS)
         except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired):
             pass
         return False
@@ -2335,7 +2657,7 @@ class MacOSSeatbeltBackend:
         Returns:
             tuple[Path, ...]: Static macOS baseline paths used by the native profile.
         """
-        return _SYSTEM_READ_ROOTS
+        return (*_SYSTEM_READ_ROOTS, *_PACKAGE_CA_BUNDLES)
 
     @staticmethod
     def installed_read_roots() -> tuple[Path, ...]:
@@ -2675,6 +2997,7 @@ class MacOSSeatbeltBackend:
         terminal_input: Callable[[], bytes | None] | None = None,
         policy_authority: PermissionManager | None = None,
         approved_revision: int | None = None,
+        review_origin: Callable[[str, int, threading.Event], bool] | None = None,
     ) -> CommandProcessResult:
         """Run one bound shell request, failing closed on preparation or launch errors.
 
@@ -2688,6 +3011,8 @@ class MacOSSeatbeltBackend:
                 frame for an owned interactive terminal.
             policy_authority (PermissionManager | None): Active mediator authority, when requested.
             approved_revision (int | None): Exact revision captured with mediated approval.
+            review_origin (Callable[[str, int, threading.Event], bool] | None): Origin review
+                owned by the waiting foreground command call and bounded by the mediator.
 
         Returns:
             CommandProcessResult: Bounded output and exit status or a typed boundary failure.
@@ -2695,6 +3020,10 @@ class MacOSSeatbeltBackend:
         if not set(request.backend_options).issubset(self.backend_options):
             return CommandProcessResult(
                 SandboxOutcome.UNSUPPORTED, detail="This sandbox option is unavailable."
+            )
+        if HTTP_PROXY_SERVICE in request.backend_options and not request.egress_origins:
+            return CommandProcessResult(
+                SandboxOutcome.UNSUPPORTED, detail="The HTTP proxy service requires egress_origins."
             )
         if request.terminal != (terminal_input is not None):
             return CommandProcessResult(
@@ -2711,9 +3040,19 @@ class MacOSSeatbeltBackend:
                 SandboxOutcome.UNSUPPORTED,
                 detail="Interactive terminal and mediated egress cannot share this attempt.",
             )
-        if (request.egress_origins or request.ingress_port is not None) and (
-            policy_authority is None or approved_revision is None
+        if review_origin is not None and (
+            request.network
+            or request.terminal
+            or request.egress_origins
+            or request.ingress_port is not None
         ):
+            return CommandProcessResult(
+                SandboxOutcome.INVALID,
+                detail="Live origin review requires a scoped regular command.",
+            )
+        if (
+            request.egress_origins or request.ingress_port is not None or review_origin is not None
+        ) and (policy_authority is None or approved_revision is None):
             return CommandProcessResult(
                 SandboxOutcome.UNAVAILABLE,
                 detail="Mediated egress requires active policy authority.",
@@ -2726,6 +3065,7 @@ class MacOSSeatbeltBackend:
             terminal_input=terminal_input,
             policy_authority=policy_authority,
             approved_revision=approved_revision,
+            review_origin=review_origin,
         )
 
     def qualification_probe(self, request: SandboxRequest) -> CommandProcessResult:
@@ -2747,7 +3087,84 @@ class MacOSSeatbeltBackend:
         """
         self._enforcement_verified_pid = os.getpid()
         self.capabilities = self.capabilities | {SandboxCapability.WRITE_FILES}
-        self._qualify_terminal(request)
+        with ThreadPoolExecutor(max_workers=1) as preparation:
+            openings = preparation.submit(
+                _read_runtime_openings,
+                min(request.deadline, time.monotonic() + _RUNTIME_OPENING_SECONDS),
+            )
+            self._qualify_terminal(request)
+            scratch = request.scratch_root
+            if scratch is not None and self._diagnostics.directory_probe_pending():
+                try:
+                    # Calibrate with the selector's owned roots while the backend is starting.
+                    if request.paths_are_current() and time.monotonic() < request.deadline:
+                        monitor = self._diagnostics.monitor(request.deadline)
+                        if monitor is not None:
+                            tag = "LOOP_SBX_" + secrets.token_hex(16)
+                            profile = _profile(request, scratch, tag)
+                            self._check_native_launch(request, scratch, profile, tag, monitor)
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    # A subsequent command can still retry calibration under its own deadline.
+                    pass
+            self._runtime_openings = openings.result()
+
+    def _check_native_launch(
+        self,
+        request: SandboxRequest,
+        scratch: Path,
+        profile: str,
+        tag: str,
+        monitor: DenialMonitor | None,
+    ) -> CommandProcessResult | None:
+        """Check a trusted empty launch and collect attributable startup observations."""
+        try:
+            registered = monitor is not None and monitor.register(tag) is not False
+        except OSError as exc:
+            return CommandProcessResult(
+                SandboxOutcome.INVALID,
+                detail=str(exc),
+                failure_context="Native sandbox diagnostic setup was refused.",
+            )
+        try:
+            probe = subprocess.run(
+                [_LAUNCHER, "-p", profile, "/usr/bin/true"],
+                cwd="/",
+                env={
+                    PATH_ENVIRONMENT_VARIABLE: MINIMAL_SYSTEM_PATH,
+                    LANG_ENVIRONMENT_VARIABLE: SYSTEM_LOCALE,
+                    TMPDIR_ENVIRONMENT_VARIABLE: str(scratch),
+                },
+                capture_output=True,
+                text=True,
+                close_fds=True,
+                timeout=max(_MIN_PROBE_TIMEOUT_SECONDS, request.deadline - time.monotonic()),
+                check=False,
+            )
+            if registered and probe.returncode == 0:
+                probe_denials = monitor.denial(tag, request.deadline, all_records=True)
+                fingerprints = monitor.fingerprints(tag)
+                self._diagnostics.observe_startup_denial(
+                    probe_denials,
+                    fingerprints if isinstance(fingerprints, frozenset) else frozenset(),
+                )
+                if isinstance(probe_denials, str):
+                    for record in _denial_records(probe_denials):
+                        identity = _probe_system_directory(record, request.deadline)
+                        if identity is not None:
+                            self._diagnostics.set_system_directory(identity)
+                            break
+        finally:
+            if registered:
+                monitor.unregister(tag)
+        if probe.returncode:
+            return CommandProcessResult(
+                SandboxOutcome.UNAVAILABLE,
+                detail=f"Seatbelt launch check failed (exit {probe.returncode}): "
+                f"{probe.stderr.strip()[:_MAX_DIAGNOSTIC_CHARS]}",
+                failure_context="Native sandbox launch check failed.",
+            )
+        self._diagnostics.mark_parent_verified(directory_probe_attempted=registered)
+        return None
 
     def _run(
         self,
@@ -2759,8 +3176,10 @@ class MacOSSeatbeltBackend:
         terminal_input: Callable[[], bytes | None] | None = None,
         policy_authority: PermissionManager | None = None,
         approved_revision: int | None = None,
+        review_origin: Callable[[str, int, threading.Event], bool] | None = None,
     ) -> CommandProcessResult:
         """Launch an approved request or the selector's controlled qualification probe."""
+        preparation_started = time.monotonic()
         if platform.system() != "Darwin" or request.policy_version != _POLICY_VERSION:
             return CommandProcessResult(
                 SandboxOutcome.UNAVAILABLE,
@@ -2811,11 +3230,36 @@ class MacOSSeatbeltBackend:
                         )
                     )
                 )
-                guarded_anchors = _inspect_granted_roots(
+                mediated = bool(request.egress_origins) or review_origin is not None
+                egress_probe = None
+                if mediated:
+                    if policy_authority is None or approved_revision is None:
+                        raise ValueError("Mediated egress authority is unavailable.")
+                    # The fixed socket probe cannot grant authority or launch user source.
+                    # Run it alongside the independent inventory; both must settle before spawn.
+                    probes = attempt_stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                    stop_probe = threading.Event()
+                    attempt_stack.callback(stop_probe.set)
+
+                    def probe_cancelled() -> bool:
+                        """Stop the owned probe on cancellation or loss of preparation."""
+                        return stop_probe.is_set() or (
+                            cancellation_event is not None and cancellation_event.is_set()
+                        )
+
+                    egress_probe = probes.submit(
+                        self._qualify_mediated_egress, request, probe_cancelled
+                    )
+                guards = _inspect_granted_roots(
                     roots,
                     request.deadline,
                     request=request,
                     scratch=scratch,
+                    **(
+                        {"runtime_openings": self._runtime_openings}
+                        if self._runtime_openings
+                        else {}
+                    ),
                 )
                 environment = request.shell_environment()
                 environment[TMPDIR_ENVIRONMENT_VARIABLE] = str(scratch)
@@ -2849,6 +3293,9 @@ class MacOSSeatbeltBackend:
                             synchronization_socket
                         )
                 egress_socket = None
+                proxy_library = None
+                runtime_directory = None
+                semaphore_directory = None
                 broker = None
                 if request.ingress_port is not None:
                     if (
@@ -2862,18 +3309,72 @@ class MacOSSeatbeltBackend:
                     broker = attempt_stack.enter_context(
                         MacOSNetworkBroker(request, endpoint, policy_authority, approved_revision)
                     )
-                if request.egress_origins:
-                    if policy_authority is None or approved_revision is None:
-                        raise ValueError("Mediated egress authority is unavailable.")
-                    if not self._qualify_mediated_egress(request):
+                if egress_probe is not None and not egress_probe.result():
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        return CommandProcessResult(SandboxOutcome.CANCELLED)
+                    _check_deadline(request.deadline)
+                    if request.egress_origins:
                         raise OSError("Mount-free mediated egress qualification failed.")
-                    directory = attempt_stack.enter_context(
-                        tempfile.TemporaryDirectory(prefix="le-e-", dir=_PRIVATE_TEMP_ROOT)
-                    )
-                    egress_socket = Path(directory).resolve(strict=True) / "broker.sock"
+                    mediated = False
+                compatible_proxy = (
+                    mediated and HTTP_PROXY_SERVICE not in request.forbidden_backend_options
+                )
+                isolated_pools = (
+                    not qualification
+                    and _NATIVE_POOLS_SERVICE not in request.backend_options
+                    and _NATIVE_POOLS_SERVICE not in request.forbidden_backend_options
+                )
+                cleanup = (
+                    OutputCleanup(request, guards.skill_directories, guards.control_aliases)
+                    if not qualification and guards.skill_directories
+                    else None
+                )
+                cleanup_socket = None
+                if mediated or isolated_pools or cleanup:
+                    runtime_directory = Path(
+                        attempt_stack.enter_context(
+                            tempfile.TemporaryDirectory(
+                                prefix=_ATTEMPT_RUNTIME_PREFIX, dir=_PRIVATE_TEMP_ROOT
+                            )
+                        )
+                    ).resolve(strict=True)
+                    if compatible_proxy or isolated_pools or cleanup:
+                        assets = runtime_directory / "b"
+                        try:
+                            assets.mkdir(mode=0o700)
+                            proxy_library = prepare_proxy_bridge(assets)
+                        except OSError:
+                            if HTTP_PROXY_SERVICE in request.backend_options:
+                                raise
+                            compatible_proxy = False
+                        if proxy_library is not None:
+                            startup = proxy_library.with_suffix(".sh")
+                            environment.setdefault("BASH_ENV", str(startup))
+                            if isolated_pools:
+                                semaphore_directory = runtime_directory / "s"
+                                semaphore_directory.mkdir(mode=0o700)
+                            if cleanup:
+                                cleanup_socket = assets / CLEANUP_SOCKET_NAME
+                                attempt_stack.enter_context(cleanup.listen(cleanup_socket))
+                                environment[CLEANUP_ENVIRONMENT_VARIABLE] = "1"
+                if mediated:
+                    if not compatible_proxy:
+                        socks_directory = runtime_directory / "n"
+                        socks_directory.mkdir(mode=0o700)
+                    else:
+                        socks_directory = proxy_library.parent
+                    egress_socket = socks_directory / "broker.sock"
                     broker = attempt_stack.enter_context(
                         MacOSNetworkBroker(
-                            request, egress_socket, policy_authority, approved_revision
+                            request,
+                            egress_socket,
+                            policy_authority,
+                            approved_revision,
+                            **(
+                                {"review_origin": review_origin}
+                                if review_origin is not None
+                                else {}
+                            ),
                         )
                     )
                     proxy = f"socks5h://localhost{egress_socket}"
@@ -2907,67 +3408,19 @@ class MacOSSeatbeltBackend:
                         request,
                         scratch,
                         probe_tag,
-                        guarded_anchors,
+                        guards,
                         owned_scratch=bound_scratch is None,
                         local_socket_directory=local_socket_directory,
                         egress_socket=egress_socket,
+                        proxy_library=proxy_library,
                         synchronization_socket=synchronization_socket,
+                        runtime_directory=runtime_directory,
+                        semaphore_directory=semaphore_directory,
                     )
-                    try:
-                        registered = (
-                            monitor is not None and monitor.register(probe_tag) is not False
-                        )
-                    except OSError as exc:
-                        return CommandProcessResult(
-                            SandboxOutcome.INVALID,
-                            detail=str(exc),
-                            failure_context="Native sandbox diagnostic setup was refused.",
-                        )
-                    try:
-                        probe = subprocess.run(
-                            [_LAUNCHER, "-p", profile, "/usr/bin/true"],
-                            cwd="/",
-                            env={
-                                PATH_ENVIRONMENT_VARIABLE: MINIMAL_SYSTEM_PATH,
-                                LANG_ENVIRONMENT_VARIABLE: SYSTEM_LOCALE,
-                                TMPDIR_ENVIRONMENT_VARIABLE: str(scratch),
-                            },
-                            capture_output=True,
-                            text=True,
-                            close_fds=True,
-                            timeout=max(
-                                _MIN_PROBE_TIMEOUT_SECONDS, request.deadline - time.monotonic()
-                            ),
-                            check=False,
-                        )
-                        if registered and probe.returncode == 0:
-                            probe_denials = monitor.denial(
-                                probe_tag, request.deadline, all_records=True
-                            )
-                            fingerprints = monitor.fingerprints(probe_tag)
-                            self._diagnostics.observe_startup_denial(
-                                probe_denials,
-                                fingerprints
-                                if isinstance(fingerprints, frozenset)
-                                else frozenset(),
-                            )
-                            if isinstance(probe_denials, str):
-                                for record in _denial_records(probe_denials):
-                                    identity = _probe_system_directory(record, request.deadline)
-                                    if identity is not None:
-                                        self._diagnostics.set_system_directory(identity)
-                                        break
-                    finally:
-                        if registered:
-                            monitor.unregister(probe_tag)
-                    if probe.returncode:
-                        return CommandProcessResult(
-                            SandboxOutcome.UNAVAILABLE,
-                            detail=f"Seatbelt launch check failed (exit {probe.returncode}): "
-                            f"{probe.stderr.strip()[:_MAX_DIAGNOSTIC_CHARS]}",
-                            failure_context="Native sandbox launch check failed.",
-                        )
-                    self._diagnostics.mark_parent_verified(directory_probe_attempted=registered)
+                    if failure := self._check_native_launch(
+                        request, scratch, profile, probe_tag, monitor
+                    ):
+                        return failure
                     system_directory = self._diagnostics.system_directory(request.deadline)
                 if failure := _request_failure(request):
                     return failure
@@ -2976,12 +3429,16 @@ class MacOSSeatbeltBackend:
                     request,
                     scratch,
                     tag,
-                    guarded_anchors,
+                    guards,
                     owned_scratch=bound_scratch is None,
                     system_directory=system_directory,
                     local_socket_directory=local_socket_directory,
                     egress_socket=egress_socket,
+                    proxy_library=proxy_library,
                     synchronization_socket=synchronization_socket,
+                    runtime_directory=runtime_directory,
+                    semaphore_directory=semaphore_directory,
+                    cleanup_socket=cleanup_socket,
                     terminal_slave=terminal.path if terminal is not None else None,
                 )
                 try:
@@ -3017,10 +3474,12 @@ class MacOSSeatbeltBackend:
                         tag,
                         monitor,
                         broker=broker,
+                        proxy_library=proxy_library,
                         startup_denials=self._diagnostics.startup_denials(),
                         cancellation_event=cancellation_event,
                         terminal=terminal,
                         terminal_input=terminal_input,
+                        preparation_started=preparation_started,
                         **({"output_observer": output_observer} if output_observer else {}),
                     )
                     if broker is not None and broker.interrupted:
@@ -3076,11 +3535,13 @@ class MacOSSeatbeltBackend:
         monitor: DenialMonitor | None,
         *,
         broker: MacOSNetworkBroker | None = None,
+        proxy_library: Path | None = None,
         startup_denials: frozenset[tuple[str, str]] = frozenset(),
         cancellation_event: threading.Event | None = None,
         output_observer: Callable[[str, str], None] | None = None,
         terminal: OwnedTerminal | None = None,
         terminal_input: Callable[[], bytes | None] | None = None,
+        preparation_started: float | None = None,
     ) -> CommandProcessResult:
         """Capture both child streams with bounded storage and a single deadline."""
         diagnostic_status = "unavailable" if monitor is None else "unknown"
@@ -3114,8 +3575,13 @@ class MacOSSeatbeltBackend:
                 broker.close()
             kill_process_group(process)
 
+        wrapper = _SHELL_WRAPPER
+        if proxy_library is not None:
+            # Start the export inside the payload shell, after the protected launcher.
+            setup = "export DYLD_INSERT_LIBRARIES=" + shlex.quote(str(proxy_library)) + "\n"
+            wrapper = f'{_SHELL_WRAPPER_PREFIX}{shlex.quote(setup)}"$1"'
         if terminal is not None:
-            process = _spawn_terminal(request, profile, environment, terminal)
+            process = _spawn_terminal(request, profile, environment, terminal, wrapper)
         else:
             process = subprocess.Popen(
                 [
@@ -3124,7 +3590,7 @@ class MacOSSeatbeltBackend:
                     profile,
                     constants.SHELL_COMMAND_PATH,
                     constants.SHELL_COMMAND_OPTION,
-                    _SHELL_WRAPPER,
+                    wrapper,
                     "loop-shell",
                     request.execution_source,
                 ],
@@ -3183,6 +3649,7 @@ class MacOSSeatbeltBackend:
         pending_stderr = ProvisionalTextOutput()
         marker_checked = False
         marker_valid = False
+        entered_at: float | None = None
         output_lock = threading.Lock()
         terminal_ready = threading.Event()
         shell_marker = (
@@ -3191,7 +3658,7 @@ class MacOSSeatbeltBackend:
 
         def observe_output(stream: str, chunk: str) -> None:
             """Publish both streams only after authenticating the shell entry marker."""
-            nonlocal pending_marker, marker_checked, marker_valid
+            nonlocal pending_marker, marker_checked, marker_valid, entered_at
             with output_lock:
                 if not marker_checked:
                     if stream == "stderr":
@@ -3205,6 +3672,7 @@ class MacOSSeatbeltBackend:
                     if not marker_valid:
                         pending_stderr.close()
                         return
+                    entered_at = time.monotonic()
                     terminal_ready.set()
                     chunk = pending_marker[len(shell_marker) :]
                     pending_marker = ""
@@ -3263,7 +3731,13 @@ class MacOSSeatbeltBackend:
                 thread_factory=threading.Thread,
                 cancel_event=cancellation_event,
                 preserve_newlines=True,
-                **({"output_observer": observe_output} if output_observer or terminal else {}),
+                **(
+                    {"output_observer": observe_output}
+                    if output_observer
+                    or terminal
+                    or (monitor is not None and preparation_started is not None)
+                    else {}
+                ),
             )
         finally:
             terminal_stop.set()
@@ -3327,9 +3801,22 @@ class MacOSSeatbeltBackend:
         observed_denial = None
         if monitor is not None:
             now = time.monotonic()
+            diagnostic_wait = (
+                min(_DENIAL_LOG_WAIT_SECONDS, _QUIET_DENIAL_LOG_WAIT_SECONDS)
+                if capture.stdout == shell_marker and not capture.stderr
+                else _DENIAL_LOG_WAIT_SECONDS
+            )
+            if preparation_started is not None and entered_at is not None:
+                # Preserve buffered evidence when a slow launch leaves less time to query logs.
+                # Time spent by the command after the entry marker is outside this budget.
+                native_overhead = entered_at - preparation_started
+                diagnostic_wait = max(
+                    0.0,
+                    min(diagnostic_wait, _OPTIONAL_DIAGNOSTIC_OVERHEAD_SECONDS - native_overhead),
+                )
             diagnostic_deadline = min(
                 request.deadline,
-                now + _DENIAL_LOG_WAIT_SECONDS if capture.exit_code else now,
+                now + diagnostic_wait if capture.exit_code else now,
             )
             live = monitor.denial(
                 tag,
@@ -3338,7 +3825,7 @@ class MacOSSeatbeltBackend:
                 startup_denials=startup_denials,
             )
             live = live if isinstance(live, str) else ""
-            if not capture.exit_code:
+            if not capture.exit_code or not diagnostic_wait:
                 snapshot = None
             else:
                 remaining = max(0.0, diagnostic_deadline - time.monotonic())

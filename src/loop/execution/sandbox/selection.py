@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import platform
 import shlex
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
 
 
 _BACKEND_MODULES = {"Linux": ".linux.backend", "Darwin": ".macos.backend"}
+_ROUTE_MODULES = {"Linux": ".linux.egress", "Darwin": ".macos.egress"}
+_IPV6_TRANSLATION_PREFIXES = tuple(map(ipaddress.IPv6Network, ("64:ff9b::/96", "64:ff9b:1::/48")))
 
 
 def selected_backend_module() -> ModuleType | None:
@@ -46,6 +49,34 @@ def selected_backend_module() -> ModuleType | None:
     """
     name = _BACKEND_MODULES.get(platform.system())
     return import_module(name, __package__) if name is not None else None
+
+
+def public_network_route(address: str) -> bool:
+    """Qualify a pinned IP against the current host's public route boundary.
+
+    Args:
+        address (str): Numeric address returned by the authorized DNS lookup.
+
+    Returns:
+        bool: Whether the address has a qualified public route on this platform.
+    """
+    numeric = ipaddress.ip_address(address)
+    if (
+        not numeric.is_global
+        or numeric.is_multicast
+        or (
+            isinstance(numeric, ipaddress.IPv6Address)
+            and (
+                numeric.ipv4_mapped is not None
+                or numeric.sixtofour is not None
+                or numeric.teredo is not None
+                or any(numeric in prefix for prefix in _IPV6_TRANSLATION_PREFIXES)
+            )
+        )
+    ):
+        return False
+    name = _ROUTE_MODULES.get(platform.system())
+    return name is not None and import_module(name, __package__).has_public_route(numeric)
 
 
 class UnavailableSandboxBackend:

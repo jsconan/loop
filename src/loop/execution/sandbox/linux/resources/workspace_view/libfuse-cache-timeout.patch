@@ -1,0 +1,55 @@
+--- a/include/fuse.h
++++ b/include/fuse.h
+@@ -867,6 +867,9 @@
+ 	 */
+ 	int (*statx)(const char *path, int flags, int mask, struct statx *stxbuf,
+ 		     struct fuse_file_info *fi);
++
++	/** Optional cache lifetime after a successful getattr operation. */
++	double (*getattr_cache_timeout)(void);
+ };
+ 
+ /** Extra context that may be needed by some filesystems
+--- a/lib/fuse.c
++++ b/lib/fuse.c
+@@ -2499,6 +2499,13 @@
+ 	return 0;
+ }
+ 
++static double getattr_cache_timeout(struct fuse *f, double fallback)
++{
++	if (f->fs->op.getattr_cache_timeout)
++		return f->fs->op.getattr_cache_timeout();
++	return fallback;
++}
++
+ static int lookup_path(struct fuse *f, fuse_ino_t nodeid,
+ 		       const char *name, const char *path,
+ 		       struct fuse_entry_param *e, struct fuse_file_info *fi)
+@@ -2509,6 +2516,8 @@
+ 	res = fuse_fs_getattr(f->fs, path, &e->attr, fi);
+ 	if (res == 0) {
+ 		res = do_lookup(f, nodeid, name, e);
++		e->entry_timeout = getattr_cache_timeout(f, e->entry_timeout);
++		e->attr_timeout = getattr_cache_timeout(f, e->attr_timeout);
+ 		if (res == 0 && f->conf.debug) {
+ 			fuse_log(FUSE_LOG_DEBUG, "   NODEID: %llu\n",
+ 				(unsigned long long) e->ino);
+@@ -2780,7 +2789,7 @@
+ 			update_stat(node, &buf);
+ 		pthread_mutex_unlock(&f->lock);
+ 		set_stat(f, ino, &buf);
+-		fuse_reply_attr(req, &buf, f->conf.attr_timeout);
++		fuse_reply_attr(req, &buf, getattr_cache_timeout(f, f->conf.attr_timeout));
+ 	} else
+ 		reply_err(req, err);
+ }
+@@ -2878,7 +2887,7 @@
+ 			pthread_mutex_unlock(&f->lock);
+ 		}
+ 		set_stat(f, ino, &buf);
+-		fuse_reply_attr(req, &buf, f->conf.attr_timeout);
++		fuse_reply_attr(req, &buf, getattr_cache_timeout(f, f->conf.attr_timeout));
+ 	} else
+ 		reply_err(req, err);
+ }

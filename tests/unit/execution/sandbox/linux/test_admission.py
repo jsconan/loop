@@ -168,6 +168,19 @@ def test_unit_sources_have_fixed_root_drop_and_no_listener_kill_dependency(admis
     assert "SocketMode=0600" in sources["loopgen_owned.socket"]
 
 
+def test_output_registration_uses_the_same_managed_service(admission):
+    """Use the retained registration dispatcher without a second socket or service."""
+    config = linux_admission.GenerationAdmission(**(vars(admission.config) | {"output_view": True}))
+    ordinary = admission.config.unit_sources()
+    projected = config.unit_sources()
+    assert projected.keys() == ordinary.keys()
+    service = projected["loopgen_owned@.service"]
+    assert "ExecStart=/installed/workspace-view dispatch 1000 1000\n" in service
+    assert "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_ADMIN\n" in service
+    assert "NoNewPrivileges=yes\n" in service
+    assert "AmbientCapabilities=\n" in service
+
+
 @pytest.mark.parametrize(
     "field,value",
     [

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from loop.execution.sandbox.contracts import SandboxRequest
 from loop.execution.sandbox.linux.constants import NATIVE_SCRATCH_PATH
 from loop.execution.sandbox.linux.host import bind_host_file, runtime_read_files
 from loop.execution.sandbox.linux.namespace import namespace_arguments
+from loop.execution.sandbox.linux.seccomp import descriptor_filter
 
 pytestmark = [pytest.mark.integration, pytest.mark.linux]
 _BWRAP = os.environ.get("LOOP_NATIVE_BWRAP")
@@ -43,6 +45,7 @@ def _probe_namespace(request, scratch, empty_mask, executable, invocation):
         bootstrap=invocation,
         environment=_LAUNCH_ENVIRONMENT,
         transient_descriptors=_SUBPROCESS_PIPE_DESCRIPTORS,
+        descriptor_program=partial(descriptor_filter, deadline=request.deadline),
     )
 
 
@@ -93,10 +96,12 @@ def test_namespace_preparation_ignores_unrelated_environment_metadata(tmp_path):
             bootstrap=(),
             environment={},
             transient_descriptors=0,
+            descriptor_program=partial(descriptor_filter, deadline=request.deadline),
         ) as (
             arguments,
             descriptors,
-            _,
+            _mounted_request,
+            _read_only_groups,
         ),
     ):
         assert any(
@@ -113,6 +118,7 @@ def test_dense_private_masks_respect_descriptor_limit(tmp_path):
 from pathlib import Path
 from loop.execution.sandbox.contracts import SandboxRequest
 from loop.execution.sandbox.linux.namespace import namespace_arguments
+from loop.execution.sandbox.linux.seccomp import descriptor_filter
 root=Path(sys.argv[1])
 workspace=root/'workspace'; workspace.mkdir()
 scratch=root/'scratch'; scratch.mkdir(mode=0o700)
@@ -129,7 +135,8 @@ with mask.open('rb') as empty:
     before=len(os.listdir('/proc/self/fd'))
     try:
         with namespace_arguments(request,scratch,empty_mask=empty.fileno(),
-            executable='/usr/bin/bwrap', bootstrap=(), environment={}, transient_descriptors=0):
+            executable='/usr/bin/bwrap', bootstrap=(), environment={}, transient_descriptors=0,
+            descriptor_program=lambda: descriptor_filter(deadline=request.deadline)):
             raise RuntimeError('descriptor limit was not enforced')
     except ValueError as error:
         if str(error) != 'Linux fixed launch arguments or descriptors exceed native limits.':
@@ -208,7 +215,8 @@ else:
         _probe_namespace(request, scratch, empty.fileno(), str(helper.path), invocation) as (
             arguments,
             descriptors,
-            _,
+            _mounted_request,
+            _read_only_groups,
         ),
     ):
         result = subprocess.run(
@@ -292,7 +300,8 @@ print('namespace-boundaries-preserved')
             _probe_namespace(request, scratch, empty.fileno(), str(helper.path), invocation) as (
                 arguments,
                 descriptors,
-                _,
+                _mounted_request,
+                _read_only_groups,
             ),
         ):
             result = subprocess.run(
@@ -351,7 +360,8 @@ def test_bound_workspace_source_survives_path_replacement(helper, tmp_path):
         _probe_namespace(request, scratch, empty.fileno(), str(helper.path), invocation) as (
             arguments,
             descriptors,
-            _,
+            _mounted_request,
+            _read_only_groups,
         ),
     ):
         workspace.rename(tmp_path / "bound-original")

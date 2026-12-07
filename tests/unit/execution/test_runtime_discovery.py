@@ -773,19 +773,26 @@ def test_workspace_tool_links_are_bounded_and_stay_within_project(project, monke
         "unreadable",
         "not-executable",
         "changed",
+        "replaced-symlink",
         "binary",
+        "shared-executable",
+        "empty",
         "relative",
+        "overlong",
     ],
 )
-def test_workspace_tool_links_selects_only_the_named_launcher_interpreter(
+def test_workspace_tool_links_follows_named_launcher_and_its_own_installation(
     project, monkeypatch, case
 ):
-    """Bound launcher evidence excludes unreadable, indirect and unrelated runtime links."""
+    """Only links in a named executable's installation or its exact interpreter are candidates."""
     directory = project / "tools" / "bin"
     directory.mkdir(parents=True)
     interpreter = directory / "runtime"
     interpreter.symlink_to("/external-runtime")
     (directory / "unrelated").symlink_to("/another-runtime")
+    other = project / "other" / "bin"
+    other.mkdir(parents=True)
+    (other / "runtime").symlink_to("/other-installation")
     launcher = directory / "verify"
     if case == "directory":
         launcher.mkdir()
@@ -794,10 +801,21 @@ def test_workspace_tool_links_selects_only_the_named_launcher_interpreter(
     else:
         body = {
             "relative": "#!runtime\n",
-            "binary": "other format",
+            "binary": "\x7fELF\0" * (65 * 1024),
+            "shared-executable": "uninspected peer contents",
+            "empty": "",
+            "overlong": "#!/" + "p" * 4096,
         }.get(case, f"#!{interpreter} -I\n")
         launcher.write_text(body)
         launcher.chmod(0o600 if case == "not-executable" else 0o700)
+        if case == "shared-executable":
+            (project / "linked-peer").hardlink_to(launcher)
+
+            def refuse_content(*_args):
+                """The project inventory must use only the shared executable's metadata."""
+                pytest.fail("The inventory opened a multiply linked launcher.")
+
+            monkeypatch.setattr(runtime_discovery, "open_selected_file", refuse_content)
 
     if case == "changed":
         real_open = runtime_discovery.open_selected_file
@@ -809,13 +827,30 @@ def test_workspace_tool_links_selects_only_the_named_launcher_interpreter(
             return real_open(root, path, identity)
 
         monkeypatch.setattr(runtime_discovery, "open_selected_file", changed)
+    elif case == "replaced-symlink":
+        original_access = runtime_discovery.os.access
+
+        def replaced(path, mode):
+            """Replace the enumerated regular launcher before its metadata is checked."""
+            if path == launcher:
+                launcher.unlink()
+                launcher.symlink_to(interpreter)
+                return True
+            return original_access(path, mode)
+
+        monkeypatch.setattr(runtime_discovery.os, "access", replaced)
 
     result = runtime_discovery.workspace_tool_links(
         project,
         lambda _path, directory: directory or case != "unreadable",
         launchers={"verify"},
     )
-    assert result == {"script": (str(interpreter),), "link": (str(launcher),)}.get(case, ())
+    assert result == {
+        "script": (str(interpreter),),
+        "link": (str(launcher),),
+        "binary": (str(interpreter), str(directory / "unrelated")),
+        "shared-executable": (str(interpreter), str(directory / "unrelated")),
+    }.get(case, ())
 
 
 @pytest.mark.parametrize(

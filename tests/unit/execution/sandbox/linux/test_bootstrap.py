@@ -1085,7 +1085,7 @@ def test_activate_payload_preserves_only_a_valid_private_egress_bridge(
         factory.assert_called_once_with(fileno=9)
 
 
-@pytest.mark.parametrize("case", ["valid", "missing", "unexpected"])
+@pytest.mark.parametrize("case", ["valid", "no-local", "missing", "unexpected"])
 def test_execute_payload_configures_only_requested_private_proxy(monkeypatch, case):
     """The shell receives an attempt-private proxy only after mediated activation."""
     request = Mock(
@@ -1096,7 +1096,7 @@ def test_execute_payload_configures_only_requested_private_proxy(monkeypatch, ca
         file_creation_mask=0o027,
         attempt_id="1248c892-42dc-4b68-a3fb-30d2a70a93a7",
         generated_environment=(),
-        local_network=True,
+        local_network=case != "no-local",
     )
     request.egress_origins = ("http://example.com",) if case != "unexpected" else ()
     request.paths_are_current.return_value = True
@@ -1104,13 +1104,14 @@ def test_execute_payload_configures_only_requested_private_proxy(monkeypatch, ca
     monkeypatch.setattr(Path, "cwd", lambda: Path("/work"))
     monkeypatch.setattr(linux_bootstrap.time, "monotonic", lambda: 10)
     monkeypatch.setattr(linux_bootstrap, "activate_payload", Mock())
+    monkeypatch.setattr(linux_bootstrap, "install_payload_filter", Mock())
     proxy = Mock(return_value=4567)
     monkeypatch.setattr(linux_bootstrap, "start_namespace_proxy", proxy)
     replacement = Mock()
     monkeypatch.setattr(linux_bootstrap.os, "execve", replacement)
     monkeypatch.setattr(linux_bootstrap.os, "umask", Mock())
     descriptor = None if case == "missing" else 9
-    if case == "valid":
+    if case in {"valid", "no-local"}:
         expected = RuntimeError
         message = "replacement unexpectedly returned"
     else:
@@ -1128,13 +1129,17 @@ def test_execute_payload_configures_only_requested_private_proxy(monkeypatch, ca
             1000,
             reservation="budget",
             egress_descriptor=descriptor,
+            local_network_filter=b"local policy" if case == "no-local" else None,
         )
-    if case == "valid":
+    if case in {"valid", "no-local"}:
         proxy.assert_called_once_with(9)
         environment = replacement.call_args.args[2]
         assert environment["http_proxy"] == "http://127.0.0.1:4567"
         assert environment["https_proxy"] == environment["http_proxy"]
-        assert environment["NO_PROXY"] == ""
+        assert environment["NO_PROXY"] == environment["no_proxy"]
+        assert environment["NO_PROXY"] == (
+            "" if case == "no-local" else "localhost,127.0.0.1,::1,[::1]"
+        )
     else:
         proxy.assert_not_called()
         replacement.assert_not_called()
@@ -1160,7 +1165,8 @@ def test_load_cached_payload_enforces_smaller_reserved_byte_limit(cache):
 
 
 @pytest.mark.parametrize(
-    "failure", ["expired", "stale", "cwd", "activation", "late", "exec", "returned"]
+    "failure",
+    ["expired", "stale", "cwd", "activation", "late", "exec", "returned", "projected", "unready"],
 )
 def test_execute_payload_requires_activation_and_original_deadline(monkeypatch, failure):
     """Run source only after exact authority validation and successful activation."""
@@ -1185,6 +1191,8 @@ def test_execute_payload_requires_activation_and_original_deadline(monkeypatch, 
         side_effect=ValueError("activation refused") if failure == "activation" else None
     )
     monkeypatch.setattr(linux_bootstrap, "activate_payload", activation)
+    enter = Mock()
+    monkeypatch.setattr(linux_bootstrap, "enter_bootstrap", enter)
     replacement = Mock(side_effect=OSError("exec refused") if failure == "exec" else None)
     monkeypatch.setattr(linux_bootstrap.os, "execve", replacement)
     file_mask = Mock()
@@ -1197,7 +1205,15 @@ def test_execute_payload_requires_activation_and_original_deadline(monkeypatch, 
         "late": (TimeoutError, "Payload execution deadline expired"),
         "exec": (OSError, "exec refused"),
         "returned": (RuntimeError, "Payload shell replacement unexpectedly returned"),
+        "projected": (RuntimeError, "Payload shell replacement unexpectedly returned"),
+        "unready": (ValueError, "projection did not establish its enforcing view"),
     }[failure]
+
+    def project(activate):
+        """Retain the setup pipe until the projected command is confined."""
+        if failure != "unready":
+            activate(19)
+
     with pytest.raises(error, match=message):
         linux_bootstrap.execute_payload(
             request,
@@ -1209,8 +1225,9 @@ def test_execute_payload_requires_activation_and_original_deadline(monkeypatch, 
             "generation",
             1000,
             reservation="budget",
+            **({"project": project} if failure in ("projected", "unready") else {}),
         )
-    if failure in ("expired", "stale", "cwd"):
+    if failure in ("expired", "stale", "cwd", "unready"):
         activation.assert_not_called()
     else:
         activation.assert_called_once_with(
@@ -1224,8 +1241,13 @@ def test_execute_payload_requires_activation_and_original_deadline(monkeypatch, 
             reservation="budget",
             namespace_level=1,
             deadline=request.deadline,
+            **({"output_descriptors": (19,)} if failure == "projected" else {}),
         )
-    if failure in ("exec", "returned"):
+    if failure == "projected":
+        enter.assert_called_once_with("library", "generation", 1000, namespace_level=1)
+    else:
+        enter.assert_not_called()
+    if failure in ("exec", "returned", "projected"):
         file_mask.assert_called_once_with(request.file_creation_mask)
         replacement.assert_called_once_with(
             "/bin/sh",

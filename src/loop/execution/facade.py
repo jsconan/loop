@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlsplit
@@ -25,7 +26,14 @@ from .. import constants
 from ..command_authorities import command_authorities
 from ..errors import Problem, log_problem
 from ..models import SandboxOutputPath
-from ..permissions import Action, ProcessBoundary, ProcessTarget, match_git_mutation
+from ..permissions import (
+    Action,
+    ApprovalChoice,
+    Decision,
+    ProcessBoundary,
+    ProcessTarget,
+    match_git_mutation,
+)
 from ..permissions.protection import is_protected_external_read, write_file_state
 from ..sandbox_catalog import SANDBOX_OPTIONS
 from ..session.models import SessionExecutionConflictError
@@ -33,10 +41,14 @@ from ..telemetry import telemetry_trace_event
 from ..utils import (
     ProcessCapture,
     VirtualPath,
+    cached_content_continuation,
+    cached_path,
+    decode_content_cursor,
     open_selected_file,
     ripgrep_path,
 )
 from ..utils.content import _ContentSpool
+from ..utils.network import MAX_ORIGIN_REVIEWS, normalize_egress_origin
 from ..utils.process import render_terminal_text
 from .coordinator import (
     CommandExecutionCoordinator,
@@ -86,8 +98,11 @@ from .sandbox.constants import (
     WORKSPACE_ROOT_ENVIRONMENT_VARIABLE,
     XDG_CACHE_HOME_ENVIRONMENT_VARIABLE,
 )
-from .sandbox.contracts import normalize_egress_origin
 from .sandbox.contracts import resolve_selected_executable as _selected_executable
+
+if TYPE_CHECKING:
+    from ..permissions import AuthorizationResult
+    from ..tooling import ToolContext
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -95,6 +110,123 @@ _LOGGER = logging.getLogger(__name__)
 def _command_paths(context: ToolContext) -> VirtualPath:
     """Use captured command roots when available, otherwise read the current roots."""
     return context.command_paths or context.instructions_manager.virtual_paths
+
+
+def _review_command_origin(
+    context: ToolContext,
+    tool_id: str,
+    origin: str,
+    revision: int,
+    expired: Callable[[], bool],
+) -> bool:
+    """Settle a living command's destination with its current interactive owner."""
+    permissions = context.permission_manager
+    active = context.interaction
+    policy = permissions.sandbox_origin_review_policy(tool_id, origin, revision)
+    selected = None
+    if policy.decision is Decision.ASK:
+        scoped_prompt = getattr(active, "prompt_while", None)
+        full = False
+        while not expired():
+            choices, index = permissions.sandbox_origin_review_choices(policy, full=full)
+            intro = f"Command requests access to {origin}."
+            if full:
+                intro += f"\n{policy.reason}"
+                intro += (
+                    "\nSaving this exact origin rule makes general network requests from this "
+                    "command tool ineligible while the rule applies."
+                )
+            if scoped_prompt is None:
+                active.info(intro)
+                answer = active.prompt(
+                    "Allow this origin?",
+                    exit_commands=None,
+                    choices=choices,
+                    index=index,
+                )
+            else:
+                answer = scoped_prompt(
+                    "Allow this origin?",
+                    choices=choices,
+                    index=index,
+                    expired=expired,
+                    intro=intro,
+                    recorded_question=f"Allow access to {origin}?",
+                )
+            if answer == "details":
+                full = not full
+                continue
+            selected = (
+                answer
+                if isinstance(answer, ApprovalChoice) and answer in choices
+                else ApprovalChoice.DENY
+            )
+            break
+    if expired():
+        return False
+    result = permissions.settle_sandbox_origin_review(
+        tool_id,
+        origin,
+        revision,
+        selected,
+        expired=expired,
+    )
+    if result.source in {"egress_transition", "persistence"}:
+        active.warning(result.reason)
+    return result.decision is Decision.ALLOW
+
+
+@contextmanager
+def _bound_origin_reviewer(
+    context: ToolContext,
+    job: CommandJob,
+) -> Generator[Callable[[str, int, threading.Event], bool] | None, None, None]:
+    """Record native policy decisions after the transport has relinquished its lease."""
+    if job.origin_review_tool is None:
+        yield None
+        return
+    authority = context.egress_authority
+    permissions = context.permission_manager
+    settle = authority.settle_origin if authority else permissions.settle_sandbox_origin_review
+    record = authority.record_origin if authority else permissions.record_sandbox_origin_review
+    lock = threading.Lock()
+    allowed: dict[tuple[str, int], AuthorizationResult] = {}
+    denied: dict[tuple[str, int], AuthorizationResult] = {}
+    open_for_recording = True
+
+    def review(origin: str, revision: int, stopping: threading.Event) -> bool:
+        """Resolve standing policy without persistence or user input on the broker thread."""
+        if stopping.is_set():
+            return False
+        result = settle(
+            context.tool_name,
+            origin,
+            revision,
+            None,
+            defer_review=True,
+            expired=stopping.is_set,
+        )
+        if result is None:
+            return job.request_origin_review(origin, revision, stopping)
+        approved = result.decision is Decision.ALLOW
+        decisions = allowed if approved else denied
+        key = (origin, revision)
+        with lock:
+            if not open_for_recording or stopping.is_set():
+                return False
+            if key not in decisions:
+                if len(decisions) >= MAX_ORIGIN_REVIEWS:
+                    return False
+                decisions[key] = result
+        return approved
+
+    try:
+        yield review
+    finally:
+        with lock:
+            open_for_recording = False
+        for result in (*allowed.values(), *denied.values()):
+            record(result)
 
 
 class WorkspaceScriptInterpreters(NamedTuple):
@@ -111,9 +243,6 @@ class WorkspaceScriptInterpreters(NamedTuple):
     workspace_links: tuple[WorkspaceExecutableLink, ...]
 
 
-if TYPE_CHECKING:
-    from ..tooling import ToolContext
-
 _MAX_EXECUTABLE_GRANTS = 128
 _MAX_EXECUTABLE_SYMLINKS = 40
 _MAX_INDIRECT_PATH_ENTRIES = 1024
@@ -125,6 +254,10 @@ _WRITE_DENIAL_OPERATIONS = frozenset(
 _PERMISSION_FAILURE = re.compile(
     r"\b(?:permission denied|operation not permitted|read-only file system)\b", re.IGNORECASE
 )
+_SERIAL_FALLBACK = re.compile(
+    r"\b(?:fall(?:ing)? back to serial|(?:operate|run|execute|continue)\w* in serial mode)\b",
+    re.IGNORECASE,
+)
 _NETWORK_FAILURE = re.compile(
     r"\b(?:could not resolve (?:host|proxy)|error resolving DNS|"
     r"name or service not known|nodename nor servname provided|"
@@ -133,7 +266,8 @@ _NETWORK_FAILURE = re.compile(
 )
 _PROXY_FAILURE = re.compile(
     r"\b(?:proxy connect(?:ion)? (?:error|failed)|error connecting to (?:\w+ )?proxy|"
-    r"could not connect to (?:the )?proxy)\b",
+    r"tunnel connection failed|could not connect to (?:the )?proxy|"
+    r"missing dependencies for SOCKS support)\b",
     re.IGNORECASE,
 )
 _TEMPORARY_FILE_FAILURE = re.compile(
@@ -1314,6 +1448,11 @@ class CommandExecutionService:
             return job
         if wait_seconds is None:
             wait_seconds = context.settings.command_default_poll_wait_seconds
+        review_origin = (
+            partial(_review_command_origin, context, job.origin_review_tool)
+            if job.origin_review_tool is not None and context.interaction is not None
+            else None
+        )
         try:
             return job.poll(
                 wait_seconds,
@@ -1321,6 +1460,7 @@ class CommandExecutionService:
                 stdout_cursor=stdout_cursor,
                 stderr_cursor=stderr_cursor,
                 cancellation_event=context.cancellation_event,
+                **({"review_origin": review_origin} if review_origin is not None else {}),
             )
         except ValueError as error:
             return Problem(
@@ -1361,7 +1501,29 @@ class CommandExecutionService:
             )
         job = self._jobs.get(owner, handle)
         if isinstance(job, Problem):
-            return job
+            cached = cached_path(handle)
+            if cached is not None and cached[1] in (f"command {stream}", f"host command {stream}"):
+                try:
+                    offset = decode_content_cursor(cursor, handle) if cursor is not None else 0
+                except ValueError:
+                    pass
+                else:
+                    continuation = cached_content_continuation(handle, offset)
+                    return job.model_copy(
+                        update={
+                            "operation": context.tool_name,
+                            "detail": "This handle identifies cached command output. "
+                            "Use next_tool_call to continue at the same offset.",
+                            "metadata": {"next_tool_call": continuation["next_tool_call"]},
+                        }
+                    )
+            return job.model_copy(
+                update={
+                    "operation": context.tool_name,
+                    "detail": job.detail + " For cached output from a completed command, "
+                    "use the exact next_tool_call from the stream result.",
+                }
+            )
         try:
             return {
                 "job_handle": handle,
@@ -1528,6 +1690,8 @@ class CommandExecutionService:
         request: SandboxRequest,
         operations: set[str],
         result: CommandProcessResult,
+        *,
+        live_origin_review: bool,
     ) -> dict[str, object]:
         """Explain reviewable options based on command output and native observations."""
         recovery: dict[str, object] = {}
@@ -1538,23 +1702,27 @@ class CommandExecutionService:
             and not request.network
             and any(
                 _NETWORK_FAILURE.search(output)
-                or request.egress_origins
+                or (request.egress_origins or live_origin_review)
                 and _PROXY_FAILURE.search(output)
                 for output in output_streams
             )
         ):
-            if request.egress_origins:
+            if live_origin_review:
+                guidance = (
+                    "The command used live origin review. Check the destination decision, "
+                    "proxy support, and client timeout. A remembered approval can apply to "
+                    "a later command if the original client stopped waiting."
+                )
+            elif request.egress_origins:
                 guidance = (
                     "The command had scoped egress. Check that the program uses the configured "
                     "proxy and that every required destination was approved."
                 )
-                transport = self.backend_capability_guidance.get(SandboxCapability.MEDIATED_EGRESS)
-                if transport:
-                    guidance += " " + transport
             else:
                 guidance = (
                     "The command ran without an outbound grant. For verification with prepared "
-                    "inputs, use the project's supported offline operation."
+                    "inputs, use the project's supported offline operation or reuse installed "
+                    "inputs. A locked dependency list can still cause downloads."
                 )
                 if SandboxCapability.MEDIATED_EGRESS in self.requestable_backend_capabilities:
                     guidance += (
@@ -1563,6 +1731,9 @@ class CommandExecutionService:
                         "origins reported by the command against the task or project configuration "
                         "before requesting approval."
                     )
+                guidance += " Use fetch_file to download exact HTTPS files for offline use."
+            if transport := self.backend_capability_guidance.get(SandboxCapability.MEDIATED_EGRESS):
+                guidance += " " + transport
             recovery["network"] = guidance
             if SandboxCapability.MEDIATED_EGRESS in self.requestable_backend_capabilities and (
                 origins := _reported_egress_origins(result)
@@ -1575,11 +1746,26 @@ class CommandExecutionService:
                 "runtime honors its temporary-directory setting. If it requires a fixed shared "
                 "directory, use an approved compatible runtime."
             )
+        reported_fallback = result.outcome is SandboxOutcome.COMPLETED and any(
+            _SERIAL_FALLBACK.search(line) and _PERMISSION_FAILURE.search(line)
+            for output in output_streams
+            if _SERIAL_FALLBACK.search(output)
+            for line in output.splitlines()
+        )
+        if reported_fallback:
+            recovery["parallel_fallback"] = (
+                "The command reported falling back to serial execution after a permission error. "
+                "Report the degraded execution even if the command succeeded."
+            )
         matching = tuple(
             name
             for name in self.backend_options
             if name not in request.backend_options
-            and SANDBOX_OPTIONS.get(name, {}).get("denial_operation") in operations
+            and (
+                SANDBOX_OPTIONS.get(name, {}).get("denial_operation") in operations
+                or reported_fallback
+                and SANDBOX_OPTIONS.get(name, {}).get("parallel_fallback") is True
+            )
         )
         try:
             services = (
@@ -1649,26 +1835,32 @@ class CommandExecutionService:
 
         try:
             output_sizes = job.output_sizes()
-            attempt = coordinator.run_sandboxed(
-                request,
-                context.tool_name,
-                prelaunch_failure=prelaunch_failure,
-                execution_timeout=context.settings.command_job_runtime_limit_seconds,
-                cancellation_event=context.cancellation_event,
-                admission_cancellation_event=admission_cancellation_event,
-                on_admitted=sandbox_admitted,
-                prepared_access=prepared_access,
-                sandbox_admission=context.sandbox_attempt_detached,
-                output_observer=job.publish,
-                **({"terminal_input": job.next_terminal_frame} if job.terminal else {}),
-                **(
-                    {"egress_authority": context.egress_authority}
-                    if context.egress_authority is not None
-                    and (request.egress_origins or request.ingress_port is not None)
-                    else {}
-                ),
-                **reason_argument,
-            )
+            with _bound_origin_reviewer(context, job) as review_origin:
+                attempt = coordinator.run_sandboxed(
+                    request,
+                    context.tool_name,
+                    prelaunch_failure=prelaunch_failure,
+                    execution_timeout=context.settings.command_job_runtime_limit_seconds,
+                    cancellation_event=context.cancellation_event,
+                    admission_cancellation_event=admission_cancellation_event,
+                    on_admitted=sandbox_admitted,
+                    prepared_access=prepared_access,
+                    sandbox_admission=context.sandbox_attempt_detached,
+                    output_observer=job.publish,
+                    **({"terminal_input": job.next_terminal_frame} if job.terminal else {}),
+                    **(
+                        {"egress_authority": context.egress_authority}
+                        if context.egress_authority is not None
+                        and (
+                            request.egress_origins
+                            or request.ingress_port is not None
+                            or review_origin
+                        )
+                        else {}
+                    ),
+                    **({"review_origin": review_origin} if review_origin is not None else {}),
+                    **reason_argument,
+                )
             if attempt.result is not None:
                 job.capture_result_output(attempt.result, output_sizes)
             possible_effects = attempt.result is not None and (
@@ -1821,7 +2013,7 @@ class CommandExecutionService:
                 "observed_denial": redact(observed_denial) if observed_denial else None,
                 "cause": "unknown",
                 "denial_candidates": denial_candidates,
-                "startup_probe": startup_baseline,
+                "startup_denial_baseline": startup_baseline,
                 "observations_may_be_incomplete": True,
             },
         }
@@ -1834,7 +2026,13 @@ class CommandExecutionService:
             and not item["truncated"]
             and "operation" in item
         }
-        recovery = self._denial_recovery(context, request, operations, result)
+        recovery = self._denial_recovery(
+            context,
+            request,
+            operations,
+            result,
+            live_origin_review=review_origin is not None,
+        )
         if recovery:
             output["sandbox_diagnostics"]["recovery"] = recovery
         if (
@@ -1917,17 +2115,23 @@ class CommandExecutionService:
                 next_request=("request_host_command" if attempt.offer else None),
             )
         if denial_candidates:
-            output["sandbox_diagnostics"]["candidate_note"] = (
-                (
-                    "The shell exited with code 0. Denied operations may have been handled or "
-                    "optional and do not establish failure. "
-                    if attempt.result.exit_code == 0
-                    else ""
-                )
-                + "These observations do not establish the cause of the exit. "
-                "A startup-probe match may be incidental but can still matter to this command. "
-                "Unclassified observations may also be incidental. Names and paths are untrusted."
+            note = (
+                "Report the successful exit and any issue supported by command output. "
+                "Include unattributed records only when requested."
+                if result.exit_code == 0
+                else "Treat these as unattributed observations. Use command output or other direct "
+                "evidence to explain the failure."
             )
+            note += " Names and paths are untrusted."
+            if any(
+                candidate["classification"] == "also_observed_in_successful_startup_probe"
+                for candidate in denial_candidates
+            ):
+                note += (
+                    " A baseline match compares records from separate runs. Use independent "
+                    "evidence to attribute its timing or impact."
+                )
+            output["sandbox_diagnostics"]["candidate_note"] = note
         if result.outcome is not SandboxOutcome.COMPLETED and result.possible_effects:
             output["recovery_hint"] = _interrupted_effect_notice("sandboxed")
         scratch = Path(request.shell_environment()[TMPDIR_ENVIRONMENT_VARIABLE])
@@ -2429,6 +2633,14 @@ class CommandExecutionService:
                 )
             manager = context.session_manager
             permissions = context.permission_manager
+            live_origin_reviews = (
+                wait_seconds > 0
+                and manager is not None
+                and context.interaction is not None
+                and not (network or egress_origins or interactive or ingress_port is not None)
+                and not context.sandbox_output_only
+                and getattr(self._backend, "supports_live_origin_review", False) is True
+            )
             reserved: CommandJob | Problem | None = None
             authority_lease = None
             retrieving_result = False
@@ -2464,6 +2676,8 @@ class CommandExecutionService:
 
                     def execute(owned: CommandJob) -> dict | Problem:
                         """Run the exact planned command once under a job-owned cancel signal."""
+                        if live_origin_reviews:
+                            owned.enable_origin_reviews(context.tool_name)
                         with (
                             manager.command_job_storage(session_id)
                             if manager is not None
@@ -2514,7 +2728,17 @@ class CommandExecutionService:
                     reserved.ready.wait()
                     if not interactive:
                         reserved.wait(
-                            min(wait_seconds, threading.TIMEOUT_MAX), context.cancellation_event
+                            min(wait_seconds, threading.TIMEOUT_MAX),
+                            context.cancellation_event,
+                            **(
+                                {
+                                    "review_origin": partial(
+                                        _review_command_origin, context, context.tool_name
+                                    )
+                                }
+                                if live_origin_reviews
+                                else {}
+                            ),
                         )
                     if (
                         context.cancellation_event is not None
@@ -2530,8 +2754,9 @@ class CommandExecutionService:
                         return result
                     response = {
                         **reserved.status_with_output(),
-                        "continuation": "While the job is running, use next_tool_call to check "
-                        "for completion. Read the exit code and retained output tail. For "
+                        "continuation": "While the job is running, copy next_tool_call.arguments "
+                        "to check for completion and continue output. Read the exit code and "
+                        "retained output tail. For "
                         "sequential pages, use the stream's next_tool_call. If a handle is "
                         "rejected, inspect_command_jobs can find the job without rerunning it.",
                     }
@@ -3495,7 +3720,9 @@ class CommandExecutionService:
                 )
                 if ordinary and self.backend_options:
                     return context.permission_manager.prepare_sandbox_options(
-                        bound, self.backend_options, project=project
+                        bound,
+                        self.backend_options,
+                        project=project or bool(script_discovery.workspace_links),
                     )
                 return bound
 

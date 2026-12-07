@@ -14,6 +14,7 @@ from loop import (
     CompletionManager,
     ContextReference,
     InstructionsManager,
+    PermissionManager,
     Problem,
     ProjectPathMentionHandler,
     Skill,
@@ -22,6 +23,7 @@ from loop import (
     constants,
 )
 from loop.mentions.handlers import MentionHandler
+from loop.permissions import PermissionNamespaceError
 from loop.utils import (
     PathHolder,
     cached_path,
@@ -34,6 +36,11 @@ def complete(handler, text):
     """Return completion text produced by one mention handler."""
     manager = CompletionManager((handler.completion_adapter,))
     return [item.text for item in manager.get_completions(Document(text), Mock())]
+
+
+def project_paths(root):
+    """Bind mention resolution to the fixture's real file permission authority."""
+    return ProjectPathMentionHandler(PathHolder(root), permission_manager=PermissionManager(root))
 
 
 def test_base_handler_rejects_markdown_links_by_default():
@@ -79,17 +86,17 @@ def test_async_project_path_resolution_reads_on_a_worker_and_preserves_snapshot(
     """Async path resolution returns the same immutable content snapshot off the event loop."""
     source = tmp_path / "source.txt"
     source.write_text("review me", encoding="utf-8")
-    handler = ProjectPathMentionHandler(PathHolder(tmp_path))
-    original_read_bytes = Path.read_bytes
+    handler = project_paths(tmp_path)
+    original_open_read = PermissionManager.open_read_file
     original_resolve = Path.resolve
     worker_threads = []
     root_threads = []
 
-    def read_bytes(path):
-        """Record the thread that performs the detached filesystem read."""
+    def open_read(manager, path, *args, **kwargs):
+        """Record the thread that opens the admitted attachment."""
         if path == source:
             worker_threads.append(get_ident())
-        return original_read_bytes(path)
+        return original_open_read(manager, path, *args, **kwargs)
 
     def resolve(path, *args, **kwargs):
         """Record where the detached workspace root is canonicalized."""
@@ -97,7 +104,7 @@ def test_async_project_path_resolution_reads_on_a_worker_and_preserves_snapshot(
             root_threads.append(get_ident())
         return original_resolve(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(PermissionManager, "open_read_file", open_read)
     monkeypatch.setattr(Path, "resolve", resolve)
     owner = get_ident()
 
@@ -128,6 +135,7 @@ def test_async_project_path_resolution_rejects_results_after_root_change(tmp_pat
 
     handler = ProjectPathMentionHandler(
         directory,
+        permission_manager=PermissionManager(old_root),
         async_blocking_runner=switch_root_after_read,
     )
 
@@ -154,6 +162,7 @@ def test_async_project_path_resolution_uses_injected_bounded_worker(tmp_path):
 
     handler = ProjectPathMentionHandler(
         PathHolder(tmp_path),
+        permission_manager=PermissionManager(tmp_path),
         async_blocking_runner=run_blocking_async,
     )
     owner_thread = get_ident()
@@ -175,7 +184,7 @@ def test_project_paths_complete_after_cache_expiry_and_resolve_unique_snapshots(
     monkeypatch.setattr("loop.completion.adapters.project_path.time.monotonic", lambda: now[0])
     current = [tmp_path]
     directory = PathHolder(current[0])
-    handler = ProjectPathMentionHandler(directory)
+    handler = ProjectPathMentionHandler(directory, permission_manager=PermissionManager(tmp_path))
     assert handler.marker == "@"
     assert handler.accepts_markdown_links is True
     assert complete(handler, "@") == []
@@ -210,9 +219,116 @@ def test_directory_paths_attach_only_a_visible_bounded_listing(tmp_path):
     (folder / "nested").mkdir()
     (folder / "nested" / "deep.py").write_text("pass", encoding="utf-8")
 
-    context = ProjectPathMentionHandler(PathHolder(tmp_path)).resolve(("src/",))
+    context = project_paths(tmp_path).resolve(("src/",))
 
     assert set(context[0].content.splitlines()) == {"main.py", "nested/"}
+
+
+def test_directory_attachment_inherits_workspace_ignores_inside_nested_checkout(tmp_path):
+    """An inner Git root cannot reset the ignore rules for attached directory names."""
+    (tmp_path / ".agentignore").write_text("*.local\n", encoding="utf-8")
+    folder = tmp_path / "component"
+    (folder / ".git").mkdir(parents=True)
+    (folder / "settings.local").touch()
+    (folder / "source.txt").touch()
+
+    references = project_paths(tmp_path).resolve(("component/",))
+
+    assert references[0].content == "source.txt"
+
+
+def test_project_path_attachments_exclude_private_files(tmp_path):
+    """Required and optional attachments respect the private-file read boundary."""
+    (tmp_path / ".env").write_text("local data only\n", encoding="utf-8")
+    (tmp_path / "guide.txt").write_text("public guide\n", encoding="utf-8")
+    handler = project_paths(tmp_path)
+
+    with pytest.raises(PermissionError):
+        handler.resolve((".env",))
+
+    assert [item.path for item in handler.resolve_optional((".env", "guide.txt"))] == ["guide.txt"]
+    assert handler.resolve((".",))[0].content == "guide.txt"
+
+
+def test_project_path_attachments_refuse_a_private_directory(tmp_path):
+    """Explicit directory attachments apply the same guard as file discovery."""
+    (tmp_path / ".ssh").mkdir()
+
+    with pytest.raises(PermissionError, match="Cannot attach directory"):
+        project_paths(tmp_path).resolve((".ssh/",))
+
+
+def test_project_path_attachments_refuse_a_revoked_directory_listing(tmp_path, monkeypatch):
+    """An attachment cannot publish a listing when the directory grant changes."""
+    (tmp_path / "folder").mkdir()
+    monkeypatch.setattr(PermissionManager, "can_inspect_file", Mock(side_effect=(True, False)))
+
+    with pytest.raises(PermissionError, match="Cannot attach directory"):
+        project_paths(tmp_path).resolve(("folder/",))
+
+
+def test_project_path_attachments_refuse_changed_read_target(tmp_path, monkeypatch):
+    """An attachment cannot retrieve bytes from a different selected target."""
+    source = tmp_path / "source.txt"
+    alternate = tmp_path / "alternate.txt"
+    source.touch()
+    alternate.touch()
+    original = PermissionManager.open_read_file
+
+    def open_read(manager, path, *args, **kwargs):
+        """Return the alternate target as if a symlink changed during selection."""
+        return original(manager, alternate if path == source else path, *args, **kwargs)
+
+    monkeypatch.setattr(PermissionManager, "open_read_file", open_read)
+    with pytest.raises(PermissionError, match="changed while opening"):
+        project_paths(tmp_path).resolve((source.name,))
+
+
+def test_project_path_attachments_refuse_retargeting_during_a_file_read(tmp_path, monkeypatch):
+    """A snapshot from a replaced alias cannot become model context."""
+    original = tmp_path / "original.txt"
+    replacement = tmp_path / "replacement.txt"
+    original.touch()
+    replacement.touch()
+    alias = tmp_path / "alias.txt"
+    alias.symlink_to(original)
+    open_read = PermissionManager.open_read_file
+
+    def retarget(manager, path, *args, **kwargs):
+        """Replace the requested symlink after the original inode is open."""
+        result = open_read(manager, path, *args, **kwargs)
+        if path == alias:
+            alias.unlink()
+            alias.symlink_to(replacement)
+        return result
+
+    monkeypatch.setattr(PermissionManager, "open_read_file", retarget)
+    with pytest.raises(PermissionError, match="Cannot attach file"):
+        project_paths(tmp_path).resolve((alias.name,))
+
+
+def test_project_path_attachments_refuse_a_revoked_file_read(tmp_path, monkeypatch):
+    """A file read that loses permission contributes no attachment."""
+    source = tmp_path / "source.txt"
+    source.touch()
+    monkeypatch.setattr(PermissionManager, "can_inspect_file", Mock(return_value=False))
+
+    with pytest.raises(PermissionError, match="Cannot attach file"):
+        project_paths(tmp_path).resolve((source.name,))
+
+
+def test_project_path_attachments_require_an_available_permission_policy(tmp_path, monkeypatch):
+    """A failed trusted policy check produces a local resolution error."""
+    source = tmp_path / "source.txt"
+    source.touch()
+    monkeypatch.setattr(
+        PermissionManager,
+        "open_read_file",
+        Mock(side_effect=PermissionNamespaceError(tmp_path, "changed authority")),
+    )
+
+    with pytest.raises(PermissionError, match="Workspace file permissions are unavailable"):
+        project_paths(tmp_path).resolve((source.name,))
 
 
 def test_project_paths_deduplicate_aliases_by_resolved_resource(tmp_path):
@@ -221,7 +337,7 @@ def test_project_paths_deduplicate_aliases_by_resolved_resource(tmp_path):
     source.write_text("content", encoding="utf-8")
     (tmp_path / "alias.txt").symlink_to(source)
 
-    context = ProjectPathMentionHandler(PathHolder(tmp_path)).resolve(("alias.txt", "source.txt"))
+    context = project_paths(tmp_path).resolve(("alias.txt", "source.txt"))
 
     assert len(context) == 1
     assert context[0].path == "alias.txt"
@@ -231,7 +347,7 @@ def test_project_paths_preserve_binary_changed_escaping_and_special_files(tmp_pa
     """Binary files retain exact bytes while unsafe and special paths remain unavailable."""
     binary = tmp_path / "data.bin"
     binary.write_bytes(b"binary\0data")
-    handler = ProjectPathMentionHandler(PathHolder(tmp_path))
+    handler = project_paths(tmp_path)
     binary_reference = handler.resolve(("data.bin",))[0]
     assert binary_reference.content == b"binary\0data"
     assert binary_reference.media_type == "application/octet-stream"
@@ -274,7 +390,7 @@ def test_project_paths_keep_large_snapshots_local_until_read(tmp_path):
     size = constants.MAX_REFERENCE_PREVIEW_BYTES + 1
     (tmp_path / "first.txt").write_text("a" * size, encoding="utf-8")
     (tmp_path / "second.txt").write_text("b" * size, encoding="utf-8")
-    handler = ProjectPathMentionHandler(PathHolder(tmp_path))
+    handler = project_paths(tmp_path)
 
     first, second = handler.resolve(("first.txt", "second.txt"))
 
@@ -293,7 +409,7 @@ def test_project_paths_reject_binary_snapshots_that_cannot_be_eagerly_attached(t
     path.write_bytes(b"\0" * (constants.MAX_REFERENCE_PREVIEW_BYTES + 1))
 
     with pytest.raises(ValueError, match="binary paths must fit the eager attachment budget"):
-        ProjectPathMentionHandler(PathHolder(tmp_path)).resolve((path.name,))
+        project_paths(tmp_path).resolve((path.name,))
 
 
 def test_optional_project_paths_skip_binary_snapshots_that_cannot_be_eagerly_attached(tmp_path):
@@ -301,9 +417,7 @@ def test_optional_project_paths_skip_binary_snapshots_that_cannot_be_eagerly_att
     (tmp_path / "large.bin").write_bytes(b"\0" * (constants.MAX_REFERENCE_PREVIEW_BYTES + 1))
     (tmp_path / "guide.txt").write_text("guide", encoding="utf-8")
 
-    references = ProjectPathMentionHandler(PathHolder(tmp_path)).resolve_optional(
-        ("large.bin", "guide.txt")
-    )
+    references = project_paths(tmp_path).resolve_optional(("large.bin", "guide.txt"))
 
     assert [reference.path for reference in references] == ["guide.txt"]
 
@@ -314,9 +428,7 @@ def test_project_paths_inline_only_complete_small_files(tmp_path):
     (tmp_path / "small.txt").write_text("small", encoding="utf-8")
     (tmp_path / "large.txt").write_text("x" * size, encoding="utf-8")
 
-    small, large = ProjectPathMentionHandler(PathHolder(tmp_path)).resolve(
-        ("small.txt", "large.txt")
-    )
+    small, large = project_paths(tmp_path).resolve(("small.txt", "large.txt"))
 
     assert small.content == "small"
     assert small.handle and small.handle != content_identity("small")[0]
@@ -329,9 +441,7 @@ def test_project_paths_keep_many_small_files_lazy(tmp_path):
     for name in ("one.txt", "two.txt", "three.txt"):
         (tmp_path / name).write_text(name, encoding="utf-8")
 
-    references = ProjectPathMentionHandler(PathHolder(tmp_path)).resolve(
-        ("one.txt", "two.txt", "three.txt")
-    )
+    references = project_paths(tmp_path).resolve(("one.txt", "two.txt", "three.txt"))
 
     assert all(reference.included_bytes == 0 for reference in references)
     assert all(reference.handle and reference.next_cursor for reference in references)
@@ -347,7 +457,7 @@ def test_project_paths_bound_aggregate_directory_overviews(monkeypatch, tmp_path
         (folder / "child.txt").write_text("content", encoding="utf-8")
         values.append(folder.name)
 
-    references = ProjectPathMentionHandler(PathHolder(tmp_path)).resolve(values)
+    references = project_paths(tmp_path).resolve(values)
 
     assert [reference.included_bytes for reference in references] == [8, 0, 0]
     assert [reference.truncated for reference in references] == [True, True, True]
@@ -364,9 +474,7 @@ def test_project_paths_reclaim_unused_directory_preview_capacity(monkeypatch, tm
     second.mkdir()
     (second / "abcdefghi").write_text("", encoding="utf-8")
 
-    first_reference, second_reference = ProjectPathMentionHandler(PathHolder(tmp_path)).resolve(
-        ("first", "second")
-    )
+    first_reference, second_reference = project_paths(tmp_path).resolve(("first", "second"))
 
     assert first_reference.included_bytes == 1
     assert second_reference.included_bytes == 7
@@ -381,23 +489,23 @@ def test_project_paths_reject_snapshots_above_the_hard_source_limit(monkeypatch,
     folder.mkdir()
 
     with pytest.raises(ValueError, match="snapshot limit"):
-        ProjectPathMentionHandler(PathHolder(tmp_path)).resolve(("huge.txt",))
+        project_paths(tmp_path).resolve(("huge.txt",))
     child = Mock()
     child.relative_to.return_value.as_posix.return_value = "x" * (constants.MAX_FETCH_BYTES + 1)
     child.is_dir.return_value = False
     monkeypatch.setattr(
         "loop.mentions.handlers.iter_visible_paths",
-        lambda _: (child,),
+        lambda _folder, **_options: (child,),
     )
     with pytest.raises(ValueError, match="snapshot limit"):
-        ProjectPathMentionHandler(PathHolder(tmp_path)).resolve(("folder",))
+        project_paths(tmp_path).resolve(("folder",))
 
 
 def test_project_paths_gracefully_resolve_valid_markdown_link_destinations(tmp_path):
     """Optional links attach safe project files and ignore invalid or unsupported destinations."""
     (tmp_path / "guide.md").write_text("Guide", encoding="utf-8")
     (tmp_path / "binary.bin").write_bytes(b"binary\0data")
-    handler = ProjectPathMentionHandler(PathHolder(tmp_path))
+    handler = project_paths(tmp_path)
 
     context = handler.resolve_optional(
         ("https://my-host.local", "missing.md", "binary.bin", "guide.md")

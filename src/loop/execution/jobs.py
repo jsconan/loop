@@ -10,15 +10,20 @@ import time
 from collections import deque
 from collections.abc import Callable
 from contextvars import copy_context
+from dataclasses import dataclass
 from uuid import uuid4
 
 from .. import constants
 from ..errors import Problem, log_problem
 from ..utils.content import _ContentSpool, decode_content_cursor, encode_content_cursor
+from ..utils.network import MAX_ORIGIN_REVIEWS
 from ..utils.process import render_terminal_text
 
 _LOGGER = logging.getLogger(__name__)
 _OUTPUT_RESULT_KEYS = frozenset({"stdout", "stderr", "terminal_output", "output_handles"})
+_UNATTRIBUTED_DIAGNOSTIC_KEYS = frozenset(
+    {"source", "observed_denial", "denial_candidates", "startup_denial_baseline", "candidate_note"}
+)
 MAX_ACTIVE_JOBS = 4
 MAX_RETAINED_JOBS = 8
 JOB_RETENTION_SECONDS = 600.0
@@ -27,6 +32,17 @@ JOB_READ_CANCELLATION_CHECK_SECONDS = 0.1
 MAX_TERMINAL_INPUT_BYTES = 4_096
 MAX_TERMINAL_PENDING_BYTES = 65_536
 MAX_TERMINAL_SIZE = 500
+
+
+type OriginReviewer = Callable[[str, int, Callable[[], bool]], bool]
+
+
+@dataclass
+class _OriginReview:
+    """Retain one pending or settled origin decision for an authenticated mediator."""
+
+    stopping: threading.Event
+    allowed: bool | None = None
 
 
 class CommandCancellation(threading.Event):
@@ -127,6 +143,9 @@ class CommandJob:
     _terminal_frames: deque[bytes]
     _terminal_pending_bytes: int
     _handoff_lock: threading.Lock
+    _origin_reviews: dict[tuple[str, int], _OriginReview]
+    _origin_review_owner: threading.Lock
+    origin_review_tool: str | None
     _handed_off: bool
     _handoff_complete: threading.Event
     _cancellation_lock: threading.Lock
@@ -156,12 +175,15 @@ class CommandJob:
         self._terminal_frames = deque()
         self._terminal_pending_bytes = 0
         self._handoff_lock = threading.Lock()
+        self._origin_reviews = {}
+        self._origin_review_owner = threading.Lock()
+        self.origin_review_tool = None
         self._handed_off = False
         self._handoff_complete = threading.Event()
         self._cancellation_lock = threading.Lock()
 
     def handoff(self, cancellation_event: threading.Event | None = None) -> None:
-        """Prevent further prompts and carry cancellation through the handoff boundary.
+        """Release the originating run's cancellation authority at handoff.
 
         Args:
             cancellation_event (threading.Event | None): Originating run's stop signal.
@@ -179,6 +201,7 @@ class CommandJob:
             with self._condition:
                 error, self._error = self._error, None
                 result = self._result
+                self._condition.notify_all()
         if error is not None and isinstance(result, Problem):
             log_problem(_LOGGER, result, error)
 
@@ -340,7 +363,13 @@ class CommandJob:
             self._output_handles_exposed |= bool(handles)
             return handles
 
-    def _output_page(self, stream: str, cursor: str | None, max_bytes: int) -> dict:
+    def _output_page(
+        self,
+        stream: str,
+        cursor: str | None,
+        max_bytes: int,
+        tail_bytes: int,
+    ) -> dict:
         """Render the output available after one stream cursor."""
         output = self._outputs[stream]
         if max_bytes:
@@ -387,14 +416,8 @@ class CommandJob:
                     "max_bytes": constants.MAX_TOOL_CONTENT_BYTES,
                 },
             }
-            if max_bytes:
-                outcome = (
-                    self._result.metadata if isinstance(self._result, Problem) else self._result
-                )
-                final_stream = (outcome or {}).get(stream)
-                tail = final_stream.get("tail") if isinstance(final_stream, dict) else None
-                if tail is not None and tail["end_byte"] - tail["start_byte"] <= max_bytes:
-                    result["tail"] = tail
+            if tail_bytes and capture_complete:
+                result["tail"] = output.read_tail(min(tail_bytes, size - end))
         return result
 
     def status_with_output(
@@ -404,29 +427,45 @@ class CommandJob:
     ) -> dict:
         """Return current job status with bounded pages from both streams.
 
+        Args:
+            stdout_cursor (str | None): Next stdout position, or None to start at byte zero.
+            stderr_cursor (str | None): Next stderr position, or None to start at byte zero.
+
         Returns:
             dict: Current lifecycle status and cursor pages sized to fit the tool-result limit.
         """
         with self._condition:
             max_bytes = constants.MAX_TOOL_CONTENT_BYTES
+            tail_bytes = max_bytes
+            limit = constants.MAX_TOOL_RESULT_BYTES - 512
             while True:
                 result = self.inspect()
-                result["stdout"] = self._output_page("stdout", stdout_cursor, max_bytes)
-                result["stderr"] = self._output_page("stderr", stderr_cursor, max_bytes)
+                result["stdout"] = self._output_page("stdout", stdout_cursor, max_bytes, tail_bytes)
+                result["stderr"] = self._output_page("stderr", stderr_cursor, max_bytes, tail_bytes)
                 if not self.finished.is_set():
                     result["next_tool_call"] = {
                         "name": "poll_command_job",
                         "arguments": {
                             "handle": self.handle,
                             "wait_seconds": None,
-                            "stdout_cursor": None,
-                            "stderr_cursor": None,
+                            "stdout_cursor": result["stdout"]["next_cursor"],
+                            "stderr_cursor": result["stderr"]["next_cursor"],
                         },
                     }
                 encoded = json.dumps({"ok": True, "result": result}).encode("utf-8")
-                if len(encoded) <= constants.MAX_TOOL_RESULT_BYTES - 512 or max_bytes == 0:
+                if len(encoded) <= limit:
                     return result
-                max_bytes //= 2
+                tails = [
+                    result[stream]["tail"]
+                    for stream in ("stdout", "stderr")
+                    if "tail" in result[stream]
+                ]
+                if tails and (not max_bytes or len(json.dumps(tails)) > limit // 2):
+                    tail_bytes = max(tail["end_byte"] - tail["start_byte"] for tail in tails) // 2
+                elif max_bytes:
+                    max_bytes //= 2
+                else:
+                    return result
 
     def release_unreferenced_output(self, result: dict | Problem) -> None:
         """Discard completed stream files that were returned inline and never exposed by handle.
@@ -502,7 +541,7 @@ class CommandJob:
         """Return the settled result, or None while the command is active.
 
         Returns:
-            dict | Problem | None: Original result after settlement, otherwise None.
+            dict | Problem | None: Routine command report after settlement, otherwise None.
 
         Raises:
             BaseException: Unexpected worker failure that settled before handoff.
@@ -512,15 +551,53 @@ class CommandJob:
             result = self._result
         if error is not None:
             raise error
-        return result
+        return self._reported_result(result)
 
-    def wait(self, seconds: float, cancellation_event: threading.Event | None) -> None:
+    @staticmethod
+    def _reported_result(result: dict | Problem | None) -> dict | Problem | None:
+        """Keep unattributed observations from successful runs available through inspection.
+
+        Args:
+            result (dict | Problem | None): The retained result, if the job has settled.
+
+        Returns:
+            dict | Problem | None: Result for routine command reporting.
+        """
+        if (
+            not isinstance(result, dict)
+            or result.get("exit_code") != 0
+            or (diagnostics := result.get("sandbox_diagnostics")) is None
+        ):
+            return result
+        return {
+            **result,
+            "sandbox_diagnostics": {
+                key: value
+                for key, value in diagnostics.items()
+                if key not in _UNATTRIBUTED_DIAGNOSTIC_KEYS
+            },
+        }
+
+    def wait(
+        self,
+        seconds: float,
+        cancellation_event: threading.Event | None,
+        *,
+        review_origin: OriginReviewer | None = None,
+    ) -> None:
         """Wait for settlement or an originating run cancellation.
 
         Args:
             seconds (float): Maximum time to wait.
             cancellation_event (threading.Event | None): Signal interrupting the initial wait.
+            review_origin (OriginReviewer | None): Owner callback for pending destinations.
         """
+        if review_origin is not None and self._origin_review_owner.acquire(blocking=False):
+            try:
+                self._wait_with_origin_reviews(seconds, cancellation_event, review_origin)
+            finally:
+                self._origin_review_owner.release()
+            return
         if cancellation_event is None:
             self.finished.wait(seconds)
             return
@@ -530,6 +607,101 @@ class CommandJob:
             if remaining <= 0:
                 return
             self.finished.wait(min(remaining, JOB_READ_CANCELLATION_CHECK_SECONDS))
+
+    def enable_origin_reviews(self, tool_id: str) -> None:
+        """Allow the native worker to enqueue bounded, session-owned origin reviews.
+
+        Args:
+            tool_id (str): Tool identity bound to the approved command.
+        """
+        with self._condition:
+            self.origin_review_tool = tool_id
+
+    def request_origin_review(self, origin: str, revision: int, stopping: threading.Event) -> bool:
+        """Wait for one shared decision without taking ownership of user interaction.
+
+        Args:
+            origin (str): Exact normalized origin received by the attempt's mediator.
+            revision (int): Original approval revision bound to that mediator.
+            stopping (threading.Event): Set when the mediator retires its network lease.
+
+        Returns:
+            bool: Whether the session owner approved the destination for this live attempt.
+        """
+        key = (origin, revision)
+        with self._condition:
+            reviews = self._origin_reviews
+            if (
+                self.origin_review_tool is None
+                or stopping.is_set()
+                or (key not in reviews and len(reviews) >= MAX_ORIGIN_REVIEWS)
+            ):
+                return False
+            review = reviews.get(key)
+            if review is None:
+                review = reviews[key] = _OriginReview(stopping)
+                self._condition.notify_all()
+            while (
+                not stopping.is_set()
+                and not self.cancellation_event.is_set()
+                and not self.finished.is_set()
+            ):
+                if review.allowed is not None:
+                    return review.allowed
+                self._condition.wait(JOB_READ_CANCELLATION_CHECK_SECONDS)
+            return False
+
+    def _wait_with_origin_reviews(
+        self,
+        seconds: float,
+        cancellation_event: threading.Event | None,
+        review_origin: OriginReviewer,
+    ) -> None:
+        """Handle reviews for one active owner while the process remains confined."""
+        deadline = time.monotonic() + seconds
+        while True:
+            with self._condition:
+                remaining = deadline - time.monotonic()
+                if (
+                    self.finished.is_set()
+                    or self.cancellation_event.is_set()
+                    or remaining <= 0
+                    or cancellation_event is not None
+                    and cancellation_event.is_set()
+                ):
+                    return
+                pending = next(
+                    (
+                        (key, review)
+                        for key, review in self._origin_reviews.items()
+                        if review.allowed is None and not review.stopping.is_set()
+                    ),
+                    None,
+                )
+                if pending is None:
+                    self._condition.wait(min(remaining, JOB_READ_CANCELLATION_CHECK_SECONDS))
+                    continue
+            (origin, revision), review = pending
+
+            def expired(review: _OriginReview = review) -> bool:
+                """Revoke only this question when its job, lease or waiter stops."""
+                return (
+                    review.stopping.is_set()
+                    or self.finished.is_set()
+                    or self.cancellation_event.is_set()
+                    or cancellation_event is not None
+                    and cancellation_event.is_set()
+                )
+
+            started = time.monotonic()
+            approved = review_origin(origin, revision, expired) is True
+            deadline += time.monotonic() - started
+            with self._condition:
+                # Only a current answer can settle the request. A later owner can resume
+                # an abandoned poll while the job and its broker are still active.
+                if not expired():
+                    review.allowed = approved
+                self._condition.notify_all()
 
     def _enqueue_terminal(self, frame: bytes) -> None:
         """Retain one bounded control frame only until the native worker sends it."""
@@ -607,15 +779,18 @@ class CommandJob:
             self._terminal_pending_bytes -= len(frame)
             return frame
 
-    def inspect(self) -> dict:
+    def inspect(self, *, include_observations: bool = False) -> dict:
         """Return the lifecycle state without command source or output content.
+
+        Args:
+            include_observations (bool): Include unattributed observations from successful jobs.
 
         Returns:
             dict: Handle, lifecycle status, elapsed time, runtime limit, output sizes and result
                 summary.
         """
         with self._condition:
-            result = self._result
+            result = self._result if include_observations else self._reported_result(self._result)
             outcome = result.metadata if isinstance(result, Problem) else result
             lifecycle = outcome.get("lifecycle", {}) if isinstance(outcome, dict) else {}
             diagnostics = (
@@ -688,6 +863,7 @@ class CommandJob:
         stdout_cursor: str | None = None,
         stderr_cursor: str | None = None,
         cancellation_event: threading.Event | None = None,
+        review_origin: OriginReviewer | None = None,
     ) -> dict:
         """Wait for job completion or timeout, then return available output pages.
 
@@ -698,6 +874,7 @@ class CommandJob:
             stderr_cursor (str | None): Cursor for the next stderr page.
             cancellation_event (threading.Event | None): Stop waiting when this read is interrupted,
                 without cancelling the command.
+            review_origin (OriginReviewer | None): Same-session callback for pending destinations.
 
         Returns:
             dict: Current lifecycle status and available pages for both process streams.
@@ -736,9 +913,14 @@ class CommandJob:
                     except ValueError as error:
                         cursors[stream] = None
                         cursor_errors[stream] = str(error)
+        if review_origin is not None:
+            self.wait(wait_seconds, cancellation_event, review_origin=review_origin)
+        with self._condition:
             deadline = time.monotonic() + wait_seconds
-            while not self.finished.is_set() and not (
-                cancellation_event is not None and cancellation_event.is_set()
+            while (
+                review_origin is None
+                and not self.finished.is_set()
+                and not (cancellation_event is not None and cancellation_event.is_set())
             ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -894,7 +1076,7 @@ class CommandJobs:
         """
         with self._lock:
             return [
-                job.inspect()
+                job.inspect(include_observations=True)
                 for job in self._jobs.values()
                 if job.owner == owner
                 and (

@@ -22,6 +22,72 @@ def write_skill(directory: Path, name: str, description: str, body: str = "Instr
     return location
 
 
+def test_discovery_and_fingerprints_use_the_bound_workspace_for_linked_skills(tmp_path):
+    """Keep ignored target contents out of discovery while preserving visible skill links."""
+    project = tmp_path / "workspace"
+    working = project / "nested"
+    assets = working / ".agents" / "skills"
+    assets.mkdir(parents=True)
+    (working / ".git").mkdir()
+    (project / ".gitignore").write_text("/output/\n/nested/.agents/\n", encoding="utf-8")
+    ignored = write_skill(project / "output/.agents/skills/generated", "generated", "Generated")
+    visible = write_skill(tmp_path / "shared/skill", "shared", "Shared skill")
+    (assets / "generated").symlink_to(ignored.parent, target_is_directory=True)
+    (assets / "shared").symlink_to(visible.parent, target_is_directory=True)
+
+    signature = SkillManager.discovery_signature(working, workspace_root=project)
+    assert SkillManager.discover(working, workspace_root=project).names == ["shared"]
+    ignored.write_text(ignored.read_text() + "\nChanged generated metadata.\n", encoding="utf-8")
+    assert SkillManager.discovery_signature(working, workspace_root=project) == signature
+    (project / ".gitignore").write_text("/nested/.agents/\n", encoding="utf-8")
+    assert SkillManager.discover(working, workspace_root=project).names == ["generated", "shared"]
+    assert SkillManager.discovery_signature(working, workspace_root=project) != signature
+
+
+def test_linked_user_skills_keep_explicit_trust_without_exposing_private_project_targets(
+    tmp_path, monkeypatch
+):
+    """Keep installed user skills available while filtering private project aliases."""
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    workspace = tmp_path / "workspace"
+    target = write_skill(home / ".config/skills/visible", "visible", "Visible user skill")
+    protected = write_skill(workspace / ".loop/private/skill", "private", "Example private data")
+    user_scope = home / ".agents/skills"
+    user_scope.mkdir(parents=True)
+    (user_scope / "visible").symlink_to(target.parent)
+    local_scope = workspace / ".agents/skills"
+    local_scope.mkdir(parents=True)
+    (local_scope / "private").symlink_to(protected.parent)
+
+    assert SkillManager.discover(workspace).names == ["visible"]
+    assert SkillManager.discover(workspace, [user_scope]).names == ["visible"]
+
+
+def test_unresolvable_skill_candidate_is_skipped_during_discovery_and_fingerprinting(
+    tmp_path, monkeypatch
+):
+    """Skip an unavailable definition without preventing other skills from being discovered."""
+    directory = tmp_path / ".agents/skills"
+    missing = write_skill(directory / "unavailable", "unavailable", "Unavailable")
+    write_skill(directory / "visible", "visible", "Visible")
+    resolve = Path.resolve
+
+    def resolve_selected(path, **kwargs):
+        """Refuse the canonical spelling of one otherwise discoverable file."""
+        if path == missing:
+            raise PermissionError("Could not resolve skill.")
+        return resolve(path, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_selected)
+    manager = SkillManager.discover(tmp_path)
+    assert manager.names == ["visible"]
+    assert "Could not resolve skill." in manager.list()["diagnostics"][0]
+    original = SkillManager.discovery_signature(tmp_path)
+    missing.write_text("changed unreadable data", encoding="utf-8")
+    assert SkillManager.discovery_signature(tmp_path) == original
+
+
 def test_command_skill_snapshot_requires_matching_current_activation(tmp_path):
     """Admission rejects missing, rebound, and reactivated skills while unrelated changes pass."""
     first = Skill("first", "First", write_skill(tmp_path / "first", "first", "First"))

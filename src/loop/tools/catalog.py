@@ -24,7 +24,7 @@ from .system import (
     resolve_executable,
     run_command,
 )
-from .web import fetch_content, read_cached_content
+from .web import fetch_content, fetch_file, read_cached_content
 
 BUILTIN_TOOLS = (
     get_current_datetime,
@@ -45,6 +45,7 @@ BUILTIN_TOOLS = (
     control_command_terminal,
     request_host_command,
     fetch_content,
+    fetch_file,
     read_cached_content,
 )
 """Built-in tool declarations available for explicit registry composition."""

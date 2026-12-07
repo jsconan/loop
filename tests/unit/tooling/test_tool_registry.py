@@ -514,7 +514,7 @@ def test_failed_mutations_do_not_publish_committed_file_versions(tmp_path):
     @declare_tool()
     def failed_write(context: ToolContext) -> Problem:
         """Report a failed mutation after collecting a provisional content version."""
-        context.record_file_version(tmp_path / "file.txt", "provisional")
+        context.record_file_version(tmp_path / "file.txt", "sha256:provisional")
         return Problem(code="filesystem.write_failed", title="Write failed", detail="not committed")
 
     output = json.loads(ToolRegistry([failed_write]).call("failed_write", "{}"))
@@ -3325,6 +3325,87 @@ def test_native_async_tool_uses_async_context_authorization_on_the_owner():
         "https://second.local",
     ]
     permissions.authorize.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["before", "during", "interrupted", "short", "after-answer"])
+def test_sync_worker_retires_bounded_review_on_the_async_owner(stage):
+    """The owner retires an unanswered worker review upon expiry or interruption."""
+    permissions = _permission_manager_mock()
+    permissions.check_boundaries.return_value = None
+    clock = [0.0]
+    retired = []
+    interrupted = Event()
+
+    def plan(arguments):
+        """Request permission for the operation the tool is about to perform."""
+        url = arguments["url"]
+        return OperationPlan(
+            arguments=arguments,
+            operations=(
+                Operation(
+                    tool_id="",
+                    action=Action.NETWORK_REQUEST,
+                    target=NetworkTarget(url=url, origin=url),
+                ),
+            ),
+        )
+
+    async def authorize(operations, **_kwargs):
+        """Leave the redirect question open until the normal async owner cancels it."""
+        if operations[0].target.url.endswith("first.local"):
+            return SimpleNamespace(decision=Decision.ALLOW)
+        if stage == "interrupted":
+            interrupted.set()
+            clock[0] = 0.1
+        else:
+            clock[0] = 2.0
+        if stage == "after-answer":
+            return SimpleNamespace(decision=Decision.ALLOW)
+        try:
+            await asyncio.Future()
+        finally:
+            retired.append(True)
+
+    permissions.authorize_async = AsyncMock(side_effect=authorize)
+
+    @declare_tool(actions={Action.NETWORK_REQUEST}, operation_planner=plan)
+    def bounded_redirect(context: ToolContext, url: str) -> str:
+        """Request a second operation within its transfer budget."""
+
+        def remaining():
+            """End the review when its worker signals interruption or runs out of time."""
+            if stage == "before" or interrupted.is_set():
+                return 0.0
+            return {"interrupted": 3.0, "short": 0.01}.get(stage, 1.0) - clock[0]
+
+        try:
+            context.authorize_additional(
+                {"url": "https://second.local"},
+                review_time_left=remaining,
+            )
+        except TimeoutError:
+            return "expired"
+        return url
+
+    registry = ToolRegistry([bounded_redirect], permission_manager=permissions)
+
+    async def invoke():
+        """Advance the deadline deterministically and separate it from interruption."""
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+        loop.time = lambda: original_time() + clock[0]
+        try:
+            call = registry.call_async("bounded_redirect", '{"url":"https://first.local"}')
+            return await asyncio.wait_for(call, 2) if stage == "interrupted" else await call
+        finally:
+            loop.time = original_time
+
+    try:
+        assert result_value(asyncio.run(invoke())) == "expired"
+    finally:
+        registry.close()
+    assert retired == ([True] if stage in {"during", "interrupted", "short"} else [])
+    assert permissions.authorize_async.await_count == (1 if stage == "before" else 2)
 
 
 def test_sync_callable_rejects_future_bound_to_another_loop():

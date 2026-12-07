@@ -13,16 +13,16 @@ from loop.tooling.context import CommandEgressAuthority
 def test_command_egress_authority_preserves_narrow_policy_operations():
     """An owned mediator binds, reads, and unbinds through its supplied policy authority."""
     bind, unbind, revision = Mock(), Mock(), Mock(return_value=7)
-    authority = CommandEgressAuthority(bind, unbind, revision)
+    authority = CommandEgressAuthority(bind, unbind, revision, Mock(), Mock())
     lease = Mock()
 
     authority.bind_egress(7, lease)
-    assert authority.try_egress_policy_revision() == 7
+    assert authority.try_egress_policy_revision(7) == 7
     authority.unbind_egress(lease)
 
     bind.assert_called_once_with(7, lease)
     unbind.assert_called_once_with(lease)
-    revision.assert_called_once_with()
+    revision.assert_called_once_with(7)
 
 
 def test_confirm_delegates_to_the_interaction():
@@ -82,8 +82,8 @@ def test_file_receipts_record_exact_versions_absence_and_cached_capabilities(tmp
     context.record_file_read(source, None)
     context.record_cached_read("snapshot-handle")
     assert context.read_versions == {str(source): None, "snapshot-handle": None}
-    context.record_file_version(source, "written")
-    assert context.file_versions[str(source)].startswith("sha256:")
+    context.record_file_version(source, "sha256:written")
+    assert context.file_versions[str(source)] == "sha256:written"
     context.record_file_removal(source)
     assert context.file_versions == {str(source): None}
     other = ToolContext(None, "files")
@@ -119,7 +119,7 @@ def test_additional_authorization_delegates_or_fails_closed():
     context = ToolContext(interaction, "fetch", additional_authorizer=authorizer)
 
     assert context.authorize_additional({"url": "https://my-host.local"}) is plan
-    authorizer.assert_called_once_with({"url": "https://my-host.local"})
+    authorizer.assert_called_once_with({"url": "https://my-host.local"}, None)
 
     with pytest.raises(ProblemException) as denied:
         ToolContext(interaction, "fetch").authorize_additional({"url": "https://my-host.local"})
@@ -144,7 +144,7 @@ def test_async_context_uses_native_confirmation_and_authorization():
         def confirm(self, *_args, **_kwargs):
             raise AssertionError("Async tool used synchronous confirmation.")
 
-    async def authorize(arguments):
+    async def authorize(arguments, _review_time_left):
         calls.append(arguments)
         return plan
 

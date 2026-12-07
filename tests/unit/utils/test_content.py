@@ -1,5 +1,6 @@
 """Tests for bounded text ranges and out-of-context content caching."""
 
+import base64
 import json
 from copy import deepcopy
 from hashlib import file_digest
@@ -196,6 +197,16 @@ def test_oversized_file_result_keeps_a_direct_resumable_page_and_cached_snapshot
         include_version=True,
     )
     logical = "$WORKSPACE_ROOT/escaped.txt"
+    if multiline:
+        page["next_tool_call"] = {
+            "name": "read_text_file",
+            "arguments": {
+                "path": logical,
+                "start_line": page.get("next_start_line"),
+                "start_byte": None,
+                "max_lines": 12_000,
+            },
+        }
     output = json.dumps(
         {
             "ok": True,
@@ -218,6 +229,15 @@ def test_oversized_file_result_keeps_a_direct_resumable_page_and_cached_snapshot
     assert result["truncation_reason"] == "result_limit"
     assert result["end_byte"] == result["next_start_byte"]
     assert result["end_byte"] == page["start_byte"] + len(result["content"].encode())
+    assert result["next_tool_call"] == {
+        "name": "read_text_file",
+        "arguments": {
+            "path": logical,
+            "start_line": None,
+            "start_byte": result["end_byte"],
+            **({"max_lines": 12_000} if multiline else {}),
+        },
+    }
     assert "next_start_line" not in result
     if multiline:
         assert "next_start_line" in page
@@ -533,6 +553,13 @@ def test_content_cursors_are_opaque_handle_bound_offsets():
         decode_content_cursor("invalid", handle)
 
 
+def test_content_cursor_rejects_an_embedded_non_string_handle():
+    """Only a canonical capability can be recovered from a standalone cursor."""
+    cursor = base64.urlsafe_b64encode(b"[1,null,42]").decode().rstrip("=")
+    with pytest.raises(ValueError, match="Invalid cached content cursor"):
+        content_module.parse_content_cursor(cursor)
+
+
 def test_content_spool_appends_pages_and_discards_its_capability(monkeypatch):
     """Spools preserve NUL and replacement text, reject invalid writes, and release handles."""
     spool = _ContentSpool("command stdout")
@@ -593,7 +620,7 @@ def test_content_spool_reports_failure_when_write_cannot_be_rolled_back(monkeypa
 
 
 def test_content_spool_tail_and_incomplete_capture_metadata(monkeypatch):
-    """Large previews expose exact byte tails while short tails avoid unnecessary trimming."""
+    """Complete previews direct readers to the exact tail, with paging available for detail."""
     import loop.utils.content as content_module
 
     monkeypatch.setattr(content_module, "_COMMAND_PREVIEW_BYTES", 4)
@@ -602,6 +629,8 @@ def test_content_spool_tail_and_incomplete_capture_metadata(monkeypatch):
     spool.append("12345678")
     result = spool.stream_result(capture_complete=True)
     assert result["tail"] == {"content": "12345678", "start_byte": 0, "end_byte": 8}
+    assert list(result).index("tail") < list(result).index("content")
+    assert "Read the final output in tail" in result["continuation"]
     assert result["next_tool_call"] == {
         "name": "read_cached_content",
         "arguments": {
@@ -615,6 +644,7 @@ def test_content_spool_tail_and_incomplete_capture_metadata(monkeypatch):
     incomplete = spool.stream_result(capture_complete=False)
     assert incomplete["capture_complete"] is False
     assert incomplete["decoding_loss"] == "unknown"
+    assert "tail" not in incomplete
 
 
 def test_read_bounded_text_requires_boolean_nul_policy(tmp_path):

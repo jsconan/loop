@@ -28,7 +28,7 @@ def test_catalog_uses_distribution_resources_and_authenticated_helper(helper):
     assert set(linux_catalog.runtime_member_names()) == set(catalog)
     helper.assert_called_once_with()
     assert catalog["helper"] == b"authenticated helper"
-    assert executable == {"loop_receiver.py", "loop_uninstall.py", "helper"}
+    assert executable == {"loop_receiver.py", "loop_uninstall.py", "helper", "workspace-view"}
     for name in (
         "loop/__init__.py",
         "loop/utils/__init__.py",
@@ -50,8 +50,8 @@ def test_catalog_uses_distribution_resources_and_authenticated_helper(helper):
     assert "loop/sandbox_catalog.py" in catalog
     paths = tomllib.loads(catalog["loop/execution/sandbox/linux/policy.toml"].decode("utf-8"))
     assert "/usr" in paths["system"]
-    assert b"execute_installed_request(\n" in catalog["loop_receiver.py"]
-    assert b'entry.parent / "management.json", payload, connection' in catalog["loop_receiver.py"]
+    assert b"result = execute_installed_request(" in catalog["loop_receiver.py"]
+    assert b"generation, request, payload, connection" in catalog["loop_receiver.py"]
     assert b"def compile_payload" in catalog["loop/execution/sandbox/linux/compiler.py"]
     assert b"def payload_policy" in catalog["loop/execution/sandbox/linux/policy.py"]
     assert b"def mount_arguments" in catalog["loop/execution/sandbox/linux/paths.py"]

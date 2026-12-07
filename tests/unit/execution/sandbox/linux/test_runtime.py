@@ -9,10 +9,11 @@ import select
 import time
 from contextlib import contextmanager, nullcontext
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -29,6 +30,7 @@ _WIRE_REQUEST = json.dumps(
             **dict.fromkeys(
                 set(NATIVE_REQUEST_FIELDS)
                 - {
+                    "review_egress",
                     "hardlink_source_identities",
                     "workspace_executable_identities",
                     "egress_origins",
@@ -123,6 +125,37 @@ def test_unix_isolation_refuses_unbounded_or_incomplete_capability_reads(monkeyp
     assert artifact.open_verified.call_count == (case == "short-read")
 
 
+def test_unix_isolation_reuses_parsed_bytes_with_live_authority(installation, monkeypatch):
+    """Repeated launches verify the live Unix isolation source without reparsing it."""
+    record, arguments = installation
+    artifact = arguments[-1][linux_runtime._SECCOMP_ARTIFACT].path
+    artifact.chmod(0o644)
+    source = artifact.read_bytes() + f"\n# {record.parent.parent.name}\n".encode()
+    artifact.write_bytes(source)
+    artifact.chmod(0o444)
+    arguments[-1][linux_runtime._SECCOMP_ARTIFACT] = linux_host.bind_host_file(artifact)
+    publish(installation)
+    receipt = {**arguments[1], "receipt": linux_host.bind_host_file(record)}
+    monkeypatch.setattr(linux_runtime, "installation_files", Mock(return_value=receipt))
+    monkeypatch.setattr(linux_runtime.time, "monotonic", lambda: 10)
+    exchange = Mock(return_value=b"original response")
+    monkeypatch.setattr(linux_runtime, "exchange_request", exchange)
+    parse = Mock(wraps=linux_runtime.ast.parse)
+    monkeypatch.setattr(linux_runtime.ast, "parse", parse)
+
+    for _ in range(2):
+        assert linux_runtime.exchange_installed_request(record, _WIRE_REQUEST, 50) == (
+            b"original response"
+        )
+    assert sum(entry.args == (source,) for entry in parse.call_args_list) == 1
+    artifact.chmod(0o644)
+    artifact.write_bytes(b"changed protected artifact\n")
+    artifact.chmod(0o444)
+    with pytest.raises(ValueError, match="changed|differs"):
+        linux_runtime.exchange_installed_request(record, _WIRE_REQUEST, 50)
+    assert exchange.call_count == 2
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -202,6 +235,29 @@ def test_wire_capabilities_reject_malformed_protected_declarations(monkeypatch, 
         linux_runtime._wire_capabilities(installed, None)
 
 
+def test_wire_capabilities_reuse_parsed_bytes_with_live_authority(installation, monkeypatch):
+    """Equivalent source avoids a second parse while every lookup verifies the artifact."""
+    _, arguments = installation
+    name = linux_runtime._WIRE_ARTIFACT
+    bound = arguments[-1][name]
+    verify = Mock(wraps=bound.open_verified)
+    artifact = SimpleNamespace(identity=bound.identity, open_verified=verify)
+    installed = SimpleNamespace(artifacts={name: artifact})
+    parse = Mock(wraps=linux_runtime.ast.parse)
+    monkeypatch.setattr(linux_runtime.ast, "parse", parse)
+    linux_runtime._parse_wire_capabilities.cache_clear()
+
+    first = linux_runtime._wire_capabilities(installed, None)
+    parse.reset_mock()
+    assert linux_runtime._wire_capabilities(installed, None) is first
+    parse.assert_not_called()
+    assert verify.call_count == 2
+    verify.side_effect = ValueError("retained source changed")
+    with pytest.raises(ValueError, match="retained source changed"):
+        linux_runtime._wire_capabilities(installed, None)
+    linux_runtime._parse_wire_capabilities.cache_clear()
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -244,9 +300,23 @@ def test_wire_negotiation_accepts_real_supported_roundtrips(installation, tmp_pa
     assert SandboxRequest.from_wire(payload) == request
 
 
-@pytest.mark.parametrize("missing", [None, "wire-field", "identities", "feature", "artifact"])
-def test_installed_file_writes_require_authenticated_field_and_feature(installation, missing):
-    """An earlier receiver remains usable without advertising exact file scopes."""
+@pytest.mark.parametrize(
+    "missing",
+    [
+        None,
+        "wire-field",
+        "identities",
+        "feature",
+        "artifact",
+        "origin-field",
+        "origin-feature",
+        "proxy-feature",
+    ],
+)
+def test_installed_optional_support_requires_authenticated_fields_and_features(
+    installation, missing
+):
+    """An earlier receiver remains usable without advertising unavailable optional scopes."""
     record, arguments = installation
     if missing == "artifact":
         arguments[-1].pop(linux_runtime._WIRE_ARTIFACT).path.unlink()
@@ -256,6 +326,9 @@ def test_installed_file_writes_require_authenticated_field_and_feature(installat
             "wire-field": b'    "write_files",\n',
             "identities": b'    "_write_file_identities",\n',
             "feature": b'    "sandbox-exact-write-files-v1",\n',
+            "origin-field": b'    "review_egress",\n',
+            "origin-feature": b'    "live-origin-review-v1",\n',
+            "proxy-feature": b'    "mediated-egress-v1",\n',
         }[missing]
         source = artifact.path.read_bytes().replace(declaration, b"")
         artifact.path.chmod(0o644)
@@ -265,8 +338,9 @@ def test_installed_file_writes_require_authenticated_field_and_feature(installat
     publish(installation)
 
     assert linux_runtime.installed_optional_support(record) == (
-        missing is None,
+        missing in {None, "origin-field", "origin-feature", "proxy-feature"},
         missing != "artifact",
+        missing in {None, "wire-field", "identities", "feature"},
     )
     if missing in {"wire-field", "identities", "feature"}:
         installed = SimpleNamespace(artifacts=arguments[-1])
@@ -308,6 +382,7 @@ def test_installed_file_writes_require_authenticated_field_and_feature(installat
         "undeclared",
         "ambiguous",
         "egress-feature",
+        "live-review-feature",
         "ingress-feature",
         "exact-file-feature",
         "hardlink-feature",
@@ -330,6 +405,7 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
         b'    "hardlink_source_identities",\n'
         b'    "workspace_executable_identities",\n'
         b'    "egress_origins",\n'
+        b'    "review_egress",\n'
         b'    "stream_output",\n'
         b'    "runtime_timeout",\n'
         b'    "cleanup_proof",\n'
@@ -457,6 +533,9 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
     if case == "ingress-feature":
         envelope["request"]["ingress_port"] = 8123
         source = source.replace(b'    "attempt-ingress-v1",\n', b"")
+    if case == "live-review-feature":
+        envelope["request"]["review_egress"] = True
+        source = source.replace(b'    "live-origin-review-v1",\n', b"")
     if case == "exact-file-feature":
         envelope["request"]["write_files"] = ["/tmp/.coverage"]
         source = source.replace(b'    "sandbox-exact-write-files-v1",\n', b"")
@@ -535,6 +614,23 @@ def test_changed_system_bubblewrap_requires_checked_repair(installation, monkeyp
         with pytest.raises(linux_runtime.NativeRepairRequired, match="System Bubblewrap changed"):
             operation()
     transport.assert_not_called()
+
+
+def test_reviewed_managed_bubblewrap_uses_its_verified_release_digest(installation, monkeypatch):
+    """The known protected binary needs no repeat version subprocess before transport."""
+    record, arguments = installation
+    publish(installation)
+    monkeypatch.setattr(
+        linux_runtime, "is_managed_bubblewrap", lambda digest: digest == arguments[6].digest
+    )
+    monkeypatch.setattr(linux_runtime.time, "monotonic", lambda: 10)
+    monkeypatch.setattr(linux_runtime, "installation_files", Mock(return_value=arguments[1]))
+    transport = Mock(return_value=b"response")
+    monkeypatch.setattr(linux_runtime, "exchange_request", transport)
+
+    assert linux_runtime.exchange_installed_request(record, _WIRE_REQUEST, 50) == b"response"
+    linux_runtime.discover_tool.assert_not_called()
+    linux_runtime.require_fixed_bubblewrap.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -617,8 +713,10 @@ def test_installed_admission_checks_original_receipt_and_late_record(
             pass
         assert received.call_count == (change == "record")
     else:
-        with linux_runtime.receive_installed_request(record, 50) as (payload, _):
+        with linux_runtime.receive_installed_request(record, 50) as (payload, _, generation):
             assert payload == b"opaque request"
+            assert generation.installed.config == arguments[0]
+            assert generation.authority.path == record
         received.assert_called_once_with(arguments[0], receipt, 50)
     linux_runtime.installation_files.assert_called_once_with(
         record.parent / "receipt.json", deadline=50
@@ -993,6 +1091,7 @@ def execution(installation, monkeypatch):
     bootstrap_path.chmod(0o444)
     arguments[-1]["policies/root/bootstrap.bin"] = linux_host.bind_host_file(bootstrap_path)
     publish(installation)
+    generation = linux_runtime.AdmittedGeneration(*linux_runtime.read_generation(record))
     for name in ("getuid", "geteuid", "getgid", "getegid"):
         monkeypatch.setattr(linux_runtime.os, name, lambda: 1000)
     request = Mock(
@@ -1004,11 +1103,11 @@ def execution(installation, monkeypatch):
         attempt_id="11111111-1111-4111-8111-111111111111",
         environment=(),
         policy_version=linux_runtime.NATIVE_POLICY_VERSION,
+        write_roots=(),
     )
     request.shell_environment.return_value = {"TMPDIR": "/tmp/private"}
     request.paths_are_current.return_value = True
     request.host_command_runtime_signature.return_value = "a" * 64
-    monkeypatch.setattr(linux_runtime.SandboxRequest, "from_wire", Mock(return_value=request))
     monkeypatch.setattr(
         linux_runtime,
         "installation_files",
@@ -1025,11 +1124,12 @@ def execution(installation, monkeypatch):
     monkeypatch.setattr(
         linux_runtime,
         "namespace_arguments",
-        Mock(return_value=nullcontext((("--unshare-pid",), (77,), request))),
+        Mock(return_value=nullcontext((("--unshare-pid",), (77,), request, 0))),
     )
     monkeypatch.setattr(linux_runtime, "runtime_read_roots", Mock(return_value=(Path("/usr"),)))
     monkeypatch.setattr(linux_runtime, "payload_profile", Mock(return_value="payload_profile"))
     monkeypatch.setattr(linux_runtime, "compile_payload", Mock(return_value=b"compiled"))
+    monkeypatch.setattr(linux_runtime, "descriptor_filter", Mock(return_value=b"filter"))
     monkeypatch.setattr(linux_runtime.time, "monotonic", lambda: 10)
     original_open, original_close = os.open, os.close
     monkeypatch.setattr(linux_runtime.os, "O_PATH", 0, raising=False)
@@ -1067,6 +1167,7 @@ def execution(installation, monkeypatch):
     monkeypatch.setattr(linux_runtime.select, "poll", lambda: poller)
     return SimpleNamespace(
         record=record,
+        generation=generation,
         connection=Mock(),
         arguments=arguments,
         request=request,
@@ -1084,12 +1185,118 @@ def test_receiver_refuses_changed_system_helper_before_launch(execution):
     """A compatible older client cannot launch an outdated copied system helper."""
     linux_runtime.discover_tool.return_value = Mock(digest="different")
     result = linux_runtime.execute_installed_request(
-        execution.record, b"snapshot", execution.connection
+        execution.generation, execution.request, b"snapshot", execution.connection
     )
     assert result.outcome is SandboxOutcome.INVALID
     assert result.detail == "System Bubblewrap changed; use /sandbox refresh."
     assert not result.possible_effects
     execution.launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["unavailable", "refused", "guard", "legacy", "published", "conflict", "busy"]
+)
+def test_native_output_stage_never_passes_raw_authority_to_ordinary_commands(
+    execution, monkeypatch, outcome
+):
+    """Use the staged worker only with a private channel and publish after verified cleanup."""
+    execution.request.write_roots = (Path("/workspace"),)
+    receiver = MagicMock()
+    receiver.__enter__.return_value = receiver
+    if outcome != "unavailable":
+        monkeypatch.setenv("LOOP_NATIVE_REGISTRATION_FD", "84")
+    monkeypatch.setattr(linux_runtime.socket, "socket", Mock(return_value=receiver))
+    transaction = Mock(side_effect=lambda *_: nullcontext())
+    register = Mock()
+    verify = Mock(side_effect=ValueError("incompatible writer") if outcome == "busy" else None)
+    monkeypatch.setattr(linux_runtime, "output_transaction", transaction)
+    monkeypatch.setattr(linux_runtime, "register_output_writer", register)
+    monkeypatch.setattr(linux_runtime, "verify_output_writers", verify)
+    monkeypatch.setattr(linux_runtime, "revalidate_admitted_generation", Mock())
+    writer = Mock(open_verified=lambda **_: nullcontext(83))
+    actor = Mock(open_verified=lambda **_: nullcontext(82))
+    installed, authority = execution.generation
+    installed = replace(
+        installed,
+        artifacts={
+            **installed.artifacts,
+            "workspace-view": actor,
+            "outputs.lock": writer,
+        },
+    )
+    generation = linux_runtime.AdmittedGeneration(installed, authority)
+    publish = Mock(
+        side_effect=OSError(errno.EEXIST, "competing output") if outcome == "conflict" else None
+    )
+    stage = (
+        None
+        if outcome in {"unavailable", "refused", "guard"}
+        else SimpleNamespace(
+            stage_fd=85,
+            names=("build",),
+            publish=publish,
+        )
+    )
+    guarded = outcome not in {"unavailable", "refused"}
+    publication = 86 if guarded and outcome != "legacy" else None
+    monkeypatch.setattr(
+        linux_runtime, "prepare_output_view", Mock(return_value=nullcontext((guarded, stage)))
+    )
+    monkeypatch.setattr(
+        linux_runtime, "publication_registry", Mock(return_value=nullcontext(publication))
+    )
+    monkeypatch.setattr(linux_runtime.os, "listdir", Mock(return_value=["build"]))
+    envelope = {}
+
+    def spawn(*_args, **kwargs):
+        """Record trusted setup and require an inherited channel only for projection."""
+        envelope.update(json.load(kwargs["stdin"]))
+        assert 83 in kwargs["pass_fds"]
+        assert (84 in kwargs["pass_fds"]) is guarded
+        assert (86 in kwargs["pass_fds"]) is (publication is not None)
+        return Mock()
+
+    def supervise(*_args, **_kwargs):
+        """The receiver must close its copy of the channel before descendant verification."""
+        assert receiver.close.called is (outcome != "unavailable")
+        publish.assert_not_called()
+        return execution.capture
+
+    execution.launch.side_effect = spawn
+    execution.supervisor.side_effect = supervise
+
+    result = linux_runtime.execute_installed_request(
+        generation, execution.request, b"snapshot", execution.connection
+    )
+
+    register.assert_called_once_with(
+        83, execution.request, Path("/tmp/private"), publication is not None
+    )
+    if stage is None:
+        if guarded:
+            assert envelope["output_view"]["names"] == []
+        else:
+            assert "output_view" not in envelope
+        publish.assert_not_called()
+        transaction.assert_called_once_with(83, 50)
+        verify.assert_not_called()
+    else:
+        assert envelope["output_view"]["registration"] == 84
+        assert envelope["output_view"]["names"] == ["build"]
+        if outcome == "busy":
+            publish.assert_not_called()
+            assert result.detail == "incompatible writer"
+        else:
+            publish.assert_called_once_with(execution.request, publication)
+        assert transaction.call_args_list == [
+            call(83, 50),
+            *([call(publication, 50)] if publication is not None else []),
+            call(83, 50),
+        ]
+        verify.assert_called_once_with(83, execution.request, stage)
+    assert result.outcome is (
+        SandboxOutcome.INVALID if outcome in {"conflict", "busy"} else SandboxOutcome.COMPLETED
+    )
 
 
 @pytest.mark.parametrize("case", ["emfile", "enfile", "io"])
@@ -1100,11 +1307,11 @@ def test_mount_descriptor_failures_refuse_before_payload(execution, case):
     if case == "io":
         with pytest.raises(OSError, match="descriptor preparation"):
             linux_runtime.execute_installed_request(
-                execution.record, b"snapshot", execution.connection
+                execution.generation, execution.request, b"snapshot", execution.connection
             )
         return
     result = linux_runtime.execute_installed_request(
-        execution.record, b"snapshot", execution.connection
+        execution.generation, execution.request, b"snapshot", execution.connection
     )
     assert result.outcome is SandboxOutcome.INVALID
     assert not result.possible_effects
@@ -1119,11 +1326,11 @@ def test_native_spawn_reports_resource_errors_without_payload(execution, number)
     if number == errno.EIO:
         with pytest.raises(OSError, match="before exec"):
             linux_runtime.execute_installed_request(
-                execution.record, b"snapshot", execution.connection
+                execution.generation, execution.request, b"snapshot", execution.connection
             )
     else:
         result = linux_runtime.execute_installed_request(
-            execution.record, b"snapshot", execution.connection
+            execution.generation, execution.request, b"snapshot", execution.connection
         )
         assert result.outcome is SandboxOutcome.INVALID
         assert not result.possible_effects
@@ -1148,11 +1355,11 @@ def test_tracking_descriptor_failures_refuse_before_payload(execution, monkeypat
     if case == "io":
         with pytest.raises(OSError, match="tracking descriptor"):
             linux_runtime.execute_installed_request(
-                execution.record, b"snapshot", execution.connection
+                execution.generation, execution.request, b"snapshot", execution.connection
             )
         return
     result = linux_runtime.execute_installed_request(
-        execution.record, b"snapshot", execution.connection
+        execution.generation, execution.request, b"snapshot", execution.connection
     )
     assert result.outcome is SandboxOutcome.INVALID
     assert not result.possible_effects
@@ -1178,8 +1385,37 @@ def test_execute_installed_request_refuses_changed_tracking(execution, monkeypat
     else:
         execution.membership.side_effect = [execution.group, execution.group.with_name("other")]
     with pytest.raises(ValueError, match="tracking"):
-        linux_runtime.execute_installed_request(execution.record, b"snapshot", execution.connection)
+        linux_runtime.execute_installed_request(
+            execution.generation, execution.request, b"snapshot", execution.connection
+        )
     execution.launch.assert_not_called()
+
+
+def test_execute_installed_request_passes_the_prepared_local_network_filter(execution, monkeypatch):
+    """Use the restricted network program for the same request before shell entry."""
+    execution.request.local_network = False
+    execution.request.egress_origins = ()
+    execution.request.ingress_port = None
+    execution.request.review_egress = False
+    filter_program = Mock(return_value=b"bound filter")
+    monkeypatch.setattr(linux_runtime, "local_network_filter", filter_program)
+    setup = {}
+
+    def spawn(*_args, **kwargs):
+        """Read the original anonymous input before the trusted child would consume it."""
+        setup.update(json.load(kwargs["stdin"]))
+        return Mock()
+
+    execution.launch.side_effect = spawn
+    result = linux_runtime.execute_installed_request(
+        execution.generation, execution.request, b"snapshot", execution.connection
+    )
+
+    assert result.outcome is SandboxOutcome.COMPLETED
+    filter_program.assert_called_once_with(
+        mediated_egress=False, deadline=execution.request.deadline
+    )
+    assert base64.b64decode(setup["local_network_filter"], validate=True) == b"bound filter"
 
 
 def test_execute_installed_request_guards_spawn_and_supervision(execution, monkeypatch):
@@ -1207,7 +1443,7 @@ def test_execute_installed_request_guards_spawn_and_supervision(execution, monke
     execution.supervisor.side_effect = supervise
 
     result = linux_runtime.execute_installed_request(
-        execution.record, b"snapshot", execution.connection
+        execution.generation, execution.request, b"snapshot", execution.connection
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED
@@ -1216,36 +1452,97 @@ def test_execute_installed_request_guards_spawn_and_supervision(execution, monke
     assert order == ["guard-enter", "spawn", "supervise", "guard-exit"]
 
 
+@pytest.mark.parametrize("preview_available", [True, False])
+def test_receiver_uses_verified_ignore_guards_after_compiler_preview(
+    execution, monkeypatch, preview_available
+):
+    """A newly present directory changes compiled protection before payload entry."""
+    root = Path("/workspace")
+    preview = linux_runtime.OutputIgnoreGuards((root,), ())
+    verified = linux_runtime.OutputIgnoreGuards((root,), (root / "existing",))
+    prediction = preview if preview_available else None
+    previewer = (
+        Mock(return_value=preview) if preview_available else Mock(side_effect=FileNotFoundError)
+    )
+    monkeypatch.setattr(linux_runtime, "output_ignore_guards", previewer)
+    linux_runtime.payload_profile.side_effect = ["preview_policy", "verified_policy"]
+
+    def mount(*_args, **kwargs):
+        """Publish the original request's closed directory view."""
+        kwargs["observe_ignore_guards"](verified)
+        return nullcontext((("--unshare-pid",), (77,), execution.request, 0))
+
+    def launch(*_args, **kwargs):
+        """Require the verified filename policy in the bound native payload."""
+        assert json.load(kwargs["stdin"])["profile"].startswith("verified_policy_")
+        return Mock()
+
+    linux_runtime.namespace_arguments.side_effect = mount
+    execution.launch.side_effect = launch
+    result = linux_runtime.execute_installed_request(
+        execution.generation, execution.request, b"snapshot", execution.connection
+    )
+
+    assert result.outcome is SandboxOutcome.COMPLETED
+    assert [
+        call.kwargs["ignore_guards"] for call in linux_runtime.compile_payload.call_args_list
+    ] == [prediction, verified]
+
+
+def test_failed_native_command_reports_read_only_directory_groups(execution):
+    """Expose the effective write scope without changing the original exit result."""
+    linux_runtime.namespace_arguments.return_value = nullcontext(
+        (("--unshare-pid",), (77,), execution.request, 2)
+    )
+
+    result = linux_runtime.execute_installed_request(
+        execution.generation, execution.request, b"snapshot", execution.connection
+    )
+
+    assert result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 17
+    assert "read-only directory mounts (2)" in result.detail
+    assert "narrower" in result.detail
+
+
 @pytest.mark.parametrize("host_sources", [False, True])
-def test_receiver_serializes_the_mounted_view_after_admission(execution, monkeypatch, host_sources):
+@pytest.mark.parametrize("different_policy", [False, True])
+def test_receiver_serializes_the_mounted_view_after_admission(
+    execution, monkeypatch, host_sources, different_policy
+):
     """Only trusted launch uses the restricted view, with the original execution deadline."""
     original = execution.request
     mounted = copy(original)
     mounted.hardlink_source_identities = ("host-only identity",) if host_sources else ()
     mounted.to_wire = Mock(return_value=b"mounted-view")
     linux_runtime.namespace_arguments.return_value = nullcontext(
-        (("--unshare-pid",), (77,), mounted)
+        (("--unshare-pid",), (77,), mounted, 0)
     )
     replace = Mock(return_value=mounted)
     monkeypatch.setattr(linux_runtime, "replace", replace)
+    if different_policy:
+        linux_runtime.payload_profile.side_effect = ["original_policy", "mounted_policy"]
 
     def launch(*_args, **kwargs):
         """Read the trusted, anonymous setup input while it is still open."""
         setup = json.load(kwargs["stdin"])
         assert base64.b64decode(setup["request"]) == b"mounted-view"
+        assert setup["profile"].startswith(
+            "mounted_policy_" if different_policy else "payload_profile_"
+        )
         return Mock()
 
     execution.launch.side_effect = launch
     result = linux_runtime.execute_installed_request(
-        execution.record, b"original-admission", execution.connection
+        execution.generation, execution.request, b"original-admission", execution.connection
     )
     assert result.outcome is SandboxOutcome.COMPLETED
-    SandboxRequest.from_wire.assert_called_once_with(b"original-admission")
     expected = [{"deadline": original.deadline}]
     if host_sources:
         expected.insert(0, {"hardlink_source_identities": ()})
     assert [call.kwargs for call in replace.call_args_list] == expected
     assert all(call.args == (mounted,) for call in replace.call_args_list)
+    compiled = [call.args[0] for call in linux_runtime.compile_payload.call_args_list]
+    assert compiled == ([original, mounted] if different_policy else [original])
 
 
 @pytest.mark.parametrize("prepared_in_time", [False, True])
@@ -1262,7 +1559,9 @@ def test_receiver_renews_runtime_only_after_preparation(execution, monkeypatch, 
         return request
 
     monkeypatch.setattr(linux_runtime, "replace", renew)
-    result = linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+    result = linux_runtime.execute_installed_request(
+        state.generation, state.request, b"snapshot", state.connection
+    )
 
     if prepared_in_time:
         assert result.outcome is SandboxOutcome.COMPLETED
@@ -1296,7 +1595,9 @@ def test_receiver_refuses_preparation_expiring_at_final_spawn_check(execution, m
     monkeypatch.setattr(linux_runtime, "replace", renew)
     monkeypatch.setattr(linux_runtime, "_cancelled_before_spawn", finish_preparation)
 
-    result = linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+    result = linux_runtime.execute_installed_request(
+        state.generation, state.request, b"snapshot", state.connection
+    )
 
     assert result.outcome is SandboxOutcome.TIMED_OUT
     assert "preparation" in result.detail
@@ -1304,11 +1605,13 @@ def test_receiver_refuses_preparation_expiring_at_final_spawn_check(execution, m
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("live", [False, True])
 def test_execute_installed_request_binds_and_closes_private_egress_bridge(
-    execution, monkeypatch, confirmed
+    execution, monkeypatch, confirmed, live
 ):
     """Native launch passes only this attempt's bridge FD and checks closure before success."""
-    execution.request.egress_origins = ("http://example.com",)
+    execution.request.egress_origins = () if live else ("http://example.com",)
+    execution.request.review_egress = live
     execution.request.deadline = 100
     execution.request.runtime_timeout = 30
     clock = [10]
@@ -1327,7 +1630,7 @@ def test_execute_installed_request_binds_and_closes_private_egress_bridge(
 
     def mount(request, *_args, **_kwargs):
         """Keep the preparation request when no namespace aliases are required."""
-        return nullcontext((("--unshare-pid",), (77,), request))
+        return nullcontext((("--unshare-pid",), (77,), request, 0))
 
     monkeypatch.setattr(linux_runtime, "replace", renew)
     linux_runtime.namespace_arguments.side_effect = mount
@@ -1341,7 +1644,7 @@ def test_execute_installed_request_binds_and_closes_private_egress_bridge(
     broker_factory = Mock(return_value=broker)
     monkeypatch.setattr(linux_runtime, "NetworkBroker", broker_factory)
     result = linux_runtime.execute_installed_request(
-        execution.record, b"snapshot", execution.connection
+        execution.generation, execution.request, b"snapshot", execution.connection
     )
     assert result.outcome is (SandboxOutcome.COMPLETED if confirmed else SandboxOutcome.INVALID)
     factory.assert_called_once_with(
@@ -1351,6 +1654,13 @@ def test_execute_installed_request_binds_and_closes_private_egress_bridge(
     execution.connection.sendall.assert_called_once_with(b"E")
     execution.supervisor.assert_called_once()
     assert broker_factory.call_args.args[0].deadline == 70
+    if live:
+        execution.connection.send.side_effect = lambda data, _flags: len(data)
+        broker_factory.call_args.kwargs["send_query"](b"Q\x01\x03abc")
+        execution.connection.send.assert_called_once()
+        assert execution.supervisor.call_args.kwargs["send_lock"] is not None
+    else:
+        assert not broker_factory.call_args.kwargs
     assert execution.supervisor.call_args.args[2] == 95
     assert execution.supervisor.call_args.kwargs["mediator"] is broker
     broker.start_lease.assert_called_once_with(95)
@@ -1380,7 +1690,7 @@ def test_execute_installed_request_preserves_partial_output_after_reader_failure
     )
 
     result = linux_runtime.execute_installed_request(
-        execution.record, b"snapshot", execution.connection
+        execution.generation, execution.request, b"snapshot", execution.connection
     )
 
     assert result.outcome is (SandboxOutcome.UNAVAILABLE if entered else SandboxOutcome.INVALID)
@@ -1399,7 +1709,9 @@ def test_execute_installed_request_refuses_unverified_disconnect_guard(execution
     """A receiver outside its fixed kernel scope cannot start the process-exit guard."""
     execution.membership.side_effect = error
     with pytest.raises(type(error), match=str(error)):
-        linux_runtime.execute_installed_request(execution.record, b"snapshot", execution.connection)
+        linux_runtime.execute_installed_request(
+            execution.generation, execution.request, b"snapshot", execution.connection
+        )
     execution.guard.assert_not_called()
     execution.launch.assert_not_called()
 
@@ -1411,7 +1723,7 @@ def test_execute_installed_request_cancels_while_waiting_to_compile(execution, m
     check = Mock(return_value=True)
     monkeypatch.setattr(linux_runtime, "_cancelled_before_spawn", check)
 
-    def compile_wait(*args, cancelled):
+    def compile_wait(*args, cancelled, cancel_event, ignore_guards):
         """Observe the receiver's cancellation check during simulated lock contention."""
         if cancelled():
             raise linux_runtime.CompilationCancelled("Payload compilation cancelled.")
@@ -1419,7 +1731,7 @@ def test_execute_installed_request_cancels_while_waiting_to_compile(execution, m
 
     monkeypatch.setattr(linux_runtime, "compile_payload", compile_wait)
     result = linux_runtime.execute_installed_request(
-        execution.record, b"snapshot", execution.connection
+        execution.generation, execution.request, b"snapshot", execution.connection
     )
     assert result.outcome is SandboxOutcome.CANCELLED
     assert result.possible_effects is False
@@ -1490,6 +1802,9 @@ def test_execute_installed_request_authenticates_launch_and_result(execution, mo
             del state.arguments[-1][name]
         state.record.unlink()
         publish((state.record, state.arguments))
+        state.generation = linux_runtime.AdmittedGeneration(
+            *linux_runtime.read_generation(state.record)
+        )
     elif change == "receipt":
         linux_runtime.installation_files.return_value["receiver"] = state.arguments[6]
     elif change == "stale":
@@ -1553,11 +1868,13 @@ def test_execute_installed_request_authenticates_launch_and_result(execution, mo
     }
     if change in failures:
         with pytest.raises(TimeoutError if change in {"expired", "late-expired"} else ValueError):
-            linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+            linux_runtime.execute_installed_request(
+                state.generation, state.request, b"snapshot", state.connection
+            )
         state.launch.assert_not_called()
     else:
         result = linux_runtime.execute_installed_request(
-            state.record, b"snapshot", state.connection
+            state.generation, state.request, b"snapshot", state.connection
         )
         assert result.outcome is (
             SandboxOutcome.INVALID
@@ -1616,7 +1933,9 @@ def test_installed_execution_streams_only_payload_output_after_verified_entry(
 
     state.supervisor.side_effect = supervise
 
-    result = linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+    result = linux_runtime.execute_installed_request(
+        state.generation, state.request, b"snapshot", state.connection
+    )
 
     assert result.outcome is SandboxOutcome.COMPLETED
     frames = [call.args[0] for call in state.connection.send.call_args_list]
@@ -1662,7 +1981,9 @@ def test_installed_execution_owns_terminal_master_and_attests_ready(execution, m
         return state.capture
 
     state.supervisor.side_effect = supervise
-    result = linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+    result = linux_runtime.execute_installed_request(
+        state.generation, state.request, b"snapshot", state.connection
+    )
 
     assert result.outcome is SandboxOutcome.COMPLETED
     assert state.launch.call_args.kwargs["stdout"] is opened[1]
@@ -1690,7 +2011,9 @@ def test_installed_execution_does_not_stream_setup_output_before_payload_entry(e
         return state.capture
 
     state.supervisor.side_effect = supervise
-    linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+    linux_runtime.execute_installed_request(
+        state.generation, state.request, b"snapshot", state.connection
+    )
     state.connection.send.assert_not_called()
 
 
@@ -1727,11 +2050,13 @@ def test_installed_execution_bounds_live_output_delivery(execution, monkeypatch,
     if delivery in {"disconnected", "expired", "oversize"}:
         expected = {"disconnected": OSError, "expired": TimeoutError, "oversize": ValueError}
         with pytest.raises(expected[delivery]):
-            linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+            linux_runtime.execute_installed_request(
+                state.generation, state.request, b"snapshot", state.connection
+            )
     else:
         assert (
             linux_runtime.execute_installed_request(
-                state.record, b"snapshot", state.connection
+                state.generation, state.request, b"snapshot", state.connection
             ).outcome
             is SandboxOutcome.COMPLETED
         )
@@ -1768,12 +2093,12 @@ def test_execute_installed_request_observes_queued_cancellation_before_spawn(
     if outcome in {"invalid", "error"}:
         with pytest.raises(ValueError if outcome == "invalid" else OSError):
             linux_runtime.execute_installed_request(
-                execution.record, b"snapshot", execution.connection
+                execution.generation, execution.request, b"snapshot", execution.connection
             )
         execution.launch.assert_not_called()
     else:
         result = linux_runtime.execute_installed_request(
-            execution.record, b"snapshot", execution.connection
+            execution.generation, execution.request, b"snapshot", execution.connection
         )
         if outcome == "cancel":
             assert result.outcome is SandboxOutcome.CANCELLED
@@ -1800,7 +2125,9 @@ def test_execute_installed_request_refuses_unreadable_queued_control(execution, 
     monkeypatch.setattr(linux_runtime.os, "read", Mock(side_effect=error))
 
     with pytest.raises(type(error), match=str(error)):
-        linux_runtime.execute_installed_request(execution.record, b"snapshot", execution.connection)
+        linux_runtime.execute_installed_request(
+            execution.generation, execution.request, b"snapshot", execution.connection
+        )
     execution.launch.assert_not_called()
     execution.supervisor.assert_not_called()
 
@@ -1818,7 +2145,9 @@ def test_execute_installed_request_preserves_path_output_with_bounded_capture(ex
         stderr=text + "x" * 1_000_000,
         stderr_discarded=None if unknown else 3,
     )
-    result = linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+    result = linux_runtime.execute_installed_request(
+        state.generation, state.request, b"snapshot", state.connection
+    )
     assert result.stdout == text
     assert result.stderr.startswith(result.stdout)
     assert len(result.stderr) == 1_000_000
@@ -1829,19 +2158,41 @@ def test_execute_installed_request_preserves_path_output_with_bounded_capture(ex
     )
 
 
-def test_execute_installed_request_returns_typed_path_preparation_refusal(execution):
+def test_execute_installed_request_returns_typed_path_preparation_refusal(execution, monkeypatch):
     """Return an authenticated invalid result when path preparation refuses before launch."""
     state = execution
     linux_runtime.namespace_arguments.side_effect = ValueError(
         "Linux hardlinked file aliases protected or private data."
     )
+    cancellation = Mock()
 
-    result = linux_runtime.execute_installed_request(state.record, b"snapshot", state.connection)
+    def compile_payload(*_args, cancelled, cancel_event, ignore_guards):
+        """Observe the signal a running parser receives when path preparation fails."""
+        cancellation(cancelled(), cancel_event.is_set())
+        raise linux_runtime.CompilationCancelled("Compilation cancelled.")
+
+    @contextmanager
+    def executor(*, max_workers):
+        """Run the deferred preparation only once the receiver attempts to join it."""
+        assert max_workers == 1
+        pending = Mock()
+        yield pending
+        compile_policy, request = pending.submit.call_args.args
+        with pytest.raises(linux_runtime.CompilationCancelled):
+            compile_policy(request)
+
+    monkeypatch.setattr(linux_runtime, "compile_payload", compile_payload)
+    monkeypatch.setattr(linux_runtime, "ThreadPoolExecutor", executor)
+
+    result = linux_runtime.execute_installed_request(
+        state.generation, state.request, b"snapshot", state.connection
+    )
 
     assert result.outcome is SandboxOutcome.INVALID
     assert result.detail == "Linux hardlinked file aliases protected or private data."
     assert not result.possible_effects
     assert result.failure_context == "Native sandbox path preparation was refused."
+    cancellation.assert_called_once_with(True, True)
     state.launch.assert_not_called()
     state.supervisor.assert_not_called()
 
@@ -1875,7 +2226,7 @@ def test_policy_preparation_refusal_is_authenticated_without_payload_effects(
     """Unrepresentable or oversized policy returns a typed refusal before spawning payload code."""
     monkeypatch.setattr(linux_runtime, stage, Mock(side_effect=ValueError("Policy bound exceeded")))
     result = linux_runtime.execute_installed_request(
-        execution.record, b"snapshot", execution.connection
+        execution.generation, execution.request, b"snapshot", execution.connection
     )
     assert result.outcome is SandboxOutcome.INVALID
     assert result.detail == "Policy bound exceeded"
