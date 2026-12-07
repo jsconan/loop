@@ -111,8 +111,8 @@ sys.addaudithook(_audit_output)
 
 
 @pytest.hookimpl(trylast=True)
-def pytest_sessionstart():
-    """Bind the active coverage runner's exact SQLite file before case isolation."""
+def pytest_collection_finish():
+    """Bind the active coverage runner's exact SQLite file once it has measured imports."""
     global _COVERAGE_DATA_FILE
     _COVERAGE_DATA_FILE = None
     module = sys.modules.get("coverage")
