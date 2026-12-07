@@ -280,6 +280,12 @@ class _LinkGroup:
     visible: int = 0
     mixed: bool = False
 
+    def add(self, key: tuple[int, int, str], path: str) -> None:
+        """Record one canonical spelling of a distinct physical entry."""
+        if key in self.entries:
+            raise ValueError("Alias inventory contains duplicate directory entries.")
+        self.entries[key] = path
+
 
 @dataclass(frozen=True)
 class _DirectoryCheckpoint:
@@ -860,7 +866,7 @@ class HardlinkInventory:
                         if identity != (before.st_dev, inode):
                             raise ValueError("Alias inventory requires physical directory entries.")
                         if candidate is None or identity == candidate:
-                            self._record(census, prefix + name, name, details, before, visible=True)
+                            self._record(census, prefix + name, name, details, before)
                             if first_link_only:
                                 candidate = identity
                         else:
@@ -920,10 +926,8 @@ class HardlinkInventory:
         name: str,
         details: os.stat_result,
         parent: os.stat_result,
-        *,
-        visible: bool,
-    ) -> _LinkGroup:
-        """Record one physical entry against its inode's common evidence."""
+    ) -> None:
+        """Record one admitted physical entry against its inode's common evidence."""
         identity = details.st_dev, details.st_ino
         group = census.groups.get(identity)
         if group is None:
@@ -933,11 +937,8 @@ class HardlinkInventory:
         ):
             group.mixed = True
         key = parent.st_dev, parent.st_ino, name
-        if key in group.entries:
-            raise ValueError("Alias inventory contains duplicate directory entries.")
-        group.entries[key] = path
-        group.visible += visible
-        return group
+        group.add(key, path)
+        group.visible += 1
 
     @contextmanager
     def _open_scan_root(self, root: Path) -> Generator[int, None, None]:
@@ -1270,7 +1271,7 @@ class HardlinkInventory:
             OSError: A required directory or matching entry cannot be inspected.
         """
         needed = {
-            identity
+            identity: group
             for identity, group in self._census.groups.items()
             if not group.mixed
             and len(group.entries) != group.details.st_nlink
@@ -1331,33 +1332,27 @@ class HardlinkInventory:
                     for entry in entries:
                         self._check_deadline()
                         identity = before.st_dev, entry.inode()
-                        candidate = identity in missing
-                        if not candidate and not entry.is_dir(follow_symlinks=False):
+                        group = missing.get(identity)
+                        if group is None and not entry.is_dir(follow_symlinks=False):
                             continue
                         if is_private_component(entry.name):
                             continue
                         path = prefix + entry.name
-                        if not candidate and hints is not None and path not in hints:
+                        if group is None and hints is not None and path not in hints:
                             continue
-                        if candidate:
+                        if group is not None:
                             # The directory entry supplies a physical inode number. Its live
                             # metadata and name must still pass the shared closing check.
-                            details = self._census.groups[identity].details
+                            details = group.details
                             if denied_peer is not None and denied_peer(path, details, False):
                                 continue
-                            group = self._record(
-                                self._census,
-                                path,
-                                entry.name,
-                                details,
-                                before,
-                                visible=False,
-                            )
+                            entry_key = (*key, entry.name)
+                            group.add(entry_key, path)
                             if hints is not None:
-                                tentative_entries.append((group, (*key, entry.name)))
+                                tentative_entries.append((group, entry_key))
                             matched = True
-                            if len(group.entries) == group.details.st_nlink:
-                                missing.remove(identity)
+                            if len(group.entries) == details.st_nlink:
+                                del missing[identity]
                         else:
                             details = entry.stat(follow_symlinks=False)
                             if (details.st_dev, details.st_ino) == identity and stat.S_ISDIR(
