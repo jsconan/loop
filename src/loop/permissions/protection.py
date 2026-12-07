@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from threading import Event
 
@@ -440,10 +441,14 @@ class _DirectoryJournal:
         generation: int | None = None,
         *,
         skip_generation: int | None = None,
+        data_first: bool = False,
     ) -> Iterator[_DirectoryCheckpoint]:
         """Replay the current checkpoints that still need this verification pass."""
         if self._pending is not None:
-            for key in sorted(self._pending):
+            keys = sorted(self._pending)
+            if data_first:
+                keys.sort(key=lambda key: self._pending[key].fingerprint is None)
+            for key in keys:
                 checkpoint = self._pending[key]
                 if generation is not None and (
                     checkpoint.generation != generation or checkpoint.verified_move
@@ -452,17 +457,18 @@ class _DirectoryJournal:
                 if skip_generation is None or checkpoint.generation != skip_generation:
                     yield checkpoint
             return
+        order = "fingerprint IS NULL, path" if data_first else "path"
         if generation is not None:
             rows = self._connection.execute(
-                f"{self._SELECT} WHERE generation=? AND verified_move=0 ORDER BY path",
+                f"{self._SELECT} WHERE generation=? AND verified_move=0 ORDER BY {order}",
                 (generation,),
             )
         elif skip_generation is not None:
             rows = self._connection.execute(
-                f"{self._SELECT} WHERE generation!=? ORDER BY path", (skip_generation,)
+                f"{self._SELECT} WHERE generation!=? ORDER BY {order}", (skip_generation,)
             )
         else:
-            rows = self._connection.execute(f"{self._SELECT} ORDER BY path")
+            rows = self._connection.execute(f"{self._SELECT} ORDER BY {order}")
         for row in rows:
             yield self._decode(row)
 
@@ -1580,7 +1586,7 @@ class HardlinkInventory:
                 # The ordered pass owns errors, parent invalidation and repair.
                 pass
         return self._changed_directories(
-            buffered or self._directories.records(),
+            buffered or self._directories.records(data_first=stop_on_change),
             unavailable=unavailable,
             stop=Event() if stop_on_change else None,
         )
@@ -1652,25 +1658,35 @@ class HardlinkInventory:
         refreshed = {str(path).rstrip("/") for path in census.refreshed}
         moved_or_removed = {str(path) for path in (*census.renamed, *census.retired)}
         changed_prefixes = tuple(path.rstrip("/") + "/" for path in moved_or_removed)
+
+        def needs_replacement(path: str) -> bool:
+            """Check whether a repair covers an original name or moves its ancestry."""
+            return (
+                path in moved_or_removed
+                or path.startswith(changed_prefixes)
+                or path.rpartition("/")[0] in refreshed
+            )
+
         for identity, group in self._census.groups.items():
             self._check_deadline()
+            # A local repair operates inside the admitted roots. External names are still
+            # checked during closing, and a change to an admitted name needs fresh peer lookup.
+            if not any(
+                needs_replacement(path) for path in islice(group.entries.values(), group.visible)
+            ):
+                retained[identity] = group
+                continue
+            if group.visible != len(group.entries):
+                raise _AliasInventoryChanged("Alias inventory requires fresh peer evidence.")
             remaining = {}
             for key, path in group.entries.items():
-                if (
-                    path not in moved_or_removed
-                    and not path.startswith(changed_prefixes)
-                    and path.rpartition("/")[0] not in refreshed
-                ):
+                if not needs_replacement(path):
                     remaining[key] = path
                     continue
                 current = census.current_path(Path(path))
                 if not census.covers(current):
                     remaining[key] = str(current)
-            if remaining == group.entries:
-                retained[identity] = group
-            elif remaining:
-                if group.visible != len(group.entries):
-                    raise _AliasInventoryChanged("Alias inventory requires fresh peer evidence.")
+            if remaining:
                 retained[identity] = _LinkGroup(
                     group.details, remaining, len(remaining), group.mixed
                 )
@@ -1813,17 +1829,20 @@ class HardlinkInventory:
         if self._census.omitted_files:
             raise ValueError("Advisory alias evidence cannot verify a complete inventory.")
         unavailable: set[Path] = set()
-        # A deferred repair closes the entire resulting view. Stop this first pass as
-        # soon as repair is needed so the remainder is read only after it has settled.
-        deferred = self._defer_regular_metadata and self._closing_membership is not None
-        changed = self._census.unwitnessed.copy()
-        if not changed or not deferred:
-            changed |= self._verify_directories(unavailable, stop_on_change=deferred)
-        changed |= self._changed_links(
-            self._census.groups.values(),
-            unavailable,
-            verify_at_binding=verify_at_binding if not changed else None,
+        # A repair closes the entire resulting view. With native batches, find mutable data
+        # directory changes before spending time closing unrelated external metadata.
+        early_repair = self._closing_links is not None or (
+            self._defer_regular_metadata and self._closing_membership is not None
         )
+        changed = self._census.unwitnessed.copy()
+        if not changed or not early_repair:
+            changed |= self._verify_directories(unavailable, stop_on_change=early_repair)
+        # A directory repair closes every retained alias against the repaired view. Avoid
+        # checking those same names first against a view that is already known to be stale.
+        if not changed:
+            changed = self._changed_links(
+                self._census.groups.values(), unavailable, verify_at_binding=verify_at_binding
+            )
         if self._scratch is not None and not self._saw_scratch:
             raise ValueError("Alias inventory did not traverse the bound scratch directory.")
         if changed:

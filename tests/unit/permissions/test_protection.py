@@ -1859,6 +1859,42 @@ def test_alias_inventory_reuses_only_current_peers_outside_the_repair(
         assert visits == 1
 
 
+def test_alias_inventory_closes_external_name_after_an_unrelated_repair(tmp_path, monkeypatch):
+    """Check every external name exactly once after an unrelated directory rename settles."""
+    workspace, metadata = tmp_path / "workspace", tmp_path / "metadata"
+    busy = workspace / "busy"
+    pending = busy / "pending"
+    pending.mkdir(parents=True)
+    metadata.mkdir()
+    source, peer = workspace / "source", metadata / "peer"
+    source.touch()
+    peer.hardlink_to(source)
+    lstat = os.lstat
+    checks = []
+
+    def observe_closed_name(path, *args, **kwargs):
+        """Record whether the external name is checked after repair begins."""
+        if path == str(peer):
+            checks.append(path)
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", observe_closed_name)
+    with HardlinkInventory.open(float("inf")) as inventory:
+
+        def capture():
+            """Rename an ordinary directory after the opening census."""
+            inventory.scan((workspace,))
+            inventory.search((metadata,))
+            pending.rename(busy / "published")
+            os.utime(busy, (0, 0))
+
+        inventory.capture(capture)
+        [(names, visible, complete, _)] = inventory.groups()
+        assert tuple(names) == (str(source), str(peer))
+        assert visible == 1 and complete
+    assert checks == [str(peer)]
+
+
 @pytest.mark.parametrize("mode", ["all", "fallback", "visible-at-binding", "all-at-binding"])
 def test_alias_inventory_batches_only_required_no_follow_checks(tmp_path, monkeypatch, mode):
     """An exact batch keeps all external names and preserves the scalar fallback."""
