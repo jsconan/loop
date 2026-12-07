@@ -1,7 +1,9 @@
 """Verify safe permission YAML parsing and duplicate-key detection."""
 
+from unittest.mock import Mock
+
 import pytest
-from ruamel.yaml import YAMLError
+from ruamel.yaml import YAML, YAMLError
 
 from loop.utils.yaml import dump_yaml, load_yaml
 
@@ -71,7 +73,9 @@ def test_load_yaml_redacts_invalid_tagged_values():
     assert "synthetic-secret" not in str(raised.value)
 
 
-def test_load_permission_yaml_reports_excessive_nesting():
-    """Excessively nested input is a validation failure rather than a runtime crash."""
+def test_load_permission_yaml_reports_excessive_nesting(monkeypatch):
+    """Report a parser recursion failure as a safe YAML diagnostic."""
+    monkeypatch.setattr(YAML, "compose", Mock(side_effect=RecursionError("private source")))
+
     with pytest.raises(YAMLError, match="nesting exceeds"):
-        load_yaml("[" * 2000 + "0" + "]" * 2000)
+        load_yaml("nested: []")

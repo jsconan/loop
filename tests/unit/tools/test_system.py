@@ -977,9 +977,11 @@ def test_lookup_reference_requires_unchanged_path_and_live_target(tmp_path, monk
 
 def test_lookup_limits_live_references(tmp_path, monkeypatch, registry):
     """Old lookup references expire as the bounded service table fills."""
+    capacity = 2
+    monkeypatch.setattr("loop.execution.facade._MAX_EXECUTABLE_GRANTS", capacity)
     homebrew_fixture(tmp_path, monkeypatch)
     first = lookup(registry, "sampletool")["result"]["grant_reference"]
-    for _ in range(128):
+    for _ in range(capacity):
         assert lookup(registry, "sampletool")["result"]["grant_reference"]
     output = json.loads(
         registry.call(

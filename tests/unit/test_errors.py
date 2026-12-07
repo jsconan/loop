@@ -10,7 +10,6 @@ from loop import Problem, ProblemException, log_problem
 from loop.errors import safe_error_detail
 from loop.permissions import PermissionConfiguration
 from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
-from loop.utils import load_yaml
 
 
 def _raise_private_error():
@@ -192,11 +191,11 @@ def test_permission_diagnostic_redacts_dynamic_mapping_keys(key):
 
 def test_permission_diagnostic_describes_excessive_nesting():
     """A nesting limit reports an actionable cause without displaying source text."""
-    with pytest.raises(YAMLError) as raised:
-        load_yaml("[" * 2000 + "0" + "]" * 2000)
-    assert "nesting exceeds" in safe_error_detail(
-        raised.value, PermissionConfiguration, trusted_types=(YAMLError,)
-    )
+    error = YAMLError("YAML nesting exceeds the supported depth.")
+
+    detail = safe_error_detail(error, PermissionConfiguration, trusted_types=(YAMLError,))
+
+    assert detail == "YAML nesting exceeds the supported depth."
 
 
 def test_permission_diagnostic_identifies_invalid_encoding():

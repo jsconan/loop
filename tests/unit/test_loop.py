@@ -2313,9 +2313,11 @@ def test_new_message_cancels_unstarted_recovery_tools_and_confirms_uncertain_ret
 @pytest.mark.parametrize("synchronous", [False, True])
 @pytest.mark.parametrize("boundary", ["stopped", "max_turns", "recovery_required"])
 def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
-    tmp_path, synchronous, boundary, edit_pending
+    tmp_path, monkeypatch, synchronous, boundary, edit_pending
 ):
     """Recovery commands bypass parked input without losing or duplicating accepted messages."""
+    capacity = 3
+    monkeypatch.setattr("loop.conversation.controller._QUEUE_CAPACITY", capacity)
     source = MagicMock(spec=ConsoleInteraction)
     source.response_context.side_effect = nullcontext
     controller = SessionController(source)
@@ -2327,7 +2329,6 @@ def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
     started, recovery_wait, complete = (asyncio.Event() for _ in range(3))
     release = Event() if synchronous else asyncio.Event()
     prompt_count = 0
-    capacity = 16
     expected = [f"queued {index}" for index in range(capacity)]
     recovery_inputs = []
 
