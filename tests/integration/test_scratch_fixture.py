@@ -41,6 +41,27 @@ def run_scratch_probe(root, *, temporary=False):
     )
 
 
+def test_isolated_child_import_leaves_no_bytecode(tmp_path):
+    """Python children in the isolated test environment do not cache imports."""
+    (tmp_path / "bytecode_probe.py").write_text("value = 7\n", encoding="utf-8")
+    cache = tmp_path / "bytecode"
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            f"pycache_prefix={cache}",
+            "-c",
+            "from bytecode_probe import value; assert value == 7",
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=10,
+    )
+
+    assert not cache.exists()
+
+
 def test_interrupted_shebang_fixture_never_creates_workspace_files(tmp_path):
     """A killed test with whitespace in scratch leaves its workspace untouched."""
     root = tmp_path / "private scratch"

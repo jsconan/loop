@@ -653,7 +653,7 @@ def main():
     authority, entry = uninstall_authority(ROOT / "management.json")
     # Remove only the ordinary pip-installed application. Its protected retained owner is untouched.
     subprocess.run(
-        [sys.executable, "-I", "-m", "pip", "--isolated", "uninstall", "--yes", "loop"],
+        [sys.executable, "-I", "-B", "-m", "pip", "--isolated", "uninstall", "--yes", "loop"],
         check=True,
         timeout=60,
     )
@@ -763,7 +763,7 @@ def test_installed_app_management_requires_real_consent_and_authentication(tmp_p
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         pytest.fail("Run this opt-in lifecycle test with pytest -s from a real terminal")
     pip = subprocess.run(
-        [sys.executable, "-I", "-m", "pip", "--version"],
+        [sys.executable, "-I", "-B", "-m", "pip", "--version"],
         capture_output=True,
         text=True,
         timeout=10,

@@ -71,7 +71,7 @@ def stall():
     os.close(fd)
 with supervision.guard_client_disconnect(connection) as spawn_returned:
     code = "from pathlib import Path;Path(%r).write_text('executed')" % sys.argv[5]
-    process = subprocess.Popen([sys.executable, "-I", "-c", code], preexec_fn=stall,
+    process = subprocess.Popen([sys.executable, "-I", "-B", "-c", code], preexec_fn=stall,
                                start_new_session=True, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
     spawn_returned.set()
@@ -140,7 +140,7 @@ connection.sendall(b'X')
     process = None
     try:
         process = subprocess.Popen(
-            [sys.executable, "-I", "-c", code, str(sender.fileno()), str(os.getpid())],
+            [sys.executable, "-I", "-B", "-c", code, str(sender.fileno()), str(os.getpid())],
             pass_fds=(sender.fileno(),),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -212,6 +212,7 @@ def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(
                 "--property=SendSIGKILL=yes",
                 sys.executable,
                 "-I",
+                "-B",
                 str(source),
                 str(Path(supervision.__file__).resolve().parents[4]),
                 str(socket_path),

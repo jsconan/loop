@@ -60,7 +60,7 @@ make test-integration     # portable integration; native qualification is opt-in
 make test-all             # architecture, unit and integration tests with strict coverage
 ```
 
-`make test`, `make test-unit`, and `make test-all` write `.coverage` in the checkout by default. The unit target uses up to eight local pytest-xdist workers and requires 100% statement and branch coverage after combining their data. Each case owns its fixtures and filesystem output. On Linux unit tests can use an available private `XDG_RUNTIME_DIR` when no temporary location was selected. Set `LOOP_TEST_SCRATCH_ROOT` to an existing private directory to select fixture storage explicitly.
+`make test`, `make test-unit`, and `make test-all` write `.coverage` in the checkout by default. The unit target uses up to eight local pytest-xdist workers and requires 100% statement and branch coverage after combining their data. Each case owns its fixtures and filesystem output. Test subprocesses inherit disabled Python bytecode writes. Use `-B` when launching Python with isolated mode or an explicit environment that omits `PYTHONDONTWRITEBYTECODE`. On Linux unit tests can use an available private `XDG_RUNTIME_DIR` when no temporary location was selected. Set `LOOP_TEST_SCRATCH_ROOT` to an existing private directory to select fixture storage explicitly.
 
 Run the unit suite directly from the prepared environment. Pass normal pytest options to select tests or adjust the output.
 

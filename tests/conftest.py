@@ -236,6 +236,7 @@ def isolated_environment(environment_patch, case_root):
         "PATH": "/usr/bin:/bin",
         "LANG": "C.UTF-8",
         "TZ": "UTC",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "TMPDIR": str(temporary),
         "TEMP": str(temporary),
         "TMP": str(temporary),

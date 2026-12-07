@@ -169,6 +169,7 @@ if os.waitpid(child, 0)[1] != 0:
         [
             sys.executable,
             "-I",
+            "-B",
             "-c",
             code,
             program.hex(),

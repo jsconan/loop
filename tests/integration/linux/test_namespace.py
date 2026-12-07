@@ -146,7 +146,7 @@ print('descriptor-boundary-preserved')
 """
     project = Path(__file__).resolve().parents[3]
     result = subprocess.run(
-        [sys.executable, "-c", code, str(tmp_path)],
+        [sys.executable, "-B", "-c", code, str(tmp_path)],
         capture_output=True,
         text=True,
         check=False,

@@ -348,7 +348,7 @@ if selected.capability_failure().outcome is not SandboxOutcome.INVALID:
     raise RuntimeError('A diagnostic audit veto could produce an unrestricted host offer')
 """
     result = subprocess.run(
-        [sys.executable, "-I", "-c", program, str(native_workspace)],
+        [sys.executable, "-I", "-B", "-c", program, str(native_workspace)],
         capture_output=True,
         text=True,
         check=False,
@@ -411,7 +411,7 @@ finally:
     selected.close()
 """
     result = subprocess.run(
-        [sys.executable, "-I", "-c", program, str(native_workspace)],
+        [sys.executable, "-I", "-B", "-c", program, str(native_workspace)],
         capture_output=True,
         text=True,
         check=False,

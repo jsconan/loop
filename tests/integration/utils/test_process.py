@@ -67,6 +67,7 @@ def detached_pipe_processes():
             [
                 sys.executable,
                 "-I",
+                "-B",
                 "-c",
                 (
                     "import os,sys; os.read(int(sys.argv[1]),1)\n"
@@ -82,7 +83,7 @@ def detached_pipe_processes():
         cleanup.callback(stop_process, writer)
         wake_read.close()
         process = subprocess.Popen(
-            [sys.executable, "-I", "-c", "import os; os.write(1,b'before')"],
+            [sys.executable, "-I", "-B", "-c", "import os; os.write(1,b'before')"],
             stdout=write_pipe,
             stderr=subprocess.PIPE,
             start_new_session=True,
@@ -267,6 +268,7 @@ def test_supervise_process_reaps_native_child_when_reader_start_fails():
         [
             sys.executable,
             "-I",
+            "-B",
             "-c",
             "import os,sys; os.read(int(sys.argv[1]),1)",
             str(blocked_read),
@@ -325,6 +327,7 @@ def test_supervise_process_retains_flushed_short_output_at_timeout(caplog, monke
         [
             sys.executable,
             "-I",
+            "-B",
             "-c",
             (
                 "import os,sys; print('STARTED',flush=True); "
@@ -378,6 +381,7 @@ def test_supervise_process_cancels_retained_pipes_after_leader_exit(caplog, monk
         [
             sys.executable,
             "-I",
+            "-B",
             "-c",
             (
                 "import os,sys\n"
@@ -499,7 +503,7 @@ else:
 os._exit(0)
 """
     process = subprocess.Popen(
-        [sys.executable, "-I", "-c", source],
+        [sys.executable, "-I", "-B", "-c", source],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -578,7 +582,7 @@ else:
 os._exit(0)
 """
     process = subprocess.Popen(
-        [sys.executable, "-I", "-c", source],
+        [sys.executable, "-I", "-B", "-c", source],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -665,6 +669,7 @@ def test_stale_group_identifier_reuse_cannot_signal_an_unrelated_sentinel(monkey
         [
             sys.executable,
             "-I",
+            "-B",
             "-c",
             "import os,sys; os.read(int(sys.argv[1]),1)",
             str(blocked_read),

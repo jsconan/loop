@@ -1909,7 +1909,9 @@ def test_public_terminal_preserves_file_network_signal_and_descriptor_isolation(
         ipc_listener.bind(str(unix_path))
         ipc_listener.listen(1)
         ipc_listener.settimeout(0.1)
-        host_child = subprocess.Popen([sys.executable, "-I", "-c", "import time;time.sleep(30)"])
+        host_child = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", "import time;time.sleep(30)"]
+        )
         try:
             script = (
                 "import os,signal,socket\n"
