@@ -456,7 +456,7 @@ def test_linux_backend_does_not_reuse_advisory_evidence_without_a_live_name(
         "current",
         "removed",
         "single",
-        "changed",
+        "stale-inode",
         "aliased",
         "guarded",
         "unrelated",
@@ -502,8 +502,6 @@ def test_new_linux_backend_validates_a_saved_review_witness(backend, tmp_path, m
         name.unlink()
     elif case == "single":
         outside.unlink()
-    elif case == "changed":
-        name.chmod(0o600)
     elif case == "aliased":
         moved = nested.rename(tmp_path / "outside-directory")
         nested.symlink_to(moved, target_is_directory=True)
@@ -517,26 +515,32 @@ def test_new_linux_backend_validates_a_saved_review_witness(backend, tmp_path, m
     elif case == "peer-moved":
         initial = name.stat()
         external.rename(nested / "arrived")
+        os.utime(nested, (0, 0))
         current = name.stat()
         assert (initial.st_ino, initial.st_nlink, initial.st_ctime_ns) == (
             current.st_ino,
             current.st_nlink,
             current.st_ctime_ns,
         )
-    elif case in {"outside-hint", "protected-hint"}:
+    elif case in {"outside-hint", "protected-hint", "stale-inode"}:
         location = runtime / "user" / str(os.getuid()) / ".loop"
         cache = next(location.glob("hardlink-review-*.json"))
         state = json.loads(cache.read_text())
-        state[1] = str(outside if case == "outside-hint" else workspace / "AGENTS.md")
+        if case == "stale-inode":
+            state[2][-1] -= 1  # Store a different inode change time without waiting for a tick.
+        else:
+            state[1] = str(outside if case == "outside-hint" else workspace / "AGENTS.md")
         cache.write_text(json.dumps(state))
     fresh = linux.LinuxNativeBackend(tmp_path / "management.json")
     fresh.backend_options = backend.backend_options
     prepared = Mock(wraps=linux.prepare_paths)
     monkeypatch.setattr(linux, "prepare_paths", prepared)
 
-    assert fresh.inferred_options(request) == (
+    options = fresh.inferred_options(request)
+
+    assert options == (
         ("shared_dependencies",)
-        if case in {"current", "changed", "unrelated", "outside-hint", "protected-hint"}
+        if case in {"current", "stale-inode", "unrelated", "outside-hint", "protected-hint"}
         else ()
     )
     assert prepared.call_count == (0 if case in {"current", "unrelated"} else 1)

@@ -43,6 +43,7 @@ def macos_environment(monkeypatch, tmp_path, request, portable_directory_invento
     local_root.mkdir(mode=0o700)
     monkeypatch.setattr(macos_backend, "_PRIVATE_TEMP_ROOT", tmp_path.parent)
     monkeypatch.setattr(macos_backend, "_PACKAGE_CA_BUNDLES", ())
+    monkeypatch.setattr(macos_backend, "installed_paths", lambda _platform: ())
     original_stat = Path.stat
 
     def fake_volume_stat(path, *args, **kwargs):

@@ -75,7 +75,7 @@ from ..execution.sandbox.helpers import logical_private_name
 
 @pytest.fixture(autouse=True)
 def logical_policy_names(monkeypatch, tmp_path):
-    """Keep fixture storage ancestry separate from protected policy components."""
+    """Keep fixture storage independent of host ancestors and runtime read roots."""
 
     def logical(path):
         """Preserve protected components inside this case's logical roots."""
@@ -84,6 +84,10 @@ def logical_policy_names(monkeypatch, tmp_path):
     monkeypatch.setattr("loop.execution.facade.is_protected_external_read", logical)
     monkeypatch.setattr("loop.execution.sandbox.linux.paths.is_protected_external_read", logical)
     monkeypatch.setattr("loop.execution.sandbox.macos.backend.is_protected_external_read", logical)
+    system_roots = tuple(
+        root for root in macos_backend._SYSTEM_READ_ROOTS if not tmp_path.is_relative_to(root)
+    )
+    monkeypatch.setattr(macos_backend, "_SYSTEM_READ_ROOTS", system_roots)
 
 
 class ApprovingInteraction:

@@ -67,7 +67,7 @@ def test_native_workspace_view_requires_kernel_support(
     assert outputs.output_view_available() is supported
 
 
-def test_directory_rules_grant_only_literal_unprotected_output(bound):
+def test_directory_rules_grant_only_literal_unprotected_output(bound, monkeypatch):
     """Ignore language could describe ordinary files and protected source as well."""
     request, scratch = bound
     manifest = request.workspace / ".agentignore"
@@ -76,6 +76,8 @@ def test_directory_rules_grant_only_literal_unprotected_output(bound):
         encoding="utf-8",
     )
     manifest.chmod(0o664)
+    group = manifest.stat().st_gid
+    monkeypatch.setattr(outputs.os, "getgid", lambda: group)
     request = replace(request, hard_denied_paths=(request.workspace / "blocked",))
 
     with outputs.prepare_output_view(request, scratch) as (guarded, stage):

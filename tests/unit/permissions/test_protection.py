@@ -289,6 +289,7 @@ def test_metadata_source_cannot_complete_a_group_from_a_different_inode_state(tm
     with HardlinkInventory.open(float("inf")) as inventory:
         inventory.scan((view,))
         visible.write_text("updated inode")
+        os.utime(visible, (0, 0))
         inventory.search((cache,))
         with pytest.raises(ValueError, match="Alias inventory requires fresh path classification"):
             inventory.verify()
@@ -432,6 +433,7 @@ def test_metadata_sources_require_canonical_stable_directories(tmp_path, monkeyp
                 replace_child()
             elif phase == "source-membership":
                 (source / "other").write_text("ordinary")
+                os.utime(source, (0, 0))
 
     def replace_opened_directory(path, flags, **kwargs):
         """Replace a child between observing and opening its directory entry."""
@@ -1162,6 +1164,7 @@ def test_alias_inventory_rechecks_live_directory_membership(
             or (change == "repeated-outputs" and len(visits) <= 5)
         ):
             (scratch / f"output-{len(visits)}").mkdir()
+            os.utime(scratch, (len(visits), len(visits)))
         elif len(visits) == 1:
             if change == "new-root":
                 scratch.rename(tmp_path / "retired")
@@ -1173,6 +1176,7 @@ def test_alias_inventory_rechecks_live_directory_membership(
                 else:
                     source.touch()
                     alias.hardlink_to(source)
+                os.utime(scratch, (1, 1))
 
     output = scratch / "output"
     source = output / "source"
@@ -1221,6 +1225,7 @@ def test_advisory_group_requires_live_opening_evidence(tmp_path, monkeypatch, ch
         _, _, _, details = next(scan.groups())
         if change == "directory":
             (directory / "new").touch()
+            os.utime(directory, (0, 0))
         elif change == "missing":
             lstat = Path.lstat
 
@@ -1296,6 +1301,7 @@ def test_alias_inventory_reconciles_ordinary_output_changes_without_rescanning(
             updates += 1
             staging.write_text(str(updates))
             staging.replace(output)
+            os.utime(writer, (updates, updates))
 
     monkeypatch.setattr(os, "scandir", publish_during_capture)
     monkeypatch.setattr(
@@ -1360,8 +1366,10 @@ def test_alias_inventory_repairs_topology_without_rescanning_unrelated_roots(
             visits += 1
             if topology not in {"move-before-descent", "replace-before-descent"}:
                 name = name.rename(busy / f"generation-{visits}")
+                os.utime(busy, (visits, visits))
                 if topology == "split-observation":
                     source.write_text(f"generation-{visits}")
+                    os.utime(source, (visits, visits))
         elif not visits and os.path.samestat(writer, observed):
             if topology == "move-before-descent":
                 name = name.rename(busy / "generation-1")
@@ -1416,6 +1424,7 @@ def test_alias_inventory_reuses_verified_children_during_root_topology_churn(
         if os.path.samestat(quiet_identity, os.fstat(descriptor)):
             visits += 1
             name = name.rename(workspace / f"generation-{visits}")
+            os.utime(workspace, (visits, visits))
 
     monkeypatch.setattr(os, "scandir", publish_during_census)
     monkeypatch.setattr(
@@ -1469,6 +1478,7 @@ def test_alias_inventory_reuses_renamed_subtree_and_rechecks_peers(tmp_path, mon
         nonlocal branch, moves
         moves += 1
         branch = branch.rename(workspace / f"published-output-generation-{moves}")
+        os.utime(workspace, (moves, moves))
 
     @contextmanager
     def publish_during_census(descriptor):
@@ -1506,7 +1516,7 @@ def test_alias_inventory_reuses_renamed_subtree_and_rechecks_peers(tmp_path, mon
                     previous.mkdir()
         return open_directory(path, flags, *args, **kwargs)
 
-    def update_link_at_current_path(path):
+    def update_link_at_current_path(path, *args, **kwargs):
         """Change a known shared inode when Loop rechecks the relocated names."""
         nonlocal linked_changed
         if (
@@ -1517,7 +1527,8 @@ def test_alias_inventory_reuses_renamed_subtree_and_rechecks_peers(tmp_path, mon
         ):
             linked_changed = True
             stable.write_text("updated shared inode")
-        return lstat(path)
+            os.utime(stable, (0, 0))
+        return lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "scandir", publish_during_census)
     monkeypatch.setattr(os, "open", open_after_rename)
@@ -1565,6 +1576,7 @@ def test_alias_inventory_rescans_renamed_subtree_when_its_evidence_changes(
     def add_peer():
         """Add a new alias under an existing descendant of the moved directory."""
         (after / "contents/new-peer").hardlink_to(stable)
+        os.utime(after / "contents", (0, 0))
 
     @contextmanager
     def publish_during_census(descriptor):
@@ -1577,6 +1589,7 @@ def test_alias_inventory_rescans_renamed_subtree_when_its_evidence_changes(
             visits += 1
         if not published and os.path.samestat(later_identity, current):
             before.rename(after)
+            os.utime(workspace, (0, 0))
             published = True
             if change == "add":
                 add_peer()
@@ -1645,8 +1658,10 @@ def test_alias_inventory_reuses_newly_verified_children_on_a_second_repair(tmp_p
             if quiet_visits == 1:
                 new_branch.mkdir(parents=True)
                 (workspace / "output").mkdir()
+                os.utime(workspace, (1, 1))
             elif quiet_visits == 3:
                 (workspace / "output").rename(renamed)
+                os.utime(workspace, (2, 2))
 
     monkeypatch.setattr(os, "scandir", publish_during_closing_check)
     assert inspect_hardlink_aliases((workspace,), float("inf")) == {}
@@ -1677,6 +1692,7 @@ def test_alias_inventory_closes_new_child_evidence_before_reusing_it(tmp_path, m
             yield entries
         if os.path.samestat(quiet_identity, current) and not published:
             leaf.mkdir(parents=True)
+            os.utime(workspace, (0, 0))
             if detach:
                 names[0].touch()
                 names[1].hardlink_to(names[0])
@@ -1685,14 +1701,15 @@ def test_alias_inventory_closes_new_child_evidence_before_reusing_it(tmp_path, m
             revised = True
             names[0].touch()
             names[1].hardlink_to(names[0])
+            os.utime(leaf, (0, 0))
 
-    def detach_at_alias_check(path):
+    def detach_at_alias_check(path, *args, **kwargs):
         """Remove a provisional tree after its directory checks have already passed."""
         nonlocal revised
         if detach and published and not revised and path in spellings:
             revised = True
             incoming.rename(tmp_path / "retired")
-        return lstat(path)
+        return lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "scandir", publish_during_capture)
     monkeypatch.setattr(os, "lstat", detach_at_alias_check)
@@ -1825,6 +1842,7 @@ def test_alias_inventory_reuses_only_current_peers_outside_the_repair(
             visits += 1
             if visits == 1:
                 original_directory.rename(busy / "published")
+                os.utime(busy, (0, 0))
 
     monkeypatch.setattr(os, "scandir", publish_during_repair)
     observed = inspect_hardlink_aliases((view, later), float("inf"))
@@ -1870,6 +1888,7 @@ def test_alias_inventory_rechecks_changes_during_scoped_repair(tmp_path, monkeyp
             yield entry
             if not written and entry.name in {source.name, peer.name}:
                 source.write_text("updated inode")
+                os.utime(source, (0, 0))
                 written = True
 
     @contextmanager
@@ -1892,6 +1911,7 @@ def test_alias_inventory_rechecks_changes_during_scoped_repair(tmp_path, monkeyp
                 yield entries
         if os.path.samestat(later_identity, details) and observations == 1:
             directory.rename(busy / "published")
+            os.utime(busy, (0, 0))
 
     def remove_on_reopen(path, flags, *args, **kwargs):
         """Retire the nested repair root after Loop selects it for a repair."""
@@ -1957,6 +1977,7 @@ def test_alias_inventory_refreshes_metadata_only_peers_when_their_group_changes(
             visits += 1
             if visits == 1:
                 output.rename(busy / "published")
+                os.utime(busy, (0, 0))
 
     monkeypatch.setattr(os, "scandir", publish_after_scan)
     with HardlinkInventory.open(float("inf")) as inventory:

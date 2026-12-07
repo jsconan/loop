@@ -288,6 +288,8 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
         private.mkdir(mode=0o775)
         private.chmod(0o775)
         source = source.rename(private / source.name)
+        alternate.mkdir(mode=0o700)
+        (alternate / "package").hardlink_to(source)
     if case == "shared-write-home":
         account.chmod(0o770)
     if case == "writable-parent":
@@ -336,7 +338,14 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
             prepare_paths(request, scratch)
     assert source.stat().st_nlink == (
         3
-        if case in {"several-installations", "scoped-sources", "protected-storage", "third-name"}
+        if case
+        in {
+            "private-ancestor-peer",
+            "several-installations",
+            "scoped-sources",
+            "protected-storage",
+            "third-name",
+        }
         else 2
     )
 
@@ -494,6 +503,7 @@ def test_advisory_link_review_rechecks_a_changed_opening_witness(bound, tmp_path
             yield entries
         if not updated and os.path.samestat(os.fstat(descriptor), identity):
             name.write_text("longer current content")
+            os.utime(name, (0, 0))
             updated = True
 
     monkeypatch.setattr(os, "scandir", observe)
@@ -564,6 +574,7 @@ def test_linux_hardlink_binding_requires_the_current_inventory_identity(binding,
     original = file.stat()
     if case == "changed":
         file.write_text("changed after inspection")
+        os.utime(file, (0, 0))
         expected = "Linux bound mount source changed"
     else:
         monkeypatch.setattr(os, "readlink", Mock(return_value=str(parent / "peer")))
@@ -885,6 +896,7 @@ def test_prepare_paths_classifies_again_after_live_membership_change(
                 path.mkdir()
             else:
                 path.touch()
+                os.utime(path.parent, (0, 0))
 
     monkeypatch.setattr(os, "scandir", scandir)
     request = create(

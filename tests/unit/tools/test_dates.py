@@ -3,6 +3,8 @@
 import asyncio
 import json
 from datetime import UTC, datetime
+from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -72,7 +74,6 @@ def test_clock_defaults_and_nullable_schema(monkeypatch, selector, asynchronous)
         (0, "-03:30", "21:00:00", "-03:30", None),
         (0, "UTC", "00:30:00", "+00:00", "UTC"),
         (0, "GMT", "00:30:00", "+00:00", "GMT"),
-        (0, "PRC", "08:30:00", "+08:00", "PRC"),
     ],
 )
 def test_clock_converts_one_instant_and_leaves_its_default(
@@ -97,6 +98,22 @@ def test_clock_converts_one_instant_and_leaves_its_default(
     assert timestamp["timezone"] == zone
     assert calls == [instant]
     assert json.loads(registry.call("get_current_datetime", "{}"))["result"]["timezone"] == "UTC"
+
+
+def test_clock_accepts_an_unambiguous_timezone_alias(monkeypatch):
+    """An unambiguous alias provided by the timezone database retains its input name."""
+    lookup = Mock(return_value=ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr("loop.utils.dates.ZoneInfo", lookup)
+    monkeypatch.setattr(
+        "loop.tools.dates.utc_now", lambda: datetime(2026, 10, 25, 0, 30, tzinfo=UTC)
+    )
+    registry = ToolRegistry([get_current_datetime])
+
+    result = json.loads(registry.call("get_current_datetime", '{"timezone":"PRC"}'))
+
+    assert result["result"]["timezone"] == "PRC"
+    assert result["result"]["datetime"] == "2026-10-25T08:30:00+08:00"
+    lookup.assert_called_with("PRC")
 
 
 @pytest.mark.parametrize(
