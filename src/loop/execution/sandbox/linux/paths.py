@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from ..contracts import SandboxRequest
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_ACCESS_ACL = "system.posix_acl_access"
 _POINTER_BYTES = struct.calcsize("P")
 _COMPACT_HARDLINK_MOUNTS_ABOVE = 128
 _PREFERRED_HARDLINK_MOUNTS = 16
@@ -231,7 +232,7 @@ def _conventional_tmp_source(
             or path.resolve(strict=True) != path
         ):
             raise ValueError("Session temporary subtree is not a private real directory.")
-        for acl in ("system.posix_acl_access", "system.posix_acl_default"):
+        for acl in (_ACCESS_ACL, "system.posix_acl_default"):
             try:
                 value = os.getxattr(descriptor, acl)
             except OSError as error:
@@ -875,32 +876,50 @@ def _inspect_external_aliases(
 
     def denied_peer(path: str, details: os.stat_result, source_root: bool) -> bool:
         """Apply policy and stop at native mount boundaries, including mounted files."""
+        directory = stat.S_ISDIR(details.st_mode)
         # A fresh source walk must establish its own ancestor evidence.
         if source_root:
             require_controlled_source(Path(path), details)
             owner_only.clear()
-        while owner_only and not path.startswith(owner_only[-1]):
-            owner_only.pop()
+        if directory:
+            # Leaves are checked while their admitted parent is still being enumerated.
+            while owner_only and not path.startswith(owner_only[-1]):
+                owner_only.pop()
         if path in mounted_paths or control_entry(path):
             return True
         if (path in denied_paths or path.startswith(denied_descendants)) and request.denies_path(
             Path(path)
         ):
             return True
-        # A group-writable file may witness an inode under independently controlled names.
-        # Group membership alone cannot establish control of a directory's entries.
+        # A same-account, same-group name may supply metadata. The closed census checks
+        # every witness, and the launcher never mounts a metadata source.
         if (details.st_uid not in (0, uid) or (not owner_only and not controlled(details))) and (
             details.st_uid != uid
             or details.st_gid != gid
             or details.st_mode & constants.OTHER_WRITE_MODE_BIT
-            or stat.S_ISDIR(details.st_mode)
         ):
             return True
-        if stat.S_ISDIR(details.st_mode) and not details.st_mode & (stat.S_IXGRP | stat.S_IXOTH):
+        if directory and not details.st_mode & (stat.S_IXGRP | stat.S_IXOTH):
             owner_only.append(path.rstrip("/") + "/")
         return False
 
-    discovered = inventory.search(sources, denied_peer, relevant=relevant, directories=directories)
+    def qualify_directory(descriptor: int, details: os.stat_result) -> bool:
+        """Check that the pinned group-write authority has no extended access list."""
+        if owner_only or controlled(details):
+            return True
+        try:
+            os.getxattr(descriptor, _ACCESS_ACL)
+        except OSError as error:
+            return error.errno == errno.ENODATA
+        return False
+
+    discovered = inventory.search(
+        sources,
+        denied_peer,
+        qualify_directory=qualify_directory,
+        relevant=relevant,
+        directories=directories,
+    )
     if mounted:
         for names, visible, complete, _ in inventory.groups():
             if (

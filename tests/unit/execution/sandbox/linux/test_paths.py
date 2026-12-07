@@ -233,7 +233,11 @@ def test_prepare_paths_reclassifies_renamed_subtree_at_protected_destination(
         ("approved", None),
         ("public-storage", None),
         ("owner-only-traversal", None),
-        ("account-group-peer", "names outside the verified scope"),
+        ("account-group-peer", None),
+        ("other-group-directory", "names outside the verified scope"),
+        ("group-directory-acl", "names outside the verified scope"),
+        ("group-directory-acl-unavailable", "names outside the verified scope"),
+        ("group-directory-private-peer", "names outside the verified scope"),
         ("account-group-file", None),
         ("private-ancestor-peer", None),
         ("several-installations", None),
@@ -262,10 +266,11 @@ def test_prepare_paths_reclassifies_renamed_subtree_at_protected_destination(
 def test_account_peers_check_native_policy_without_becoming_a_mount(
     bound, tmp_path, monkeypatch, case, refusal
 ):
-    """A complete approved group supplies one immutable workspace entry; uncertain peers refuse."""
+    """Verify ordinary account peer names and refuse protected or uncertain peer evidence."""
     create, workspace, scratch = bound
     account = tmp_path / "account"
-    account.mkdir(mode=0o755)
+    account.mkdir()
+    account.chmod(0o755)
     storage = account / ("AGENTS.md/store" if case == "protected-source-ancestor" else "storage")
     storage.mkdir(mode=0o700, parents=True)
     source = storage / ("AGENTS.md" if case == "protected-file" else "package")
@@ -281,8 +286,27 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
         (alternate / "package").hardlink_to(source)
     if case in {"public-storage", "other-group-peer", "public-write-peer", "account-group-file"}:
         storage.chmod(0o755)
-    if case == "account-group-peer":
+    if case in {
+        "account-group-peer",
+        "other-group-directory",
+        "group-directory-acl",
+        "group-directory-acl-unavailable",
+        "group-directory-private-peer",
+    }:
         storage.chmod(0o775)
+        if case in {"group-directory-acl", "group-directory-acl-unavailable"}:
+            acl = (
+                Mock(return_value=b"extended ACL")
+                if case == "group-directory-acl"
+                else Mock(side_effect=OSError(errno.EACCES, "ACL unavailable"))
+            )
+        else:
+            acl = Mock(side_effect=OSError(errno.ENODATA, "no extended ACL"))
+        monkeypatch.setattr(linux_paths.os, "getxattr", acl)
+    if case == "group-directory-private-peer":
+        private_peer = storage / ".loop"
+        private_peer.mkdir(mode=0o700)
+        (private_peer / "package").hardlink_to(source)
     if case == "private-ancestor-peer":
         private = storage / "cache"
         private.mkdir(mode=0o775)
@@ -301,8 +325,15 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
         "owner-only-traversal",
     }:
         source.chmod(0o664)
-    if case in {"account-group-peer", "account-group-file", "other-group-peer"}:
-        account_group = source.stat().st_gid + int(case == "other-group-peer")
+    if case in {
+        "account-group-peer",
+        "account-group-file",
+        "other-group-peer",
+        "other-group-directory",
+    }:
+        account_group = source.stat().st_gid + int(
+            case in {"other-group-peer", "other-group-directory"}
+        )
         monkeypatch.setattr(linux_paths.os, "getgid", lambda: account_group)
     if case == "public-write-peer":
         source.chmod(0o666)
@@ -345,6 +376,7 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
             "scoped-sources",
             "protected-storage",
             "third-name",
+            "group-directory-private-peer",
         }
         else 2
     )

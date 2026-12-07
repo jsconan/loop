@@ -1237,6 +1237,7 @@ class HardlinkInventory:
         sources: tuple[Path, ...],
         denied_peer: Callable[[str, os.stat_result, bool], bool] | None = None,
         *,
+        qualify_directory: Callable[[int, os.stat_result], bool] | None = None,
         relevant: Callable[[str], bool] | None = None,
         directories: frozenset[str] | None = None,
     ) -> frozenset[str]:
@@ -1253,6 +1254,8 @@ class HardlinkInventory:
             denied_peer (Callable[[str, os.stat_result, bool], bool] | None): Additional path
                 and mount exclusions using the canonical spelling, pinned traversal metadata
                 and whether the traversal is starting at an approved source root.
+            qualify_directory (Callable[[int, os.stat_result], bool] | None): Check the
+                opened directory's authority before reading its entries.
             relevant (Callable[[str], bool] | None): Select visible names that need a complete
                 group. Defaults to all visible names.
             directories (frozenset[str] | None): Optional priority directories and their
@@ -1318,7 +1321,9 @@ class HardlinkInventory:
                 if state[:5] != _inventory_state(expected)[:5]:
                     raise _AliasInventoryChanged("Alias inventory directory changed.")
                 key = before.st_dev, before.st_ino
-                if key in seen:
+                if key in seen or (
+                    qualify_directory is not None and not qualify_directory(descriptor, before)
+                ):
                     return False
                 seen.add(key)
                 prefix = directory.rstrip("/") + "/"

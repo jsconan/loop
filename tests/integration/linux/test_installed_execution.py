@@ -2300,7 +2300,7 @@ def test_public_external_python_library_runs_from_a_hardlinked_read_root(
 def test_native_approved_account_links_keep_shared_files_read_only(
     installation, public, native_directory
 ):
-    """The installed receiver verifies several account names and mounts only the workspace name."""
+    """Verify group-writable metadata roots and keep protected aliases fail-closed."""
     from loop.sandbox_catalog import hardlink_source_paths
 
     backend, generation = installation
@@ -2309,7 +2309,7 @@ def test_native_approved_account_links_keep_shared_files_read_only(
     workspace = public[1]
     scratch = native_directory(Path("/tmp"))
     fixture = native_directory(sources[0])
-    fixture.chmod(0o700)
+    fixture.chmod(0o750)
     first_store = fixture / "first-store"
     second_store = fixture / "second-store"
     first_store.mkdir()
@@ -2321,12 +2321,19 @@ def test_native_approved_account_links_keep_shared_files_read_only(
     shared.chmod(0o664)
     peer = second_store / "dependency.dat"
     peer.hardlink_to(shared)
+    retired = fixture / ".loop"
+    retired.mkdir(mode=0o700)
+    (retired / "dependency.dat").hardlink_to(shared)
+    archive = fixture / "archive"
     (fixture / "sibling").write_text("outside")
-    (workspace / "dependency.dat").hardlink_to(shared)
+    local = workspace / "dependency.dat"
+    local.hardlink_to(shared)
+    identity = local.stat()
     source = (
         f"test ! -e {shlex.quote(str(fixture / 'sibling'))} || exit 3; "
         f"test ! -e {shlex.quote(str(shared))} || exit 4; "
         f"test ! -e {shlex.quote(str(peer))} || exit 6; "
+        f"test ! -e {shlex.quote(str(archive))} || exit 7; "
         "if (printf edit > dependency.dat) 2>/dev/null; then exit 5; fi; "
         "cat dependency.dat && printf done > ordinary-output"
     )
@@ -2338,11 +2345,18 @@ def test_native_approved_account_links_keep_shared_files_read_only(
     approved = replace(
         request.with_backend_options(("shared_dependencies",), sources), permission_revision=1
     )
+    protected = backend.run(approved)
+    assert protected.outcome is SandboxOutcome.INVALID and not protected.possible_effects, protected
+    assert not (workspace / "ordinary-output").exists()
+
+    retired.rename(archive)
     result = backend.run(approved)
     assert result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 0, result.detail
     assert result.stdout == "shared dependency"
     assert (workspace / "ordinary-output").read_text() == "done"
-    assert shared.read_text() == "shared dependency" and shared.stat().st_nlink == 3
+    assert shared.read_text() == "shared dependency"
+    assert os.path.samestat(identity, local.stat())
+    assert local.stat().st_nlink == identity.st_nlink == 4
     require_drained(generation)
 
 
