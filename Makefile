@@ -12,13 +12,13 @@ format:
 	uv --no-cache run ruff format .
 
 test: test-architecture
-	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run pytest tests/unit --cov=loop --cov-report=term-missing:skip-covered
+	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run --no-sync pytest tests/unit --cov=loop --cov-report=term-missing:skip-covered
 
 test-architecture:
-	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run pytest tests/architecture
+	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run --no-sync pytest tests/architecture
 
 test-integration:
-	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run pytest tests/integration
+	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run --no-sync pytest tests/integration
 
 test-all:
-	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run pytest tests/architecture tests/unit tests/integration --cov=loop --cov-report=term-missing:skip-covered
+	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run --no-sync pytest tests/architecture tests/unit tests/integration --cov=loop --cov-report=term-missing:skip-covered

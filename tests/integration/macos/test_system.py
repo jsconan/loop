@@ -3071,18 +3071,15 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
         assert not ungranted["ok"], json.dumps(ungranted)
         assert ungranted["problem"]["code"] == "process.nonzero_exit"
         denial = ungranted["problem"]["metadata"]["stderr"]["content"]
-        if full_project:
-            assert uv_name in denial
-        else:
-            denied_paths = {
-                f"make: {uv_name}: No such file or directory",
-                f"make: {uv_name}: Operation not permitted",
-                (
-                    f"  cause: failed to canonicalize path `{Path(sys.prefix).resolve()}/bin/python`: "
-                    "Operation not permitted (os error 1)"
-                ),
-            }
-            assert denied_paths.intersection(denial.splitlines()), denial
+        denied_paths = {
+            f"make: {uv_name}: No such file or directory",
+            f"make: {uv_name}: Operation not permitted",
+            (
+                f"  cause: failed to canonicalize path `{Path(sys.prefix).resolve()}/bin/python`: "
+                "Operation not permitted (os error 1)"
+            ),
+        }
+        assert denied_paths.intersection(denial.splitlines()), denial
         assert not list(scratch.rglob(".coverage"))
         direct_test = (
             "tests/unit/agent/test_runner.py -k prepares_env_interpreter"

@@ -1,9 +1,9 @@
 # Development
 
-Install the development dependencies:
+Install the development dependencies for running checks from source:
 
 ```bash
-uv sync
+uv sync --locked --no-install-project
 ```
 
 Run the test suite and linters:
@@ -14,7 +14,7 @@ make test-integration
 make check
 ```
 
-`make test` runs the portable unit suite with 100% statement and branch coverage. Integration and end-to-end checks live separately under `tests/integration/` and skip unsupported platforms. `make test-all` runs both sets. See [test organization, execution and isolation](../tests/README.md).
+`make test` runs the architecture and portable unit suites with 100% statement and branch coverage for the unit suite. Integration and end-to-end checks live under `tests/integration/` and skip cases when their platform or optional prerequisites are unavailable. `make test-all` runs all three suites. See [test organization, execution and isolation](../tests/README.md).
 
 `make check` runs Ruff lint and formatting checks, checks diff whitespace, and runs Pylint on the source. Run `make format` to apply Ruff formatting.
 

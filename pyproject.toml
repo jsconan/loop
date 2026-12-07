@@ -108,6 +108,7 @@ disable = [
 
 [tool.pytest.ini_options]
 addopts = ["-ra", "-q", "--strict-markers", "--import-mode=importlib", "-p", "no:cacheprovider"]
+pythonpath = ["src", "."]
 markers = [
     "integration: exercises real OS or dependency boundaries in disposable scratch",
     "e2e: exercises public dispatch through permissions and native execution",

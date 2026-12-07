@@ -4,10 +4,13 @@ import importlib
 import os
 import platform
 import secrets
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+_SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src"
 
 
 @pytest.fixture(autouse=True)
@@ -20,6 +23,12 @@ def supported_platform(request):
         pytest.skip("requires Linux")
     if system not in {"Darwin", "Linux"}:
         pytest.skip("native integration checks support macOS and Linux")
+
+
+@pytest.fixture(autouse=True)
+def source_subprocesses(supported_platform, monkeypatch):
+    """Make the checked-out package available to child Python processes outside the repo."""
+    monkeypatch.setenv("PYTHONPATH", str(_SOURCE_ROOT))
 
 
 @pytest.fixture(autouse=True)
