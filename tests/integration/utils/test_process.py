@@ -702,6 +702,7 @@ def test_stale_group_identifier_reuse_cannot_signal_an_unrelated_sentinel(monkey
 
     child.wait.side_effect = reap
     monkeypatch.setattr(process_utils.os, "waitid", waitid, raising=False)
+    monkeypatch.setattr(process_utils.os, "pidfd_open", None, raising=False)
     monkeypatch.setattr(process_utils, "time", SimpleNamespace(monotonic=lambda: 100.0))
     for name, value in (("P_PID", 1), ("WEXITED", 1), ("WNOHANG", 2), ("WNOWAIT", 4)):
         monkeypatch.setattr(process_utils.os, name, value, raising=False)

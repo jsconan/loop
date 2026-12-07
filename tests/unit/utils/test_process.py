@@ -22,9 +22,29 @@ from loop.utils.process import (
     kill_process_group,
     parse_command_line,
     read_bounded_stream,
+    read_ready,
     render_terminal_text,
     supervise_process,
 )
+
+
+@pytest.mark.parametrize("event", [select.POLLIN, select.POLLHUP, select.POLLNVAL])
+def test_read_ready_handles_high_descriptors_and_closed_peers(monkeypatch, event):
+    """Use poll for high descriptors and let the stream consume EOF or I/O errors."""
+    stream = MagicMock()
+    stream.fileno.return_value = 4096
+    poll = MagicMock()
+    poll.poll.return_value = [(4096, event)]
+    monkeypatch.setattr(select, "poll", lambda: poll)
+
+    if event == select.POLLNVAL:
+        with pytest.raises(OSError, match="no longer open") as error:
+            read_ready((stream,), 0.0004)
+        assert error.value.errno == errno.EBADF
+    else:
+        assert read_ready((stream,), 0.0004) == [stream]
+    poll.register.assert_called_once_with(4096, select.POLLIN)
+    poll.poll.assert_called_once_with(1)
 
 
 @pytest.mark.parametrize(
@@ -1257,6 +1277,78 @@ def test_supervise_process_polls_waitid_without_reaping_before_exit(monkeypatch,
     assert capture.status is ProcessCaptureStatus.COMPLETED
     assert process_os.waitid.call_count == 2
     sleep.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "case", ["ready", "cancel", "expired", "unavailable", "reaped", "unconfirmed", "fallback"]
+)
+def test_supervise_process_uses_a_non_reaping_exit_descriptor(monkeypatch, process_os, case):
+    """Use event-driven child exit and close the descriptor before group cleanup and reaping."""
+    from loop.utils import process as process_utils
+
+    process_os.pidfd_open = MagicMock(return_value=11)
+    process_os.P_PIDFD = 3
+    process_os.close = MagicMock()
+    poller = MagicMock()
+    monkeypatch.setattr(process_utils.select, "poll", MagicMock(return_value=poller))
+    monkeypatch.setattr(process_utils.time, "monotonic", lambda: 10)
+    child = MagicMock(pid=123, returncode=0)
+    child.stdout.read.return_value = ""
+    child.stderr.read.return_value = ""
+    cancellation = threading.Event() if case == "cancel" else None
+    process_os.pidfd_open.side_effect = PermissionError() if case == "fallback" else None
+    poller.poll.side_effect = [[], [(11, select.POLLIN)]] if case == "ready" else None
+    if cancellation is not None:
+        poller.poll.side_effect = lambda _: cancellation.set() or []
+    if case == "unavailable":
+        poller.poll.return_value = [(11, select.POLLNVAL)]
+    elif case == "reaped":
+        poller.poll.return_value = [(11, select.POLLIN | select.POLLHUP)]
+    elif case == "unconfirmed":
+        poller.poll.return_value = [(11, select.POLLIN)]
+        process_os.waitid.side_effect = None
+        process_os.waitid.return_value = None
+    elif case == "ready":
+        process_os.waitid.side_effect = None
+        process_os.waitid.return_value = SimpleNamespace(si_pid=child.pid)
+
+    def terminate(process):
+        """Require the original child to remain waitable until cleanup begins."""
+        assert process is child
+        child.wait.assert_not_called()
+        if case != "fallback":
+            process_os.close.assert_any_call(11)
+
+    cleanup = MagicMock(side_effect=terminate)
+    if case == "unavailable":
+        with pytest.raises(OSError, match="exit descriptor became unavailable"):
+            supervise_process(child, 11, terminate=cleanup)
+    elif case in {"reaped", "unconfirmed"}:
+        with pytest.raises(ChildProcessError, match="already reaped|exit could not be verified"):
+            supervise_process(child, 11, terminate=cleanup)
+        cleanup.assert_not_called()
+        child.wait.assert_not_called()
+    else:
+        capture = supervise_process(
+            child, 10 if case == "expired" else 11, terminate=cleanup, cancel_event=cancellation
+        )
+        assert capture.status is {
+            "expired": ProcessCaptureStatus.TIMED_OUT,
+            "cancel": ProcessCaptureStatus.CANCELLED,
+        }.get(case, ProcessCaptureStatus.COMPLETED)
+    process_os.pidfd_open.assert_called_once_with(child.pid)
+    if case == "fallback":
+        process_os.waitid.assert_called_once()
+        poller.register.assert_not_called()
+    else:
+        poller.register.assert_called_once_with(11, select.POLLIN)
+        if case in {"ready", "unconfirmed"}:
+            process_os.waitid.assert_called_once_with(3, 11, 1 | 2 | 4)
+        else:
+            process_os.waitid.assert_not_called()
+        process_os.close.assert_any_call(11)
+        if case == "cancel":
+            poller.poll.assert_called_once_with(10)
 
 
 @pytest.mark.parametrize(

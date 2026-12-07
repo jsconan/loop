@@ -12,9 +12,10 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol, cast
@@ -22,6 +23,37 @@ from typing import Protocol, cast
 from .. import constants
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _DescriptorSource(Protocol):
+    """Represent a borrowed descriptor and its owning stream or socket."""
+
+    def fileno(self) -> int:
+        """Return the borrowed descriptor number."""
+
+
+def read_ready[T: _DescriptorSource](sources: Iterable[T], timeout: float) -> list[T]:
+    """Wait for readable streams without a fixed descriptor number ceiling.
+
+    Args:
+        sources (Iterable[T]): Borrowed streams or sockets with open descriptors.
+        timeout (float): Nonnegative wait duration in seconds.
+
+    Returns:
+        list[T]: Sources ready to read, including EOF and I/O errors.
+
+    Raises:
+        OSError: Polling fails or a descriptor becomes invalid.
+        ValueError: A source is already closed.
+    """
+    readers = {source.fileno(): source for source in sources}
+    poll = select.poll()
+    for descriptor in readers:
+        poll.register(descriptor, select.POLLIN)
+    ready = poll.poll(ceil(timeout * 1000))
+    if any(events & select.POLLNVAL for _, events in ready):
+        raise OSError(errno.EBADF, "A ready source is no longer open.")
+    return [readers[descriptor] for descriptor, _ in ready]
 
 
 def is_finite_deadline(value: object) -> bool:
@@ -183,6 +215,7 @@ class ProvisionalTextOutput:
 
 _SHELL_SYNTAX = frozenset("|;&<>`()$")
 _PROCESS_WAIT_POLL_SECONDS = 0.01
+_PROCESS_EXIT_FD_IDLE_SECONDS = 60.0
 _MACOS_PROCESS_GROUP_PID_CAPACITY = 65536
 _MACOS_PROCESS_GROUP_INSPECTION_PASSES = 8
 _MACOS_PROC_PIDTBSDINFO = 3
@@ -496,9 +529,50 @@ def _wait_for_process_exit(
             except subprocess.TimeoutExpired:
                 continue
 
-    if callable(getattr(os, "waitid", None)) and all(
+    waitid_available = callable(getattr(os, "waitid", None)) and all(
         hasattr(os, name) for name in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
-    ):
+    )
+    open_pidfd = getattr(os, "pidfd_open", None)
+    if callable(open_pidfd) and waitid_available and hasattr(os, "P_PIDFD"):
+        try:
+            descriptor = open_pidfd(process.pid)
+        except OSError:
+            # Older kernels and restricted subprocesses can still use non-reaping waitid.
+            pass
+        else:
+            try:
+                poller = select.poll()
+                poller.register(descriptor, select.POLLIN)
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return ProcessCaptureStatus.CANCELLED
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return ProcessCaptureStatus.TIMED_OUT
+                    window = (
+                        _PROCESS_WAIT_POLL_SECONDS
+                        if cancel_event is not None
+                        else _PROCESS_EXIT_FD_IDLE_SECONDS
+                    )
+                    events = poller.poll(ceil(min(remaining, window) * 1000))
+                    if events:
+                        mask = events[0][1]
+                        if mask & select.POLLHUP:
+                            raise ChildProcessError("Owned process leader was already reaped.")
+                        if mask & select.POLLIN:
+                            status = os.waitid(
+                                os.P_PIDFD,
+                                descriptor,
+                                os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                            )
+                            if status is None or status.si_pid != process.pid:
+                                raise ChildProcessError("Owned process exit could not be verified.")
+                            return ProcessCaptureStatus.COMPLETED
+                        raise OSError("Process exit descriptor became unavailable.")
+            finally:
+                os.close(descriptor)
+
+    if waitid_available:
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return ProcessCaptureStatus.CANCELLED
@@ -561,7 +635,7 @@ def supervise_process(
     """Drain bounded child output and attempt owned-group cleanup before returning.
 
     Observe leader exit without reaping it, then signal the group and wait for its leader before
-    taking the output snapshot. The leader remains waitable until signaling is attempted. A
+    taking the output snapshot. Skip group signaling when the leader is no longer waitable. A
     bounded wait can expire without confirming that the leader was reaped. Give readers a shared
     cleanup interval to reach pipe EOF before asking them to stop. Incomplete draining retains
     unknown discard counts. A reader failure makes an otherwise completed capture unavailable.
@@ -610,6 +684,7 @@ def supervise_process(
     readers = []
     started_readers = []
     setup_complete = False
+    waitable_leader = True
     result = ProcessCapture(ProcessCaptureStatus.UNAVAILABLE)
 
     def drain(index: int) -> None:
@@ -652,7 +727,11 @@ def supervise_process(
                 raise
             started_readers.append(thread)
         setup_complete = True
-        wait_status = _wait_for_process_exit(process, deadline, cancel_event)
+        try:
+            wait_status = _wait_for_process_exit(process, deadline, cancel_event)
+        except ChildProcessError:
+            waitable_leader = False
+            raise
         if wait_status is ProcessCaptureStatus.CANCELLED:
             result = ProcessCapture(ProcessCaptureStatus.CANCELLED)
         elif wait_status is ProcessCaptureStatus.TIMED_OUT:
@@ -704,16 +783,17 @@ def supervise_process(
         result = ProcessCapture(ProcessCaptureStatus.CANCELLED)
     finally:
         cleanup_error = None
-        try:
-            if os.name == "posix" or result.status is not ProcessCaptureStatus.COMPLETED:
-                terminate(process)
-        except (OSError, KeyboardInterrupt) as exc:
-            cleanup_error = exc
-        try:
-            _wait_process(process)
-        except (OSError, KeyboardInterrupt) as exc:
-            if cleanup_error is None:
+        if waitable_leader:
+            try:
+                if os.name == "posix" or result.status is not ProcessCaptureStatus.COMPLETED:
+                    terminate(process)
+            except (OSError, KeyboardInterrupt) as exc:
                 cleanup_error = exc
+            try:
+                _wait_process(process)
+            except (OSError, KeyboardInterrupt) as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
 
         # Reaping the leader does not guarantee that its signaled writers have closed.
         join_cleanup_readers()
