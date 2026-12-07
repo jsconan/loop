@@ -17,6 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from http.server import ThreadingHTTPServer
+from importlib.util import find_spec
 from pathlib import Path
 from threading import Thread
 from typing import NamedTuple
@@ -31,7 +32,7 @@ from loop.instructions import InstructionsManager
 from loop.permissions import PolicyScope
 from loop.permissions.managed import ManagedPolicyStore
 from loop.tools.system import run_command
-from tests.integration.linux.egress_fixture import FixtureHandler, prepare
+from tests.integration.linux.egress_fixture import FixtureHandler, prepare_wheel
 from tests.integration.macos.egress_dns_fixture import FixtureDnsHandler
 
 pytestmark = [pytest.mark.integration, pytest.mark.e2e, pytest.mark.macos]
@@ -299,14 +300,33 @@ def test_public_macos_resolver_ipc_cannot_query_owned_dns_fixture(
     live_egress_clock.host.run_host_command.assert_not_called()
 
 
-def test_public_macos_curl_https_and_git(live_egress_clock, routed_egress_fixture):
-    """Curl and Git reuse the scoped Unix SOCKS path for owned HTTPS content."""
+def test_public_macos_curl_https(live_egress_clock, routed_egress_fixture):
+    """Curl reuses the scoped Unix SOCKS path for owned HTTPS content."""
     origin = f"https://{routed_egress_fixture}:18443"
     curl = live_egress_clock.call(
         f"/usr/bin/curl -kfsS --max-time 8 {origin}/", egress_origins=[origin]
     )
     assert curl["ok"], json.dumps(curl)
     assert curl["result"]["stdout"]["content"] == "egress-https-ok\n"
+    live_egress_clock.host.run_host_command.assert_not_called()
+
+
+def test_public_macos_git_https(live_egress_clock, routed_egress_fixture):
+    """Git reuses the scoped Unix SOCKS path for an owned HTTPS repository."""
+    if (
+        shutil.which("git", path=os.defpath) is None
+        or shutil.which("xcrun", path=os.defpath) is None
+    ):
+        pytest.skip("Apple Git is required for the native HTTPS repository workflow")
+    probe = subprocess.run(
+        ["/usr/bin/xcrun", "--no-cache", "--find", "git"],
+        check=False,
+        capture_output=True,
+        timeout=10,
+    )
+    if probe.returncode:
+        pytest.skip("Apple Git is required for the native HTTPS repository workflow")
+    origin = f"https://{routed_egress_fixture}:18443"
     git = live_egress_clock.call(
         f"/usr/bin/git -c http.sslVerify=false ls-remote {origin}/repo.git HEAD",
         egress_origins=[origin],
@@ -839,11 +859,14 @@ def owned_tls_directory(native_workspace, native_directory):
 @pytest.fixture
 def owned_tls_chain(owned_tls_directory):
     """Issue an isolated chain with issuer and revocation URLs at an owned listener."""
+    executable = shutil.which("openssl", path=os.defpath)
+    if executable is None:
+        pytest.skip("OpenSSL is required to generate the owned certificate chain")
 
     def openssl(*arguments):
         """Create a short-lived certificate under the test-owned directory."""
         subprocess.run(
-            ["/usr/bin/openssl", *arguments],
+            [executable, *arguments],
             cwd=owned_tls_directory,
             check=True,
             capture_output=True,
@@ -949,22 +972,14 @@ def test_native_tls_verdict_checks_host_and_chain_without_fetching(owned_tls_cha
 
 
 def test_macos_tls_inspection_returns_scoped_native_evidence(
-    live_egress_clock, native_workspace, owned_tls_chain
+    apple_clang, live_egress_clock, native_workspace, owned_tls_chain
 ):
     """Seatbelt callers inspect the scoped evaluated chain through the copy and legacy APIs."""
-    compiler = subprocess.run(
-        ["/usr/bin/xcrun", "--find", "clang"], capture_output=True, check=False, timeout=10
-    )
-    if compiler.returncode != 0:
-        pytest.skip("The native trust inspection probe requires Apple Clang")
     source = Path(__file__).with_name("fixtures") / "trust_inspection.c"
     executable = native_workspace / "trust-inspection"
     subprocess.run(
         [
-            "/usr/bin/xcrun",
-            "--sdk",
-            "macosx",
-            "clang",
+            *apple_clang,
             "-mmacosx-version-min=11.0",
             "-Wall",
             "-Wextra",
@@ -1179,10 +1194,8 @@ def test_public_macos_uv_syncs_an_owned_wheel_offline(
 ):
     """A native sandbox installs a local wheel without general or mediated network access."""
     wheels, command, grants = _offline_uv_project(live_egress_clock, native_workspace, monkeypatch)
-    package_fixture = native_workspace.parent / "package-fixture"
-    prepare(package_fixture)
-    wheel_name = "loop_egress_fixture-1.0.0-py3-none-any.whl"
-    shutil.copyfile(package_fixture / "wheels" / wheel_name, wheels / wheel_name)
+    wheel = prepare_wheel(native_workspace.parent / "package-fixture")
+    shutil.copyfile(wheel, wheels / wheel.name)
     result = live_egress_clock.call(
         command,
         executable_grant=grants,
@@ -1203,9 +1216,10 @@ def test_public_macos_clients_install_a_cold_wheel_from_two_https_origins(
     """Verify normal TLS against an owned index and an independently approved artifact origin."""
     if client == "uv" and _QUALIFICATION_UV is None:
         pytest.skip("uv is not installed")
-    wheel = "loop_egress_fixture-1.0.0-py3-none-any.whl"
+    if client == "pip" and find_spec("ensurepip") is None:
+        pytest.skip("The Python runtime cannot bootstrap pip in the owned environment")
     content = owned_tls_directory / "packages"
-    prepare(content)
+    wheel = prepare_wheel(content).name
     leaf, issuer, anchor = owned_tls_chain
     chain = owned_tls_directory / "chain.pem"
     chain.write_text(ssl.DER_cert_to_PEM_cert(leaf) + ssl.DER_cert_to_PEM_cert(issuer))

@@ -16,8 +16,8 @@ from functools import partial
 from pathlib import Path
 
 
-def prepare(directory: Path) -> None:
-    """Create only synthetic package-index and Git fixtures in the owned directory."""
+def prepare_wheel(directory: Path) -> Path:
+    """Create a synthetic package index and its wheel in the owned directory."""
     directory.mkdir(parents=True, exist_ok=True)
     wheel_name = "loop_egress_fixture-1.0.0-py3-none-any.whl"
     wheel = directory / "wheels" / wheel_name
@@ -48,6 +48,12 @@ def prepare(directory: Path) -> None:
     redirect = directory / "redirect"
     redirect.mkdir(exist_ok=True)
     (redirect / "index.html").write_text("redirect-ok\n", encoding="utf-8")
+    return wheel
+
+
+def prepare(directory: Path) -> None:
+    """Create synthetic package-index and Git fixtures for the routed endpoint."""
+    prepare_wheel(directory)
     source = directory / "git-source"
     source.mkdir(exist_ok=True)
     subprocess.run(["git", "init", "-q", str(source)], check=True)

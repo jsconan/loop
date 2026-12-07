@@ -3,6 +3,7 @@
 import errno
 import os
 import select
+import shutil
 import socket
 import stat
 import struct
@@ -83,20 +84,39 @@ connection.close()
 """
 
 
+@pytest.fixture
 def user_manager_environment():
-    """Bind a private, correctly owned user-manager runtime and bus."""
+    """Bind an available systemd user manager through its private runtime and bus."""
+    if any(shutil.which(tool, path=os.defpath) is None for tool in ("systemctl", "systemd-run")):
+        pytest.skip("systemd user service tools are required")
     runtime = Path("/run/user") / str(os.getuid())
-    details = runtime.lstat()
     bus = runtime / "bus"
+    try:
+        details = runtime.lstat()
+        bus_details = bus.lstat()
+    except FileNotFoundError:
+        pytest.skip("An active systemd user session with a D-Bus socket is required")
     assert runtime.resolve(strict=True) == runtime
     assert stat.S_ISDIR(details.st_mode) and details.st_uid == os.getuid()
     assert stat.S_IMODE(details.st_mode) == 0o700
-    assert stat.S_ISSOCK(bus.lstat().st_mode) and bus.lstat().st_uid == os.getuid()
-    return os.environ | {
+    assert stat.S_ISSOCK(bus_details.st_mode) and bus_details.st_uid == os.getuid()
+    environment = os.environ | {
         "XDG_RUNTIME_DIR": str(runtime),
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}",
         "LC_ALL": "C",
     }
+    status = subprocess.run(
+        ["/usr/bin/systemctl", "--user", "show-environment"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=6,
+        env=environment,
+    )
+    if status.returncode and ("Failed to connect" in status.stderr or "systemd1" in status.stderr):
+        pytest.skip("The systemd user manager is unavailable")
+    status.check_returncode()
+    return environment
 
 
 def test_kernel_refuses_forged_sender_pid():
@@ -156,7 +176,9 @@ connection.sendall(b'X')
         "mixed-sender",
     ],
 )
-def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(tmp_path, control):
+def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(
+    tmp_path, user_manager_environment, control
+):
     """Bind pre-launch identity and drain stalled work on disconnect or observer failure."""
     source = tmp_path / "service.py"
     source.write_text(_SERVICE, encoding="utf-8")
@@ -168,10 +190,7 @@ def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(tmp_path, 
     socket_path = tmp_path / "socket"
     unit = "loop-spawn-guard-test-" + uuid4().hex + ".service"
     manager = ["/usr/bin/systemctl", "--user"]
-    environment = user_manager_environment()
-    subprocess.run(
-        manager + ["show-environment"], check=True, capture_output=True, timeout=6, env=environment
-    )
+    environment = user_manager_environment
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.settimeout(6)
     server.bind(str(socket_path))
@@ -431,11 +450,11 @@ def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(tmp_path, 
             raise RuntimeError(f"Could not reset synthetic service: {reset.stderr}")
 
 
-def test_service_cgroup_path_can_be_reused_after_original_removal():
+def test_service_cgroup_path_can_be_reused_after_original_removal(user_manager_environment):
     """A reused path can name a live replacement while a pinned old cgroup is gone."""
     unit = "loop-cgroup-reuse-test-" + uuid4().hex + ".service"
     manager = ["/usr/bin/systemctl", "--user"]
-    environment = user_manager_environment()
+    environment = user_manager_environment
     starter = [
         "/usr/bin/systemd-run",
         "--user",

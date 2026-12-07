@@ -22,7 +22,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.macos]
 
 
 @pytest.fixture
-def writer_executable(native_workspace):
+def writer_executable(apple_clang, native_workspace):
     """Compile a pipe-controlled writer with native spawn, shared mappings and SQLite WAL."""
     source = native_workspace / "writer.c"
     executable = native_workspace / "writer"
@@ -143,7 +143,7 @@ int main(int argc, char **argv) {
 """)
     compiled = subprocess.run(
         [
-            "/usr/bin/clang",
+            *apple_clang,
             "-Wall",
             "-Wextra",
             "-Werror",

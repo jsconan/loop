@@ -369,6 +369,8 @@ def test_git_ls_remote_uses_the_owned_scoped_https_repository(registry):
     """Read an owned Git advertisement through the approved TLS CONNECT target."""
     if not _HTTPS_ORIGIN:
         pytest.skip("Requires an owned isolated HTTPS Git fixture")
+    if shutil.which("git") is None:
+        pytest.skip("Git is required for the native HTTPS repository workflow")
     tools, workspace, _manager = registry
     result = _call(
         tools,
@@ -384,8 +386,8 @@ def test_git_ls_remote_uses_the_owned_scoped_https_repository(registry):
 @pytest.mark.parametrize("client", ["uv", "git"])
 def test_ungranted_package_or_git_destination_is_denied(registry, client):
     """An approved origin cannot be reused for a different package or Git server."""
-    if client == "git" and not _HTTPS_ORIGIN:
-        pytest.skip("Requires an owned isolated HTTPS Git fixture")
+    if client == "git" and (not _HTTPS_ORIGIN or shutil.which("git") is None):
+        pytest.skip("Requires Git and an owned isolated HTTPS repository fixture")
     tools, workspace, _manager = registry
     if client == "uv":
         if not Path(_UV).is_file():

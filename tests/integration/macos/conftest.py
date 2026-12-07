@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -45,6 +46,21 @@ def require_macos():
         pytest.skip("macOS native integration requires macOS")
     if os.environ.get("LOOP_NATIVE_MACOS_TEST") != "owned-volume":
         pytest.skip("Set LOOP_NATIVE_MACOS_TEST=owned-volume for native macOS qualification")
+
+
+@pytest.fixture(scope="session")
+def apple_clang(require_macos):
+    """Require the optional developer tools before compiling a native fixture."""
+    xcrun = shutil.which("xcrun", path=os.defpath)
+    if xcrun is None:
+        pytest.skip("Apple Clang and the macOS SDK are required")
+    command = [xcrun, "--no-cache", "--sdk", "macosx"]
+    probe = subprocess.run(
+        [*command, "--find", "clang"], check=False, capture_output=True, timeout=10
+    )
+    if probe.returncode:
+        pytest.skip("Apple Clang and the macOS SDK are required")
+    return [*command, "clang"]
 
 
 @pytest.fixture(scope="session")

@@ -1582,7 +1582,7 @@ def test_native_parent_rename_cannot_relocate_protected_data(
 
 
 def test_native_cleanup_of_ignored_skill_data_keeps_project_controls_protected(
-    native_command, native_workspace
+    apple_clang, native_command, native_workspace
 ):
     """Compatible executables remove ignored skill artifacts under the original native guard."""
     relative = Path("output/module/.agents/skills/sample")
@@ -1599,7 +1599,7 @@ def test_native_cleanup_of_ignored_skill_data_keeps_project_controls_protected(
     linked.symlink_to(generated, target_is_directory=True)
     fixture = Path(__file__).with_name("fixtures") / "output_cleanup.c"
     subprocess.run(
-        ["/usr/bin/clang", str(fixture), "-o", str(native_workspace / "remove")],
+        [*apple_clang, str(fixture), "-o", str(native_workspace / "remove")],
         capture_output=True,
         check=True,
     )

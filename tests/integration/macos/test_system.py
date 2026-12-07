@@ -2615,6 +2615,7 @@ def test_developer_tool_shim_makefile_from_stdin_uses_session_scratch(public_com
     public_command.host.run_host_command.assert_not_called()
 
 
+@pytest.mark.usefixtures("apple_clang")
 def test_system_compiler_uses_private_temporary_storage(public_command):
     """A discovered native compiler can build without shared temporary-cache access."""
     if _SYSTEM_CC is None:
@@ -2638,6 +2639,14 @@ def test_developer_tool_discovery_preserves_scratch_for_stdin(public_command, na
     """The selected developer tool uses private scratch and cannot read another session."""
     if None in (_SYSTEM_MAKE, _SYSTEM_PRINTF, _SYSTEM_XCRUN, _SYSTEM_CAT):
         pytest.skip("Developer tool discovery, a build tool, and an output tool are required")
+    probe = subprocess.run(
+        [_SYSTEM_XCRUN, "--no-cache", "--find", Path(_SYSTEM_MAKE).name],
+        check=False,
+        capture_output=True,
+        timeout=10,
+    )
+    if probe.returncode:
+        pytest.skip("A build tool discoverable through xcrun is required")
     make_name = shlex.quote(Path(_SYSTEM_MAKE).name)
     finder = shlex.quote(_SYSTEM_XCRUN)
     printer = shlex.quote(_SYSTEM_PRINTF)

@@ -3898,6 +3898,9 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
         pytest.skip("The qualification tool and system shell are required")
 
     project_venv = Path(sys.prefix)
+    ruff = project_venv / "bin/ruff"
+    if not ruff.is_file():
+        pytest.skip("Ruff is required to qualify the workspace lint workflow")
     config = project_venv / "pyvenv.cfg"
     if not config.is_file():
         pytest.skip("The qualification project has no active Python virtual environment")
@@ -4231,8 +4234,6 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
     assert selected["ok"] and selected["result"]["grant_reference"]
     assert custom["ok"], custom
     assert custom["result"]["stdout"]["content"] == "custom-interpreter-ok\n"
-    ruff = project_venv / "bin/ruff"
-    assert ruff.is_file(), "The qualification environment needs its installed Ruff executable"
     shutil.copyfile(ruff, venv_bin / "ruff")
     (venv_bin / "ruff").chmod(0o755)
     lint = run_with_interpreter(
