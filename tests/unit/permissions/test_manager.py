@@ -3117,32 +3117,57 @@ def test_policy_namespace_rejects_inconsistent_reservations(tmp_path, failure, e
     assert expected in PermissionManager(**arguments).policy_status().namespace_errors["workspace"]
 
 
-def test_concurrent_policy_namespace_creators_publish_only_one_generation(tmp_path):
+def test_concurrent_policy_namespace_creators_publish_only_one_generation(tmp_path, monkeypatch):
     """Competing trusted creators leave one usable reservation and policy generation."""
     arguments, workspace_id, _ = durable_policy_inputs(tmp_path)
-    managers = (PermissionManager(**arguments), PermissionManager(**arguments))
-    start = Event()
+    first = PermissionManager(**arguments)
+    competitor = PermissionManager(**arguments)
+    attempted = Event()
+    finished = Event()
     outcomes = []
+    lock = competitor._storage_lock
+    reconcile = first._read_namespaced_configuration
 
-    def create(manager):
-        """Attempt one explicit first-use publication after both managers are ready."""
-        start.wait()
+    @contextmanager
+    def competing_lock(path):
+        """Hold any acquired competing lock until the original initializer settles."""
         try:
-            manager.initialize_policy_namespace("workspace", workspace_id, authorized=True)
-        except (PermissionNamespaceError, BlockingIOError) as error:
+            with lock(path):
+                attempted.set()
+                assert finished.wait(timeout=5)
+                yield
+        finally:
+            attempted.set()
+
+    def create():
+        """Attempt a concurrent first-use operation when the reservation already exists."""
+        try:
+            competitor.initialize_policy_namespace("workspace", workspace_id, authorized=True)
+        except (BlockingIOError, PermissionNamespaceError) as error:
             outcomes.append(type(error))
         else:
             outcomes.append(None)
 
-    threads = [Thread(target=create, args=(manager,)) for manager in managers]
-    for thread in threads:
-        thread.start()
-    start.set()
-    for thread in threads:
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-    assert outcomes.count(None) == 1
-    assert len(outcomes) == 2
+    contender = Thread(target=create)
+
+    def start_competitor(*args, **kwargs):
+        """Let the contender attempt the storage lock during reconciliation."""
+        contender.start()
+        assert attempted.wait(timeout=5)
+        return reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(first, "_read_namespaced_configuration", start_competitor)
+    monkeypatch.setattr(competitor, "_storage_lock", competing_lock)
+
+    try:
+        first.initialize_policy_namespace("workspace", workspace_id, authorized=True)
+    finally:
+        finished.set()
+        if contender.ident is not None:
+            contender.join(timeout=5)
+
+    assert not contender.is_alive()
+    assert outcomes == [BlockingIOError]
     assert PermissionManager(**arguments).configuration.namespace_generation is not None
 
 

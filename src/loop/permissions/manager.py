@@ -21,7 +21,7 @@ from _thread import LockType
 from atexit import register
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from functools import partial
@@ -6484,7 +6484,12 @@ class PermissionManager:
                     "VALUES (?,?,?,?,NULL)",
                     (scope, identity, uuid4().hex, "reserved_new"),
                 )
-        configuration = self._read_namespaced_configuration(path, scope, identity)
+            configuration = self._read_namespaced_configuration(
+                path,
+                scope,
+                identity,
+                storage_lock_held=True,
+            )
         with self.policy_update():
             if scope == "workspace":
                 self._configuration = configuration
@@ -7208,13 +7213,15 @@ class PermissionManager:
         path: Path,
         scope: str,
         identity: str | None,
+        *,
+        storage_lock_held: bool = False,
     ) -> PermissionConfiguration | UserPermissionConfiguration:
-        """Reconcile a durable policy with its independent namespace reservation."""
+        """Reconcile the reservation in the caller's storage transaction when already locked."""
         if identity is None or self._namespace_catalog_path is None:
             raise PermissionNamespaceError(path, "Policy namespace identity is unavailable.")
         catalog = self._namespace_catalog_path
         self._validate_namespace_catalog(path, catalog)
-        with self._storage_lock(path):
+        with nullcontext() if storage_lock_held else self._storage_lock(path):
             self._require_completed_reset(path)
             revision, file_mode = self._read_namespaced_file(path)
             model = PermissionConfiguration if scope == "workspace" else UserPermissionConfiguration
