@@ -11,20 +11,21 @@ Run the test suite and linters:
 ```bash
 make test
 make test-integration
-make check
+make test-native
+UV_NO_SYNC=1 make check
 ```
 
-`make test` runs the architecture and portable unit suites with 100% statement and branch coverage for the unit suite. `make test-unit` runs the unit suite on its own. Integration and end-to-end checks live under `tests/integration/` and skip cases when their platform or optional prerequisites are unavailable. `make test-all` runs all three suites. See [test organization, execution and isolation](../tests/README.md).
+`make test` runs architecture checks and the portable unit suite. `make test-unit` runs the unit suite on its own. Both require 100% unit statement and branch coverage. Ordinary integration skips cases when their platform or optional prerequisites are unavailable. `make test-native` requires the selected native workflows to run and pass on a prepared host. `make test-all` runs the strict portable checks and ordinary integration. Use the isolated launcher for focused runs and pass pytest options as command-line arguments. See [test organization, execution and isolation](../tests/README.md#running-tests).
 
-`make check` runs Ruff lint and formatting checks, checks diff whitespace, and runs Pylint on the source. Run `make format` to apply Ruff formatting.
+`make check` runs Ruff lint and formatting checks and checks diff whitespace. Run `UV_NO_SYNC=1 make format` to apply Ruff formatting using the prepared test environment.
 
 ## macOS native integration
 
-Run `tests/integration/macos/` from a terminal whose parent process permits Seatbelt initialization. Public native-search checks also need a trusted ripgrep installation on `PATH` before pytest starts; verified Homebrew installations are supported. Missing prerequisites produce skips, which do not verify native enforcement. Separate cases exercise the Python search fallback.
+Run the macOS native checks from a terminal whose parent process permits Seatbelt initialization. For focused checks in `tests/integration/macos/`, use the isolated launcher with `LOOP_NATIVE_MACOS_TEST=owned-volume`. Public native-search checks also need a trusted ripgrep installation on `PATH` before pytest starts. Verified Homebrew installations are supported. Missing prerequisites produce skips, which leave native enforcement unverified. Separate cases exercise the Python search fallback.
 
 ## Linux native integration
 
-Provision the Linux sandbox explicitly through the main app before running installed execution checks. Ordinary integration tests do not install, refresh, or remove it. Use an authenticated installation compatible with the package being tested. The installed receiver runs its own protected copy of the sandbox code. Use `/sandbox refresh` from the updated Loop after changing receiver-side path preparation. Without a working installation, the suite checks unavailable behavior and skips enforcement cases.
+Provision the Linux sandbox through the main app before running installed execution checks. The installed receiver runs its own protected copy of the sandbox code. Use `/sandbox refresh` from the updated Loop after changing the retained runtime files. `make test-native` requires an authenticated receiver that matches the checkout. Ordinary integration can exercise unavailable behavior without a working installation. Sandbox installation, refresh, and removal are exercised in the separate disposable lifecycle test.
 
 Linux setup selects a compatible protected system Python 3.14 or newer before considering a managed build. The reviewed installer sends bounded data over a preopened stream and verifies the interpreter, library, and setup snapshot before importing privileged Python code. The receiver starts directly under the selected Python with its ordinary identity and inherited descriptors. Boot recovery and payload setup use the same protected interpreter. Unprivileged preparation compiles the managed standard library once and retains both its source and checked bytecode in the authenticated archive. The native smoke suite observes the installed executable while it serves an admitted command.
 

@@ -48,7 +48,7 @@ def test_startup_recovery_reports_the_selected_action(tmp_path, choice, scope):
     policy.write_bytes(original)
     output = StringIO()
     interaction = ConsoleInteraction(
-        console=Console(file=output, width=200),
+        console=Console(file=output, width=len(str(policy)) + 200),
         session=Mock(),
         choices_session=Mock(prompt_async=AsyncMock(return_value=choice)),
     )

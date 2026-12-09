@@ -63,13 +63,13 @@ Preserve observability when changing operational activity, failures, auditable d
 
 ## Verify the change
 
-Define an observable success criterion. Verify the implemented behavior with an ad-hoc smoke test in a realistic application flow as well as automated checks, following the testing skill; do not treat unit or regression checks alone as proof of working product behavior. Include docstring completeness in the check whenever a public signature or behavior changes. Select architecture, unit and integration checks according to the affected boundaries described in `AGENTS.md` and `tests/README.md`; run the narrowest relevant checks first, then broader project checks warranted by the risk. Use the `testing` skill when test code must be added or changed.
+Define an observable success criterion. Verify the implemented behavior with an ad-hoc smoke test in a realistic application flow as well as automated checks, following the testing skill; do not treat unit or regression checks alone as proof of working product behavior. Include docstring completeness in the check whenever a public signature or behavior changes. Use the testing skill to select affected architecture, unit, and integration checks. Run focused checks first, then broaden verification according to the risk. Use the testing skill when test code must be added or changed.
 
 After changing code, run:
 
 ```shell
-uv --no-cache run ruff format src
-uv --no-cache run ruff check src
+uv --no-cache run --no-sync ruff format src
+uv --no-cache run --no-sync ruff check src
 git diff --check
 ```
 

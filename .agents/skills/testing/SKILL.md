@@ -63,19 +63,19 @@ Do not use real timers, sleeps, or fixed waiting periods in tests. Use controlle
 
 In addition to automated unit and regression checks, perform an ad-hoc smoke test of changed behavior in a realistic application flow. Use the real application composition, supported configuration layout, user interaction, and relevant native or dependency boundaries; isolated mocks and contract assertions alone do not establish that a feature works. Own disposable test data, preserve user configuration, and inspect observable output and effects. Exercise the requested positive behavior and relevant denial or failure behavior. Report the smoke-test evidence separately from automated checks; if the real prerequisite is unavailable, report the behavior as unverified rather than claiming completion.
 
-Prepare the test environment with `uv sync --locked --no-install-project`. Invoke pytest directly so test selection and output options remain available. Run the affected module suite independently first.
+Prepare a Python 3.14 or later test environment with `uv sync --locked --no-install-project`. If `.venv` serves the app, set `UV_PROJECT_ENVIRONMENT` to a separate test environment. Run the affected module through the isolated launcher first and pass pytest options as arguments.
 
 ```shell
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/pytest tests/path/to/test_module.py
+uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/path/to/test_module.py
 ```
 
 Measure the complete unit run, including collection, against the 30-second budget. Run the strict statement and branch coverage check separately with `make test-unit`.
 
 ```shell
-PYTHONDONTWRITEBYTECODE=1 /usr/bin/time -p .venv/bin/pytest tests/unit -n auto --maxprocesses=8 --durations=10
+/usr/bin/time -p uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/unit -n auto --maxprocesses=8 --durations=10
 ```
 
-For architecture and unit changes, run `make test` to execute architecture checks and the complete unit suite with strict coverage. Run `make test-architecture` for architecture checks alone. For native or dependency boundaries, run the applicable integration suite with `make test-integration`. Run every suite with strict coverage using `make test-all` when the change spans all three boundaries or warrants full-suite verification. See `tests/README.md` for suite guarantees and integration prerequisites.
+For architecture and unit changes, run `make test` to execute architecture checks and the complete unit suite with strict coverage. Run `make test-architecture` for architecture checks alone. Use `make test-integration` for ordinary integration or `make test-all` for strict portable checks and ordinary integration together. For native sandbox changes, run `make test-native` on prepared hosts for the affected platforms. For additional native cases, consult the relevant [macOS prerequisites](../../../tests/README.md#native-macos-writer-prerequisites) or [Linux setup](../../../tests/README.md#native-linux-test-setup).
 
 After changing tests, run:
 

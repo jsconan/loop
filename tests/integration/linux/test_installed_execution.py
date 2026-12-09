@@ -361,7 +361,7 @@ def private_runtime_fixture():
 def public_workspace_root(request):
     """Provide private fixture roots that reuse exact native policies within a run."""
     parent = (
-        _HOST_HOME
+        Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         if getattr(request, "param", None) == "home"
         else Path(tempfile.gettempdir()).resolve(strict=True)
     )
@@ -4114,7 +4114,8 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
         encoding="utf-8",
     )
     site_packages = workspace / f".venv/lib/python{version[0]}.{version[1]}/site-packages"
-    requirements = list(importlib.metadata.requires("loop") or ()) + [
+    project_metadata = tomllib.loads((_PROJECT / "pyproject.toml").read_text(encoding="utf-8"))
+    requirements = [*project_metadata["project"]["dependencies"]] + [
         "pytest",
         "pytest-cov",
         "coverage",

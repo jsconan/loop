@@ -1,0 +1,165 @@
+"""Run checkout tests with a private environment and strictly qualify native smoke cases."""
+
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+_PROJECT = Path(__file__).resolve().parents[1]
+_RUNNER_INPUTS = (
+    "PATH",
+    "COVERAGE_CORE",
+    "LOOP_TEST_SCRATCH_ROOT",
+    "LOOP_NATIVE_MACOS_TEST",
+    "LOOP_NATIVE_LINUX_TEST",
+    "LOOP_NATIVE_HOST_TEST",
+    "LOOP_NATIVE_MACOS_BASH",
+    "LOOP_NATIVE_FULL_PROJECT_TEST",
+    "LOOP_NATIVE_BWRAP",
+    "LOOP_NATIVE_CAPACITY_TEST",
+    "LOOP_NATIVE_LONG_COMMAND_TEST",
+    "LOOP_NATIVE_MANAGED_POLICY_TEST",
+    "LOOP_NATIVE_MANAGEMENT_TEST",
+    "LOOP_NATIVE_MANAGEMENT_WHEEL",
+    "LOOP_NATIVE_INNER_ADVERSARIAL_TEST",
+    "LOOP_NATIVE_WATCHDOG_TEST",
+    "LOOP_NATIVE_RUNTIME_FIXTURE",
+    "LOOP_NATIVE_SOCKET_ALIAS_DIRECTORY",
+    "LOOP_NATIVE_ALTERNATIVE_CANARY",
+    "LOOP_NATIVE_SYSTEM_ALIAS_FIXTURE",
+    "LOOP_NATIVE_INGRESS_INTERFACE",
+    "LOOP_NATIVE_EGRESS_FIXTURE_ORIGIN",
+    "LOOP_NATIVE_EGRESS_HTTPS_FIXTURE_ORIGIN",
+    "LOOP_NATIVE_EGRESS_MIXED_DNS_ORIGIN",
+    "LOOP_NATIVE_EGRESS_PRIVATE_DNS_ORIGIN",
+    "LOOP_NATIVE_EGRESS_PRIVATE_IP",
+    "LOOP_NATIVE_EGRESS_REBIND_DNS_ORIGIN",
+    "LOOP_NATIVE_EGRESS_REBIND_TEST",
+    "LOOP_NATIVE_EGRESS_SUPERVISOR_TEST",
+    "LOOP_NATIVE_EGRESS_SUSPEND_TEST",
+    "LOOP_NATIVE_EGRESS_UV",
+    "LOOP_MACOS_EGRESS_DNS_GATEWAY",
+    "LOOP_MACOS_EGRESS_FIXTURE_GATEWAY",
+)
+_APPLICATION = "tests/integration/execution/test_application_storage.py"
+_WRITE_SCOPES = "tests/integration/execution/test_write_scopes.py"
+_INSTALLED = "tests/integration/linux/test_installed_execution.py"
+_COMMON_NATIVE = (
+    (
+        f"{_APPLICATION}::"
+        "test_native_enrolled_workspace_runs_ordinary_commands_without_unneeded_approval"
+    ),
+    f"{_APPLICATION}::test_native_user_command_output_stays_on_the_direct_user_surface",
+    f"{_APPLICATION}::test_native_session_scratch_is_writable_but_control_state_is_not",
+    f"{_WRITE_SCOPES}::test_native_allowed_commands_read_and_use_scratch_without_approval",
+    f"{_WRITE_SCOPES}::test_native_exact_write_file_remembers_only_the_approved_command",
+    f"{_WRITE_SCOPES}::test_native_default_process_ask_can_deny_without_effects",
+    f"{_WRITE_SCOPES}::test_native_runtime_baseline_deny_refuses_before_command_effects",
+)
+_NATIVE_CASES = {
+    "darwin": (
+        (
+            "tests/integration/macos/test_system.py::"
+            "test_public_session_runs_pytest_from_private_unusual_scratch[False]"
+        ),
+        (
+            "tests/integration/macos/test_command_jobs.py::"
+            "test_native_command_default_wait_continues_same_process"
+        ),
+    ),
+    "linux": (
+        f"{_INSTALLED}::test_installed_receiver_matches_checkout",
+        f"{_INSTALLED}::test_installed_receiver_runs_the_selected_python",
+        f"{_INSTALLED}::test_public_make_runs_unrelated_system_tools_in_one_call",
+        f"{_INSTALLED}::test_public_command_default_wait_continues_same_process",
+    ),
+}
+
+
+def _coverage_path(root: Path) -> Path:
+    """Keep coverage in launcher scratch or a fresh Loop-owned output destination."""
+    output = os.environ.get("LOOP_OUTPUT_DIR")
+    requested = os.environ.get("COVERAGE_FILE")
+    if output is None or requested is None:
+        return root / ".coverage"
+    directory = Path(output)
+    path = Path(requested)
+    if not directory.is_absolute() or path.parent != directory:
+        return root / ".coverage"
+    details = directory.stat()
+    if (
+        directory.resolve(strict=True) != directory
+        or details.st_uid != os.getuid()
+        or stat.S_IMODE(details.st_mode) != 0o700
+        or not stat.S_ISDIR(details.st_mode)
+        or os.path.lexists(path)
+    ):
+        raise SystemExit("Coverage requires a fresh file in the owned Loop output directory.")
+    return path
+
+
+def _environment(root: Path) -> dict[str, str]:
+    """Provide fresh home and report paths plus the explicit test runner inputs."""
+    home = root / "home"
+    home.mkdir(mode=0o700)
+    temporary = root / "tmp"
+    temporary.mkdir(mode=0o700)
+    return {
+        **{name: os.environ[name] for name in _RUNNER_INPUTS if name in os.environ},
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "TMPDIR": str(temporary),
+        "TMP": str(temporary),
+        "TEMP": str(temporary),
+        "LANG": "C.UTF-8",
+        "TZ": "UTC",
+        "COVERAGE_FILE": str(_coverage_path(root)),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def _native_arguments(environment: dict[str, str], report: Path) -> tuple[str, ...]:
+    """Select required cases and enable native testing for the current host."""
+    platform_cases = _NATIVE_CASES.get(sys.platform)
+    if platform_cases is None:
+        raise SystemExit("Native qualification requires macOS or Linux.")
+    if sys.platform == "darwin":
+        environment["LOOP_NATIVE_MACOS_TEST"] = "owned-volume"
+    else:
+        environment["LOOP_NATIVE_LINUX_TEST"] = "installed"
+    return (*_COMMON_NATIVE, *platform_cases, f"--junitxml={report}")
+
+
+def _require_native_results(report: Path) -> None:
+    """Require positive execution evidence from the selected native tests."""
+    cases = list(ET.parse(report).iter("testcase"))
+    if not cases or any(case.find("skipped") is not None for case in cases):
+        raise SystemExit("Native qualification requires every selected case to run and pass.")
+
+
+def _main(arguments: list[str]) -> int:
+    """Run pytest from the checkout and remove the owned launcher workspace on exit."""
+    if sys.version_info < (3, 14):  # noqa: UP036 - handle direct use with an old interpreter
+        raise SystemExit("Loop's test launcher requires Python 3.14 or later.")
+    native = arguments == ["--native"]
+    with tempfile.TemporaryDirectory(prefix="loop-checks-") as directory:
+        root = Path(directory).resolve(strict=True)
+        environment = _environment(root)
+        report = root / "native.xml"
+        selected = _native_arguments(environment, report) if native else arguments
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-m", "pytest", *selected],
+            cwd=_PROJECT,
+            env=environment,
+            check=False,
+        )
+        if native and result.returncode == 0:
+            _require_native_results(report)
+        return result.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv[1:]))

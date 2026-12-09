@@ -24,7 +24,7 @@ from loop.tools import BUILTIN_TOOLS
 from loop.utils.yaml import dump_yaml, load_yaml
 from loop.workspace import Workspace, WorkspaceRepository
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.e2e]
 _NATIVE_PLATFORM = "MACOS" if sys.platform == "darwin" else "LINUX"
 _NATIVE_MODE = "owned-volume" if sys.platform == "darwin" else "installed"
 _NATIVE_ENABLED = os.environ.get(f"LOOP_NATIVE_{_NATIVE_PLATFORM}_TEST") == _NATIVE_MODE

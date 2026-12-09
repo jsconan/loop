@@ -1,4 +1,4 @@
-.PHONY: run check format test test-architecture test-unit test-integration test-all
+.PHONY: run check format test test-architecture test-unit test-integration test-native test-all
 
 run:
 	uv run loop
@@ -11,16 +11,19 @@ check:
 format:
 	uv --no-cache run ruff format .
 
+# Keep test recipes literal for executable discovery before sandbox approval.
 test: test-architecture test-unit
 
 test-unit:
-	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run --no-sync pytest tests/unit -n auto --maxprocesses=8 --cov=loop --cov-report=term-missing:skip-covered
+	uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/unit -n auto --maxprocesses=8 --cov=loop --cov-report=term-missing:skip-covered
 
 test-architecture:
-	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run --no-sync pytest tests/architecture
+	uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/architecture
 
 test-integration:
-	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run --no-sync pytest tests/integration
+	uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/integration
 
-test-all:
-	PYTHONDONTWRITEBYTECODE=1 uv --no-cache run --no-sync pytest tests/architecture tests/unit tests/integration --cov=loop --cov-report=term-missing:skip-covered
+test-native:
+	uv --no-cache run --no-sync python -I -B tests/run_checks.py --native
+
+test-all: test test-integration

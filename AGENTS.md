@@ -17,7 +17,7 @@
 
 - Fix unexpected warnings and errors at their cause. Do not suppress them, weaken assertions, or change warning/error filters to make checks pass. Capture and assert expected diagnostics specifically.
 - Define concrete success criteria before implementation and verify them afterward. For multi-step work, use a brief plan with an observable check for each step.
-- Architecture tests cover repository-wide static contracts, unit tests cover portable module behavior, and integration tests cover native or dependency boundaries. Run affected architecture and unit checks for code changes, plus applicable integration checks; use the testing skill for suite commands and prerequisites.
+- Architecture tests cover repository-wide static contracts, unit tests cover portable module behavior, and integration tests cover native or dependency boundaries. Run affected architecture and unit checks for code changes, plus applicable integration checks. Use `tests/run_checks.py` for focused pytest invocations and follow the testing skill for suite commands and prerequisites.
 - A bug fix needs a check that reproduces the failure. A refactor should preserve passing checks before and after. Non-trivial new logic should have the smallest check that would fail if it broke; trivial one-line changes do not require a new test.
 
 ### Documentation

@@ -29,7 +29,7 @@ from loop.sandbox_catalog import installed_paths
 from loop.tooling import ToolRuntimeSettings
 from loop.tools import BUILTIN_TOOLS
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.e2e]
 _NATIVE_PLATFORM = "MACOS" if sys.platform == "darwin" else "LINUX"
 _SYSTEM_TOOL_PATH = os.pathsep.join(
     (*(str(path) for path in installed_paths() if path.name == "bin"), os.defpath)
@@ -260,7 +260,8 @@ def test_native_nested_policy_refuses_encompassing_root_before_effects(native_wr
         )
     )
     result = run("printf effect > out/marker", write_roots=[str(workspace / "out")])
-    assert not result["ok"], result
+
+    assert result["problem"]["code"] == "tool.denied", result
     assert not (workspace / "out/marker").exists()
     interaction.prompt.assert_not_called()
 
@@ -406,7 +407,8 @@ def test_native_default_process_ask_can_deny_without_effects(native_write_tool):
     manager.reset_default(Action.PROCESS_EXECUTE, scope=PolicyScope.WORKSPACE)
     interaction.prompt.return_value = "deny"
     result = run("printf changed > ordinary", write_roots=[str(workspace)])
-    assert not result["ok"]
+
+    assert result["problem"]["code"] == "tool.denied", result
     assert (workspace / "ordinary").read_text() == "ordinary-canary"
     interaction.prompt.assert_called_once()
 

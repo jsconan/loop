@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 from loop.commands import CommandManager
 from loop.permissions import PermissionManager
 from loop.permissions import manager as permission_module
+from loop.permissions.managed import ManagedPolicyStore
 from loop.session.store import memory as memory_session_module
 from loop.telemetry import get_telemetry, set_telemetry
 from loop.utils import content as content_module
@@ -108,6 +109,20 @@ def _audit_output(event, arguments):
 
 
 sys.addaudithook(_audit_output)
+
+
+def pytest_sessionstart(session):
+    """Keep normal runs away from installed machine policy inputs."""
+    owned_policy = os.environ.get("LOOP_NATIVE_MANAGED_POLICY_TEST")
+    if owned_policy in {"owned-root-fixture", "macos-root-fixture", "disposable-linux-host"}:
+        return
+    store = ManagedPolicyStore()
+    if store.directory is not None and (
+        os.path.lexists(store.directory) or os.path.lexists(store.expectation_path)
+    ):
+        raise pytest.UsageError(
+            "An administrator policy is present. Use a disposable test host with owned policy data."
+        )
 
 
 @pytest.hookimpl(trylast=True)

@@ -2960,6 +2960,7 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
             "tests/backend_doubles.py",
             "tests/conftest.py",
             "tests/scheduling.py",
+            "tests/run_checks.py",
         ):
             target = native_workspace / relative
             target.parent.mkdir(parents=True, exist_ok=True)
