@@ -804,7 +804,7 @@ def test_fixed_bubblewrap_deadline_refuses_before_launch(monkeypatch):
 
 @pytest.fixture
 def managed_helper(monkeypatch):
-    """Model one reviewed Ubuntu 24.04 ELF without launching a native process."""
+    """Model one reviewed Linux ARM64 ELF without launching a native process."""
     binary = bytearray(64)
     binary[:6] = b"\x7fELF\x02\x01"
     binary[18:20] = (183).to_bytes(2, "little")
@@ -812,11 +812,6 @@ def managed_helper(monkeypatch):
     digest = hashlib.sha256(data).hexdigest()
     monkeypatch.setattr(linux_host, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(linux_host.platform, "machine", lambda: "aarch64")
-    monkeypatch.setattr(
-        linux_host.platform,
-        "freedesktop_os_release",
-        lambda: {"ID": "ubuntu", "VERSION_ID": "24.04"},
-    )
     monkeypatch.setattr(linux_host, "_MANAGED_BUBBLEWRAP", {"aarch64": ("arm64", 183, 64, digest)})
     monkeypatch.setattr(linux_host.os, "MFD_CLOEXEC", 1, raising=False)
     monkeypatch.setattr(linux_host.os, "MFD_ALLOW_SEALING", 2, raising=False)
@@ -846,19 +841,30 @@ def test_managed_bubblewrap_is_verified_before_execution(managed_helper):
     assert managed_helper.version.call_count == 2
 
 
-@pytest.mark.parametrize("case", ["platform", "distribution", "release", "machine"])
+@pytest.mark.parametrize(("machine", "architecture"), [("x86_64", "amd64"), ("aarch64", "arm64")])
+def test_managed_bubblewrap_selection_uses_architecture_without_distribution_metadata(
+    monkeypatch, machine, architecture
+):
+    """A Linux machine selects reviewed bytes independently of distribution metadata."""
+    monkeypatch.setattr(linux_host, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(linux_host.platform, "machine", lambda: machine)
+    monkeypatch.setattr(
+        linux_host.platform,
+        "freedesktop_os_release",
+        Mock(side_effect=OSError("no distribution information")),
+    )
+
+    identity = linux_host.managed_bubblewrap_identity()
+
+    assert identity.architecture == architecture
+    assert linux_host.is_managed_bubblewrap(identity.digest)
+
+
+@pytest.mark.parametrize("case", ["platform", "machine"])
 def test_managed_bubblewrap_refuses_unqualified_hosts(managed_helper, monkeypatch, case):
-    """Managed helper identities are restricted to reviewed Ubuntu 24.04 machines."""
+    """Managed helpers require Linux and a machine architecture with reviewed bytes."""
     if case == "platform":
         monkeypatch.setattr(linux_host, "sys", SimpleNamespace(platform="darwin"))
-    elif case == "distribution":
-        monkeypatch.setattr(linux_host.platform, "freedesktop_os_release", lambda: {"ID": "other"})
-    elif case == "release":
-        monkeypatch.setattr(
-            linux_host.platform,
-            "freedesktop_os_release",
-            lambda: {"ID": "ubuntu", "VERSION_ID": "26.10"},
-        )
     else:
         monkeypatch.setattr(linux_host.platform, "machine", lambda: "riscv64")
     assert not linux_host.is_managed_bubblewrap(hashlib.sha256(managed_helper.data).hexdigest())

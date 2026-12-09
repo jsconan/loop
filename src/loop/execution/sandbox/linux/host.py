@@ -853,22 +853,16 @@ def _require_bubblewrap_version(descriptor: int, deadline: float) -> tuple[int, 
 
 
 def managed_bubblewrap_identity() -> ManagedBubblewrapIdentity:
-    """Select only the two reviewed Ubuntu 24.04 ELF targets.
+    """Select the reviewed ELF for the Linux host's machine architecture.
 
     Returns:
-        ManagedBubblewrapIdentity: Qualified native helper identity for the host.
+        ManagedBubblewrapIdentity: Reviewed artifact identity before host ABI verification.
 
     Raises:
-        OSError: The host release or architecture has no qualified helper.
+        OSError: The current platform or architecture has no reviewed artifact.
     """
-    release = platform.freedesktop_os_release()
     selected = _MANAGED_BUBBLEWRAP.get(platform.machine())
-    if (
-        sys.platform != "linux"
-        or release.get("ID") != "ubuntu"
-        or release.get("VERSION_ID") != "24.04"
-        or selected is None
-    ):
+    if sys.platform != "linux" or selected is None:
         raise OSError("No managed Bubblewrap is qualified for this Linux host.")
     return ManagedBubblewrapIdentity(*selected)
 
@@ -880,7 +874,7 @@ def is_managed_bubblewrap(digest: str) -> bool:
         digest (str): SHA256 of a protected installed helper.
 
     Returns:
-        bool: Whether the digest is the reviewed binary for this Ubuntu 24.04 architecture.
+        bool: Whether the digest matches reviewed bytes for this Linux architecture.
     """
     try:
         current = managed_bubblewrap_identity().digest
