@@ -849,7 +849,7 @@ class CommandInspection:
         try:
             resolved = path.resolve(strict=False)
             return any(resolved.is_relative_to(root) for root in temporary_roots)
-        except (OSError, RuntimeError):
+        except OSError, RuntimeError:
             return False
 
     def _strip_shell_prefixes(self, command: list[str]) -> tuple[list[str], bool]:

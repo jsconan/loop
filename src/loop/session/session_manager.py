@@ -109,7 +109,7 @@ _EXECUTION_OWNERS_LOCK = Lock()
 _SESSION_SELECTION: ContextVar[object | None] = ContextVar("loop_session_selection", default=None)
 
 
-def _execution_owner(manager: "SessionManager") -> ExecutionOwner:
+def _execution_owner(manager: SessionManager) -> ExecutionOwner:
     """Identify one synchronous thread or asynchronous task execution owner."""
     try:
         task = current_task()
@@ -222,7 +222,7 @@ class SessionManager:
             return self._temporary_directory
 
     @contextmanager
-    def _session_directory(self, session_id: str) -> Generator[Path, None, None]:
+    def _session_directory(self, session_id: str) -> Generator[Path]:
         """Hold ownership of a validated generation without replacing lost data."""
         if not session_id:
             raise ValueError("Session identifier must not be empty.")
@@ -279,7 +279,7 @@ class SessionManager:
                 for candidate in scratch_roots:
                     try:
                         ensure_private_directory(candidate)
-                    except (OSError, ValueError):
+                    except OSError, ValueError:
                         continue
                     root = candidate
                     break
@@ -461,7 +461,7 @@ class SessionManager:
     def observe_responses(
         self,
         observer: Callable[[ResponsePersisted], None],
-    ) -> Generator[None, None, None]:
+    ) -> Generator[None]:
         """Observe responses while this context is active.
 
         Every observer receives a typed notification after a response commit succeeds. Multiple
@@ -507,7 +507,7 @@ class SessionManager:
         self,
         *,
         allow_session_selection: bool = False,
-    ) -> Generator[Path | None, None, None]:
+    ) -> Generator[Path | None]:
         """Capture session storage and hold native ownership until all nested operations settle.
 
         Native locks serialize cooperating harnesses; they do not revoke detached descendants'
@@ -530,7 +530,7 @@ class SessionManager:
             yield directory
 
     @contextmanager
-    def interaction_execution(self, session_id: str | None = None) -> Generator[None, None, None]:
+    def interaction_execution(self, session_id: str | None = None) -> Generator[None]:
         """Retain the selected session's ownership through a blocking interaction's settlement.
 
         Share this manager's existing execution lease across its owner and UI tasks, or acquire
@@ -552,7 +552,7 @@ class SessionManager:
             yield
 
     @contextmanager
-    def command_job_storage(self, session_id: str) -> Generator[None, None, None]:
+    def command_job_storage(self, session_id: str) -> Generator[None]:
         """Pin the job's session and scratch while allowing its harness to start another turn.
 
         Args:
@@ -577,7 +577,7 @@ class SessionManager:
         session_id: str | None = None,
         share_owner: bool = False,
         command_job: bool = False,
-    ) -> Generator[Path | None, None, None]:
+    ) -> Generator[Path | None]:
         """Admit an execution or retain its resource for the same manager's interaction task."""
         resources = ExitStack()
         with self._state_lock:

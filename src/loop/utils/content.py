@@ -494,7 +494,7 @@ def store_text_stream(
                 decoder.decode(chunk)
                 artifact.write(chunk)
             decoder.decode(b"", final=True)
-    except (UnicodeDecodeError, ValueError):
+    except UnicodeDecodeError, ValueError:
         path.unlink(missing_ok=True)
         raise
     with _LOCK:
@@ -544,7 +544,7 @@ def _bound_file_result(output: str, source: str) -> tuple[str, str] | None:
     """Retain a verified file page and cache its original serialized result when oversized."""
     try:
         payload = load_unique_json(output, duplicate_message="Duplicate tool-result field.")
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         return None
     if not isinstance(payload, dict) or payload.get("ok") is not True or "handle" in payload:
         return None
@@ -617,7 +617,7 @@ def _bound_file_result(output: str, source: str) -> tuple[str, str] | None:
         try:
             candidate = json.dumps(bounded, ensure_ascii=False)
             candidate_size = len(candidate.encode("utf-8"))
-        except (UnicodeEncodeError, RecursionError):
+        except UnicodeEncodeError, RecursionError:
             return None
         if candidate_size <= constants.MAX_TOOL_RESULT_BYTES:
             best = candidate
@@ -634,7 +634,7 @@ def _bound_command_result(output: str, source: str) -> tuple[str, str] | None:
     """Keep command status and stream continuations when serialized previews exceed the limit."""
     try:
         payload = load_unique_json(output, duplicate_message="Duplicate tool-result field.")
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         return None
     if not isinstance(payload, dict) or "handle" in payload:
         return None
@@ -708,7 +708,7 @@ def _bound_command_result(output: str, source: str) -> tuple[str, str] | None:
                         return None
                 if decode_content_cursor(item.get("next_cursor"), previous) != included:
                     return None
-            except (OSError, TypeError, ValueError):
+            except OSError, TypeError, ValueError:
                 return None
         streams[name] = (item["content"], data, previous)
         target[name] = dict(item)
@@ -748,7 +748,7 @@ def _bound_command_result(output: str, source: str) -> tuple[str, str] | None:
             try:
                 candidate = json.dumps(bounded, ensure_ascii=False)
                 candidate_size = len(candidate.encode("utf-8"))
-            except (UnicodeEncodeError, RecursionError):
+            except UnicodeEncodeError, RecursionError:
                 return None
             if candidate_size <= constants.MAX_TOOL_RESULT_BYTES:
                 best = candidate

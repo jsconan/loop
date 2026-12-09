@@ -353,7 +353,7 @@ class SkillManager:
         )
 
     @contextmanager
-    def activation_transaction(self) -> Generator[None, None, None]:
+    def activation_transaction(self) -> Generator[None]:
         """Restore the previous activations if a caller cannot commit its change.
 
         Yields:
@@ -547,7 +547,7 @@ class SkillManager:
         self,
         target: SkillManager,
         captured: tuple[tuple[str, str], ...],
-    ) -> Generator[None, None, None]:
+    ) -> Generator[None]:
         """Keep unchanged skill activations stable while a refreshed manager is published.
 
         Args:

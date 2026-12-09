@@ -1041,7 +1041,7 @@ class Tool:
             for note in getattr(interruption, "__notes__", ()):
                 normalized.add_note(note)
             raise normalized from interruption
-        except (ToolExecutionAdmissionRejected, ToolExecutionOutcomeUnknown):
+        except ToolExecutionAdmissionRejected, ToolExecutionOutcomeUnknown:
             raise
         except ProblemException as exc:
             return ToolExecutionResult(serialize_tool_problem(exc.problem))
@@ -1297,7 +1297,7 @@ class Tool:
                     serialize_tool_result(result), self._presentation_for(arguments, result)
                 )
             )
-        except (ToolExecutionAdmissionRejected, ToolExecutionOutcomeUnknown):
+        except ToolExecutionAdmissionRejected, ToolExecutionOutcomeUnknown:
             raise
         except ProblemException as exc:
             return finish(ToolExecutionResult(serialize_tool_problem(exc.problem)))

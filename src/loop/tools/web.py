@@ -389,7 +389,7 @@ def _open_response(
     *,
     remaining: Callable[[], float] | None = None,
     review_time_left: Callable[[], float] | None = None,
-) -> Generator[tuple[str, httpx.Response, Operations], None, None]:
+) -> Generator[tuple[str, httpx.Response, Operations]]:
     """Open a pinned GET response through separately authorized redirect hops."""
     manager = context.permission_manager
     target = operation.target
@@ -524,7 +524,7 @@ def fetch_content(
         return _cached_result(handle, source, read_bounded_text(path))
     except ProblemException as exc:
         return exc.problem
-    except (httpx.HTTPError, httpx.InvalidURL):
+    except httpx.HTTPError, httpx.InvalidURL:
         return Problem(
             code="network.fetch_failed",
             title="Could not fetch content",
@@ -811,7 +811,7 @@ def read_cached_content(
         return result
     except ProblemException as exc:
         return exc.problem
-    except (httpx.HTTPError, httpx.InvalidURL):
+    except httpx.HTTPError, httpx.InvalidURL:
         return Problem(
             code="content.read_failed",
             title="Could not read cached content",

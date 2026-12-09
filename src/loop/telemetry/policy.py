@@ -275,7 +275,7 @@ class ModelInputPolicy:
                     else f"{credential}{'=' * (-len(credential) % 4)}",
                     validate=True,
                 ).decode("utf-8")
-            except (UnicodeDecodeError, ValueError):
+            except UnicodeDecodeError, ValueError:
                 return False
             username, separator, password = decoded.partition(":")
             return bool(separator and username and password)
@@ -311,7 +311,7 @@ class ModelInputPolicy:
                 loads(urlsafe_b64decode(f"{segment}{'=' * (-len(segment) % 4)}"))
                 for segment in segments[:2]
             )
-        except (JSONDecodeError, UnicodeDecodeError, ValueError):
+        except JSONDecodeError, UnicodeDecodeError, ValueError:
             return False
         algorithm = header.get("alg") if isinstance(header, dict) else None
         try:

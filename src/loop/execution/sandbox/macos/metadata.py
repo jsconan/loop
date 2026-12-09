@@ -281,7 +281,7 @@ def _system_membership(
 
 
 @contextmanager
-def _library_parent(directory: Path) -> Generator[int, None, None]:
+def _library_parent(directory: Path) -> Generator[int]:
     """Pin the parent and exclude untrusted pathname replacement throughout its ancestry."""
     if not directory.is_absolute() or ".." in directory.parts or directory == directory.parent:
         raise ValueError("Native inventory needs an absolute, dedicated library directory.")
@@ -351,7 +351,7 @@ def closing_inventory(
     """
     try:
         read = _membership_reader(library_directory)
-    except (AttributeError, OSError, ValueError):
+    except AttributeError, OSError, ValueError:
         return _system_membership(deadline, monotonic, guard)
     names = {os.fsencode(name.casefold()) for name in (*PRIVATE_READ_COMPONENTS, *control_names)}
     candidates = (ctypes.c_char_p * len(names))(*names)

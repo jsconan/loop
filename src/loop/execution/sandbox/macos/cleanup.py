@@ -149,7 +149,7 @@ class OutputCleanup:
                         outputs[output] = DirectoryIdentity.capture(output)
                 if (identity := outputs[output]) is not None:
                     self._scopes[directory] = identity
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 # Ambiguous ownership leaves the ordinary native guard in force.
                 continue
         if self._scopes:
@@ -160,7 +160,7 @@ class OutputCleanup:
                     for path in control_aliases
                     if request.workspace / path.relative_to(request.workspace).parts[0] not in data
                 )
-            except (OSError, RuntimeError, ValueError):
+            except OSError, RuntimeError, ValueError:
                 self._scopes.clear()
 
     @staticmethod
@@ -288,7 +288,7 @@ class OutputCleanup:
             raise PermissionError(errno.EACCES, "The requested entry cannot be removed.")
 
     @contextmanager
-    def listen(self, endpoint: Path) -> Generator[None, None, None]:
+    def listen(self, endpoint: Path) -> Generator[None]:
         """Own one attempt-local socket for bounded removal requests.
 
         Args:
@@ -381,7 +381,7 @@ class OutputCleanup:
             )
         except OSError as error:
             return error.errno or errno.EACCES
-        except (RuntimeError, ValueError):
+        except RuntimeError, ValueError:
             return errno.EACCES
         telemetry_audit(
             "sandbox.output_cleanup",

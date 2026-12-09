@@ -237,7 +237,7 @@ class VerificationCommands:
             )
             try:
                 selected = _read_task(path)
-            except (OSError, RuntimeError, ValueError):
+            except OSError, RuntimeError, ValueError:
                 return refusal
             if selected is None or selected[0] != record[0]:
                 return refusal

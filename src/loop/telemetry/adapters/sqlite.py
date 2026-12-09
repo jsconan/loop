@@ -297,7 +297,7 @@ class SQLiteTelemetryAdapter:
             sanitized_attributes = encoded_attributes
             try:
                 attributes = json.loads(encoded_attributes)
-            except (TypeError, json.JSONDecodeError):
+            except TypeError, json.JSONDecodeError:
                 attributes = None
             if isinstance(attributes, dict) and "workspace.root" in attributes:
                 del attributes["workspace.root"]

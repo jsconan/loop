@@ -266,14 +266,14 @@ class LinuxNativeBackend:
                 if state == "active":
                     try:
                         self._require_socket()
-                    except (OSError, ValueError):
+                    except OSError, ValueError:
                         return False
                     return True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
                 time.sleep(min(_BOOT_POLL_SECONDS, remaining))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return False
 
     def output_path_roots(self, request: SandboxRequest) -> tuple[tuple[str, str], ...]:
@@ -421,7 +421,7 @@ class LinuxNativeBackend:
                     if hints is not None and path.is_relative_to(workspace):
                         hints.store_review_witness(view, witness)
                 return ("shared_dependencies",)
-            except (OSError, RuntimeError, ValueError):
+            except OSError, RuntimeError, ValueError:
                 pass
         return ()
 
@@ -448,7 +448,7 @@ class LinuxNativeBackend:
         try:
             with open_alias_directory(path.parent, _DIRECTORY_FLAGS) as descriptor:
                 details = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return False
         return saved.matches(details) and saved.topology_is_current(roots)
 
@@ -508,7 +508,7 @@ class LinuxNativeBackend:
             return False
         try:
             return protected_path(root, directory=True) == root
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return False
 
     @staticmethod
@@ -600,7 +600,7 @@ class LinuxNativeBackend:
                 SandboxOutcome.INVALID,
                 detail=str(error),
             )
-        except (OSError, ValueError):
+        except OSError, ValueError:
             if self._wait_for_boot():
                 self._authority_seen = True
                 return None

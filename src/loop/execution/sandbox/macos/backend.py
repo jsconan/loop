@@ -241,7 +241,7 @@ class OwnedTerminal(NamedTuple):
 
 
 @contextmanager
-def _owned_terminal() -> Generator[OwnedTerminal, None, None]:
+def _owned_terminal() -> Generator[OwnedTerminal]:
     """Open a fresh PTY without exposing its master to the sandboxed command."""
     master, slave_fd = os.openpty()
     try:
@@ -449,7 +449,7 @@ def _local_socket_registry(marker: str, deadline: float) -> list[object] | None:
         return []
     try:
         entries = plistlib.loads(inspected.stdout.encode("utf-8"))
-    except (plistlib.InvalidFileException, ValueError):
+    except plistlib.InvalidFileException, ValueError:
         return None
     return entries if isinstance(entries, list) else None
 
@@ -690,7 +690,7 @@ def _mount_local_socket_volume(deadline: float) -> LocalSocketVolume:
             _remove_local_socket_attachment(
                 device, marker, time.monotonic() + _LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS
             )
-        except (OSError, TimeoutError, subprocess.TimeoutExpired):
+        except OSError, TimeoutError, subprocess.TimeoutExpired:
             telemetry_audit(
                 "sandbox.local_socket_volume.cleanup_pending", device=device, attachment=marker
             )
@@ -854,7 +854,7 @@ class DenialMonitor:
                     continue
                 try:
                     event = json.loads(raw)
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except UnicodeDecodeError, json.JSONDecodeError:
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -870,7 +870,7 @@ class DenialMonitor:
                     if pending is not None:
                         _retain_denial(pending[1], denial)
                         pending[0].set()
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         finally:
             self._ready.set()
@@ -1127,7 +1127,7 @@ def _optional_trusted_probe_directory(path: Path, deadline: float) -> DirectoryI
     """Ignore a candidate that disappeared or was replaced while being inspected."""
     try:
         return _trusted_probe_directory(path, deadline)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError, NotADirectoryError:
         return None
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ESTALE):
@@ -1184,7 +1184,7 @@ def _read_runtime_openings(deadline: float) -> dict[Path, DirectoryOpening]:
 
     try:
         roots = installed_paths("darwin")
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         return openings
     for root in roots:
         if time.monotonic() >= deadline:
@@ -1199,7 +1199,7 @@ def _read_runtime_openings(deadline: float) -> dict[Path, DirectoryOpening]:
             ) as inventory:
                 inventory.scan((root,), observe)
                 opening = inventory.directory_opening(root)
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             continue
         if opening is not None and len(opening.records) <= remaining:
             openings[root] = opening
@@ -1517,7 +1517,7 @@ def _package_ca_rules(request: SandboxRequest) -> str:
                 or path.resolve(strict=True) != path
             ):
                 continue
-        except (OSError, RuntimeError):
+        except OSError, RuntimeError:
             continue
         rules.append(
             f"(allow file-read* (require-all (literal {_literal(path)}) (vnode-type REGULAR-FILE)))"
@@ -1988,7 +1988,7 @@ def _denial_records(value: str) -> tuple[str, ...]:
         return (value,)
     try:
         records = json.loads(value[len(_DENIAL_RECORDS_PREFIX) :])
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         return ()
     if (
         not isinstance(records, list)
@@ -2146,7 +2146,7 @@ def _read_denial_from_log(
                 line, buffered = buffered.split(b"\n", 1)
                 try:
                     event = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except UnicodeDecodeError, json.JSONDecodeError:
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -2155,7 +2155,7 @@ def _read_denial_from_log(
                     continue
                 _retain_denial(records, denial)
         return _join_denials(records, startup_denials)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     finally:
         try:
@@ -2168,7 +2168,7 @@ def _read_denial_from_log(
                 pass
         try:
             process.wait(timeout=_DENIAL_STREAM_SHUTDOWN_SECONDS)
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             pass
         finally:
             if process.stdout is not None:
@@ -2372,7 +2372,7 @@ class MacOSSeatbeltBackend:
             if result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 0:
                 self.capabilities = self.capabilities | {SandboxCapability.LOCAL_NETWORK}
                 return True
-        except (OSError, TimeoutError, subprocess.TimeoutExpired):
+        except OSError, TimeoutError, subprocess.TimeoutExpired:
             pass
         return False
 
@@ -2468,7 +2468,7 @@ class MacOSSeatbeltBackend:
                     if process.returncode is None:
                         kill_process_group(process)
                         process.wait(timeout=constants.COMMAND_CLEANUP_WAIT_SECONDS)
-        except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired):
+        except OSError, ValueError, TimeoutError, subprocess.TimeoutExpired:
             pass
         return False
 
@@ -2503,7 +2503,7 @@ class MacOSSeatbeltBackend:
                     and "INNER_PTY_READY" in result.stdout
                 ):
                     self.capabilities = self.capabilities | {SandboxCapability.TERMINAL}
-        except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired):
+        except OSError, ValueError, TimeoutError, subprocess.TimeoutExpired:
             return
 
     @contextmanager
@@ -2513,7 +2513,7 @@ class MacOSSeatbeltBackend:
         scratch: Path,
         *,
         prefix: str = f"{constants.APP_NAME}-local-",
-    ) -> Generator[Path, None, None]:
+    ) -> Generator[Path]:
         """Lease one isolated filesystem directory for a sandbox attempt."""
         with self._local_volume_lock:
             if self._local_volume_closed:
@@ -2549,7 +2549,7 @@ class MacOSSeatbeltBackend:
                 if self._local_volume is not None and not self._local_volume_users:
                     try:
                         _eject_local_socket_volume(self._local_volume)
-                    except (OSError, TimeoutError, subprocess.TimeoutExpired):
+                    except OSError, TimeoutError, subprocess.TimeoutExpired:
                         self._local_volume_closed = True
                         telemetry_audit(
                             "sandbox.local_socket_volume.cleanup_pending",
@@ -2837,7 +2837,7 @@ class MacOSSeatbeltBackend:
                     return None
                 try:
                     dependencies = json.loads(content).get("runtime_dependencies", [])
-                except (TypeError, AttributeError, json.JSONDecodeError, UnicodeDecodeError):
+                except TypeError, AttributeError, json.JSONDecodeError, UnicodeDecodeError:
                     return None
                 if (
                     not isinstance(dependencies, list)
@@ -2983,9 +2983,9 @@ class MacOSSeatbeltBackend:
                     stdout_limit=constants.MAX_OUTPUT_CHARS,
                     stderr_limit=constants.MAX_OUTPUT_CHARS,
                 )
-        except (TimeoutError, subprocess.TimeoutExpired):
+        except TimeoutError, subprocess.TimeoutExpired:
             return ProcessCapture(ProcessCaptureStatus.TIMED_OUT)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return None
 
     def run(
@@ -3103,7 +3103,7 @@ class MacOSSeatbeltBackend:
                             tag = "LOOP_SBX_" + secrets.token_hex(16)
                             profile = _profile(request, scratch, tag)
                             self._check_native_launch(request, scratch, profile, tag, monitor)
-                except (OSError, ValueError, subprocess.TimeoutExpired):
+                except OSError, ValueError, subprocess.TimeoutExpired:
                     # A subsequent command can still retry calibration under its own deadline.
                     pass
             self._runtime_openings = openings.result()

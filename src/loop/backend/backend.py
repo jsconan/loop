@@ -172,7 +172,7 @@ class Backend(ABC):
         return mode or self.file_input_mode
 
     @contextmanager
-    def file_projection(self, mode: FileInputMode | None) -> Generator[None, None, None]:
+    def file_projection(self, mode: FileInputMode | None) -> Generator[None]:
         """Scope attachment rendering to an effective window.
 
         Args:

@@ -746,7 +746,7 @@ def _matches_target(path: Path, target: FileTarget) -> bool:
                 target.expected_link_count,
             ),
         )
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
     return (
         current.kind == target.expected_kind
@@ -795,7 +795,7 @@ def _matches_manifest(path: Path, target: FileTarget) -> bool:
             )
             for entry in current_metadata
         )
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
     return completed == target.manifest
 

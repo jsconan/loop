@@ -108,7 +108,7 @@ class ApplicationMigration:
         content = source.read_bytes()
         try:
             policy = load_yaml(content.decode("utf-8"))
-        except (UnicodeError, YAMLError):
+        except UnicodeError, YAMLError:
             # The policy loader reports the original invalid input through its recovery path.
             policy = None
         if isinstance(policy, dict) and (

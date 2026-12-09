@@ -343,7 +343,7 @@ def select_sandbox_backend() -> SandboxBackend:
             )
             if enforced:
                 backend.complete_qualification(request)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         reason = "Native sandbox capability probe could not be prepared."
     else:
         if enforced:

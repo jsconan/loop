@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import replace
 from threading import Lock
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -24,8 +24,6 @@ from ..interaction import prompt_recovery_async, require_async_interaction
 from ..models import CommandCapability
 from .manager import _CONFIGURATION_ERROR_POLICY, ApplicationSettings, ConfigurationManager
 
-Result = TypeVar("Result")
-Effect = TypeVar("Effect")
 _CONFIG_LOCK_POLL_SECONDS = 0.01
 _LOGGER = logging.getLogger(__name__)
 _YOLO_ACTIVATION_WARNING = (
@@ -447,7 +445,7 @@ class ConfigurationCommands:
                 await self._set_async(context, path, value, selected_scope)
 
     @asynccontextmanager
-    async def _mutation_async(self) -> AsyncGenerator[None, None]:
+    async def _mutation_async(self) -> AsyncGenerator[None]:
         """Serialize configuration publication and runtime application across dispatch modes."""
         while not self._mutation_lock.acquire(blocking=False):
             await asyncio.sleep(_CONFIG_LOCK_POLL_SECONDS)
@@ -654,7 +652,7 @@ class ConfigurationCommands:
             return await self._apply_async(path, settings)
         return self._apply(path, settings)
 
-    async def _run_blocking_with_effect_async(
+    async def _run_blocking_with_effect_async[Result, Effect](
         self,
         context: CommandContext,
         function: Callable[..., Result],
@@ -685,7 +683,7 @@ class ConfigurationCommands:
         effect = await self._apply_effect_settled_async(lambda: apply(result))
         return result, effect
 
-    async def _apply_effect_settled_async(
+    async def _apply_effect_settled_async[Effect](
         self,
         apply: Callable[[], Awaitable[Effect]],
         *,

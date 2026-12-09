@@ -1258,7 +1258,7 @@ def test_tool_continuation_tracks_cancellation(exception, cancelled):
         """Suppress cancellation after one suspension."""
         try:
             await asyncio.sleep(0)
-        except (asyncio.CancelledError, ValueError):
+        except asyncio.CancelledError, ValueError:
             return "settled"
 
     async def exercise():

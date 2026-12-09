@@ -3784,7 +3784,7 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
         interpreter = (Path(sys.prefix) / "bin/python").resolve(strict=True)
         runtime = home.resolve(strict=True).parent
         account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
-    except (KeyError, OSError, RuntimeError):
+    except KeyError, OSError, RuntimeError:
         pytest.skip("The qualification runtime is unavailable")
     if not runtime.is_relative_to(account_home) or not interpreter.is_relative_to(runtime):
         pytest.skip("The qualification runtime is not user-local")
@@ -4072,7 +4072,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
         runtime_root = configured_home.parent
         version = metadata["version_info"].split(".")
         stdlib = runtime_root / "lib" / f"python{version[0]}.{version[1]}"
-    except (KeyError, OSError, RuntimeError, ValueError):
+    except KeyError, OSError, RuntimeError, ValueError:
         pytest.skip("The qualification Python runtime cannot be discovered")
     if (
         configured_home.name != "bin"

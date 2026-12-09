@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Self
 
 from ..backend import estimate_context
 from ..models import ConversationItem, Message, ToolCall, ToolResult
@@ -39,7 +40,7 @@ class RetainedContext:
         return tuple(index for index in range(self.coverage.cut) if index not in retained)
 
     @classmethod
-    def candidates(cls, session: Session, budget: int) -> tuple["RetainedContext", ...]:
+    def candidates(cls, session: Session, budget: int) -> tuple[Self, ...]:
         """Plan successively shorter tails while preserving the unfinished turn.
 
         Args:
@@ -47,7 +48,7 @@ class RetainedContext:
             budget (int): Portion of the generation context available for retained items.
 
         Returns:
-            tuple[RetainedContext, ...]: Layouts at the captured frontier, longest tail first.
+            tuple[Self, ...]: Layouts at the captured frontier, longest tail first.
 
         Raises:
             CompactionLimitError: The unfinished turn cannot fit even at a tool-round boundary.

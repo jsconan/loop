@@ -78,7 +78,10 @@ class VirtualPath:
                 for local_root in self._roots.values():
                     try:
                         spellings = (local_root, local_root.resolve(strict=False))
-                    except (OSError, RuntimeError):
+                    except (
+                        OSError,
+                        RuntimeError,
+                    ):
                         spellings = (local_root,)
                     for spelling in spellings:
                         if candidate.is_relative_to(spelling):

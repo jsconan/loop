@@ -149,7 +149,10 @@ def forward_plaintext(
                 if not data:
                     return
                 client.sendall(data)
-    except (OSError, ValueError):
+    except (
+        OSError,
+        ValueError,
+    ):
         return
 
 
@@ -172,7 +175,10 @@ def relay_tunnel(
                 if not data:
                     return
                 (client if source is upstream else upstream).sendall(data)
-        except (OSError, ValueError):
+        except (
+            OSError,
+            ValueError,
+        ):
             return
 
 
@@ -261,7 +267,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if target.query:
                 path += "?" + target.query
             request = plaintext_request(self.command, self.headers, target.netloc, path)
-        except (ValueError, TypeError):
+        except (
+            ValueError,
+            TypeError,
+        ):
             self.send_error(403)
             return
         upstream = self.server.connect(origin)

@@ -140,7 +140,7 @@ class SynchronizationBroker:
         """Set up one nonblocking connection without exceeding the peer limit."""
         try:
             connection, _ = self._listener.accept()
-        except (BlockingIOError, ConnectionAbortedError):
+        except BlockingIOError, ConnectionAbortedError:
             return
         with ExitStack() as resources:
             resources.callback(connection.close)
@@ -197,7 +197,7 @@ class SynchronizationBroker:
             if operation in {"create", "open", "unlink"}:
                 return 0, self._named(operation, identifier, arguments, peer.references)
             return 0, self._access(operation, identifier, arguments, peer.references)
-        except (ValueError, RecursionError):
+        except ValueError, RecursionError:
             return errno.EINVAL, None
         except OSError as error:
             return error.errno or errno.EIO, None

@@ -154,7 +154,7 @@ def _parse_unix_isolation(source: bytes) -> bool:
     """Reuse a parse of identical bytes after the caller authenticates the live artifact."""
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    except SyntaxError, ValueError:
         return False
     features = {_UNIX_ISOLATION_FEATURE, _SOCKET_FAMILY_FEATURE}
     shadow_names = features | {"*"}
@@ -411,7 +411,7 @@ def installed_optional_support(record: Path) -> tuple[bool, bool, bool]:
                 capabilities["NATIVE_REQUEST_FEATURES"]
             ),
         )
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False, False, False
 
 

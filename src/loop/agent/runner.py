@@ -1030,7 +1030,7 @@ class AgentRunner:
                             retry_generation=retry_generation,
                         )
                     )
-        except (RunInterrupted, RunStopRequested):
+        except RunInterrupted, RunStopRequested:
             if self._interrupted_tools is not None:
                 self._interrupted_tools.extend(executions)
             raise
@@ -1068,7 +1068,7 @@ class AgentRunner:
                             retry_generation=retry_generation,
                         )
                     )
-        except (RunInterrupted, RunStopRequested):
+        except RunInterrupted, RunStopRequested:
             if self._interrupted_tools is not None:
                 self._interrupted_tools.extend(executions)
             raise

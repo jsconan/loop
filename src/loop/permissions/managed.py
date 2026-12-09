@@ -328,7 +328,7 @@ class ManagedPolicyStore:
                 return ancestry == current_ancestry
             finally:
                 os.close(descriptor)
-        except (OSError, ManagedPolicyError):
+        except OSError, ManagedPolicyError:
             return False
 
     def _open_directory(self, directory: Path) -> tuple[int | None, tuple[tuple[int, ...], ...]]:

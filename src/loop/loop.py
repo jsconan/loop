@@ -1097,7 +1097,7 @@ class Loop:
         self._interaction.conversation_ended()
 
     @asynccontextmanager
-    async def _session_name_task_scope_async(self) -> AsyncGenerator[None, None]:
+    async def _session_name_task_scope_async(self) -> AsyncGenerator[None]:
         """Own automatically generated title tasks through conversation cleanup."""
         if self._session_name_task_group is not None:
             yield

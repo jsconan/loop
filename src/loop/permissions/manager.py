@@ -825,7 +825,7 @@ class PermissionManager:
             return not self.yolo and self._yolo_generation == generation
 
     @contextmanager
-    def suspend_yolo_decisions(self) -> Generator[Callable[[], None], None, None]:
+    def suspend_yolo_decisions(self) -> Generator[Callable[[], None]]:
         """Block newly granted automatic decisions while an activation is being published.
 
         Yields:
@@ -1414,7 +1414,7 @@ class PermissionManager:
                     proposed = request.with_backend_options(
                         options, self.sandbox_hardlink_sources(options)
                     )
-                except (OSError, ValueError):
+                except OSError, ValueError:
                     continue
                 proposed = replace(
                     proposed,
@@ -1611,7 +1611,7 @@ class PermissionManager:
                         )
                     ):
                         selected.append(path)
-                except (OSError, ValueError):
+                except OSError, ValueError:
                     continue
             # Include paired reads in normal capability review, even when policy denies one.
             grants = self._sandbox_path_roots(SandboxPathAccess.WRITE)
@@ -1993,7 +1993,7 @@ class PermissionManager:
             raise OSError("Command execution still owns temporary storage.") from error
 
     @contextmanager
-    def standalone_execution(self) -> Generator[Path, None, None]:
+    def standalone_execution(self) -> Generator[Path]:
         """Retain manager-owned scratch while one standalone command runs.
 
         Yields:
@@ -6598,7 +6598,7 @@ class PermissionManager:
 
     @staticmethod
     @contextmanager
-    def _storage_lock(path: Path) -> Generator[None, None, None]:
+    def _storage_lock(path: Path) -> Generator[None]:
         """Exclusively own the stable advisory lock for one cooperative policy transaction."""
         try:
             locking = import_module("fcntl")
@@ -7336,7 +7336,7 @@ class PermissionManager:
                     for ancestor in (path.parent, *path.parent.parents):
                         try:
                             ensure_private_directory(ancestor, create=False)
-                        except (OSError, ValueError):
+                        except OSError, ValueError:
                             continue
                         private_ancestor = True
                         break
@@ -8201,7 +8201,7 @@ class PermissionManager:
                         aliases = inspect_hardlink_aliases(
                             admitted, monotonic() + constants.COMMAND_PREPARATION_SECONDS
                         ).get(Path(target.path).resolve(), ())
-                    except (OSError, ValueError):
+                    except OSError, ValueError:
                         return self._boundary_denial("incomplete_file_aliases")
                     if not aliases or any(
                         self._is_protected_path(

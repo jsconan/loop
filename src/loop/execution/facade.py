@@ -180,7 +180,7 @@ def _review_command_origin(
 def _bound_origin_reviewer(
     context: ToolContext,
     job: CommandJob,
-) -> Generator[Callable[[str, int, threading.Event], bool] | None, None, None]:
+) -> Generator[Callable[[str, int, threading.Event], bool] | None]:
     """Record native policy decisions after the transport has relinquished its lease."""
     if job.origin_review_tool is None:
         yield None
@@ -438,7 +438,7 @@ def _write_retry_candidates(
             if context.permission_manager.sandbox_write_root_limit(request.workspace, (path,)):
                 continue
             state = write_file_state(path)
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             continue
         if state is None and denial["operation"] == "file-write-create":
             # An absent entry may be a directory or a generated name that will change.
@@ -469,7 +469,7 @@ def _automatic_executable_identities(
             continue
         try:
             match = resolve_host_executable(name, path_value, cwd)
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             continue
         if match is None:
             continue
@@ -543,7 +543,7 @@ def _indirect_approved_executable_names(
                                         if selected == Path(entry.path):
                                             names.append(entry.path)
                                         break
-                        except (OSError, RuntimeError):
+                        except OSError, RuntimeError:
                             pass
                     if remaining == 0 or len(names) == constants.MAX_COMMAND_PATH_COUNT:
                         return tuple(sorted(set(names)))
@@ -644,7 +644,7 @@ def _workspace_script_interpreters(
                         forwarding_shell = bool(
                             shell and shell[1] == Path(constants.SHELL_COMMAND_PATH).resolve()
                         )
-                    except (OSError, RuntimeError, ValueError):
+                    except OSError, RuntimeError, ValueError:
                         pass
                 if forwarding_shell:
                     latest = os.fstat(descriptor)
@@ -707,7 +707,7 @@ def _workspace_script_interpreters(
                 if selected_interpreter is not None:
                     interpreters.append(selected_interpreter)
                     pending.append((selected_interpreter, ()))
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             continue
     return WorkspaceScriptInterpreters(
         tuple(dict.fromkeys(interpreters)), followed_argument, tuple(workspace_links)
@@ -762,7 +762,7 @@ def _executable_directory_links(
                 value = link.readlink()
                 destination = value if value.is_absolute() else link.parent / value
                 candidate = destination / suffix
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             continue
 
 
@@ -799,7 +799,7 @@ def _approved_executable_aliases(
                 link, roots, workspace, system_roots
             ):
                 aliases.append(link)
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             continue
     return tuple(dict.fromkeys(aliases))
 
@@ -838,7 +838,7 @@ def _interpreter_runtime_roots(
             try:
                 home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
                 home_details = home.stat()
-            except (KeyError, OSError, RuntimeError, ValueError):
+            except KeyError, OSError, RuntimeError, ValueError:
                 return ()
             if not stat.S_ISDIR(home_details.st_mode) or home_details.st_uid != os.getuid():
                 return ()
@@ -907,7 +907,7 @@ class CommandExecutionService:
         self._backend_closed = False
 
     @contextmanager
-    def _backend_lease(self) -> Generator[bool, None, None]:
+    def _backend_lease(self) -> Generator[bool]:
         """Keep the selected backend alive for one public operation."""
         with self._backend_lock:
             available = not self._closing
@@ -1164,7 +1164,7 @@ class CommandExecutionService:
                     )
                     and alias_checker(spelling, resolved, workspace or lookup_cwd, policy_reads)
                 )
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 result["sandbox_access"] = "external_grant_unavailable"
                 return result, None
             if not needs_alias:
@@ -1199,7 +1199,7 @@ class CommandExecutionService:
         try:
             identities = tuple(DirectoryIdentity.capture(item) for item in roots)
             details = resolved.stat()
-        except (OSError, ValueError):
+        except OSError, ValueError:
             result["sandbox_access"] = "external_grant_unavailable"
             return result, None
         grant = ExecutableGrant(
@@ -1394,7 +1394,7 @@ class CommandExecutionService:
         """
         try:
             owner = self._job_owner(context)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return Problem(
                 code="command_job.unavailable",
                 title="Command jobs unavailable",
@@ -1436,7 +1436,7 @@ class CommandExecutionService:
         """
         try:
             owner = self._job_owner(context)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return Problem(
                 code="command_job.unavailable",
                 title="Command job unavailable",
@@ -1492,7 +1492,7 @@ class CommandExecutionService:
         """
         try:
             owner = self._job_owner(context)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return Problem(
                 code="command_job.unavailable",
                 title="Command output unavailable",
@@ -1550,7 +1550,7 @@ class CommandExecutionService:
         """
         try:
             owner = self._job_owner(context)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return Problem(
                 code="command_job.unavailable",
                 title="Command job unavailable",
@@ -1587,7 +1587,7 @@ class CommandExecutionService:
         """
         try:
             owner = self._job_owner(context)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return Problem(
                 code="command_terminal.unavailable",
                 title="Interactive terminal unavailable",
@@ -1660,7 +1660,7 @@ class CommandExecutionService:
                 executable = executable.resolve(strict=True)
                 if executable.stat().st_nlink != 1:
                     return None
-            except (OSError, RuntimeError, ValueError):
+            except OSError, RuntimeError, ValueError:
                 return None
             try:
                 roots = self._backend.system_read_roots
@@ -1771,7 +1771,7 @@ class CommandExecutionService:
             services = (
                 context.permission_manager.requestable_sandbox_options(matching) if matching else ()
             )
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             # The live policy owner may have closed while a detached command was settling.
             services = ()
         if services:
@@ -2762,7 +2762,7 @@ class CommandExecutionService:
                         "rejected, inspect_command_jobs can find the job without rerunning it.",
                     }
                     return response
-            except (OSError, ValueError, SessionExecutionConflictError):
+            except OSError, ValueError, SessionExecutionConflictError:
                 if isinstance(reserved, CommandJob):
                     reserved.cancel()
                     reserved.handoff()
@@ -3003,7 +3003,7 @@ class CommandExecutionService:
                         make_identity = (
                             (make_name, *selected_make, details.st_dev, details.st_ino),
                         )
-                except (OSError, RuntimeError, ValueError):
+                except OSError, RuntimeError, ValueError:
                     make_recipes = ()
             make_analyses = tuple(
                 context.permission_manager.analyze_command(recipe) for recipe in make_recipes
@@ -3106,7 +3106,7 @@ class CommandExecutionService:
                             trusted = all(
                                 trusted_system_path(self._backend, path) for path in selection
                             )
-                        except (OSError, ValueError):
+                        except OSError, ValueError:
                             trusted = False
                         if trusted:
                             candidate = Path(name).name if "/" in name else name
@@ -3137,7 +3137,7 @@ class CommandExecutionService:
                                     requires_alias = callable(checker) and checker(
                                         self._backend, *selection, workspace, manual_reads
                                     )
-                                except (OSError, ValueError):
+                                except OSError, ValueError:
                                     requires_alias = True
                                 if requires_alias:
                                     prelaunch_failure = CommandProcessResult(
@@ -3538,7 +3538,7 @@ class CommandExecutionService:
                         continue
                     try:
                         target = alias.resolve(strict=True)
-                    except (OSError, RuntimeError):
+                    except OSError, RuntimeError:
                         continue
                     if target.is_dir() and any(
                         target.is_relative_to(root) for root in authorized_roots
@@ -3811,7 +3811,7 @@ class CommandExecutionService:
                         continue
                     try:
                         candidate = bind_request((*additional, root))
-                    except (OSError, RuntimeError, ValueError):
+                    except OSError, RuntimeError, ValueError:
                         continue
                     if (
                         context.permission_manager.sandbox_access_for_review(

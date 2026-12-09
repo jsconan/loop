@@ -189,9 +189,7 @@ class _AliasInventoryChanged(ValueError):
 
 
 @contextmanager
-def open_alias_directory(
-    path: Path, flags: int, parent: int | None = None
-) -> Generator[int, None, None]:
+def open_alias_directory(path: Path, flags: int, parent: int | None = None) -> Iterator[int]:
     """Open a no-follow path from the filesystem root or a pinned admitted root.
 
     Args:
@@ -593,7 +591,7 @@ class _DirectoryJournal:
         return keys
 
     @contextmanager
-    def edit(self) -> Generator[None, None, None]:
+    def edit(self) -> Iterator[None]:
         """Publish replacement checkpoints only when the repair accepts all evidence."""
         pending = self._pending.copy() if self._pending is not None else None
         self._connection.execute("SAVEPOINT repair")
@@ -755,7 +753,7 @@ class HardlinkInventory:
         defer_regular_metadata: bool = False,
         closing_membership: DirectoryMembershipReader | None = None,
         closing_links: LinkBatchVerifier | None = None,
-    ) -> Generator[HardlinkInventory, None, None]:
+    ) -> Iterator[HardlinkInventory]:
         """Own an inventory and its directory journal for one preparation scope.
 
         Args:
@@ -928,7 +926,10 @@ class HardlinkInventory:
                 try:
                     snapshot()
                     self.verify(verify_at_binding=verify_at_binding)
-                except (_AliasInventoryChanged, FileNotFoundError):
+                except (
+                    _AliasInventoryChanged,
+                    FileNotFoundError,
+                ):
                     changed = True
                 else:
                     return
@@ -959,7 +960,7 @@ class HardlinkInventory:
         group.visible += 1
 
     @contextmanager
-    def _open_scan_root(self, root: Path) -> Generator[int, None, None]:
+    def _open_scan_root(self, root: Path) -> Iterator[int]:
         """Reopen a repair root through its bound admission root without following links."""
         admitted = next((path for path in self._roots if root.is_relative_to(path)), root)
         descriptor = os.open(admitted, self._FLAGS)
@@ -1090,7 +1091,10 @@ class HardlinkInventory:
                         before, directory.lstat()
                     ):
                         raise ValueError("Alias inventory directory changed.")
-                except (FileNotFoundError, NotADirectoryError):
+                except (
+                    FileNotFoundError,
+                    NotADirectoryError,
+                ):
                     if expected is None:
                         raise
                     census.unwitnessed.add(directory.parent)
@@ -1216,7 +1220,11 @@ class HardlinkInventory:
                     path, state, checkpoint.fingerprint, anchor=anchor
                 ):
                     return False
-        except (FileNotFoundError, NotADirectoryError, _AliasInventoryChanged):
+        except (
+            FileNotFoundError,
+            NotADirectoryError,
+            _AliasInventoryChanged,
+        ):
             return False
         return True
 
@@ -1235,7 +1243,10 @@ class HardlinkInventory:
                         raise _AliasInventoryChanged(
                             "Alias inventory requires fresh path classification."
                         )
-            except (FileNotFoundError, NotADirectoryError):
+            except (
+                FileNotFoundError,
+                NotADirectoryError,
+            ):
                 changed.add(target.parent)
         return changed
 
@@ -1537,7 +1548,11 @@ class HardlinkInventory:
                             changed.add(path)
                     elif state != after:
                         raise _AliasInventoryChanged("Alias inventory entry changed.")
-            except (_AliasInventoryChanged, FileNotFoundError, NotADirectoryError):
+            except (
+                _AliasInventoryChanged,
+                FileNotFoundError,
+                NotADirectoryError,
+            ):
                 if fingerprint is None or path in self._roots or path == self._scratch:
                     raise
                 unavailable.add(path)
@@ -1582,7 +1597,11 @@ class HardlinkInventory:
                     for path in changed
                     if path not in unavailable and not _has_unavailable_parent(str(path), names)
                 }
-            except (OSError, RuntimeError, ValueError):
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+            ):
                 # The ordered pass owns errors, parent invalidation and repair.
                 pass
         return self._changed_directories(
@@ -1643,7 +1662,10 @@ class HardlinkInventory:
                 try:
                     if state == _inventory_state(os.lstat(path)):
                         continue
-                except (FileNotFoundError, NotADirectoryError):
+                except (
+                    FileNotFoundError,
+                    NotADirectoryError,
+                ):
                     pass
                 changed.update(Path(name).parent for name in names)
                 break
@@ -1930,7 +1952,10 @@ class HardlinkInventory:
                     not scratch_parts or record.path.parts[: len(scratch_parts)] != scratch_parts
                 ):
                     topology.append(record.topology_entry())
-        except (FileNotFoundError, NotADirectoryError):
+        except (
+            FileNotFoundError,
+            NotADirectoryError,
+        ):
             return None
         group = self._census.groups[details.st_dev, details.st_ino]
         return None if self._changed_links((group,)) else tuple(topology)

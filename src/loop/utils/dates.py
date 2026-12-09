@@ -83,7 +83,7 @@ def _host_timezone() -> str | None:
         if "/zoneinfo/" in target:
             return target.split("/zoneinfo/", maxsplit=1)[1]
         return Path("/etc/timezone").read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError, RuntimeError):
+    except OSError, UnicodeError, RuntimeError:
         return None
 
 

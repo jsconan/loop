@@ -394,7 +394,7 @@ class ProjectPathMentionHandler(MentionHandler):
                     )
             except PermissionNamespaceError as error:
                 raise PermissionError("Workspace file permissions are unavailable.") from error
-            except (OSError, UnicodeError, ValueError):
+            except OSError, UnicodeError, ValueError:
                 if ignore_invalid:
                     continue
                 raise
@@ -610,7 +610,7 @@ class SkillMentionHandler(MentionHandler):
                     )
                 if name not in previously_active:
                     activated.append(name)
-        except (OSError, UnicodeError, ValueError):
+        except OSError, UnicodeError, ValueError:
             for name in reversed(activated):
                 self._instructions_manager.deactivate_skill(name)
             raise
@@ -643,7 +643,7 @@ class SkillMentionHandler(MentionHandler):
                     )
                 if name not in previously_active:
                     activated.append(name)
-        except (Exception, asyncio.CancelledError):
+        except Exception, asyncio.CancelledError:
             for name in reversed(activated):
                 await self._instructions_manager.deactivate_skill_async(name)
             raise

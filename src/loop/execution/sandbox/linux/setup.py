@@ -624,7 +624,7 @@ def manage_setup(
                     payload = (
                         json.loads(data) if len(data) <= _MAX_SETUP_ERROR_REPORT_BYTES else None
                     )
-                except (ValueError, UnicodeError):
+                except ValueError, UnicodeError:
                     payload = None
                 if (
                     isinstance(payload, dict)

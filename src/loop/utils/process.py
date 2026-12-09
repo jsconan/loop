@@ -332,7 +332,10 @@ def read_bounded_stream(
         if supervised:
             try:
                 descriptor = stream.fileno()
-            except (OSError, ValueError):
+            except (
+                OSError,
+                ValueError,
+            ):
                 supervised = False
         read_available = (
             getattr(buffer, "read1", None)
@@ -808,7 +811,11 @@ def supervise_process(
             ):
                 try:
                     os.close(stream.fileno())
-                except (OSError, TypeError, ValueError):
+                except (
+                    OSError,
+                    TypeError,
+                    ValueError,
+                ):
                     _LOGGER.warning("Could not close a process output stream during cleanup.")
             else:
                 stream.close()

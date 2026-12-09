@@ -438,5 +438,5 @@ def verify_tls_request(
         if len(verdict.inspection) > _MAX_TLS_INSPECTION_BYTES:
             return unavailable
         return _INSPECTION_LENGTH.pack(len(verdict.inspection)) + verdict.inspection
-    except (OSError, UnicodeError, ValueError, struct.error):
+    except OSError, UnicodeError, ValueError, struct.error:
         return unavailable

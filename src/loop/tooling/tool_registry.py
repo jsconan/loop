@@ -1240,7 +1240,7 @@ class ToolRegistry:
                 if tool.execution_authorization and instructions_manager is not None
                 else None
             )
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return self._problem(
                 "tool.planning_failed",
                 "Tool planning failed",
@@ -1429,7 +1429,7 @@ class ToolRegistry:
             return error, 0
         try:
             virtual_paths = getattr(instructions_manager, "virtual_paths", None)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             if not tool.execution_authorization:
                 raise
             return self._problem(
@@ -1623,7 +1623,7 @@ class ToolRegistry:
                 if tool.execution_authorization and instructions_manager is not None
                 else None
             )
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return ToolExecutionResult(
                 self._problem(
                     "tool.planning_failed",
@@ -1706,7 +1706,7 @@ class ToolRegistry:
             return bounded(output)
         try:
             value = json.loads(output)
-        except (json.JSONDecodeError, TypeError):
+        except json.JSONDecodeError, TypeError:
             return bounded(output)
         problem = value.get("problem") if isinstance(value, dict) else None
         problem_detail = problem.get("detail") if isinstance(problem, dict) else None
@@ -2374,7 +2374,7 @@ class ToolRegistry:
         selected_session = self._session_manager
 
         @contextmanager
-        def command_admission() -> Generator[None, None, None]:
+        def command_admission() -> Generator[None]:
             """Keep session rebinding out of command reservation."""
             with self._runner_lock:
                 if self._session_manager is not selected_session:

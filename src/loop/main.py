@@ -114,7 +114,7 @@ async def run_application_async() -> None:  # pylint: disable=too-many-branches
                         runtime = await _build_runtime_async(
                             workspace, paths, repository, interaction
                         )
-                    except (ShutdownRequested, RuntimeRollbackError):
+                    except ShutdownRequested, RuntimeRollbackError:
                         raise
                     except Exception as error:  # noqa: BLE001  # pylint: disable=broad-except
                         workspace = previous
@@ -129,7 +129,7 @@ async def run_application_async() -> None:  # pylint: disable=too-many-branches
                     request.complete()
                 continue
             break
-    except (EOFError, KeyboardInterrupt, ShutdownRequested):
+    except EOFError, KeyboardInterrupt, ShutdownRequested:
         if runtime is not None:
             runtime.stop()
         if interaction is not None:

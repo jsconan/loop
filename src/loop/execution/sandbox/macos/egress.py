@@ -101,7 +101,7 @@ def has_public_route(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
             and "UP" in flags
             and not {"LOCAL", "REJECT", "BLACKHOLE"}.intersection(flags)
         )
-    except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
+    except OSError, UnicodeError, ValueError, subprocess.SubprocessError:
         return False
 
 
@@ -533,7 +533,7 @@ class MacOSNetworkBroker:
                     )
                     self._workers.add(worker)
                     worker.start()
-            except (OSError, ValueError, RuntimeError):
+            except OSError, ValueError, RuntimeError:
                 with self._lock:
                     if worker is not None:
                         self._workers.discard(worker)
@@ -693,7 +693,7 @@ class MacOSNetworkBroker:
         """Distinguish successful and not-yet-ready exchanges from connector failures."""
         try:
             code = connector.wait(timeout=AUTHORITY_SECONDS)
-        except (OSError, subprocess.SubprocessError):
+        except OSError, subprocess.SubprocessError:
             self._fail_ingress(_INGRESS_FAILURE)
         else:
             if code == INGRESS_PEER_MISMATCH:
@@ -721,7 +721,7 @@ class MacOSNetworkBroker:
                         env={"PATH": "/usr/bin:/bin", "LANG": "C"},
                     )
                     self._connectors.add(connector)
-            except (OSError, ValueError, subprocess.SubprocessError):
+            except OSError, ValueError, subprocess.SubprocessError:
                 self._fail_ingress(_INGRESS_FAILURE)
                 return
             client.settimeout(AUTHORITY_SECONDS)
@@ -751,14 +751,14 @@ class MacOSNetworkBroker:
                     except BrokenPipeError:
                         self._read_ingress_outcome(connector)
                         return
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         finally:
             if connector is not None:
                 try:
                     connector.kill()
                     connector.wait(timeout=AUTHORITY_SECONDS)
-                except (OSError, subprocess.SubprocessError):
+                except OSError, subprocess.SubprocessError:
                     with self._lock:
                         self._interrupted = True
                 else:
@@ -804,7 +804,7 @@ class MacOSNetworkBroker:
             else:
                 client.settimeout(None)
                 relay_tunnel(client, upstream, self.active)
-        except (OSError, UnicodeError, ValueError):
+        except OSError, UnicodeError, ValueError:
             pass
         finally:
             if upstream is not None:
@@ -920,7 +920,7 @@ class SocksHttpHandler(BaseHTTPRequestHandler):
             if not self.path.startswith("/") or self.path.startswith("//") or "#" in self.path:
                 raise ValueError("Unsupported or ambiguous plaintext request.")
             request = plaintext_request(self.command, self.headers, target.netloc, self.path)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             self.send_error(403)
             return
         forward_plaintext(

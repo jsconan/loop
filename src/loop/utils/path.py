@@ -261,7 +261,7 @@ def has_extended_access_acl(descriptor: int, *, ignore_darwin_denies: bool = Fal
 
 
 @contextmanager
-def private_directory_lock(directory: Path, name: str) -> Generator[int, None, None]:
+def private_directory_lock(directory: Path, name: str) -> Generator[int]:
     """Hold a nonblocking native advisory lock outside an untrusted writable leaf.
 
     Args:

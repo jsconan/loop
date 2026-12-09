@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal
 
 from jsonschema import FormatChecker, SchemaError
 from jsonschema.validators import validator_for
@@ -641,7 +641,7 @@ class ToolResult(ConversationItemModel):
     artifacts: tuple[ContentArtifact, ...] = Field(default_factory=tuple)
 
 
-ConversationItem: TypeAlias = Message | Reasoning | ToolCall | ToolResult  # noqa: UP040
+ConversationItem = Message | Reasoning | ToolCall | ToolResult
 
 
 class CompactionContextItem(BaseModel):

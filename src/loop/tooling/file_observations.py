@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Self
 
 from ..errors import Problem
 from ..models import ContextReference, Message, ModelContextItem, ToolCall, ToolResult
@@ -118,7 +119,7 @@ class FileObservations:
         *,
         prepare_context: Callable[[Iterable[ModelContextItem]], Iterable[ModelContextItem]]
         | None = None,
-    ) -> "FileObservations":
+    ) -> Self:
         """Recover the view used to generate an interrupted batch of tool calls.
 
         Args:
@@ -132,7 +133,7 @@ class FileObservations:
                 preserving the supplied context.
 
         Returns:
-            FileObservations: The preceding model view advanced only by completed own writes.
+            Self: The preceding model view advanced only by completed own writes.
                 Incomplete or mismatched history refuses file mutations until a new generation.
 
         Raises:
@@ -201,7 +202,7 @@ class FileObservations:
         return True
 
     @classmethod
-    def _incomplete_recovery(cls, paths: VirtualPath) -> "FileObservations":
+    def _incomplete_recovery(cls, paths: VirtualPath) -> Self:
         """Require regeneration when the pending batch cannot be matched to its history."""
         observations = cls((), paths)
         observations._recovery_incomplete = True
@@ -216,7 +217,7 @@ class FileObservations:
         """Merge delivered ranges without treating omitted bytes as visible."""
         try:
             path = self._path(path)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return
         self._missing.discard(path)
         view = self._files.get(path)
@@ -279,7 +280,7 @@ class FileObservations:
                 arguments = None if call.arguments_redacted else json.loads(call.arguments)
                 for path, version in payload.get("file_versions", {}).items():
                     self._advance(self._path(path), version, arguments, receipts.get(path))
-        except (AttributeError, KeyError, TypeError, ValueError):
+        except AttributeError, KeyError, TypeError, ValueError:
             # Legacy, bounded, or no-longer-resolvable results require another explicit read.
             return
 
@@ -359,7 +360,7 @@ class FileObservations:
             return None
         try:
             current = read_bounded_text(Path(path))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return None
         if current["truncated"] or content_digest(current["content"]) != version:
             return None

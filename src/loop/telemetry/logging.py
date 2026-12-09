@@ -46,7 +46,7 @@ def import_legacy_operational_log(
                 for line in existing:
                     try:
                         migration_id = json.loads(line).get("migration_id")
-                    except (AttributeError, json.JSONDecodeError):
+                    except AttributeError, json.JSONDecodeError:
                         continue
                     if migration_id is not None:
                         known.add(migration_id)
@@ -212,7 +212,7 @@ def configure_operational_logging(
         root.addHandler(handler)
         root.setLevel(level)
         return handler
-    except (OSError, ValueError):
+    except OSError, ValueError:
         if handler is not None:
             root.removeHandler(handler)
             try:

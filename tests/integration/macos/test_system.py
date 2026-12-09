@@ -1777,7 +1777,7 @@ def test_workspace_runtime_uses_declared_scope_across_launchers(
     try:
         interpreter = (Path(sys.prefix) / "bin/python").resolve(strict=True)
         runtime = home.resolve(strict=True).parent
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         pytest.skip("The qualification runtime is unavailable")
     if not interpreter.is_relative_to(runtime) or home.parent.resolve() == home.parent:
         pytest.skip("The qualification runtime has no selected installation alias")

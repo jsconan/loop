@@ -1250,7 +1250,7 @@ def installation_status(*, details: bool = False) -> str:
             raise ValueError("Aliased native installation directory.")
     except FileNotFoundError:
         pass
-    except (OSError, ValueError):
+    except OSError, ValueError:
         paths_safe = False
         inventory_complete = False
     else:
@@ -1259,7 +1259,7 @@ def installation_status(*, details: bool = False) -> str:
                 if count > _MAX_MANAGEMENT_STATUS_ENTRIES:
                     raise ValueError("Installation inventory exceeds inspection bound.")
                 paths.add(path)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             inventory_complete = False
         try:
             record = bind_host_file(_NATIVE_RECORD)
@@ -1281,7 +1281,7 @@ def installation_status(*, details: bool = False) -> str:
                     paths.add(root / relative)
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError):
+        except OSError, ValueError, TypeError:
             inventory_complete = False
         if generation is None and not (_NATIVE_RECORD.exists() or _NATIVE_RECORD.is_symlink()):
             reservations = root / NATIVE_RESERVATIONS_DIRECTORY_NAME
@@ -1297,7 +1297,7 @@ def installation_status(*, details: bool = False) -> str:
                         if re.fullmatch(r"native_[a-f0-9]{32}", first.name) is None:
                             raise ValueError("Unknown native capacity identity.")
                         generation = first.name
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 inventory_complete = False
     if generation is not None:
         prefix = NATIVE_UNIT_PREFIX + generation
@@ -1317,12 +1317,12 @@ def installation_status(*, details: bool = False) -> str:
             if count > _MAX_MANAGEMENT_INVENTORY_ENTRIES:
                 raise ValueError("System unit inventory exceeds inspection bound.")
             paths.add(path)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         unit_safe = False
         inventory_complete = False
     try:
         summary = generation_status(_NATIVE_RECORD)
-    except (ValueError, OSError):
+    except ValueError, OSError:
         summary = "Linux execution unavailable; installation absent, partial or changed."
     files = []
     for path in sorted(paths):
@@ -1350,14 +1350,14 @@ def _concise_installation_status() -> str:
                 _NATIVE_RECORD.parent,
                 time.monotonic() + _MANAGEMENT_STATUS_TIMEOUT_SECONDS,
             )
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return (
                 "Linux sandbox setup needs attention. Run /sandbox status details=true to inspect."
             )
         return (
             "Not installed. Sandboxed commands are unavailable. Run /sandbox install to set it up."
         )
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return "Linux sandbox setup needs attention. Run /sandbox status details=true to inspect."
     return "Installed. Runtime enforcement is checked before each command."
 
@@ -1389,7 +1389,7 @@ def _managed_settings(generation: str | None) -> list[str]:
                 _NATIVE_RECORD.parent,
                 time.monotonic() + _MANAGEMENT_STATUS_TIMEOUT_SECONDS,
             )
-        except (OSError, ValueError, TimeoutError):
+        except OSError, ValueError, TimeoutError:
             state = "unknown"
         else:
             state = "absent"
@@ -1453,7 +1453,7 @@ def _managed_settings(generation: str | None) -> list[str]:
                     f"active={observed.get(SYSTEMD_ACTIVE_STATE_PROPERTY, 'unknown')} "
                     f"enablement={observed.get('UnitFileState', 'unknown')}"
                 )
-    except (OSError, ValueError, TimeoutError):
+    except OSError, ValueError, TimeoutError:
         settings = [
             f"  {kind}: unknown; {prefix}{suffix}; expected load=loaded "
             f"active={inspection_state if suffix == template else 'active'} "
@@ -1501,12 +1501,12 @@ def _managed_settings(generation: str | None) -> list[str]:
                     )
                 ]
             )
-        except (OSError, ValueError):
+        except OSError, ValueError:
             settings.append(
                 f"  AppArmor profiles: unknown; {generation}; "
                 "expected mode=enforce; observed mode=unknown"
             )
-    except (OSError, ValueError):
+    except OSError, ValueError:
         settings.extend(
             (
                 (

@@ -173,7 +173,7 @@ class _ChoiceCompleter(WordCompleter):
         return self._positions.get(text.strip().casefold())
 
     @contextmanager
-    def highlight_indexes(self, session: PromptSession[str]) -> Generator[None, None, None]:
+    def highlight_indexes(self, session: PromptSession[str]) -> Generator[None]:
         """Keep the full choice menu navigable when an exact index is entered.
 
         Args:
@@ -283,7 +283,7 @@ class _ConversationHistory(InMemoryHistory):
         self._is_command = is_command
         self._visible.clear()
 
-    async def _load_async(self) -> AsyncGenerator[str, None]:
+    async def _load_async(self) -> AsyncGenerator[str]:
         """Load the conversation's entries and track their positions in the editor.
 
         Yields:
@@ -433,7 +433,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         """
         try:
             return os.isatty(self._choices_session.input.fileno())
-        except (AttributeError, OSError, TypeError, ValueError):
+        except AttributeError, OSError, TypeError, ValueError:
             return False
 
     def current_input(self) -> str:
@@ -593,7 +593,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                         complete_in_thread=True,
                         is_password=secret,
                     )
-                except (KeyboardInterrupt, EOFError):
+                except KeyboardInterrupt, EOFError:
                     return False
                 accepted, value = self._prompt_value(prompt, text, default)
             if accepted:
@@ -787,7 +787,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         *,
         secret: bool,
         initial: str | None = None,
-    ) -> Generator[None, None, None]:
+    ) -> Generator[None]:
         """Scope history and index highlighting to the active editor prompt."""
         session = prompt.session
         buffer = session.default_buffer
@@ -1287,7 +1287,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                     complete_in_thread=True,
                     default="",
                 )
-            except (KeyboardInterrupt, EOFError):
+            except KeyboardInterrupt, EOFError:
                 return False
             normalized_answer = answer.strip().casefold()
             if not normalized_answer:
@@ -1305,5 +1305,5 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             return
         try:
             termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
-        except (AttributeError, OSError, ValueError):
+        except AttributeError, OSError, ValueError:
             pass

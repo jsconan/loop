@@ -1127,7 +1127,7 @@ class InstructionsManager:
     def _persist_activation_change(
         self,
         persist: Callable[[], None] | None,
-    ) -> Generator[None, None, None]:
+    ) -> Generator[None]:
         """Keep the effective instruction document in sync with a saved skill edit."""
         if persist is None:
             yield

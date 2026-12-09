@@ -164,7 +164,10 @@ def _generated_environment_values(
         try:
             if not path.resolve(strict=False).is_relative_to(scratch_path):
                 return None
-        except (OSError, RuntimeError):
+        except (
+            OSError,
+            RuntimeError,
+        ):
             return None
         canonical_scratch = str(scratch_path)
         if value == canonical_scratch or value.startswith(f"{canonical_scratch}/"):
@@ -286,12 +289,18 @@ def path_search_roots(environment: dict[str, str], cwd: Path) -> tuple[tuple[Pat
             path = cwd / path
             try:
                 path = path.resolve(strict=True)
-            except (OSError, RuntimeError):
+            except (
+                OSError,
+                RuntimeError,
+            ):
                 continue
         try:
             if path.is_dir():
                 roots.append((path, path.resolve(strict=True)))
-        except (OSError, RuntimeError):
+        except (
+            OSError,
+            RuntimeError,
+        ):
             continue
     return tuple(dict.fromkeys(roots))
 
@@ -364,7 +373,10 @@ def resolve_host_executable(
         try:
             resolved = candidate.resolve(strict=True)
             details = resolved.stat()
-        except (OSError, RuntimeError):
+        except (
+            OSError,
+            RuntimeError,
+        ):
             continue
         if stat.S_ISREG(details.st_mode) and os.access(candidate, os.X_OK):
             return candidate, resolved
@@ -1067,7 +1079,11 @@ class SandboxRequest:
         try:
             if any(write_file_state(path) != state for path, state in self._write_file_identities):
                 return False
-        except (OSError, RuntimeError, ValueError):
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+        ):
             return False
         for name, spelling, resolved, device, inode in self.executable_identities:
             try:
@@ -1075,7 +1091,11 @@ class SandboxRequest:
                     name, self.shell_environment()[PATH_ENVIRONMENT_VARIABLE], self.cwd
                 )
                 details = resolved.stat()
-            except (OSError, ValueError, KeyError):
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+            ):
                 return False
             if match != (spelling, resolved) or (details.st_dev, details.st_ino) != (device, inode):
                 return False
@@ -1087,7 +1107,11 @@ class SandboxRequest:
                     self.cwd,
                 )
                 details = resolved.stat()
-            except (OSError, RuntimeError, ValueError):
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+            ):
                 return False
             if (
                 match != (spelling, resolved)
@@ -1109,7 +1133,11 @@ class SandboxRequest:
                 return False
         try:
             current_path_roots = path_search_roots(self.shell_environment(), self.cwd)
-        except (OSError, RuntimeError, ValueError):
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+        ):
             return False
         if current_path_roots != self.path_roots:
             return False

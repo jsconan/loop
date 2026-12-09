@@ -21,11 +21,11 @@ class CommandAuthorityLease:
         released (bool): Release state, guarded by the coordinator lock.
     """
 
-    _owner: "CommandAuthorities"
+    _owner: CommandAuthorities
     resources: tuple[object, ...]
     released: bool
 
-    def __init__(self, owner: "CommandAuthorities", resources: tuple[object, ...]) -> None:
+    def __init__(self, owner: CommandAuthorities, resources: tuple[object, ...]) -> None:
         self._owner = owner
         self.resources = resources
         self.released = False
@@ -95,7 +95,7 @@ class CommandAuthorities:
                     self._active[identity] = (resource, current[1] - 1)
 
     @contextmanager
-    def composition(self, resources: Iterable[object | None]) -> Generator[None, None, None]:
+    def composition(self, resources: Iterable[object | None]) -> Generator[None]:
         """Exclude command reservations and other composition while bindings change.
 
         Args:

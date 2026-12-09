@@ -2907,7 +2907,7 @@ def test_successful_registration_rechecks_revocation_before_presenting_input(ui,
         ):
             try:
                 answers.append(await controller.interaction.confirm_async("Overwrite?"))
-            except (KeyboardInterrupt, RunInterrupted, asyncio.CancelledError):
+            except KeyboardInterrupt, RunInterrupted, asyncio.CancelledError:
                 revoked.append(True)
 
     manager.record_interaction_requested_async = register_then_revoke

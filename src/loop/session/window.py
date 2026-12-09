@@ -3,6 +3,7 @@
 import json
 from collections.abc import Iterable
 from html import escape
+from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -73,11 +74,11 @@ class WindowSettings(BaseModel):
         return data
 
     @model_validator(mode="after")
-    def validate_waits(self) -> "WindowSettings":
+    def validate_waits(self) -> Self:
         """Require each pinned command wait to fit within the supported cap.
 
         Returns:
-            WindowSettings: Validated settings.
+            Self: Validated settings.
 
         Raises:
             ValueError: A default wait exceeds the pinned maximum.
@@ -121,11 +122,11 @@ class ModelWindow(BaseModel):
     follows_default: bool = False
 
     @model_validator(mode="after")
-    def validate_baseline(self) -> "ModelWindow":
+    def validate_baseline(self) -> Self:
         """Validate persisted instructions and keep transient guidance out of the window.
 
         Returns:
-            ModelWindow: Validated context window.
+            Self: Validated context window.
 
         Raises:
             ValueError: A baseline contains transient guidance or has an invalid digest.
@@ -207,9 +208,7 @@ class InstructionRevision(BaseModel):
     content: str
 
     @classmethod
-    def compare(
-        cls, previous: PreparedInstructions, current: PreparedInstructions
-    ) -> "InstructionRevision | None":
+    def compare(cls, previous: PreparedInstructions, current: PreparedInstructions) -> Self | None:
         """Build a replacement for changed sections and explicitly deactivate removed sources.
 
         Args:
@@ -217,7 +216,7 @@ class InstructionRevision(BaseModel):
             current (PreparedInstructions): Current canonical instruction snapshot.
 
         Returns:
-            InstructionRevision | None: Effective change, if any.
+            Self | None: Effective change, if any.
         """
         old = {part.identity: part.digest for part in previous.sections}
         new = {part.identity: part for part in current.sections}

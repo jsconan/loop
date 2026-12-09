@@ -100,7 +100,7 @@ def linked_project_installations(
             if info.st_nlink == 1 and stat.S_ISREG(info.st_mode):
                 link = WorkspaceExecutableLink(name, spelling, executable, info.st_dev, info.st_ino)
                 installations.setdefault(root, []).append(link)
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             continue
     return installations
 
@@ -176,7 +176,7 @@ def workspace_shell_programs(
         return tuple(name for name in names if _MAKE_WORD.fullmatch(name))[
             : constants.MAX_COMMAND_PATH_COUNT
         ]
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return None
 
 
@@ -199,7 +199,7 @@ def _launcher_runtime(
         content = _read_workspace_file(
             workspace, launcher, may_read, prefix_bytes=_MAX_LAUNCHER_HEADER_BYTES
         )
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return False, None
     if not content:
         return False, None
@@ -258,7 +258,7 @@ def workspace_tool_links(
                 with open_selected_parent(directory) as parent:
                     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
                     descriptor = os.open(directory.name, flags, dir_fd=parent)
-            except (FileNotFoundError, NotADirectoryError, PermissionError):
+            except FileNotFoundError, NotADirectoryError, PermissionError:
                 continue
             installation_links = set()
             installation_selected = False
@@ -291,7 +291,7 @@ def workspace_tool_links(
             links.update(installation_links)
             if installation_selected:
                 identified.update(installation_links)
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         return ()
     return tuple(sorted(links if launchers is None else links & identified))
 
@@ -485,7 +485,7 @@ def discover_scratch_shell_source(
             return None
     except PermissionError:
         raise
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return None
     try:
         content = _read_workspace_file(scratch, scratch / relative, may_read)
@@ -513,7 +513,7 @@ def discover_scratch_shell_source(
         ):
             return None
         return source
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return None
 
 
@@ -522,7 +522,7 @@ def _system_make_selected(name: str, path_value: str, cwd: Path) -> bool:
     try:
         selected = resolve_selected_executable(name, path_value, cwd)
         return selected is not None and selected[1] == Path("/usr/bin/make").resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return False
 
 

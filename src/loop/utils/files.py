@@ -28,7 +28,7 @@ def is_binary_file(path: Path, probe_bytes: int = constants.DEFAULT_STREAM_CHUNK
 
 
 @contextmanager
-def _stage_file(parent: int) -> Generator[tuple[str, BinaryIO], None, None]:
+def _stage_file(parent: int) -> Generator[tuple[str, BinaryIO]]:
     """Keep a provisional entry under a pinned directory and clean it on every exit."""
     temporary = f".{uuid4().hex}.tmp"
     descriptor = os.open(
@@ -69,7 +69,7 @@ def create_binary_file(
     staging_directory: Path,
     *,
     commit: Callable[[Callable[[], None]], None],
-) -> Generator[BinaryIO, None, None]:
+) -> Generator[BinaryIO]:
     """Stage bytes and publish a new file atomically after the caller validates them.
 
     Args:

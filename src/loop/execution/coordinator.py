@@ -453,7 +453,7 @@ class CommandExecutionCoordinator:
                     else:
                         try:
                             _prepare_command_output(bound)
-                        except (OSError, RuntimeError, ValueError):
+                        except OSError, RuntimeError, ValueError:
                             result = CommandProcessResult(
                                 SandboxOutcome.INVALID,
                                 detail="Private command output directory could not be prepared.",
