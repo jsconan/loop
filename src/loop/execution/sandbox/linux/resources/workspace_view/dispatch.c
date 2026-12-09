@@ -175,9 +175,9 @@ static int dispatch(const char *uid_text, const char *gid_text)
     receiver[length] = '\0';
     char *basename = strrchr(receiver, '/');
     if (!basename || strcmp(basename, "/workspace-view") ||
-        (size_t)(basename - receiver) + sizeof "/loop_receiver.py" > sizeof receiver)
+        (size_t)(basename - receiver) + sizeof "/loop-python" > sizeof receiver)
         return 64;
-    memcpy(basename, "/loop_receiver.py", sizeof "/loop_receiver.py");
+    memcpy(basename, "/loop-python", sizeof "/loop-python");
 
     int mailboxes[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, mailboxes))
@@ -204,8 +204,7 @@ static int dispatch(const char *uid_text, const char *gid_text)
     snprintf(descriptor, sizeof descriptor, "LOOP_NATIVE_REGISTRATION_FD=%d", mailboxes[0]);
     char *const arguments[] = {
         "/usr/bin/setpriv", uid_argument, gid_argument, "--clear-groups", "--bounding-set=-all",
-        "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "/usr/bin/python3", "-I", "-B",
-        receiver, NULL,
+        "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", receiver, "receiver", NULL,
     };
     char *const environment[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", descriptor, NULL};
     execve(arguments[0], arguments, environment);

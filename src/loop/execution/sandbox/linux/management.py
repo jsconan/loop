@@ -38,7 +38,6 @@ from .constants import (
     NATIVE_RESERVATIONS_DIRECTORY_NAME,
     PROC_BOOT_ID_PATH,
     RECEIPT_FILENAME,
-    SYSTEM_PYTHON_PATH,
     SYSTEM_RUNTIME_DIRECTORY,
     SYSTEMCTL_PATH,
     SYSTEMD_ACTIVE_STATE_PROPERTY,
@@ -97,6 +96,7 @@ from .installation import (
     validate_generation_catalog,
 )
 from .mountinfo import read_mountinfo
+from .receiver_python import PYTHON_LAUNCHER_FILENAME, SYSTEM_PYTHON_PATH
 from .records import (
     MAX_MANAGEMENT_RECORD_BYTES,
     read_generation,
@@ -113,19 +113,20 @@ _NATIVE_RECORD = NATIVE_INSTALLATION_DIRECTORY / _RECORD
 _BOOT_UNIT_DIRECTORY = Path("/etc/systemd/system")
 
 
-def _boot_unit_source(directory: Path, *, legacy: bool = False) -> bytes:
-    """Render the fixed root-owned systemd service for the installed recovery entry."""
+def _boot_unit_source(directory: Path, *, legacy: bool = False, previous: bool = False) -> bytes:
+    """Render the current boot unit or an exact older unit for checked removal."""
     if re.fullmatch(r"/[A-Za-z0-9_./ -]+", str(directory)) is None or ".." in directory.parts:
         raise ValueError("Invalid installed boot entry directory.")
-    entry = str(directory / BOOT_FILENAME)
+    entry = str(directory / (BOOT_FILENAME if legacy or previous else PYTHON_LAUNCHER_FILENAME))
     if " " in entry:
         entry = f'"{entry}"'
     retry_limit = "" if legacy else "StartLimitIntervalSec=10min\nStartLimitBurst=3\n"
+    launch = f"{SYSTEM_PYTHON_PATH} -I -B {entry}" if legacy or previous else f"{entry} boot"
     return (
         f"[Unit]\nDescription={constants.APP_DISPLAY_NAME} sandbox boot activation\n"
         f"After=apparmor.service\n{retry_limit}"
         "[Service]\nType=oneshot\n"
-        f"ExecStart={SYSTEM_PYTHON_PATH} -I -B {entry}\n"
+        f"ExecStart={launch}\n"
         "RemainAfterExit=yes\nRestart=on-failure\nRestartSec=5s\n"
         "[Install]\nWantedBy=multi-user.target\n"
     ).encode("ascii")
@@ -150,7 +151,7 @@ def boot_activation_state(directory: Path, deadline: float) -> str:
     with unit.open_verified(deadline=deadline) as descriptor:
         if stat.S_IMODE(unit.identity[2]) != constants.READ_ONLY_FILE_MODE or os.pread(
             descriptor, MAX_NATIVE_UNIT_BYTES + 1, 0
-        ) not in {_boot_unit_source(directory), _boot_unit_source(directory, legacy=True)}:
+        ) != _boot_unit_source(directory):
             raise ValueError("Boot unit differs from fixed authority.")
     tool = bind_host_file(SYSTEMCTL_PATH, deadline=deadline)
     output = _manager(
@@ -184,7 +185,11 @@ def _install_boot_unit(directory: Path, lock: HostFile, deadline: float) -> None
     link = wants / BOOT_SERVICE_NAME
     with _administration(lock):
         entry = bind_host_file(directory / BOOT_FILENAME, deadline=deadline)
-        if entry.path != directory / BOOT_FILENAME:
+        launcher = bind_host_file(directory / PYTHON_LAUNCHER_FILENAME, deadline=deadline)
+        if (
+            entry.path != directory / BOOT_FILENAME
+            or launcher.path != directory / PYTHON_LAUNCHER_FILENAME
+        ):
             raise ValueError("Boot entry differs from fixed installation authority.")
         if protected_path(_BOOT_UNIT_DIRECTORY, directory=True) != _BOOT_UNIT_DIRECTORY:
             raise ValueError("Boot unit directory aliases other authority.")
@@ -209,6 +214,7 @@ def _install_boot_unit(directory: Path, lock: HostFile, deadline: float) -> None
         with (
             authority.open_verified(deadline=deadline) as descriptor,
             entry.open_verified(deadline=deadline),
+            launcher.open_verified(deadline=deadline),
         ):
             if (
                 stat.S_IMODE(authority.identity[2]) != constants.READ_ONLY_FILE_MODE
@@ -256,7 +262,11 @@ def _remove_boot_unit(
             with bound.open_verified(deadline=deadline) as descriptor:
                 if stat.S_IMODE(bound.identity[2]) != constants.READ_ONLY_FILE_MODE or os.pread(
                     descriptor, MAX_NATIVE_UNIT_BYTES + 1, 0
-                ) not in {_boot_unit_source(directory), _boot_unit_source(directory, legacy=True)}:
+                ) not in {
+                    _boot_unit_source(directory),
+                    _boot_unit_source(directory, previous=True),
+                    _boot_unit_source(directory, legacy=True),
+                }:
                     raise ValueError("Boot unit differs from fixed authority.")
             tool = bind_host_file(SYSTEMCTL_PATH, deadline=deadline)
             _manager(tool, ["stop", "--", BOOT_SERVICE_NAME], deadline)
@@ -460,6 +470,10 @@ def recover_boot_generation(record: Path, deadline: float) -> None:
     installed, authority = read_generation(
         record, partial=True, boot_recovery=True, deadline=deadline
     )
+    if not installed.config.python_launcher:
+        raise ValueError(
+            "Boot recovery requires the protected Python launcher. Use /sandbox refresh."
+        )
     with _administration(installed.lock), authority.open_verified():
         installed, current = read_generation(
             record, partial=True, boot_recovery=True, deadline=deadline

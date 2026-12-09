@@ -292,6 +292,31 @@ def test_runtime_staging_rejects_invalid_catalog_before_mutation(runtime_staging
     assert list(directory.iterdir()) == []
 
 
+@pytest.mark.parametrize("change", ["absent", "mode", "size", "empty", None])
+def test_installation_binds_a_separately_bounded_receiver_python(tmp_path, monkeypatch, change):
+    """The fixed runtime pair keeps the ordinary retained-source bound and modes."""
+    executable = linux_installation.MANAGED_PYTHON_EXECUTABLE
+    library = next(name for name in linux_installation.MANAGED_PYTHON_LIMITS if name != executable)
+    monkeypatch.setattr(linux_installation, "MAX_RETAINED_BYTES", 1)
+    monkeypatch.setattr(linux_installation, "MANAGED_PYTHON_LIMITS", {executable: 2, library: 2})
+    contents = {"source": b"x", executable: b"py", library: b"py"}
+    executables = {executable}
+    if change == "absent":
+        del contents[library]
+    elif change == "mode":
+        executables.add(library)
+    elif change == "size":
+        contents[library] = b"too much"
+    elif change == "empty":
+        contents[executable] = b""
+
+    if change is None:
+        linux_installation.validate_generation_catalog(tmp_path, contents, executables)
+    else:
+        with pytest.raises(ValueError, match="managed receiver Python catalog"):
+            linux_installation.validate_generation_catalog(tmp_path, contents, executables)
+
+
 @pytest.mark.parametrize(
     "change",
     [

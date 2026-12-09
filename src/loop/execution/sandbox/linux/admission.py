@@ -37,7 +37,6 @@ from .constants import (
     REQUEST_LENGTH_SIZE,
     SETPRIV_PATH,
     SO_PEERCRED_OPTION_FALLBACK,
-    SYSTEM_PYTHON_PATH,
     SYSTEM_RUNTIME_DIRECTORY,
     SYSTEMD_CONTROL_GROUP_PROPERTY,
     SYSTEMD_SERVICE_TEMPLATE_SUFFIX,
@@ -48,6 +47,7 @@ from .host import HostFile, bind_host_file, protected_path
 from .installation import generation_limits
 from .mountinfo import MINIMUM_MOUNTINFO_FIELDS, read_descriptor_mount_ids, read_mountinfo
 from .preflight import attest_units
+from .receiver_python import PYTHON_LAUNCHER_FILENAME, SYSTEM_PYTHON_PATH
 
 MAX_FRAME_BYTES = MAX_NATIVE_REQUEST_BYTES
 ADMISSION_SECONDS = 5
@@ -72,6 +72,7 @@ class GenerationAdmission:
         output_view (bool): Installed dispatcher owns the private backing-registration channel.
         recorded_units (tuple[HostFile, HostFile, HostFile] | None): Authenticated slice, socket,
             and service bindings recovered for retirement from a complete installation record.
+        python_launcher (bool): Whether the generation has the protected Python launcher.
     """
 
     generation: str
@@ -82,6 +83,7 @@ class GenerationAdmission:
     reservation: HostFile
     output_view: bool = False
     recorded_units: tuple[HostFile, HostFile, HostFile] | None = None
+    python_launcher: bool = True
 
     def unit_sources(self) -> dict[str, str]:
         """Render fixed socket, ordinary service template and protected generation slice.
@@ -118,13 +120,19 @@ class GenerationAdmission:
         if self.slice_unit.path.name != prefix + SYSTEMD_SLICE_UNIT_SUFFIX:
             raise ValueError("Generation slice fragment differs from fixed authority.")
 
+        # Render the old command exactly when checking retained legacy units.
+        receiver_arguments = (
+            f"{self.receiver.parent / PYTHON_LAUNCHER_FILENAME} receiver"
+            if self.python_launcher
+            else f"{SYSTEM_PYTHON_PATH} -I -B {self.receiver}"
+        )
         launch = (
             f"{self.receiver.parent / OUTPUT_VIEW_FILENAME} dispatch {self.uid} {self.gid}"
             if self.output_view
             else (
                 f"{SETPRIV_PATH} --reuid={self.uid} --regid={self.gid} "
                 "--clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all "
-                f"--no-new-privs {SYSTEM_PYTHON_PATH} -I -B {self.receiver}"
+                f"--no-new-privs {receiver_arguments}"
             )
         )
         capabilities = "CAP_SETUID CAP_SETGID CAP_SETPCAP"
@@ -342,7 +350,8 @@ def receive_request(
         raise ValueError("Installed receiver differs from fixed contract.")
 
     native_inputs = [
-        bind_host_file(Path(path), deadline=deadline) for path in (SETPRIV_PATH, SYSTEM_PYTHON_PATH)
+        bind_host_file(path, deadline=deadline)
+        for path in (SETPRIV_PATH, config.receiver.parent / PYTHON_LAUNCHER_FILENAME)
     ]
 
     command = (

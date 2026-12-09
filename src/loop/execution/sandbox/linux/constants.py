@@ -73,6 +73,5 @@ SYSTEM_RUNTIME_DIRECTORY = Path("/run")
 UNSAFE_HOST_PATH_MODE_BITS = 0o6022
 UNINSTALLER_FILENAME = f"{PACKAGE_NAMESPACE}_uninstall.py"
 SYSTEM_COMMAND_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
-SYSTEM_PYTHON_PATH = Path("/usr/bin/python3")
 SETPRIV_PATH = Path("/usr/bin/setpriv")
 SYSTEMCTL_PATH = Path("/usr/bin/systemctl")

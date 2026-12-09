@@ -51,6 +51,7 @@ _PACKAGE_FILES = (
     "execution/sandbox/linux/ingress.py",
     "execution/sandbox/linux/management.py",
     "execution/sandbox/linux/records.py",
+    "execution/sandbox/linux/receiver_python.py",
     "execution/sandbox/linux/runtime.py",
     "execution/sandbox/linux/compiler.py",
     "execution/sandbox/linux/policy.py",

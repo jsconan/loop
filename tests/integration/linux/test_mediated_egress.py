@@ -347,7 +347,7 @@ def test_uv_sync_uses_the_owned_scoped_package_index(registry):
     project = workspace / "uv-project"
     project.mkdir()
     (project / "pyproject.toml").write_text(
-        '[project]\nname = "egress-client"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        '[project]\nname = "egress-client"\nversion = "0.1.0"\nrequires-python = ">=3.14"\n'
         'dependencies = ["loop-egress-fixture==1.0.0"]\n[tool.uv]\npackage = false\n',
         encoding="utf-8",
     )
@@ -396,7 +396,7 @@ def test_ungranted_package_or_git_destination_is_denied(registry, client):
         project.mkdir()
         (project / "pyproject.toml").write_text(
             '[project]\nname = "egress-denied"\nversion = "0.1.0"\n'
-            'requires-python = ">=3.12"\ndependencies = ["loop-egress-fixture==1.0.0"]\n'
+            'requires-python = ">=3.14"\ndependencies = ["loop-egress-fixture==1.0.0"]\n'
             "[tool.uv]\npackage = false\n",
             encoding="utf-8",
         )

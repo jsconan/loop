@@ -9,6 +9,7 @@ Trace the affected source path and its callers before choosing a solution. Imple
 
 ## Implement the behavior
 
+- Use Python 3.14 or later for the application, privileged Linux setup, and the retained sandbox runtime.
 - Keep Python source lines within the configured 100-character limit, including comments and docstrings. Formatter success alone does not guarantee compliance; verify line lengths explicitly.
 - Put function and method signatures and calls on one line when the complete line fits. Otherwise use a multiline layout with one parameter or argument per line, a trailing comma, and closing delimiters on their own line. Preserve valid syntax for generator expressions and multiline arguments.
 - Prefer descriptive named constants for policy values, limits, timeouts, and repeated meaningful literals. Reuse existing constants with matching semantics; leave structural values inline when naming them adds no meaning, and do not introduce unnecessary configuration or abstractions. Keep constants in the closest appropriate shared scope: module-local values stay with their callers, and values shared within a feature stay in that feature. Place constants in the main application constants module only when they need central configuration; do not centralize endemic values merely because they are constants.

@@ -39,7 +39,6 @@ from .constants import (
     PACKAGE_NAMESPACE,
     PROC_UID_MAP_PATH,
     RECEIVER_FILENAME,
-    SYSTEM_PYTHON_PATH,
     SYSTEM_RUNTIME_DIRECTORY,
     SYSTEMD_SLICE_UNIT_SUFFIX,
     UNINSTALLER_FILENAME,
@@ -60,6 +59,7 @@ from .installation import (
     validate_generation_catalog,
 )
 from .managed_bubblewrap import selected_bubblewrap_bytes
+from .managed_python import SetupPython, prepare_receiver_python, select_setup_python
 from .management import (
     _remove_boot_unit,
     clean_unrecorded_installation,
@@ -69,6 +69,15 @@ from .management import (
     verify_uninstalled,
 )
 from .policy import runtime_policy_sources
+from .receiver_python import (
+    MANAGED_PYTHON_DIRECTORY,
+    MANAGED_PYTHON_EXECUTABLE,
+    MANAGED_PYTHON_LIBRARY,
+    MANAGED_PYTHON_LIMITS,
+    PYTHON_LAUNCHER_FILENAME,
+    PYTHON_PATH_FILENAME,
+    python_artifacts,
+)
 
 _DIRECTORY = NATIVE_INSTALLATION_DIRECTORY
 _SEEDS = NATIVE_LOCK_SEEDS
@@ -222,6 +231,10 @@ def install_reviewed(
         raise ValueError("Invalid reviewed setup identity or action.")
     output_view = OUTPUT_VIEW_FILENAME in contents
     executables = {RECEIVER_FILENAME, UNINSTALLER_FILENAME, "helper"}
+    if PYTHON_LAUNCHER_FILENAME in contents:
+        executables.add(PYTHON_LAUNCHER_FILENAME)
+    if MANAGED_PYTHON_EXECUTABLE in contents:
+        executables.add(MANAGED_PYTHON_EXECUTABLE)
     if output_view:
         executables.add(OUTPUT_VIEW_FILENAME)
     if action == "uninstall":
@@ -305,6 +318,8 @@ def install_reviewed(
         output_view=output_view,
     )
     slice_sources = config.unit_sources()
+    if not {PYTHON_LAUNCHER_FILENAME, PYTHON_PATH_FILENAME} <= contents.keys():
+        raise ValueError("Reviewed installation lacks its protected Python launcher.")
     validate_generation_catalog(_DIRECTORY, contents, executables)
     require_reviewed_bubblewrap_bytes(contents["helper"])
     compiled_contents = _runtime_bytecode(contents, recover=False)
@@ -408,14 +423,15 @@ def manage_setup(
     *,
     main_app: bool = False,
     helper_bytes: bytes | None = None,
+    interpreter: SetupPython | None = None,
 ) -> bool:
     """Review and authenticate a fixed native sandbox setup action.
 
     Refuse library/headless calls before catalog reads or elevation. The main app presents a concise
     operation/effect summary; this owner binds the exact fixed action, package, loader, original
     record and command internally, then revalidates authority before execution. The standard-library
-    loader authenticates the bounded whole input before importing any package code. Credentials stay
-    on inherited terminal streams. Cancellation removes only the ordinary temporary input; native
+    loader authenticates the bounded whole input before importing any package code. Authentication
+    uses the controlling terminal, and the reviewed data uses an ordinary preopened file. Native
     failures retain protected authority and never enable execution.
 
     Args:
@@ -425,6 +441,8 @@ def manage_setup(
         main_app (bool): True only for direct main-app dispatch; False refuses elevation by default.
         helper_bytes (bytes | None): Previously verified bytes reserved for a safe refresh;
             None selects the helper for a fresh install.
+        interpreter (SetupPython | None): Qualified interpreter reserved for a refresh.
+            None selects a compatible system or managed interpreter.
 
     Returns:
         bool: True after successful checked setup; False when the human declines.
@@ -450,6 +468,8 @@ def manage_setup(
     record = _DIRECTORY / MANAGEMENT_RECORD_NAME
     has_record = record.exists() or record.is_symlink()
     original = uninstall_authority(record) if has_record else None
+    if interpreter is None:
+        interpreter = select_setup_python(record)
     generation = "native_" + uuid.uuid4().hex
     reservations = _DIRECTORY / NATIVE_RESERVATIONS_DIRECTORY_NAME
     has_partial = False
@@ -466,23 +486,44 @@ def manage_setup(
             generation = retained[0].name
     if action == "uninstall" and has_partial:
         selected_helper = partial_bubblewrap_bytes(_DIRECTORY)
-    contents, _, _, _ = runtime_catalog(
+    interpreter_directory = _DIRECTORY / MANAGED_PYTHON_DIRECTORY
+    if (
+        has_partial
+        and not interpreter.bundle
+        and (interpreter_directory.exists() or interpreter_directory.is_symlink())
+    ):
+        if action == "install":
+            raise ValueError("Run /sandbox refresh to remove the unfinished managed runtime.")
+        interpreter = SetupPython(None, prepare_receiver_python(recovery=True))
+    contents, executables, _, _ = runtime_catalog(
         _DIRECTORY,
         generation,
         helper_bytes=selected_helper,
         management_only=action == "uninstall" and not has_partial,
     )
+    if action == "install" or has_partial:
+        system_path = interpreter.system.path if interpreter.system is not None else None
+        contents.update(python_artifacts(_DIRECTORY, system_path, interpreter.bundle))
+        executables.add(PYTHON_LAUNCHER_FILENAME)
+        if interpreter.bundle:
+            executables.add(MANAGED_PYTHON_EXECUTABLE)
+        validate_generation_catalog(_DIRECTORY, contents, executables)
     # The temporary privileged import snapshot includes these orchestration owners; the retained
     # runtime remains the smaller catalog needed by its receiver and app-absent uninstaller.
     package = files(PACKAGE_NAMESPACE)
     snapshot = {**contents}
-    for name in ("catalog.py", "managed_bubblewrap.py", "setup.py"):
+    for name in ("catalog.py", "managed_bubblewrap.py", "managed_python.py", "setup.py"):
         snapshot[LINUX_ARTIFACT_DIRECTORY + name] = package.joinpath(
             "execution/sandbox/linux/" + name
         ).read_bytes()
     data = json.dumps(
         {
-            "contents": {name: value.hex() for name, value in snapshot.items()},
+            "contents": {
+                name: hashlib.sha256(value).hexdigest()
+                if name in MANAGED_PYTHON_LIMITS
+                else value.hex()
+                for name, value in snapshot.items()
+            },
             "runtime": sorted(contents),
         },
         sort_keys=True,
@@ -494,24 +535,36 @@ def manage_setup(
         encoding="utf-8"
     )
     sudo = bind_host_file(Path("/usr/bin/sudo"), system_elevation=True)
-    python = bind_host_file(SYSTEM_PYTHON_PATH)
-    with tempfile.TemporaryDirectory(prefix=f"{constants.APP_NAME}-native-reviewed-") as temporary:
-        path = Path(temporary) / "input.json"
-        with path.open("xb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fchmod(stream.fileno(), constants.OWNER_READ_ONLY_FILE_MODE)
+    shell = bind_host_file(Path("/bin/sh"))
+    bootstrap_parent = _DIRECTORY.parents[2]
+    if protected_path(bootstrap_parent, directory=True) != bootstrap_parent:
+        raise ValueError("Python bootstrap parent aliases other authority.")
+    bootstrap = package.joinpath("execution/sandbox/linux/resources/setup_bootstrap.sh").read_text(
+        encoding="utf-8"
+    )
+    with tempfile.TemporaryFile() as reviewed_input:
+        executable = interpreter.bundle.get(MANAGED_PYTHON_EXECUTABLE, b"")
+        library = interpreter.bundle.get(MANAGED_PYTHON_LIBRARY, b"")
+        system = interpreter.system
+        reviewed_input.write(executable)
+        reviewed_input.write(library)
+        reviewed_input.write(data)
+        reviewed_input.seek(0)
         argv = [
             str(sudo.path),
             "--",
-            str(python.path),
-            "-I",
-            "-S",
-            "-B",
+            str(shell.path),
             "-c",
-            loader,
-            str(path),
+            bootstrap,
+            "loop-python-setup",
+            str(system.path) if system is not None else "-",
+            system.digest if system is not None else hashlib.sha256(executable).hexdigest(),
+            str(len(executable)),
+            hashlib.sha256(library).hexdigest(),
+            str(len(library)),
             digest,
+            str(len(data)),
+            loader,
             action,
             generation,
             str(os.getuid()),
@@ -535,6 +588,11 @@ def manage_setup(
                     if OUTPUT_VIEW_FILENAME in contents
                     else ""
                 )
+                + (
+                    "Installs a verified Loop-managed Python 3.14 for the sandbox.\n"
+                    if interpreter.bundle
+                    else ""
+                )
                 + "Administrator authentication may be requested next."
             )
         if review(description) is not True:
@@ -542,14 +600,18 @@ def manage_setup(
         if original and uninstall_authority(_DIRECTORY / MANAGEMENT_RECORD_NAME) != original:
             raise ValueError(f"Reviewed {action} authority changed after consent.")
         with ExitStack() as pins, tempfile.TemporaryFile() as outcome:
-            for bound in (sudo, python, *(original or ())):
+            for bound in (sudo, shell, *(original or ())):
                 pins.enter_context(bound.open_verified())
+            if system is not None:
+                pins.enter_context(system.open_verified())
             try:
                 result = subprocess.run(
                     argv,
                     check=False,
                     timeout=_SETUP_AUTHENTICATION_TIMEOUT_SECONDS,
+                    stdin=reviewed_input,
                     stdout=outcome,
+                    env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
                 )
             except subprocess.TimeoutExpired as error:
                 raise OSError(

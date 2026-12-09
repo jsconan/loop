@@ -1007,6 +1007,12 @@ def selected(backend, monkeypatch, tmp_path):
     executable.chmod(0o755)
     details = executable.stat()
     monkeypatch.setattr(linux, "runtime_read_roots", lambda: (root,))
+    monkeypatch.setattr(linux, "read_generation", Mock(return_value=(object(), object())))
+    monkeypatch.setattr(
+        linux,
+        "installed_python",
+        Mock(return_value=SimpleNamespace(path=Path("/usr/bin/python3.14"))),
+    )
     monkeypatch.setattr(linux, "protected_path", lambda path, **kwargs: path)
     monkeypatch.setattr(
         linux,
@@ -1072,6 +1078,23 @@ def test_search_preserves_selected_snapshot_and_typed_outcome(selected, monkeypa
             assert result.stdout == "output"
     assert os.lseek(descriptor, 0, os.SEEK_CUR) == 0
     assert all(not path.exists() for path in captured)
+
+
+def test_search_uses_the_installed_managed_python_tree(selected, monkeypatch):
+    """Grant an internal search only its selected executable and managed interpreter tree."""
+    backend, executable, descriptor, _source = selected
+    root = backend._record.parent / "receiver-python"
+    root.mkdir()
+    python = root / "bin/python3.14"
+    monkeypatch.setattr(linux, "installed_python", Mock(return_value=SimpleNamespace(path=python)))
+    run = Mock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+    monkeypatch.setattr(backend, "run", run)
+
+    backend.run_read_only_argv(executable, (f"/dev/fd/{descriptor}",), (descriptor,), 20)
+
+    request = run.call_args.args[0]
+    assert request.read_roots == (executable.parent, root)
+    assert shlex.split(request.execution_source)[4:9] == [str(python), "-I", "-S", "-B", "-c"]
 
 
 def test_search_never_retries_unsupported_result_with_possible_effects(selected, monkeypatch):

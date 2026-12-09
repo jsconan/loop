@@ -47,6 +47,9 @@ _PR_CAP_AMBIENT_LOWER = 3
 _CAP_SYS_ADMIN = 21
 _FUSE_DEVICE = Path("/dev/fuse")
 _KERNEL_CONFIG_DIRECTORY = Path("/boot")
+# Linux's asm-generic/fcntl.h ABI also applies when Python omits these names.
+_F_OFD_GETLK = 36
+_F_OFD_SETLK = 37
 # Each scope uses one byte for raw writers and another for projected writers.
 _SCOPE_LOCK_SIZE = 2
 _SCOPE_BUCKETS = (1 << 62) // _SCOPE_LOCK_SIZE - 1
@@ -390,13 +393,13 @@ class _WriterRange(ctypes.Structure):
 def _hold_writer(descriptor: int, offset: int) -> None:
     """Retain a shared lease until the last copy of the writer descriptor closes."""
     lock = _WriterRange(fcntl.F_RDLCK, os.SEEK_SET, offset, 1, 0)
-    fcntl.fcntl(descriptor, fcntl.F_OFD_SETLK, bytes(lock))
+    fcntl.fcntl(descriptor, _F_OFD_SETLK, bytes(lock))
 
 
 def _other_writer(descriptor: int, start: int, length: int = 1) -> bool:
     """Query conflicts through a read-only descriptor, ignoring its own leases."""
     lock = _WriterRange(fcntl.F_WRLCK, os.SEEK_SET, start, length, 0)
-    result = fcntl.fcntl(descriptor, fcntl.F_OFD_GETLK, bytes(lock))
+    result = fcntl.fcntl(descriptor, _F_OFD_GETLK, bytes(lock))
     return _WriterRange.from_buffer_copy(result).kind != fcntl.F_UNLCK
 
 

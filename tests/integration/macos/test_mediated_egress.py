@@ -1121,7 +1121,7 @@ def test_public_macos_uv_unix_socks_client_is_unavailable(
     monkeypatch.setenv("PATH", os.pathsep.join((str(uv.parent), str(python.parent), os.defpath)))
     (native_workspace / "pyproject.toml").write_text(
         '[project]\nname = "egress-client"\nversion = "0.1.0"\n'
-        'requires-python = ">=3.9"\ndependencies = ["loop-egress-fixture==1.0.0"]\n'
+        'requires-python = ">=3.14"\ndependencies = ["loop-egress-fixture==1.0.0"]\n'
         "[tool.uv]\npackage = false\n",
         encoding="utf-8",
     )
@@ -1161,7 +1161,7 @@ def _offline_uv_project(live_egress_clock, native_workspace, monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join((str(uv.parent), str(python.parent), os.defpath)))
     (native_workspace / "pyproject.toml").write_text(
         '[project]\nname = "egress-client"\nversion = "0.1.0"\n'
-        'requires-python = ">=3.9"\ndependencies = ["loop-egress-fixture==1.0.0"]\n'
+        'requires-python = ">=3.14"\ndependencies = ["loop-egress-fixture==1.0.0"]\n'
         "[tool.uv]\npackage = false\n",
         encoding="utf-8",
     )

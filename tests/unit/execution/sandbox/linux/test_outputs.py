@@ -483,8 +483,6 @@ def test_publication_checks_active_writer_scopes(bound, monkeypatch, scenario, r
         "fcntl",
         SimpleNamespace(
             fcntl=file_lock,
-            F_OFD_SETLK=set_lock,
-            F_OFD_GETLK=get_lock,
             F_RDLCK=fcntl.F_RDLCK,
             F_WRLCK=fcntl.F_WRLCK,
             F_UNLCK=fcntl.F_UNLCK,

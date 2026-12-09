@@ -34,12 +34,12 @@ def _validate_installed_entry() -> Path:
 def _receive_request(entry: Path):
     """Admit one bounded request after validating retained code and native membership."""
     from loop.execution.sandbox.linux.admission import ADMISSION_SECONDS
+    from loop.execution.sandbox.linux.records import read_generation
     from loop.execution.sandbox.linux.runtime import receive_installed_request
 
-    return receive_installed_request(
-        entry.parent / "management.json",
-        time.monotonic() + ADMISSION_SECONDS,
-    )
+    deadline = time.monotonic() + ADMISSION_SECONDS
+    installed, authority = read_generation(entry.parent / "management.json", deadline=deadline)
+    return receive_installed_request(installed, authority, deadline)
 
 
 def _execute_request(

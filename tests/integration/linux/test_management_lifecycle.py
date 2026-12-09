@@ -6,6 +6,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -287,6 +288,15 @@ else:
     print("LIVE_DETACHED_CHILD_REMOVAL_AND_CONCURRENT_ADMISSION_REFUSAL=PASS", flush=True)
 
 
+def fixture_interpreter():
+    """Bind the same protected interpreter as the installed fixture."""
+    from loop.execution.sandbox.linux.receiver_python import installed_python
+    from loop.execution.sandbox.linux.records import read_generation
+
+    installed, _authority = read_generation(ROOT / "management.json")
+    return installed_python(installed, time.monotonic() + 10)
+
+
 def idle_tracking_recovery_fixture(interaction, generation):
     """Recover an authenticated idle slice without withdrawing policy or its installation."""
     from loop.execution.sandbox.linux.host import bind_host_file
@@ -322,7 +332,7 @@ if subprocess.run(['/usr/bin/systemctl','is-active','--quiet',installed.files['s
 print('AUTHENTICATED_IDLE_TRACKING_AND_BOOT_RECOVERY=PASS')
 """
     sudo = bind_host_file(Path("/usr/bin/sudo"), system_elevation=True)
-    python = bind_host_file(Path("/usr/bin/python3"))
+    python = fixture_interpreter()
     interaction.info(
         "Qualification closes and drains this installation, stops its idle slice, and restores "
         "tracking and admission without removing policy or other native authority."
@@ -386,7 +396,7 @@ with drained_generation(installed.config,installed.files,installed.lock,time.mon
 print('AUTHENTICATED_IDLE_PARTIAL_REMOVAL_WITH_ORIGINAL_HELPER=PASS')
 """
     sudo = bind_host_file(Path("/usr/bin/sudo"), system_elevation=True)
-    python = bind_host_file(Path("/usr/bin/python3"))
+    python = fixture_interpreter()
     interaction.info(
         "Qualification-only disappearance of this idle installation's owned policy and tracking. Admission is closed and drain is proven first; the original helper and record remain for ordinary checked retry. No unrelated state is changed."
     )
@@ -457,7 +467,7 @@ with drained_generation(installed.config,installed.files,installed.lock,time.mon
 print('AUTHENTICATED_IDLE_EXTERNAL_POLICY_CLEANUP=PASS')
 """
     sudo = bind_host_file(Path("/usr/bin/sudo"), system_elevation=True)
-    python = bind_host_file(Path("/usr/bin/python3"))
+    python = fixture_interpreter()
     interaction.info(
         "Qualification-only removal of the idle installation's exact profiles and attachment, leaving its original namespace and files for checked recovery."
     )
@@ -497,10 +507,16 @@ def main():
     from loop import Loop
     from loop.backend import OpenAIBackend
     from loop.execution.sandbox.linux.host import bind_host_file
+    from loop.execution.sandbox.linux.managed_python import select_setup_python
     from loop.execution.sandbox.linux.management import (
         generation_status,
         installation_status,
         uninstall_authority,
+    )
+    from loop.execution.sandbox.linux.receiver_python import (
+        MANAGED_PYTHON_EXECUTABLE,
+        MANAGED_PYTHON_LIBRARY,
+        PYTHON_LAUNCHER_FILENAME,
     )
     from loop.execution.sandbox.linux.setup import manage_setup
     from loop.interaction import ConsoleInteraction
@@ -564,6 +580,9 @@ def main():
     with zipfile.ZipFile(wheel) as archive:
         loader_source = archive.read(
             "loop/execution/sandbox/linux/resources/setup_loader.py"
+        ).decode()
+        bootstrap_source = archive.read(
+            "loop/execution/sandbox/linux/resources/setup_bootstrap.sh"
         ).decode()
     interaction = ConsoleInteraction(markdown=False)
     (incoming / "workspace").mkdir()
@@ -651,6 +670,8 @@ def main():
     generations.append(third)
     public_probe(incoming / "workspace")
     authority, entry = uninstall_authority(ROOT / "management.json")
+    interpreter = select_setup_python(authority.path)
+    launcher = bind_host_file(ROOT / PYTHON_LAUNCHER_FILENAME)
     # Remove only the ordinary pip-installed application. Its protected retained owner is untouched.
     subprocess.run(
         [sys.executable, "-I", "-B", "-m", "pip", "--isolated", "uninstall", "--yes", "loop"],
@@ -661,11 +682,8 @@ def main():
     argv = [
         "/usr/bin/sudo",
         "--",
-        "/usr/bin/python3",
-        "-I",
-        "-S",
-        "-B",
-        str(entry.path),
+        str(launcher.path),
+        "uninstall",
         authority.digest,
     ]
     interaction.info(
@@ -679,7 +697,7 @@ def main():
         is True,
         "exported uninstall declined; authority retained",
     )
-    with authority.open_verified(), entry.open_verified():
+    with authority.open_verified(), entry.open_verified(), launcher.open_verified():
         subprocess.run(argv, check=True, timeout=120)
     absent(generations)
     require(not list((ROOT / "reservations").iterdir()), "exported uninstall retained capacity")
@@ -714,16 +732,15 @@ print('AUTHENTICATED_EXACT_COMPLETED_SETUP_SCAFFOLDING_CLEANUP=PASS')
         .replace("__ROOT__", repr(directory_id))
         .replace("__RESERVATIONS__", repr(reservations_id))
     )
-    bad_input = incoming / "altered-reviewed-input.json"
-    bad_input.write_bytes(b"altered reviewed bytes")
+    bad_input = b"altered reviewed bytes"
     guard = (
-        "import sys\nscope={'__name__':'qualification_checked_loader'}\nexec(compile("
+        "import sys\nframe=sys.argv[1]\nscope={'__name__':'qualification_checked_loader'}\nexec(compile("
         + repr(loader_source)
         + ",'exact-reviewed-loader','exec'),scope)\nprevious=sys.argv\ntry:\n sys.argv="
         + repr(
             [
                 "-c",
-                str(bad_input),
+                "FRAME",
                 "a" * 64,
                 "install",
                 "native_negative_guard",
@@ -731,11 +748,34 @@ print('AUTHENTICATED_EXACT_COMPLETED_SETUP_SCAFFOLDING_CLEANUP=PASS')
                 str(os.getgid()),
                 "",
             ]
-        )
+        ).replace("'FRAME'", "frame")
         + "\n try: scope['_execute_reviewed_setup']()\n except ValueError as error:\n  if str(error)!='Reviewed setup input changed or exceeds its bound.': raise\n else: raise ValueError('changed review bytes reached imports')\nfinally: sys.argv=previous\nprint('PRODUCTION_PRIVILEGED_REVIEWED_BYTES_DRIFT_REFUSAL_BEFORE_IMPORT=PASS')\n"
     )
     cleanup = guard + cleanup
-    argv = ["/usr/bin/sudo", "--", "/usr/bin/python3", "-I", "-S", "-B", "-c", cleanup]
+    system = interpreter.system
+    binary = interpreter.bundle.get(MANAGED_PYTHON_EXECUTABLE, b"")
+    library = interpreter.bundle.get(MANAGED_PYTHON_LIBRARY, b"")
+    argv = [
+        "/usr/bin/sudo",
+        "--",
+        "/bin/sh",
+        "-c",
+        bootstrap_source,
+        "loop-python-setup",
+        str(system.path) if system is not None else "-",
+        system.digest if system is not None else hashlib.sha256(binary).hexdigest(),
+        str(len(binary)),
+        hashlib.sha256(library).hexdigest(),
+        str(len(library)),
+        hashlib.sha256(bad_input).hexdigest(),
+        str(len(bad_input)),
+        cleanup,
+        "install",
+        "native_negative_guard",
+        str(os.getuid()),
+        str(os.getgid()),
+        "",
+    ]
     interaction.info(
         "Qualification-only altered-byte loader refusal followed by removal of the original inert fixed root, two immutable locks and empty reservations. No partial state adoption or changes to unrelated state."
     )
@@ -743,7 +783,14 @@ print('AUTHENTICATED_EXACT_COMPLETED_SETUP_SCAFFOLDING_CLEANUP=PASS')
         interaction.confirm("Run this exact administrator fixture cleanup?", default=False) is True,
         "inert fixture retained for explicit cleanup",
     )
-    subprocess.run(argv, check=True, timeout=120)
+    with tempfile.TemporaryFile(dir=incoming) as frame:
+        frame.write(binary)
+        frame.write(library)
+        frame.write(bad_input)
+        frame.seek(0)
+        subprocess.run(
+            argv, stdin=frame, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, check=True, timeout=120
+        )
     require_baseline(original_baseline)
     require(not ROOT.exists(), "inert native root remains")
     (incoming / "generations.json").write_text(json.dumps(generations))

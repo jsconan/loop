@@ -31,6 +31,7 @@ def reviewed_replacement(monkeypatch):
     """Keep slash-command unit checks independent of live archive downloads."""
     selected = Mock(return_value=b"reviewed replacement")
     monkeypatch.setattr(module, "selected_bubblewrap_bytes", selected)
+    monkeypatch.setattr(module, "select_setup_python", Mock(return_value=object()))
     return selected
 
 
@@ -80,6 +81,47 @@ def test_sandbox_details_option_is_restricted_to_status(commands, monkeypatch):
         )
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_sandbox_qualifies_python_before_retiring_the_receiver(monkeypatch, failure):
+    """An incompatible replacement leaves the current generation in place."""
+    selected = Mock(
+        return_value={"runtime": b"python"},
+        side_effect=OSError("Incompatible runtime") if failure else None,
+    )
+    manage = Mock(return_value=True)
+    actions = Mock()
+    actions.attach_mock(selected, "prepare")
+    actions.attach_mock(manage, "manage")
+    monkeypatch.setattr(module, "select_setup_python", selected)
+    monkeypatch.setattr(module, "manage_setup", manage)
+    monkeypatch.setattr(module, "installation_status", Mock(return_value="Inventory"))
+    context = CommandContext("sandbox", management_interaction())
+    commands = SandboxCommands(main_app=True)
+
+    if failure:
+        with pytest.raises(ProblemException, match="Refresh: Incompatible runtime"):
+            commands.sandbox(context, "refresh")
+        manage.assert_not_called()
+    else:
+        commands.sandbox(context, "refresh")
+        assert [action[0] for action in actions.mock_calls] == ["prepare", "manage", "manage"]
+        assert manage.call_args_list[0].args[0] == "uninstall"
+        assert manage.call_args_list[0].kwargs["interpreter"] == {"runtime": b"python"}
+        assert manage.call_args_list[1].kwargs["interpreter"] == {"runtime": b"python"}
+
+
+def test_library_sandbox_install_cannot_prefetch_the_runtime(commands, monkeypatch):
+    """A library-managed command cannot fetch an installation candidate."""
+    prepare = Mock()
+    monkeypatch.setattr(module, "select_setup_python", prepare)
+    monkeypatch.setattr(module, "manage_setup", Mock(return_value=False))
+    context = CommandContext("sandbox", management_interaction())
+
+    commands.sandbox(context, "refresh")
+
+    prepare.assert_not_called()
+
+
 @pytest.mark.parametrize("decision", [False, None, True])
 def test_sandbox_uninstall_delegates_intent_and_fresh_human_review(commands, monkeypatch, decision):
     """The app owns human consent and audits while management owns construction and execution."""
@@ -89,7 +131,7 @@ def test_sandbox_uninstall_delegates_intent_and_fresh_human_review(commands, mon
     audit = Mock()
     monkeypatch.setattr(module, "telemetry_audit", audit)
 
-    def manage(action, review, *, main_app, helper_bytes):
+    def manage(action, review, *, main_app, helper_bytes, interpreter=None):
         """Exercise the app callback through the public management intent boundary."""
         assert main_app is False
         assert helper_bytes is None
@@ -176,7 +218,7 @@ def test_refresh_dispatch_reports_native_failure_as_an_operational_problem(monke
     interaction = management_interaction()
     interaction.confirm.return_value = True
 
-    def manage(action, review, *, main_app, helper_bytes):
+    def manage(action, review, *, main_app, helper_bytes, interpreter=None):
         """Complete the reviewed removal and fail the install step."""
         assert main_app is True
         assert helper_bytes == (b"reviewed replacement" if action == "install" else None)
@@ -227,7 +269,7 @@ def test_sandbox_setup_delegates_one_intent_and_consent(monkeypatch, action):
     interaction = management_interaction()
     interaction.confirm.return_value = True
 
-    def manage(operation, review, *, main_app, helper_bytes):
+    def manage(operation, review, *, main_app, helper_bytes, interpreter=None):
         """Exercise the public setup boundary without constructing installation models."""
         assert operation == action
         assert main_app is True
@@ -262,7 +304,7 @@ def test_reinstall_runs_reviewed_steps_in_order(monkeypatch, uninstall, action):
     monkeypatch.setattr(module, "telemetry_audit", audit)
     calls = []
 
-    def manage(action, review, *, main_app, helper_bytes):
+    def manage(action, review, *, main_app, helper_bytes, interpreter=None):
         """Observe ordered management intents at the package boundary."""
         assert main_app is True
         assert helper_bytes == (b"reviewed replacement" if action == "install" else None)
@@ -298,7 +340,7 @@ def test_reinstall_stops_after_failed_removal_or_install(monkeypatch, uninstall_
     monkeypatch.setattr(module, "telemetry_audit", audit)
     calls = []
 
-    def manage(action, review, *, main_app, helper_bytes):
+    def manage(action, review, *, main_app, helper_bytes, interpreter=None):
         """Fail the second step after the first reviewed action completes."""
         assert main_app is True
         assert helper_bytes == (b"reviewed replacement" if action == "install" else None)
@@ -328,7 +370,7 @@ def test_reinstall_reports_grouped_install_failure(monkeypatch):
     """Reinstall preserves each owner failure while rendering one final inventory."""
     monkeypatch.setattr(module, "installation_status", Mock(return_value="Inventory"))
 
-    def manage(action, review, *, main_app, helper_bytes):
+    def manage(action, review, *, main_app, helper_bytes, interpreter=None):
         """Complete uninstall and raise a grouped install failure at the owner boundary."""
         assert main_app is True
         assert helper_bytes == (b"reviewed replacement" if action == "install" else None)
@@ -369,7 +411,7 @@ def test_management_reserves_the_terminal_until_consent_and_execution_settle(
         finally:
             events.append("exit")
 
-    def manage(_action, review, *, main_app, helper_bytes):
+    def manage(_action, review, *, main_app, helper_bytes, interpreter=None):
         """Verify that native management and fresh consent occur inside the terminal scope."""
         assert main_app is False
         assert helper_bytes is None

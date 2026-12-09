@@ -52,7 +52,6 @@ from .constants import (
     NATIVE_SCRATCH_PATH,
     PROC_STATUS_PATH,
     SELECTED_DIRECTORY_NAME,
-    SYSTEM_PYTHON_PATH,
 )
 from .diagnostics import DENIAL_RECORDS_PREFIX, LinuxDenialObserver
 from .host import (
@@ -65,6 +64,8 @@ from .host import (
 from .management import boot_activation_state
 from .namespace import _runtime_executable_aliases
 from .paths import prepare_paths
+from .receiver_python import installed_python
+from .records import read_generation
 from .runtime import (
     NativeFeatureUnavailable,
     NativeRepairRequired,
@@ -85,6 +86,7 @@ _BOOT_POLL_SECONDS = 0.1
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _SEARCH_EXEC = """
 import fcntl,json,os,sys
+if sys.version_info < (3, 14): sys.exit(127)
 try:
  value=json.loads(sys.argv[1])
  opened=[]
@@ -942,14 +944,21 @@ class LinuxNativeBackend:
                     )
 
                 helper = bind_host_file(executable)
+                installation, _authority = read_generation(self._record, deadline=deadline)
+                python = installed_python(installation, deadline)
+                roots = (executable.parent,)
+                if python.path.is_relative_to(self._record.parent):
+                    roots += (python.path.parent.parent,)
                 source = (
                     "cd "
                     + str(NATIVE_SCRATCH_PATH / SELECTED_DIRECTORY_NAME)
                     + " && exec "
                     + shlex.join(
                         [
-                            str(SYSTEM_PYTHON_PATH),
+                            str(python.path),
                             "-I",
+                            "-S",
+                            "-B",
                             "-c",
                             _SEARCH_EXEC,
                             json.dumps(
@@ -970,7 +979,7 @@ class LinuxNativeBackend:
                     execution_source=source,
                     cwd=workspace,
                     workspace=workspace,
-                    read_roots=(executable.parent,),
+                    read_roots=roots,
                     write_roots=(),
                     network=False,
                     environment={

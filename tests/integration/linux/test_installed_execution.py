@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
@@ -68,7 +69,6 @@ from loop.execution.sandbox.linux.constants import (
     NATIVE_SCRATCH_PATH,
     REQUEST_LENGTH_FORMAT,
     SESSION_CONVENTIONAL_TMP_NAME,
-    SYSTEM_PYTHON_PATH,
     SYSTEM_RUNTIME_DIRECTORY,
     SYSTEMD_SOCKET_UNIT_SUFFIX,
 )
@@ -76,6 +76,7 @@ from loop.execution.sandbox.linux.host import bind_host_file, runtime_read_roots
 from loop.execution.sandbox.linux.installation import generation_limits
 from loop.execution.sandbox.linux.outputs import output_view_available
 from loop.execution.sandbox.linux.policy import payload_profile
+from loop.execution.sandbox.linux.receiver_python import installed_python
 from loop.execution.sandbox.linux.records import read_generation
 from loop.execution.sandbox.linux.runtime import execution_authority
 from loop.instructions import InstructionsManager, Skill, SkillManager
@@ -115,7 +116,8 @@ _SYSTEM_PERL = shutil.which("perl", path=os.defpath)
 _SYSTEM_SH = shutil.which("sh", path=os.defpath)
 _SYSTEM_PRINTF = shutil.which("printf", path=os.defpath)
 _SYSTEM_LN = shutil.which("ln", path=os.defpath)
-_HOST_HOME = Path.home().resolve()
+_SYSTEM_PYTHON = Path("/usr/bin/python3")
+_PROJECT = Path(__file__).resolve().parents[3]
 _READ_PAYLOAD_PROFILE = "/usr/bin/cat /proc/self/attr/current"
 
 pytestmark = [
@@ -192,6 +194,81 @@ def installation():
     return backend, generation
 
 
+def test_installed_receiver_matches_checkout(installation):
+    """Qualify the current protected receiver against the exact checkout catalog."""
+    _backend, generation = installation
+    directory = NATIVE_INSTALLATION_DIRECTORY
+    installed, _authority = read_generation(directory / "management.json")
+    with installed.helper.open_verified() as descriptor:
+        helper = os.pread(descriptor, installed.helper.identity[4], 0)
+
+    expected, _, _, _ = runtime_catalog(directory, generation, helper_bytes=helper)
+
+    differences = [
+        name
+        for name, contents in expected.items()
+        if name not in installed.artifacts
+        or hashlib.sha256(contents).hexdigest() != installed.artifacts[name].digest
+    ]
+    assert not differences, f"Installed receiver differs from the checkout: {differences}"
+
+
+def test_installed_receiver_runs_the_selected_python(public):
+    """Observe the selected ordinary receiver executable while an admitted attempt is active."""
+    _interaction, workspace, generation = public
+    directory = NATIVE_INSTALLATION_DIRECTORY
+    installed, _authority = read_generation(directory / "management.json")
+    expected = installed_python(installed, time.monotonic() + 5).path
+    receiver = os.fsencode(installed.config.receiver)
+    scope = Path("/sys/fs/cgroup") / f"{NATIVE_UNIT_PREFIX}{generation}.slice"
+    release = workspace / "receiver-release"
+    calls = [
+        {
+            "tool": "run_command",
+            "await_completion": True,
+            "arguments": {
+                "command": "while [ ! -f receiver-release ]; do sleep 0.02; done; printf finished",
+                "cwd": str(workspace),
+            },
+        }
+    ]
+
+    identity = None
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        job = executor.submit(invoke_tools, public, calls, seconds=12)
+        deadline = time.monotonic() + 8
+        try:
+            while identity is None and not job.done() and time.monotonic() < deadline:
+                for members in scope.rglob("cgroup.procs"):
+                    try:
+                        pids = members.read_text().split()
+                    except FileNotFoundError:
+                        continue
+                    for pid in pids:
+                        process = Path("/proc") / pid
+                        try:
+                            if (
+                                receiver in (process / "cmdline").read_bytes().split(b"\0")
+                                and (process / "exe").readlink() == expected
+                            ):
+                                identity = (process / "status").read_text()
+                                break
+                        except FileNotFoundError, ProcessLookupError, PermissionError:
+                            continue
+                if identity is None:
+                    time.sleep(0.02)
+        finally:
+            release.touch()
+        result = job.result()[0]
+
+    assert result["ok"], result
+    assert result["result"]["stdout"]["content"] == "finished"
+    assert identity is not None, f"Did not observe the selected receiver executable {expected}"
+    assert re.search(rf"^Uid:\s+{os.getuid()}\s+{os.getuid()}\s", identity, re.MULTILINE)
+    assert re.search(r"^NoNewPrivs:\s+1$", identity, re.MULTILINE)
+    assert re.search(r"^CapEff:\s+0+$", identity, re.MULTILINE)
+
+
 def test_yolo_scoped_external_read_uses_installed_sandbox_without_saved_grant(
     installation, public_workspace_root, native_directory
 ):
@@ -246,7 +323,9 @@ def test_selection_with_an_alternate_private_temporary_root(
 
 def test_retained_receiver_imports_without_client_diagnostics(installation, tmp_path):
     """A fresh protected runtime does not require the client-only observer module."""
-    catalog, _executables, _policies, _attachment = runtime_catalog(Path("/native"), "native_test")
+    catalog, _executables, _policies, _attachment = runtime_catalog(
+        Path("/native"), "native_test", management_only=True
+    )
     assert "loop/execution/sandbox/linux/diagnostics.py" not in catalog
     for name, data in catalog.items():
         if name.startswith("loop/"):
@@ -359,6 +438,12 @@ def public_registry(public):
     return interaction, workspace, generation, audit_path
 
 
+def _isolated_source_python(code, *arguments):
+    """Run the exact checkout in a child that ignores ambient Python import paths."""
+    source = f"import sys; sys.path.insert(0, {str(_PROJECT / 'src')!r})\n{code}"
+    return [sys.executable, "-I", "-B", "-c", source, *arguments]
+
+
 def invoke_tools(
     public,
     calls,
@@ -394,7 +479,10 @@ def invoke_tools(
         )
     )
     client = subprocess.run(
-        [sys.executable, "-I", "-B", str(Path(__file__).resolve())],
+        _isolated_source_python(
+            "import runpy; runpy.run_path(sys.argv[1], run_name='__main__')",
+            str(Path(__file__).resolve()),
+        ),
         input=json.dumps(
             {
                 "workspace": str(permission_workspace or workspace),
@@ -999,6 +1087,47 @@ def test_public_native_ignore_sidecar_preserves_authority_boundaries(public, rel
 
     assert not result["ok"] and result["problem"]["metadata"]["boundary"] == "sandbox", result
     assert not (workspace / relative).exists()
+    require_drained(generation)
+
+
+def test_native_selected_file_launch_uses_the_installed_python(installation, tmp_path):
+    """Open owned selected content through the qualified interpreter and sandbox boundary."""
+    _, generation = installation
+    grep = Path("/usr/bin/grep")
+    if not grep.is_file():
+        pytest.skip("Selected-file qualification requires a protected system grep")
+    source = tmp_path / "selected"
+    source.write_text("selected fixture\n", encoding="utf-8")
+
+    code = """
+import sys, time
+from pathlib import Path
+from loop.execution.sandbox.linux.backend import LinuxNativeBackend
+from loop.execution.sandbox.linux.host import bind_host_file
+
+with Path(sys.argv[1]).open("rb") as stream:
+    descriptor = stream.fileno()
+    result = LinuxNativeBackend().run_read_only_argv(
+        bind_host_file(Path(sys.argv[2])).path,
+        ("-Fx", "selected fixture", f"/dev/fd/{descriptor}"),
+        (descriptor,),
+        time.monotonic() + 10,
+    )
+assert result is not None and result.exit_code == 0, result
+print(result.stdout, end="")
+"""
+    result = subprocess.run(
+        _isolated_source_python(code, str(source), str(grep)),
+        env={
+            key: value for key, value in os.environ.items() if key not in {"TMPDIR", "TMP", "TEMP"}
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "selected fixture\n"
     require_drained(generation)
 
 
@@ -3325,7 +3454,7 @@ def test_nested_workspace_uses_real_scratch_mirror_without_broadening_access(pub
     command = (
         f'set -eu; pwd -P; printf \'%s\\n\' "$WORKSPACE_ROOT" "$TMPDIR"; '
         f"cd {shlex.quote(str(mirror))}; pwd -P; "
-        f"{shlex.quote(str(SYSTEM_PYTHON_PATH))} -I -c 'import os; print(os.getcwd())'; "
+        f"{shlex.quote(str(_SYSTEM_PYTHON))} -I -c 'import os; print(os.getcwd())'; "
         "cat input relative; printf written > output; "
         "if cat absolute 2>/dev/null; then exit 9; fi; "
         "if cat .ssh/secret 2>/dev/null; then exit 10; fi"
@@ -7353,7 +7482,7 @@ def test_installed_request_disconnect_cancels_admitted_source(
         "SandboxRequest.from_wire(sys.stdin.buffer.read())).outcome.value,flush=True)"
     )
     client = subprocess.Popen(
-        [sys.executable, "-I", "-B", "-c", code, str(record)],
+        _isolated_source_python(code, str(record)),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -7419,7 +7548,7 @@ def test_installed_terminal_client_disconnect_drains_owned_pty(
         "terminal_input=lambda:None,output_observer=lambda *_:None).outcome.value,flush=True)"
     )
     client = subprocess.Popen(
-        [sys.executable, "-I", "-B", "-c", code, str(record)],
+        _isolated_source_python(code, str(record)),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -7633,9 +7762,7 @@ def test_installed_process_death_drains_its_running_command(
         f" open({marker_prefix!r}+sys.argv[1],'w').write(sys.argv[1])\n"
         "time.sleep(12)\n"
     )
-    source = (
-        f"{shlex.quote(str(SYSTEM_PYTHON_PATH))} -I -c {shlex.quote(payload)} {shlex.quote(nonce)}"
-    )
+    source = f"{shlex.quote(str(_SYSTEM_PYTHON))} -I -c {shlex.quote(payload)} {shlex.quote(nonce)}"
     request = native_request(backend, workspace, scratch, source, seconds=25)
     record = NATIVE_INSTALLATION_DIRECTORY / "management.json"
     installed, _ = read_generation(record)
@@ -7653,7 +7780,7 @@ def test_installed_process_death_drains_its_running_command(
     )
     require_drained(generation)
     client = subprocess.Popen(
-        [sys.executable, "-I", "-B", "-c", code, str(record)],
+        _isolated_source_python(code, str(record)),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

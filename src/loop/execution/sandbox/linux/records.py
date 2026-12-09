@@ -20,6 +20,7 @@ from .constants import (
 )
 from .host import HostFile, bind_host_file, verify_host_files
 from .installation import _UNIT_DIRECTORY, GenerationLifecycle
+from .receiver_python import PYTHON_LAUNCHER_FILENAME
 
 MAX_MANAGEMENT_RECORD_BYTES = 65_536
 _MAX_BOOT_RECORD_BYTES = 4_096
@@ -267,6 +268,7 @@ def read_generation(
         recorded_units=(slice_unit, files["socket_unit"], files["service_unit"])
         if partial and not boot_recovery
         else None,
+        python_launcher=PYTHON_LAUNCHER_FILENAME in value["artifacts"],
     )
     config.unit_sources()
     if receiver.path.parent != record.parent:

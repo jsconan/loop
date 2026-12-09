@@ -66,14 +66,12 @@ from .constants import (
     PACKAGE_NAMESPACE,
     PAYLOAD_FILENAME,
     RECEIPT_FILENAME,
-    SYSTEM_PYTHON_PATH,
     SYSTEM_RUNTIME_DIRECTORY,
     SYSTEMD_SOCKET_UNIT_SUFFIX,
 )
 from .egress import NetworkBroker
 from .host import (
     HostFile,
-    bind_host_file,
     discover_tool,
     installation_files,
     is_managed_bubblewrap,
@@ -92,6 +90,11 @@ from .outputs import (
 )
 from .paths import OutputIgnoreGuards, output_ignore_guards
 from .policy import payload_profile
+from .receiver_python import (
+    PYTHON_LAUNCHER_FILENAME,
+    REGISTRATION_FD_ENVIRONMENT_VARIABLE,
+    installed_python,
+)
 from .records import read_generation, revalidate_admitted_generation
 from .seccomp import descriptor_filter, local_network_filter
 from .supervision import guard_client_disconnect, supervise_payload
@@ -414,7 +417,7 @@ def installed_optional_support(record: Path) -> tuple[bool, bool, bool]:
 
 def _require_runtime_revision(installed, *, deadline: float | None = None) -> None:
     """Require the installed architecture, system helper, and interface to match this client."""
-    if BOOT_FILENAME not in installed.artifacts:
+    if not {BOOT_FILENAME, PYTHON_LAUNCHER_FILENAME} <= installed.artifacts.keys():
         raise NativeRepairRequired("Installed Linux sandbox needs /sandbox refresh.")
     # The protected generation has verified the digest. The managed catalog identifies exact
     # reviewed releases with the fix, including retained compatible builds.
@@ -483,16 +486,17 @@ class AdmittedGeneration(NamedTuple):
 
 @contextmanager
 def receive_installed_request(
-    record: Path, deadline: float
+    installed: GenerationLifecycle, authority: HostFile, deadline: float
 ) -> Iterator[tuple[bytes, socket.socket, AdmittedGeneration]]:
-    """Authenticate original installation authority before accepting one ordinary bounded frame.
+    """Validate admission against the authenticated generation and accept one ordinary frame.
 
     Reuse the production receipt, peer/frame and protected membership owner. Require receipt
     admission bindings to equal the original saved record, then revalidate that record after
     receipt and frame validation. Receiving grants no execution or backend readiness authority.
 
     Args:
-        record (Path): Fixed protected complete management record beside the installed receiver.
+        installed (GenerationLifecycle): Original generation authenticated by the receiver entry.
+        authority (HostFile): Exact protected management record authenticated by the entry.
         deadline (float): Absolute monotonic admission deadline supplied by the fixed receiver.
 
     Yields:
@@ -504,8 +508,7 @@ def receive_installed_request(
         TimeoutError: The admission deadline expires during authority verification.
         OSError: Original authority cannot be read or admission is unavailable.
     """
-    installed, authority = read_generation(record, deadline=deadline)
-    receipt = installation_files(record.parent / RECEIPT_FILENAME, deadline=deadline)
+    receipt = installation_files(authority.path.parent / RECEIPT_FILENAME, deadline=deadline)
     if any(receipt[role] != bound for role, bound in installed.files.items()):
         raise ValueError("Receipt admission differs from original management authority.")
     with receive_request(installed.config, receipt, deadline) as (payload, connection):
@@ -661,7 +664,7 @@ def execute_installed_request(
     bootstrap = installed.artifacts.get("policies/root/bootstrap.bin")
     if bootstrap is None:
         raise ValueError("Execution lacks original compiled bootstrap authority.")
-    python = bind_host_file(SYSTEM_PYTHON_PATH, deadline=request.deadline)
+    python = installed_python(installed, request.deadline)
     with (
         ExitStack() as pins,
         tempfile.TemporaryFile() as stream,
@@ -670,7 +673,7 @@ def execute_installed_request(
     ):
         output = writer = publication = None
         guarded = False
-        registration_env = os.environ.get("LOOP_NATIVE_REGISTRATION_FD")
+        registration_env = os.environ.get(REGISTRATION_FD_ENVIRONMENT_VARIABLE)
         registration = int(registration_env) if registration_env is not None else None
         registration_socket = (
             pins.enter_context(socket.socket(fileno=registration))

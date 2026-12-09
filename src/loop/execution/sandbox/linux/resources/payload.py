@@ -171,6 +171,8 @@ def main() -> None:
         TimeoutError: The original request deadline expires.
         OSError: Native preparation, transition or shell replacement fails.
     """
+    if sys.version_info < (3, 14):  # noqa: UP036 - refuse unsupported direct invocation
+        raise ValueError("Sandbox payload setup requires Python 3.14 or later.")
     _prepare_import_path()
     request, value = _restore_trusted_setup()
     _enter_and_execute(request, value)

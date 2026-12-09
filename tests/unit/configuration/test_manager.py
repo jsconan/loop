@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from tomlkit.exceptions import TOMLKitError
 
 from loop import constants
 from loop.configuration import ApplicationSettings, ConfigurationManager
@@ -192,15 +193,28 @@ def test_invalid_toml_reports_source_without_exposing_content(tmp_path, scope):
 
 
 def test_duplicate_toml_key_is_reported_without_disclosing_its_name(tmp_path):
-    """Duplicate keys produce a safe named-file syntax error."""
+    """Duplicate keys report the file without disclosing the key."""
     path = tmp_path / "config.toml"
     path.write_text("[app]\nsynthetic_secret = 1\nsynthetic_secret = 2\n", encoding="utf-8")
 
-    with pytest.raises(ValueError) as raised:
+    with pytest.raises(configuration_module.ConfigurationParseError) as raised:
         ConfigurationManager(path).load({})
-    assert str(path) in str(raised.value)
-    assert "KeyAlreadyPresent" in str(raised.value)
-    assert "synthetic_secret" not in str(raised.value)
+
+    diagnostic = str(raised.value)
+    assert raised.value.path == path
+    assert diagnostic.startswith(f"Invalid TOML in {path}")
+    assert "synthetic_secret" not in diagnostic
+
+
+def test_toml_error_without_a_position_reports_only_the_file_and_error_type(tmp_path):
+    """Parser errors without a position keep their source and sanitize their content."""
+    path = tmp_path / "config.toml"
+    cause = TOMLKitError("synthetic-secret")
+
+    reported = configuration_module.ConfigurationParseError(path, cause)
+
+    assert reported.path == path
+    assert str(reported) == f"Invalid TOML in {path} (TOMLKitError)."
 
 
 def test_invalid_utf8_configuration_reports_its_file_and_offset(tmp_path):

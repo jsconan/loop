@@ -1,6 +1,6 @@
 # Development
 
-Install the development dependencies for running checks from source:
+Use Python 3.14 or later to develop Loop and run its tests. Install the locked dependencies in a [dependency-only test environment](../tests/README.md#running-tests).
 
 ```bash
 uv sync --locked --no-install-project
@@ -26,7 +26,9 @@ Run `tests/integration/macos/` from a terminal whose parent process permits Seat
 
 Provision the Linux sandbox explicitly through the main app before running installed execution checks. Ordinary integration tests do not install, refresh, or remove it. Use an authenticated installation compatible with the package being tested. The installed receiver runs its own protected copy of the sandbox code. Use `/sandbox refresh` from the updated Loop after changing receiver-side path preparation. Without a working installation, the suite checks unavailable behavior and skips enforcement cases.
 
-Setup retains the reviewed Python source and derives checked bytecode with the host's system interpreter. The installation records those immutable cache files with the rest of the runtime. Partial cleanup uses the protected cache record to recover the original bytes independently of the current interpreter's cache tag. For large linked trees, the installed Linux receiver can batch the same no-follow inode checks under the original preparation deadline. An inconclusive batch goes through the ordinary verification and repair path.
+Linux setup selects a compatible protected system Python 3.14 or newer before considering a managed build. The reviewed installer sends bounded data over a preopened stream and verifies the interpreter, library, and setup snapshot before importing privileged Python code. The receiver starts directly under the selected Python with its ordinary identity and inherited descriptors. Boot recovery and payload setup use the same protected interpreter. Unprivileged preparation compiles the managed standard library once and retains both its source and checked bytecode in the authenticated archive. The native smoke suite observes the installed executable while it serves an admitted command.
+
+Ruff uses Python 3.14 from the application metadata. The architecture suite checks Python 3.14 syntax across the actual receiver catalog, including shared modules outside the Linux sandbox package. Setup derives checked bytecode with the selected interpreter and records the immutable cache files with the rest of the runtime. Partial cleanup uses the protected cache record to recover the original bytes independently of the current interpreter's cache tag. For large linked trees, the installed Linux receiver can batch the same no-follow inode checks under the original preparation deadline. An inconclusive batch goes through the ordinary verification and repair path.
 
 Linux policy attestation requires the compiled policy bytes to match the kernel export. If the AppArmor parser emits a recognized compressed container, Loop retries with `--zstd-compress-level=0` under the original deadline. A parser that cannot produce attestable uncompressed policy leaves the sandbox unavailable; Loop does not weaken the byte comparison.
 

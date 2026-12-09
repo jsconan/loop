@@ -10,6 +10,7 @@ from ....completion import CommandCompletion, CompletionValue
 from ....errors import Problem, ProblemException
 from ....telemetry import telemetry_audit, telemetry_span
 from .managed_bubblewrap import selected_bubblewrap_bytes
+from .managed_python import select_setup_python
 from .management import installation_status
 from .setup import manage_setup
 
@@ -117,6 +118,7 @@ class LinuxSandboxCommands:
             raise CommandArgumentError("The details option is available only with /sandbox status.")
 
         setup_approved = False
+        interpreter = None
 
         def review(description: str, operation: str = action) -> bool:
             """Display the user-facing effect and audit fresh direct human consent."""
@@ -143,6 +145,7 @@ class LinuxSandboxCommands:
                         lambda description: review(description, operation),
                         main_app=self._main_app,
                         helper_bytes=helper_bytes,
+                        **({"interpreter": interpreter} if interpreter is not None else {}),
                     )
             finally:
                 if setup_approved and self._refresh_backend is not None:
@@ -153,6 +156,9 @@ class LinuxSandboxCommands:
                 if action in {"reinstall", "refresh"}:
                     # Do not retire a healthy generation until its replacement is ready.
                     replacement = selected_bubblewrap_bytes() if self._main_app else None
+                    if self._main_app:
+                        with context.interaction.terminal_context():
+                            interpreter = select_setup_python()
                     outcomes = []
                     failure = None
                     for operation in ("uninstall", "install"):

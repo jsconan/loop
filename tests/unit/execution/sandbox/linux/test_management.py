@@ -64,6 +64,10 @@ def test_original_record_status_export_and_uninstall(installation, monkeypatch, 
 def boot_recovery(installation, monkeypatch, tmp_path):
     """Isolate reboot orchestration while retaining real record and marker verification."""
     record, arguments = installation
+    launcher = record.parent / linux_management.PYTHON_LAUNCHER_FILENAME
+    launcher.write_bytes(b"launcher")
+    launcher.chmod(0o555)
+    arguments[-1][launcher.name] = linux_host.bind_host_file(launcher)
     authority = publish(installation)
     config, files = arguments[:2]
     runtime = tmp_path / "runtime"
@@ -132,6 +136,22 @@ def test_boot_recovery_recreates_bindings_and_is_idempotent(boot_recovery):
     assert linux_host.bind_host_file(marker) == original
     assert policy.call_count == 2
     assert sum(call.args[1][0] == "start" for call in manager.call_args_list) == 2
+
+
+def test_boot_recovery_refuses_legacy_generation(boot_recovery):
+    """A generation without a protected launcher cannot reopen admission at boot."""
+    record, arguments, _, runtime, _, policy, manager = boot_recovery
+    launcher = arguments[-1][linux_management.PYTHON_LAUNCHER_FILENAME].path
+    launcher.unlink()
+    rewrite(record, lambda value: value["artifacts"].pop(launcher.name))
+
+    with pytest.raises(ValueError, match="Boot recovery requires the protected Python launcher"):
+        linux_management.recover_boot_generation(record, 50)
+
+    linux_management._provision_generation_units.assert_not_called()
+    policy.assert_not_called()
+    manager.assert_not_called()
+    assert not list(runtime.iterdir())
 
 
 def test_boot_recovery_refuses_changed_receipt_before_publishing_units(boot_recovery):
@@ -1754,6 +1774,7 @@ def composition(installation, monkeypatch, tmp_path):
         {
             "cache.lock": b"cache",
             "loop_boot.py": b"boot",
+            "loop-python": b"reviewed launcher",
             "loop/execution/sandbox/linux/bootstrap.py": b"code",
         }
     )
@@ -1874,7 +1895,7 @@ def test_installation_enables_exact_boot_service(composition, existing):
     link = unit.parent / "multi-user.target.wants" / unit.name
     assert unit.is_file() and unit.stat().st_mode & 0o777 == 0o444
     assert link.is_symlink() and os.readlink(link) == "../" + unit.name
-    assert str(inputs[0].receiver.parent / "loop_boot.py") in unit.read_text()
+    assert str(inputs[0].receiver.parent / "loop-python") in unit.read_text()
 
 
 @pytest.mark.parametrize(
@@ -1965,9 +1986,9 @@ def test_boot_state_accepts_safe_entry_path(composition, directory):
     inputs, *_ = composition
     linux_management.install_generation(*inputs)
     unit = linux_management._BOOT_UNIT_DIRECTORY / "loop-native-boot.service"
-    original = str(inputs[0].receiver.parent / "loop_boot.py")
+    original = str(inputs[0].receiver.parent / "loop-python")
     original_argument = f'"{original}"' if " " in original else original
-    alternate = str(directory / "loop_boot.py")
+    alternate = str(directory / "loop-python")
     alternate_argument = f'"{alternate}"' if " " in alternate else alternate
     source = unit.read_text().replace(original_argument, alternate_argument)
     unit.chmod(0o644)

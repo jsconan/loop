@@ -15,6 +15,14 @@ import pytest
 from loop.execution.sandbox.linux import setup as module
 from loop.execution.sandbox.linux.host import HostFile
 
+_PYTHON_FILES = {"loop-python": b"launcher", "python-path": b"/usr/bin/python3.14\n"}
+
+
+def install_reviewed(action, generation, uid, gid, digest, contents):
+    """Provide the complete interpreter selection for synthetic installation input."""
+    catalog = {**_PYTHON_FILES, **contents} if action == "install" else contents
+    return module.install_reviewed(action, generation, uid, gid, digest, catalog)
+
 
 def bound(path, data=b"seed", mode=0o444):
     """Bind isolated collaborator authority without host discovery."""
@@ -50,6 +58,7 @@ def terminal(monkeypatch, tmp_path):
     monkeypatch.setattr(
         module, "bind_host_file", Mock(side_effect=lambda path, **options: bound(path))
     )
+    monkeypatch.setattr(module, "protected_path", lambda path, **_: path)
     original = (
         bound(Path("/original/management.json")),
         bound(Path("/original/loop_uninstall.py")),
@@ -58,6 +67,11 @@ def terminal(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "selected_bubblewrap_bytes", Mock(return_value=b"helper"))
     monkeypatch.setattr(module, "partial_bubblewrap_bytes", Mock(return_value=b"helper"))
     monkeypatch.setattr(module, "require_reviewed_bubblewrap_bytes", Mock())
+    monkeypatch.setattr(
+        module,
+        "select_setup_python",
+        Mock(return_value=module.SetupPython(bound(Path("/usr/bin/python3.14")), {})),
+    )
     process = Mock(return_value=SimpleNamespace(returncode=0))
     monkeypatch.setattr(module.subprocess, "run", process)
     return process
@@ -92,12 +106,13 @@ def test_manage_setup_exact_review_terminal_and_cleanup(terminal, action, decisi
     }
     if decision is True:
         argv = terminal.call_args.args[0]
-        assert argv[:7] == ["/usr/bin/sudo", "--", "/usr/bin/python3", "-I", "-S", "-B", "-c"]
-        assert not Path(argv[8]).exists()
+        assert argv[:4] == ["/usr/bin/sudo", "--", "/bin/sh", "-c"]
+        assert argv[6] == "/usr/bin/python3.14"
+        assert terminal.call_args.kwargs["env"] == {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
         assert terminal.call_args.kwargs["check"] is False
         assert terminal.call_args.kwargs["timeout"] == 120
         assert "stderr" not in terminal.call_args.kwargs
-        assert "stdin" not in terminal.call_args.kwargs
+        assert terminal.call_args.kwargs["stdin"].closed
     else:
         terminal.assert_not_called()
     assert module.bind_host_file.call_args_list[0].kwargs == {"system_elevation": True}
@@ -135,6 +150,90 @@ def test_manage_setup_reuses_prefetched_helper_for_refresh(terminal):
     )
     module.selected_bubblewrap_bytes.assert_not_called()
     module.require_reviewed_bubblewrap_bytes.assert_called_once_with(b"helper")
+
+
+def test_manage_setup_reviews_exact_managed_runtime_bytes(terminal):
+    """Consent sees the runtime choice and binds both sidecars to the protected request."""
+    runtime = {name: b"python" for name in module.MANAGED_PYTHON_LIMITS}
+    review = Mock(return_value=True)
+
+    def run(argv, **kwargs):
+        stream = kwargs["stdin"]
+        executable = stream.read(int(argv[8]))
+        library = stream.read(int(argv[10]))
+        request = stream.read()
+        assert hashlib.sha256(executable).hexdigest() == argv[7]
+        assert hashlib.sha256(library).hexdigest() == argv[9]
+        assert hashlib.sha256(request).hexdigest() == argv[11]
+        contents = json.loads(request)["contents"]
+        for name, data in runtime.items():
+            assert hashlib.sha256(data).hexdigest() == contents[name]
+        return SimpleNamespace(returncode=0)
+
+    terminal.side_effect = run
+
+    assert module.manage_setup(
+        "install", review, main_app=True, interpreter=module.SetupPython(None, runtime)
+    )
+    assert "verified Loop-managed Python 3.14" in review.call_args.args[0]
+
+
+def test_manage_setup_refuses_incomplete_managed_runtime(terminal):
+    """A missing interpreter member is refused before review."""
+    review = Mock()
+
+    with pytest.raises(ValueError, match="managed Python inventory"):
+        module.manage_setup(
+            "install", review, main_app=True, interpreter=module.SetupPython(None, {})
+        )
+
+    review.assert_not_called()
+    terminal.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("action", "selected"), [("uninstall", False), ("install", False), ("install", True)]
+)
+def test_manage_setup_preserves_partial_managed_receiver_until_checked_cleanup(
+    terminal, monkeypatch, action, selected
+):
+    """Use the same reviewed runtime for partial removal before a system-only install."""
+    (module._DIRECTORY / "management.json").unlink()
+    reservations = module._DIRECTORY / "reservations"
+    reservations.mkdir()
+    (reservations / "native_saved").write_bytes(b"capacity")
+    (module._DIRECTORY / module.MANAGED_PYTHON_DIRECTORY).mkdir()
+    monkeypatch.setattr(module, "protected_path", lambda path, **kwargs: path)
+    monkeypatch.setattr(module, "generation_limits", Mock(return_value=(1, 1)))
+    runtime = {name: b"python" for name in module.MANAGED_PYTHON_LIMITS}
+    prepare = Mock(return_value=runtime)
+    monkeypatch.setattr(module, "prepare_receiver_python", prepare)
+    review = Mock(return_value=True)
+
+    if action == "uninstall":
+        assert module.manage_setup(action, review, main_app=True)
+        prepare.assert_called_once_with(recovery=True)
+    elif selected:
+        assert module.manage_setup(
+            action, review, main_app=True, interpreter=module.SetupPython(None, runtime)
+        )
+        prepare.assert_not_called()
+    else:
+        with pytest.raises(ValueError, match="/sandbox refresh"):
+            module.manage_setup(action, review, main_app=True)
+        terminal.assert_not_called()
+
+
+def test_manage_setup_refuses_aliased_python_bootstrap_parent(terminal, monkeypatch):
+    """Do not stage privileged data under an untrusted parent."""
+    monkeypatch.setattr(module, "protected_path", lambda path, **_: path / "alias")
+    review = Mock()
+
+    with pytest.raises(ValueError, match="bootstrap parent aliases"):
+        module.manage_setup("install", review, main_app=True)
+
+    review.assert_not_called()
+    terminal.assert_not_called()
 
 
 def test_partial_uninstall_uses_staged_helper_without_archive(terminal, monkeypatch):
@@ -183,7 +282,7 @@ def test_manage_uninstall_reviews_current_package_instead_of_retained_entry(term
         argv = terminal.call_args.args[0]
         assert argv[-5] == "uninstall"
         assert argv[-1] == module.uninstall_authority.return_value[0].digest
-        assert argv[6] == "-c"
+        assert argv[3] == "-c"
     else:
         terminal.assert_not_called()
 
@@ -333,13 +432,32 @@ def administrator(tmp_path, monkeypatch, logical_admission_sources):
     return root
 
 
+def test_install_reviewed_requires_the_protected_python_launcher(administrator):
+    """The privileged owner refuses an incomplete runtime before publishing native files."""
+    with pytest.raises(ValueError, match="lacks its protected Python launcher"):
+        module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+
+    assert not administrator.exists()
+
+
 def test_install_reviewed_rechecks_fixed_helper_before_mutation(administrator):
     """Privileged setup refuses a helper changed since the ordinary user's review."""
     module.require_reviewed_bubblewrap_bytes.side_effect = ValueError("Bubblewrap is unfixed")
     with pytest.raises(ValueError, match="unfixed"):
-        module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+        install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     assert not administrator.exists()
     module.install_generation.assert_not_called()
+
+
+def test_install_reviewed_stages_only_the_managed_interpreter_as_executable(administrator):
+    """Publish the reviewed interpreter with execute permission and the library as data."""
+    runtime = {name: b"python" for name in module.MANAGED_PYTHON_LIMITS}
+
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper", **runtime})
+
+    contents, executables = module.install_generation.call_args.args[3:5]
+    assert {name: contents[name] for name in runtime} == runtime
+    assert executables & runtime.keys() == {module.MANAGED_PYTHON_EXECUTABLE}
 
 
 @pytest.mark.parametrize("projected", [False, True])
@@ -349,11 +467,11 @@ def test_install_reviewed_stages_portable_sources(administrator, projected):
     contents = {"helper": b"helper", name: b"VALUE = 42\n", "loop/policy.toml": b"enabled = true\n"}
     if projected:
         contents["workspace-view"] = b"reviewed native helper"
-    module.install_reviewed("install", "generation", 1000, 1000, "", contents)
+    install_reviewed("install", "generation", 1000, 1000, "", contents)
 
     staged = module.install_generation.call_args.args[3]
     cache_name = importlib.util.cache_from_source(name, optimization="")
-    assert set(staged) - set(contents) == {
+    assert set(staged) - set(contents) - _PYTHON_FILES.keys() == {
         "loopgen_generation.slice",
         "management.lock",
         "compiler.lock",
@@ -372,19 +490,19 @@ def test_install_reviewed_stages_portable_sources(administrator, projected):
 
 def test_install_reviewed_fixed_scaffolding_and_repeat(administrator):
     """Fresh setup composes the existing owners and only exact shared scaffolding can be reused."""
-    module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     assert (administrator / "management.lock").read_bytes() == b"Loop native management\n"
     assert module.install_generation.call_count == 1
     assert module.install_generation.call_args.args[0].uid == 1000
     # Model completed removal while retaining the protected shared scaffolding.
     (administrator / "reservations/generation").unlink()
-    module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     assert module.install_generation.call_count == 2
 
 
 def test_install_reviewed_cleans_unrecorded_partial_generation(administrator, monkeypatch):
     """An existing reviewed reservation triggers cleanup before a fresh reservation."""
-    module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     partial = administrator / "reservations/generation"
     monkeypatch.setattr(module, "generation_limits", Mock(return_value=(1, 1)))
 
@@ -396,16 +514,16 @@ def test_install_reviewed_cleans_unrecorded_partial_generation(administrator, mo
 
     owner = Mock(side_effect=cleanup)
     monkeypatch.setattr(module, "clean_unrecorded_installation", owner)
-    module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     owner.assert_called_once()
     assert module.install_generation.call_count == 2
 
 
 def test_install_reviewed_refuses_a_different_retained_reservation(administrator):
     """Fresh setup cannot silently replace another generation's held capacity."""
-    module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     with pytest.raises(ValueError, match="reservation differs from reviewed generation"):
-        module.install_reviewed("install", "other", 1000, 1000, "", {"helper": b"helper"})
+        install_reviewed("install", "other", 1000, 1000, "", {"helper": b"helper"})
     assert module.install_generation.call_count == 1
 
 
@@ -431,9 +549,7 @@ def test_install_reviewed_cleans_recorded_partial_state(administrator, monkeypat
         entry.unlink()
 
     monkeypatch.setattr(module, "uninstall_generation", Mock(side_effect=uninstall))
-    module.install_reviewed(
-        "install", "generation", 1000, 1000, authority.digest, {"helper": b"helper"}
-    )
+    install_reviewed("install", "generation", 1000, 1000, authority.digest, {"helper": b"helper"})
     module.uninstall_generation.assert_called_once()
     module.install_generation.assert_called_once()
 
@@ -452,7 +568,7 @@ def test_install_reviewed_refuses_changed_recorded_partial_authority(administrat
     owner = Mock()
     monkeypatch.setattr(module, "uninstall_generation", owner)
     with pytest.raises(ValueError, match="Reviewed partial installation authority changed"):
-        module.install_reviewed("install", "generation", 1000, 1000, "wrong", {"helper": b"helper"})
+        install_reviewed("install", "generation", 1000, 1000, "wrong", {"helper": b"helper"})
     owner.assert_not_called()
 
 
@@ -461,20 +577,20 @@ def test_uninstall_retry_verifies_absence_after_record_removal(administrator, mo
     verified = Mock()
     monkeypatch.setattr(module, "verify_uninstalled", verified)
     monkeypatch.setattr(module.time, "monotonic", lambda: 10)
-    module.install_reviewed("uninstall", "ignored", 1000, 1000, "", {})
+    install_reviewed("uninstall", "ignored", 1000, 1000, "", {})
     verified.assert_called_once_with(administrator, 15)
     module.uninstall_authority.assert_not_called()
     with pytest.raises(ValueError, match="authority disappeared"):
-        module.install_reviewed("uninstall", "ignored", 1000, 1000, "digest", {})
-    module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+        install_reviewed("uninstall", "ignored", 1000, 1000, "digest", {})
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     (administrator / "reservations/generation").unlink()
-    module.install_reviewed("uninstall", "ignored", 1000, 1000, "", {})
+    install_reviewed("uninstall", "ignored", 1000, 1000, "", {})
     assert verified.call_count == 3
 
 
 def test_uninstall_cleans_reviewed_unrecorded_installation(administrator, monkeypatch):
     """Uninstall removes an authenticated reserved stage even before record publication."""
-    module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     partial = administrator / "reservations/generation"
     monkeypatch.setattr(module, "generation_limits", Mock(return_value=(1, 1)))
 
@@ -486,7 +602,7 @@ def test_uninstall_cleans_reviewed_unrecorded_installation(administrator, monkey
 
     owner = Mock(side_effect=cleanup)
     monkeypatch.setattr(module, "clean_unrecorded_installation", owner)
-    module.install_reviewed("uninstall", "generation", 1000, 1000, "", {"helper": b"helper"})
+    install_reviewed("uninstall", "generation", 1000, 1000, "", {"helper": b"helper"})
     owner.assert_called_once()
     module.verify_uninstalled.assert_called()
     assert not partial.exists()
@@ -514,7 +630,7 @@ def test_unrecorded_setup_recovers_the_original_python_cache(administrator, monk
     """Recover the exact recorded bytes without recompiling for the current Python."""
     source = "loop/example.py"
     contents = {"helper": b"helper", source: b"VALUE = 42\n"}
-    module.install_reviewed("install", "generation", 1000, 1000, "", contents)
+    install_reviewed("install", "generation", 1000, 1000, "", contents)
     created = module.install_generation.call_args.args[3]
     record = administrator / "python-bytecode.json"
     value = json.loads(created[record.name])
@@ -552,7 +668,7 @@ def test_unrecorded_setup_recovers_the_original_python_cache(administrator, monk
     monkeypatch.setattr(module, "clean_unrecorded_installation", cleanup)
 
     if case == "previous-interpreter":
-        module.install_reviewed("uninstall", "generation", 1000, 1000, "", contents)
+        install_reviewed("uninstall", "generation", 1000, 1000, "", contents)
         recovered = cleanup.call_args.args[3]
         cache_name = "loop/__pycache__/example.cpython-previous.pyc"
         assert recovered == {
@@ -562,7 +678,7 @@ def test_unrecorded_setup_recovers_the_original_python_cache(administrator, monk
         }
     else:
         with pytest.raises(ValueError, match="Python cache record|non-hexadecimal"):
-            module.install_reviewed("uninstall", "generation", 1000, 1000, "", contents)
+            install_reviewed("uninstall", "generation", 1000, 1000, "", contents)
         cleanup.assert_not_called()
 
 
@@ -581,19 +697,19 @@ def test_install_reviewed_rejects_invalid_generated_bytecode_inputs(
         contents[name] = b"VALUE =\n"
     else:
         monkeypatch.setattr(module.sys.implementation, "cache_tag", None)
-        module.install_reviewed("install", "generation", 1000, 1000, "", contents)
+        install_reviewed("install", "generation", 1000, 1000, "", contents)
         assert "python-bytecode.json" not in module.install_generation.call_args.args[3]
         return
 
     with pytest.raises(ValueError, match="conflicts with|could not be compiled"):
-        module.install_reviewed("install", "generation", 1000, 1000, "", contents)
+        install_reviewed("install", "generation", 1000, 1000, "", contents)
     assert not administrator.exists()
 
 
 @pytest.mark.parametrize("case", ["alias", "multiple", "generation", "helper"])
 def test_uninstall_refuses_changed_unrecorded_reservation(administrator, monkeypatch, case):
     """A pre-record uninstall refuses changed capacity, identity, or reviewed helper bytes."""
-    module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+    install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     reservations = administrator / "reservations"
     monkeypatch.setattr(module, "generation_limits", Mock(return_value=(1, 1)))
     if case == "alias":
@@ -607,7 +723,7 @@ def test_uninstall_refuses_changed_unrecorded_reservation(administrator, monkeyp
     elif case == "helper":
         module.partial_bubblewrap_bytes.return_value = b"changed"
     with pytest.raises(ValueError, match="aliases|Ambiguous|generation changed|helper changed"):
-        module.install_reviewed(
+        install_reviewed(
             "uninstall",
             "other" if case == "generation" else "generation",
             1000,
@@ -659,7 +775,7 @@ def test_install_reviewed_refuses_changed_fixed_authority(administrator, monkeyp
         (PermissionError, ValueError),
         match="administrator|identity|helper|replacement|alias|partial|private files|lock",
     ):
-        module.install_reviewed(
+        install_reviewed(
             "bad" if case == "action" else "install",
             "generation",
             0 if case == "user" else 1000,
@@ -681,10 +797,10 @@ def test_install_reviewed_uninstall_uses_exact_original_record(administrator, mo
     digest = module.uninstall_authority.return_value[0].digest
     if changed:
         with pytest.raises(ValueError, match="uninstall authority changed"):
-            module.install_reviewed("uninstall", "ignored", 1000, 1000, "changed", {})
+            install_reviewed("uninstall", "ignored", 1000, 1000, "changed", {})
         retire.assert_not_called()
     else:
-        module.install_reviewed("uninstall", "ignored", 1000, 1000, digest, {})
+        install_reviewed("uninstall", "ignored", 1000, 1000, digest, {})
         retire.assert_called_once_with(administrator / "management.json", 15)
     module.reserve_generation.assert_not_called()
 
@@ -693,21 +809,21 @@ def test_install_reviewed_restrictive_umask_and_parent_alias(administrator, monk
     """Grant fresh files fixed reads and reject aliased parents before creation."""
     previous = os.umask(0o077)
     try:
-        module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+        install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     finally:
         os.umask(previous)
     assert administrator.stat().st_mode & 0o777 == 0o755
     assert (administrator / "management.lock").stat().st_mode & 0o777 == 0o444
     monkeypatch.setattr(module, "protected_path", lambda path, **k: Path("/alias"))
     with pytest.raises(ValueError, match="parent aliases"):
-        module.install_reviewed("install", "other", 1000, 1000, "", {"helper": b"helper"})
+        install_reviewed("install", "other", 1000, 1000, "", {"helper": b"helper"})
 
 
 def test_install_reviewed_refuses_inaccessible_existing_runtime(administrator):
     """Preexisting private directory permissions cannot produce inaccessible receiver authority."""
     administrator.mkdir(parents=True, mode=0o700)
     with pytest.raises(ValueError, match="read/traversal"):
-        module.install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
+        install_reviewed("install", "generation", 1000, 1000, "", {"helper": b"helper"})
     assert administrator.stat().st_mode & 0o777 == 0o700
     module.reserve_generation.assert_not_called()
 

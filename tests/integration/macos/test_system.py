@@ -1806,7 +1806,7 @@ def test_workspace_runtime_uses_declared_scope_across_launchers(
             configuration.read_text(encoding="utf-8"), encoding="utf-8"
         )
     (native_workspace / "pyproject.toml").write_text(
-        '[project]\nname = "fixture"\nversion = "0.0.0"\nrequires-python = ">=3.12"\n',
+        '[project]\nname = "fixture"\nversion = "0.0.0"\nrequires-python = ">=3.14"\n',
         encoding="utf-8",
     )
     canary = native_workspace.parent / "outside/secret"
@@ -2785,7 +2785,7 @@ def test_public_project_environment_loads_managed_runtime_dependencies(
     shutil.copyfile(config, commands.parent / "pyvenv.cfg")
     (native_workspace / "pyproject.toml").write_text(
         '[project]\nname = "native-runtime"\nversion = "0.0.0"\n'
-        'requires-python = ">=3.11,<4.0"\n'
+        'requires-python = ">=3.14,<4.0"\n'
         '[tool.uv]\npackage = false\noverride-dependencies = ["pytest>=8"]\n'
         '[tool.pytest.ini_options]\naddopts = ["-p", "no:cacheprovider"]\n'
         'pythonpath = ["."]\n',
@@ -2967,7 +2967,7 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
     else:
         (native_workspace / "pyproject.toml").write_text(
             '[project]\nname = "native-test-fixture"\nversion = "0.0.0"\n'
-            'requires-python = ">=3.11"\n'
+            'requires-python = ">=3.14"\n'
             "[tool.uv]\npackage = false\n",
             encoding="utf-8",
         )

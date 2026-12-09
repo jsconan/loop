@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from loop.execution.sandbox.linux import setup as owner
+from loop.execution.sandbox.linux.receiver_python import MANAGED_PYTHON_LIMITS
 from loop.execution.sandbox.linux.resources import setup_loader as module
 
 
@@ -35,7 +36,7 @@ def reviewed(tmp_path, monkeypatch):
         "1000",
         "",
     ]
-    monkeypatch.setattr(module, "sys", SimpleNamespace(argv=argv, path=[]))
+    monkeypatch.setattr(module, "sys", SimpleNamespace(argv=argv, path=[], version_info=(3, 14)))
     monkeypatch.setattr(module.os, "getuid", lambda: 0)
     read_text = Path.read_text
     monkeypatch.setattr(
@@ -78,6 +79,15 @@ def assert_loader_refusal(capsys, expected_message):
     assert re.search(expected_message, "\n".join(errors))
 
 
+def test_loader_refuses_an_old_interpreter(reviewed, monkeypatch, capsys):
+    """Reject an older interpreter before using any reviewed setup input."""
+    monkeypatch.setattr(module.sys, "version_info", (3, 12))
+
+    assert_loader_refusal(capsys, "requires Python 3.14")
+
+    reviewed[3].assert_not_called()
+
+
 def test_loader_authenticates_and_removes_import_snapshot(reviewed):
     """Load only authenticated runtime modules and remove temporary imports."""
     assert module.main() == 0
@@ -85,6 +95,41 @@ def test_loader_authenticates_and_removes_import_snapshot(reviewed):
         "install", "generation", 1000, 1000, "", {"nested/file.py": b"code"}
     )
     assert not Path(module.sys.path[0]).exists()
+
+
+@pytest.mark.parametrize("change", ["missing", "unretained", "digest", None])
+def test_loader_authenticates_receiver_python_as_data(reviewed, change, capsys):
+    """Separate runtime data is digest-bound and excluded from root imports."""
+    path, payload, _argv, install = reviewed
+    assert module._RECEIVER_PYTHON_LIMITS == MANAGED_PYTHON_LIMITS
+    runtime = {name: name.encode() for name in MANAGED_PYTHON_LIMITS}
+    for name, data in runtime.items():
+        target = path.parent / name
+        target.parent.mkdir(parents=True)
+        target.write_bytes(data)
+        payload["contents"][name] = hashlib.sha256(data).hexdigest()
+        payload["runtime"].append(name)
+    name = next(iter(runtime))
+    if change == "missing":
+        del payload["contents"][name]
+        payload["runtime"].remove(name)
+    elif change == "unretained":
+        payload["runtime"].remove(name)
+    elif change == "digest":
+        (path.parent / name).write_bytes(b"changed")
+    replace_payload(reviewed, payload)
+
+    def installed(*args):
+        assert args[-1] == {"nested/file.py": b"code", **runtime}
+        assert all(not (Path(module.sys.path[0]) / name).exists() for name in runtime)
+
+    install.side_effect = installed
+    if change is None:
+        assert module.main() == 0
+        install.assert_called_once()
+    else:
+        assert_loader_refusal(capsys, "receiver Python inventory|input changed")
+        install.assert_not_called()
 
 
 @pytest.mark.parametrize("refused", [False, True])

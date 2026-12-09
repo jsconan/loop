@@ -56,6 +56,11 @@ def runtime_revision(installation, monkeypatch):
     boot.write_bytes(b"boot entry")
     boot.chmod(0o444)
     arguments[-1][linux_runtime.BOOT_FILENAME] = linux_host.bind_host_file(boot)
+    launcher = record.parent / linux_runtime.PYTHON_LAUNCHER_FILENAME
+    launcher.write_bytes(b"protected Python launcher")
+    launcher.chmod(0o555)
+    arguments[-1][linux_runtime.PYTHON_LAUNCHER_FILENAME] = linux_host.bind_host_file(launcher)
+    monkeypatch.setattr(linux_runtime, "installed_python", Mock(return_value=arguments[6]))
     monkeypatch.setattr(linux_runtime, "discover_tool", Mock(return_value=arguments[6]))
     monkeypatch.setattr(linux_runtime, "require_fixed_bubblewrap", Mock())
     path = record.parent / "loop/execution/sandbox/linux/constants.py"
@@ -693,6 +698,7 @@ def test_installed_admission_checks_original_receipt_and_late_record(
     if change == "receipt":
         receipt["receiver"] = arguments[6]
     monkeypatch.setattr(linux_runtime, "installation_files", Mock(return_value=receipt))
+    installed, authority = linux_runtime.read_generation(record, deadline=50)
 
     def receive(*args):
         """Return opaque content and optionally simulate late original record loss."""
@@ -708,12 +714,16 @@ def test_installed_admission_checks_original_receipt_and_late_record(
                 ValueError if change == "receipt" else FileNotFoundError,
                 match="Receipt admission differs" if change == "receipt" else "management.json",
             ),
-            linux_runtime.receive_installed_request(record, 50),
+            linux_runtime.receive_installed_request(installed, authority, 50),
         ):
             pass
         assert received.call_count == (change == "record")
     else:
-        with linux_runtime.receive_installed_request(record, 50) as (payload, _, generation):
+        with linux_runtime.receive_installed_request(installed, authority, 50) as (
+            payload,
+            _,
+            generation,
+        ):
             assert payload == b"opaque request"
             assert generation.installed.config == arguments[0]
             assert generation.authority.path == record
@@ -1112,14 +1122,6 @@ def execution(installation, monkeypatch):
         linux_runtime,
         "installation_files",
         Mock(return_value={**arguments[1], "apparmor": arguments[6]}),
-    )
-    original_bind = linux_runtime.bind_host_file
-    monkeypatch.setattr(
-        linux_runtime,
-        "bind_host_file",
-        lambda path, **_kwargs: (
-            arguments[6] if path == Path("/usr/bin/python3") else original_bind(path, **_kwargs)
-        ),
     )
     monkeypatch.setattr(
         linux_runtime,

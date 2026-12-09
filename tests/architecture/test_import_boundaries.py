@@ -128,6 +128,18 @@ assert 'pathspec' not in sys.modules
     )
 
 
+def test_privileged_linux_sources_parse_on_python314():
+    """The retained catalog uses syntax supported by the minimum native Python."""
+    from loop.execution.sandbox.linux.catalog import runtime_catalog
+
+    catalog, _, _, _ = runtime_catalog(
+        Path("/var/lib/loop-fixture"), "native_test", management_only=True
+    )
+    for name, data in catalog.items():
+        if name.endswith(".py"):
+            ast.parse(data, filename=name, feature_version=(3, 14))
+
+
 def test_sandbox_contract_has_no_host_execution_dependency():
     """Sandbox contract imports no host launcher or application retry authority."""
     source = files("loop.execution.sandbox").joinpath("contracts.py")

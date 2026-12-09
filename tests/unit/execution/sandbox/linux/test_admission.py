@@ -153,7 +153,7 @@ def test_unit_sources_have_fixed_root_drop_and_no_listener_kill_dependency(admis
     sources = admission.config.unit_sources()
     service = sources["loopgen_owned@.service"]
     assert "--reuid=1000 --regid=1000 --clear-groups --bounding-set=-all" in service
-    assert "--no-new-privs /usr/bin/python3 -I -B /installed/receiver" in service
+    assert "--no-new-privs /installed/loop-python receiver" in service
     assert "ExitType=main" in service and "Slice=loopgen_owned.slice" in service
     assert "ProtectControlGroups=yes" in service and "Delegate=no" in service
     assert "KillMode=control-group\n" in service

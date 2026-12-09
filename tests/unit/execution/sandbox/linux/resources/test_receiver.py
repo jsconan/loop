@@ -10,6 +10,7 @@ from unittest.mock import ANY, MagicMock, Mock, call
 import pytest
 
 from loop.execution.sandbox.contracts import CommandProcessResult, SandboxOutcome, SandboxRequest
+from loop.execution.sandbox.linux import records
 from loop.execution.sandbox.linux import runtime as linux_runtime
 from loop.execution.sandbox.linux.resources import receiver as module
 
@@ -29,6 +30,7 @@ def receiver(tmp_path, monkeypatch, wire_restorer):
     monkeypatch.setattr(module, "__file__", str(entry))
     monkeypatch.setattr(module.os, "getuid", lambda: 1000)
     monkeypatch.setattr(module.sys, "path", list(module.sys.path))
+    monkeypatch.setattr(module.sys, "argv", [str(entry)])
     monkeypatch.setattr(module.time, "monotonic", lambda: 10)
     original = Path.lstat
     monkeypatch.setattr(
@@ -46,6 +48,9 @@ def receiver(tmp_path, monkeypatch, wire_restorer):
         (admitted.return_value, Mock(), "bound generation")
     )
     monkeypatch.setattr(linux_runtime, "receive_installed_request", admitted)
+    monkeypatch.setattr(
+        records, "read_generation", Mock(return_value=("installed", "bound authority"))
+    )
     restored = Mock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=17))
     monkeypatch.setattr(
         SandboxRequest,
@@ -71,7 +76,8 @@ def test_receiver_forwards_typed_result_after_protected_admission(receiver, monk
         SandboxOutcome.COMPLETED, exit_code=17, stdout="x" * 1000000, stderr="y" * 1000000
     )
     module.main()
-    admitted.assert_called_once_with(entry.parent / "management.json", 15)
+    records.read_generation.assert_called_once_with(entry.parent / "management.json", deadline=15)
+    admitted.assert_called_once_with("installed", "bound authority", 15)
     restored.assert_called_once_with(
         "bound generation", SandboxRequest.from_wire.return_value, b"opaque private request", ANY
     )
@@ -82,6 +88,17 @@ def test_receiver_forwards_typed_result_after_protected_admission(receiver, monk
     assert len(json.loads(data)["result"]["stdout"]) == 1000000
     connection.assert_has_calls([call.sendall(data), call.shutdown(module.socket.SHUT_WR)])
     connection.__exit__.assert_called_once()
+
+
+def test_receiver_does_not_read_a_request_before_authenticating_generation(receiver):
+    """Refuse a generation authentication failure before admission reads the frame."""
+    entry, admitted, _restored = receiver
+    records.read_generation.side_effect = OSError("generation unavailable")
+
+    with pytest.raises(OSError, match="generation unavailable"):
+        module._receive_request(entry)
+
+    admitted.assert_not_called()
 
 
 def test_receiver_negotiates_only_concrete_cleanup_proof(receiver, monkeypatch):

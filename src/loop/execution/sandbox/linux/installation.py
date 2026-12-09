@@ -67,6 +67,7 @@ from .host import (
     read_policy_bytes,
 )
 from .mountinfo import MINIMUM_MOUNTINFO_FIELDS, read_descriptor_mount_ids, read_mountinfo
+from .receiver_python import MANAGED_PYTHON_EXECUTABLE, MANAGED_PYTHON_LIMITS
 
 if TYPE_CHECKING:
     from .admission import GenerationAdmission
@@ -561,9 +562,17 @@ def validate_generation_catalog(
             or not isinstance(data, bytes)
             for name, data in contents.items()
         )
-        or sum(len(data) for data in contents.values()) > MAX_RETAINED_BYTES
+        or sum(len(data) for name, data in contents.items() if name not in MANAGED_PYTHON_LIMITS)
+        > MAX_RETAINED_BYTES
     ):
         raise ValueError("Invalid immutable generation file catalog.")
+    interpreter = contents.keys() & MANAGED_PYTHON_LIMITS.keys()
+    if interpreter and (
+        interpreter != MANAGED_PYTHON_LIMITS.keys()
+        or executables & interpreter != {MANAGED_PYTHON_EXECUTABLE}
+        or any(not 0 < len(contents[name]) <= MANAGED_PYTHON_LIMITS[name] for name in interpreter)
+    ):
+        raise ValueError("Invalid managed receiver Python catalog.")
     expected = {directory / name for name in contents}
     parents = {directory} | {
         parent

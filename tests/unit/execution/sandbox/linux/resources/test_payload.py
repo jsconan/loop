@@ -262,6 +262,18 @@ def test_payload_failure_never_continues_toward_command(payload, monkeypatch, fa
     assert linux_bootstrap.execute_payload.call_count == (failure == "execute")
 
 
+def test_payload_refuses_old_python_before_loading_setup(monkeypatch):
+    """An obsolete interpreter cannot read trusted inputs or execute the payload."""
+    prepare = Mock()
+    monkeypatch.setattr(module, "sys", SimpleNamespace(version_info=(3, 12)))
+    monkeypatch.setattr(module, "_prepare_import_path", prepare)
+
+    with pytest.raises(ValueError, match="requires Python 3.14"):
+        module.main()
+
+    prepare.assert_not_called()
+
+
 def test_payload_script_entry_refuses_uninstalled_code():
     """A package source path cannot masquerade as the installed payload entry."""
     with pytest.raises(ValueError, match="fixed canonical"):
