@@ -149,7 +149,8 @@ def test_cross_volume_output_stays_in_protected_workspace_storage(bound, monkeyp
     if alternate == "link":
         protected.symlink_to(scratch)
     elif alternate == "shared":
-        protected.mkdir(mode=0o755)
+        protected.mkdir()
+        protected.chmod(0o755)
     original_stat = Path.stat
     original_temporary_directory = tempfile.TemporaryDirectory
 

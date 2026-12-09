@@ -30,7 +30,8 @@ def test_unavailable_runtime_hint_store_does_not_block_preparation(runtime, monk
     elif case == "shared":
         runtime.chmod(0o750)
     elif case == "unsafe":
-        store.mkdir(mode=0o750)
+        store.mkdir()
+        store.chmod(0o750)
     elif case == "symlink":
         store.symlink_to(runtime, target_is_directory=True)
     else:

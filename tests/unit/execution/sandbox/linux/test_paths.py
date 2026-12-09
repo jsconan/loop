@@ -302,6 +302,7 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
             )
         else:
             acl = Mock(side_effect=OSError(errno.ENODATA, "no extended ACL"))
+        monkeypatch.setattr(linux_paths.os, "getgid", lambda: storage.stat().st_gid)
         monkeypatch.setattr(linux_paths.os, "getxattr", acl)
     if case == "group-directory-private-peer":
         private_peer = storage / ".loop"
@@ -367,6 +368,8 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
     else:
         with pytest.raises(ValueError, match=refusal):
             prepare_paths(request, scratch)
+    if case in {"group-directory-acl", "group-directory-acl-unavailable"}:
+        acl.assert_called()
     assert source.stat().st_nlink == (
         3
         if case
