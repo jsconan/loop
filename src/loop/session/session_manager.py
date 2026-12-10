@@ -1717,7 +1717,7 @@ class SessionManager:
             for reference, stored in cache_restorations:
                 store_content(
                     stored,
-                    f"mentioned {reference.kind} {reference.path}",
+                    f"mentioned {reference.kind} {reference.label}",
                     handle=reference.handle,
                 )
             for message in session.messages:
@@ -2261,7 +2261,7 @@ class SessionManager:
         for reference in captured:
             store_content(
                 reference.content,
-                f"mentioned {reference.kind} {reference.path}",
+                f"mentioned {reference.kind} {reference.label}",
                 handle=reference.handle,
             )
         message = Message(role="user", content=content, context=captured)

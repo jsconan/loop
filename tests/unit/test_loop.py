@@ -1630,15 +1630,18 @@ def test_run_reports_each_attached_reference_and_local_remainder(tmp_path):
     ]
 
 
-def test_default_loop_persists_lazy_mentions_through_the_session_store(tmp_path):
-    """Default mention wiring stores large snapshots outside serialized message content."""
-    content = "x" * (constants.MAX_REFERENCE_PREVIEW_BYTES + 1)
-    (tmp_path / "large.txt").write_text(content, encoding="utf-8")
+@pytest.mark.parametrize("fragment", [None, "setup"])
+def test_default_loop_persists_lazy_mentions_through_the_session_store(tmp_path, fragment):
+    """Default mention wiring stores whole-file and section snapshots outside the message body."""
+    content = "## Setup\n" + "x" * (constants.MAX_REFERENCE_PREVIEW_BYTES + 1) + "\n"
+    guide = tmp_path / "large.md"
+    guide.write_text(content + "## Sibling\nOutside.\n" if fragment else content, encoding="utf-8")
     backend = model_backend(default_model="model", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
     backend.get_response.return_value = [ResponseCompleted()]
     interaction = output_interaction()
-    interaction.prompt.side_effect = ["Review @large.txt", False]
+    target = f"{guide.name}#{fragment}" if fragment else guide.name
+    interaction.prompt.side_effect = [f"Review @{target}", False]
     sessions = SessionManager(interaction=interaction)
 
     Loop.create_default(
@@ -1650,8 +1653,11 @@ def test_default_loop_persists_lazy_mentions_through_the_session_store(tmp_path)
 
     reference = sessions.messages[0].context[0]
     assert reference.content == content
+    assert reference.fragment == fragment
     assert reference.version == content_identity(content)[1]
     assert sessions.store.load_reference(reference.version) == content.encode()
+    persisted = sessions.store.load(sessions.session.id).messages[0].context[0]
+    assert persisted.label == target
 
 
 def test_run_preserves_binary_mentions_and_queries_the_backend(tmp_path):

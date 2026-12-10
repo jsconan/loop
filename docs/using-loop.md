@@ -60,6 +60,8 @@ Live completion sources are available while the conversation is idle. Completion
 
 By default, use `@` to include project files or directories and `$` to refer to discovered skills. Project attachments apply the workspace's ignore rules and the file read or listing policy before adding context. Loop snapshots permitted content so the model sees bounded, consistent file contents. Explicit skill mentions help select matching skill metadata. Loop loads the skill instructions only when the model activates that skill.
 
+Use `@docs/guide.md#setup` or an inline Markdown link such as `[Setup](docs/guide.md#setup)` to attach one section. Loop includes the heading and its subsections, stopping before the next heading at the same or higher level. Markdown links accept percent-encoded paths and fragments. Encode a literal `#` in a Markdown filename as `%23`. An exact `@` filename takes precedence. An unresolved explicit mention reports an error, and an unresolved ordinary link stays in the message as text.
+
 When embedding Loop, `Loop.create_default(..., path_marker="%", skill_marker="~")` enables mentions such as `%README.md` and `~review`, including terminal completion. An injected `MentionManager` provides its own handlers, markers, and completion. With `!` as a mention marker, Markdown images stay literal and `![README.md]` is a bracketed mention.
 
 Requests include a compact reference manifest. Compatible endpoints receive referenced text files as `input_text` parts by default. The SDK's default OpenAI endpoint uses `input_file` parts with MIME-qualified base64 data URLs.

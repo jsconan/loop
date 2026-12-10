@@ -5,10 +5,11 @@ from unittest.mock import Mock
 
 import pytest
 
+from loop.mentions import ProjectPathMentionHandler
 from loop.models import ContextReference, Message, ToolCall, ToolResult
-from loop.permissions import Action, FileTarget, Operation
+from loop.permissions import Action, FileTarget, Operation, PermissionManager
 from loop.tooling.file_observations import FileObservations
-from loop.utils import VirtualPath, content_digest, sha256_digest
+from loop.utils import PathHolder, VirtualPath, content_digest, sha256_digest
 
 
 def observed_message(content, *, visible=None, start=0, handle=None, path="file.txt"):
@@ -328,6 +329,20 @@ def test_cached_continuations_keep_the_original_immutable_reference_version(tmp_
     assert observations.check(replacement(tmp_path, "new"), {"old_content": "old"}).code == (
         "filesystem.stale_context"
     )
+
+
+@pytest.mark.parametrize("path", ["file.txt", "$UNAVAILABLE/file.txt"])
+def test_section_attachment_does_not_establish_a_file_mutation_view(tmp_path, path):
+    """The digest of a standalone section snapshot cannot authorize a whole-file edit."""
+    content = "# Setup\nVisible.\n"
+    whole_file = observed_message(content)
+    section = whole_file.context[0].model_copy(update={"fragment": "setup", "path": path})
+    message = whole_file.model_copy(update={"context": (section,)})
+
+    observations = FileObservations([message], VirtualPath(tmp_path))
+    result = observations.check(replacement(tmp_path, content), {"old_content": "Visible."})
+
+    assert result.code == "filesystem.unread_file"
 
 
 def test_deduplicated_references_reuse_only_previously_delivered_snapshot_bytes(tmp_path):
@@ -1352,13 +1367,21 @@ def test_opaque_references_replace_the_identity_of_an_older_visible_revision(
     )
 
 
-@pytest.mark.parametrize("opaque", [b"new", "<redacted:secret>"])
-def test_opaque_references_prevent_recreating_a_file_deleted_during_generation(tmp_path, opaque):
-    """Observed existence survives an opaque attachment so a stale create cannot bypass it."""
+@pytest.mark.parametrize(
+    ("opaque", "fragment"), [(b"new", None), ("<redacted:secret>", None), ("# Setup\n", "setup")]
+)
+def test_partial_references_prevent_recreating_a_deleted_file(tmp_path, opaque, fragment):
+    """Opaque and section attachments retain source existence for stale-create checks."""
     latest = (
         observed_message("new")
         .context[0]
-        .model_copy(update={"content": opaque, "payload_redacted": isinstance(opaque, str)})
+        .model_copy(
+            update={
+                "content": opaque,
+                "payload_redacted": isinstance(opaque, str) and fragment is None,
+                "fragment": fragment,
+            }
+        )
     )
     observations = FileObservations(
         [Message(role="user", content="edit", context=(latest,))], VirtualPath(tmp_path)
@@ -1369,6 +1392,30 @@ def test_opaque_references_prevent_recreating_a_file_deleted_during_generation(t
         target=FileTarget(path=str(tmp_path / "file.txt"), expected_exists=False),
     )
     assert observations.check((operation,), {"content": "stale"}).code == "filesystem.stale_context"
+
+
+def test_section_attachment_prevents_recreation_by_resolved_source_name(tmp_path):
+    """A round-tripped section attachment retains the source read through its symlink."""
+    guide = tmp_path / "guide.md"
+    guide.write_text("## Setup\nSelected.\n", encoding="utf-8")
+    (tmp_path / "alias.md").symlink_to(guide)
+    handler = ProjectPathMentionHandler(
+        PathHolder(tmp_path), permission_manager=PermissionManager(tmp_path)
+    )
+    (reference,) = handler.resolve_optional(("alias.md#setup",))
+    restored = ContextReference.model_validate(reference.model_dump(mode="json"))
+    context = [Message(role="user", content="Reference setup.", context=(restored,))]
+    observations = FileObservations(context, VirtualPath(tmp_path, project_root=tmp_path))
+    operation = Operation(
+        tool_id="write_text_file",
+        action=Action.FILESYSTEM_CREATE,
+        target=FileTarget(path=str(guide), expected_exists=False),
+    )
+
+    result = observations.check((operation,), {"content": "stale"})
+
+    assert reference.path == "alias.md"
+    assert result is not None and result.code == "filesystem.stale_context"
 
 
 def test_opaque_reference_preserves_bytes_already_delivered_for_the_same_revision(tmp_path):

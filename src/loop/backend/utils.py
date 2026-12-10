@@ -43,6 +43,7 @@ def project_context(item: ModelContextItem) -> dict:
                 {
                     "kind": ref.kind,
                     "path": ref.path,
+                    **({"fragment": ref.fragment} if ref.fragment is not None else {}),
                     "content": ref.content,
                     "size_bytes": ref.size_bytes,
                     "included_bytes": ref.included_bytes,

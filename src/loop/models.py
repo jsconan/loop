@@ -495,9 +495,12 @@ class ContextReference(BaseModel):
     Args:
         kind (ContextReferenceKind): Referenced filesystem object kind.
         path (str): User-facing project-relative path.
+        fragment (str | None): Markdown heading fragment for a section-only snapshot.
+        source_path (str | None): Virtual path of the authorized section source, retained locally
+            for stale-file checks.
         content (str | bytes): Transient bounded text or raw binary content hydrated for model
             input. This field is excluded from durable message serialization.
-        size_bytes (int): Complete source size in bytes.
+        size_bytes (int): Complete snapshot size in bytes.
         included_bytes (int): Number of content bytes included in the snapshot.
         truncated (bool): Whether content was omitted from the snapshot.
         handle (str | None): Opaque handle for reading an omitted immutable remainder.
@@ -517,6 +520,8 @@ class ContextReference(BaseModel):
 
     kind: ContextReferenceKind
     path: str
+    fragment: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_path: str | None = Field(default=None, exclude_if=lambda value: value is None)
     content: str | bytes = Field(default="", exclude=True)
     size_bytes: int
     included_bytes: int
@@ -528,6 +533,15 @@ class ContextReference(BaseModel):
     payload_start_bytes: int = Field(default=0, exclude=True)
     reused: bool = Field(default=False, exclude=True)
     payload_redacted: bool = Field(default=False, exclude=True)
+
+    @property
+    def label(self) -> str:
+        """Display the path and its selected section, when present.
+
+        Returns:
+            str: User-facing attachment label.
+        """
+        return self.path if self.fragment is None else f"{self.path}#{self.fragment}"
 
 
 class Message(ConversationItemModel):

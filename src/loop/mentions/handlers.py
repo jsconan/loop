@@ -23,11 +23,16 @@ from ..models import ContextReference, ContextReferenceKind
 from ..permissions import Action, PermissionManager, PermissionNamespaceError
 from ..utils import (
     PathReference,
+    VirtualPath,
     content_identity,
     encode_content_cursor,
     get_binary,
     is_path_ignored,
     iter_visible_paths,
+    markdown_section_bounds,
+    open_selected_parent,
+    parse_local_markdown_link,
+    path_entry_exists,
     run_in_worker_async,
 )
 
@@ -63,6 +68,15 @@ class MentionHandler(ABC):
 
         Returns:
             bool: Whether link destinations should be resolved gracefully by this handler.
+        """
+        return False
+
+    @property
+    def accepts_path_fragments(self) -> bool:
+        """Return whether plain mention values may include a heading fragment.
+
+        Returns:
+            bool: Whether to accept a fragment after a known mention candidate.
         """
         return False
 
@@ -214,6 +228,15 @@ class ProjectPathMentionHandler(MentionHandler):
         """
         return True
 
+    @property
+    def accepts_path_fragments(self) -> bool:
+        """Return whether plain project path mentions may select a heading.
+
+        Returns:
+            bool: Always true for project paths.
+        """
+        return True
+
     def candidates(self) -> Sequence[str]:
         """Return current visible project-relative paths.
 
@@ -240,7 +263,8 @@ class ProjectPathMentionHandler(MentionHandler):
         """Resolve unique paths into one bounded attachment set.
 
         Args:
-            values (Sequence[str]): Project-relative paths in source order.
+            values (Sequence[str]): Project-relative paths in source order, optionally with a
+                ``#heading`` fragment. An exact filename has precedence.
 
         Returns:
             tuple[ContextReference, ...]: Persistable file and directory snapshots.
@@ -267,7 +291,8 @@ class ProjectPathMentionHandler(MentionHandler):
         """Resolve paths using detached filesystem inputs and build references on the owner.
 
         Args:
-            values (Sequence[str]): Project-relative paths in source order.
+            values (Sequence[str]): Project-relative paths in source order, optionally with a
+                ``#heading`` fragment. An exact filename has precedence.
 
         Returns:
             tuple[ContextReference, ...]: Persistable file and directory snapshots.
@@ -342,7 +367,7 @@ class ProjectPathMentionHandler(MentionHandler):
         root: Path,
         values: tuple[str, ...],
         ignore_invalid: bool,
-    ) -> tuple[tuple[ContextReferenceKind, str, str | bytes], ...]:
+    ) -> tuple[tuple[ContextReferenceKind, str, str | None, str | bytes, str | None], ...]:
         """Read bounded snapshots within the selected directory and current file policy."""
         root = root.resolve()
         scope = self._permission_manager.workspace_scope_for(root) or root
@@ -350,15 +375,25 @@ class ProjectPathMentionHandler(MentionHandler):
         resolved_paths = set()
         for value in dict.fromkeys(values):
             try:
-                requested = root / value.rstrip("/")
-                path = requested.resolve()
-                if not path.is_relative_to(root):
-                    raise ValueError(f"Mentioned path '{value}' escapes the project.")
+                display, fragment = (
+                    parse_local_markdown_link(value) if ignore_invalid else (value, None)
+                )
+                requested, path = self._contained_path(root, display)
+                if (
+                    not ignore_invalid
+                    and ("#" in value or "%" in value)
+                    and not self._literal_entry_exists(root, requested)
+                ):
+                    display, fragment = parse_local_markdown_link(value)
+                    requested, path = self._contained_path(root, display)
                 if not path.exists() or is_path_ignored(path, scope, read_ignore=self._read_ignore):
                     raise ValueError(f"Mentioned path '{value}' is unavailable.")
-                if path in resolved_paths:
+                target = (path, fragment)
+                if target in resolved_paths:
                     continue
                 if path.is_dir():
+                    if fragment is not None:
+                        raise ValueError(f"Mentioned path '{value}' needs a file for a section.")
                     allowed = partial(self._can_inspect, action=Action.FILESYSTEM_LIST)
                     if not allowed(requested):
                         raise PermissionError(f"Cannot attach directory '{value}'.")
@@ -375,8 +410,16 @@ class ProjectPathMentionHandler(MentionHandler):
                         raise PermissionError(f"Cannot attach directory '{value}'.")
                     kind = "directory"
                 elif path.is_file():
-                    encoded = self._read_snapshot(requested, path, value)
-                    if b"\0" in encoded:
+                    limit = (
+                        constants.MAX_FETCH_BYTES
+                        if fragment is None
+                        else min(constants.MAX_FETCH_BYTES, constants.MAX_MARKDOWN_SECTION_BYTES)
+                    )
+                    encoded = self._read_snapshot(requested, path, value, limit)
+                    if fragment is not None:
+                        start, stop = markdown_section_bounds(encoded, fragment)
+                        content = encoded[start:stop].decode("utf-8")
+                    elif b"\0" in encoded:
                         content = encoded
                     else:
                         try:
@@ -398,9 +441,37 @@ class ProjectPathMentionHandler(MentionHandler):
                 if ignore_invalid:
                     continue
                 raise
-            resolved_paths.add(path)
-            sources.append((kind, value, content))
+            resolved_paths.add(target)
+            source_path = (
+                f"{VirtualPath.PROJECT}/{path.relative_to(scope).as_posix()}"
+                if fragment is not None
+                else None
+            )
+            sources.append((kind, display, fragment, content, source_path))
         return tuple(sources)
+
+    @staticmethod
+    def _contained_path(root: Path, value: str) -> tuple[Path, Path]:
+        """Resolve the requested spelling and reject targets outside the mention root."""
+        requested = root / value.rstrip("/")
+        path = requested.resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"Mentioned path '{value}' escapes the project.")
+        return requested, path
+
+    def _literal_entry_exists(self, root: Path, requested: Path) -> bool:
+        """Check literal precedence from a bound directory within the mention scope."""
+        _, parent = self._contained_path(root, str(requested.parent))
+        try:
+            status = parent.lstat()
+        except FileNotFoundError:
+            return False
+        name = Path(requested.name)
+        try:
+            with open_selected_parent(parent / name, (status.st_dev, status.st_ino)) as directory:
+                return path_entry_exists(name, dir_fd=directory)
+        except RuntimeError as error:
+            raise PermissionError("The literal mention's parent changed while opening.") from error
 
     def _can_inspect(self, path: Path, *, action: Action) -> bool:
         """Apply the same read or listing policy as the matching file tool."""
@@ -419,13 +490,12 @@ class ProjectPathMentionHandler(MentionHandler):
         with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
             return stream.read()
 
-    def _read_snapshot(self, requested: Path, expected: Path, value: str) -> bytes:
+    def _read_snapshot(self, requested: Path, expected: Path, value: str, limit: int) -> bytes:
         """Read the selected file without following a changed target or exceeding the limit."""
         selected, descriptor = self._permission_manager.open_read_file(requested)
         with os.fdopen(descriptor, "rb") as stream:
             if selected != expected:
                 raise PermissionError(f"Mentioned path '{value}' changed while opening.")
-            limit = constants.MAX_FETCH_BYTES
             if os.fstat(stream.fileno()).st_size > limit:
                 raise ValueError(
                     f"Mentioned path '{value}' exceeds the {limit}-byte snapshot limit."
@@ -440,7 +510,7 @@ class ProjectPathMentionHandler(MentionHandler):
 
     def _build_references(
         self,
-        sources: tuple[tuple[ContextReferenceKind, str, str | bytes], ...],
+        sources: tuple[tuple[ContextReferenceKind, str, str | None, str | bytes, str | None], ...],
         *,
         ignore_invalid: bool,
     ) -> tuple[ContextReference, ...]:
@@ -448,7 +518,7 @@ class ProjectPathMentionHandler(MentionHandler):
         include_file_previews = len(sources) <= 2
         lazy_binary_sources = [
             value
-            for kind, value, content in sources
+            for kind, value, _, content, _ in sources
             if kind == "file"
             and isinstance(content, bytes)
             and (not include_file_previews or len(content) > constants.MAX_REFERENCE_PREVIEW_BYTES)
@@ -468,7 +538,7 @@ class ProjectPathMentionHandler(MentionHandler):
                 )
         remaining_preview_bytes = constants.MAX_REFERENCE_TOTAL_PREVIEW_BYTES
         references = []
-        for kind, value, content in sources:
+        for kind, value, fragment, content, source_path in sources:
             encoded_size = len(get_binary(content))
             desired_preview_bytes = (
                 constants.MAX_REFERENCE_PREVIEW_BYTES
@@ -481,12 +551,7 @@ class ProjectPathMentionHandler(MentionHandler):
                 )
             )
             preview_bytes = min(desired_preview_bytes, remaining_preview_bytes)
-            reference = self._reference(
-                kind,
-                value,
-                content,
-                max_preview_bytes=preview_bytes,
-            )
+            reference = self._reference(kind, value, fragment, content, preview_bytes, source_path)
             references.append(reference)
             remaining_preview_bytes -= reference.included_bytes
         return tuple(references)
@@ -495,9 +560,10 @@ class ProjectPathMentionHandler(MentionHandler):
         self,
         kind: ContextReferenceKind,
         display_path: str,
+        fragment: str | None,
         content: str | bytes,
-        *,
         max_preview_bytes: int,
+        source_path: str | None,
     ) -> ContextReference:
         """Build an eager binary attachment or a text preview with a lazy snapshot.
 
@@ -518,6 +584,8 @@ class ProjectPathMentionHandler(MentionHandler):
         return ContextReference(
             kind=kind,
             path=display_path,
+            fragment=fragment,
+            source_path=source_path,
             content=content,
             size_bytes=len(encoded),
             included_bytes=included_bytes,

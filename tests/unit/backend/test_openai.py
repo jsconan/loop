@@ -2769,8 +2769,9 @@ def test_reused_user_context_sends_occurrence_metadata_without_another_payload()
     assert "pass" not in repr(content)
 
 
-def test_user_context_sends_only_an_unseen_reference_suffix_with_its_source_offset():
-    """An overlapping occurrence labels a suffix payload with its source-byte offset."""
+@pytest.mark.parametrize("fragment", [None, "setup"])
+def test_user_context_sends_only_an_unseen_reference_suffix_with_its_source_offset(fragment):
+    """An overlapping occurrence labels the visible section and keeps its resolved source local."""
     sdk = Mock()
     sdk.responses.create.return_value = sdk_response(
         output=[], output_text="", usage=None, model="model"
@@ -2778,6 +2779,8 @@ def test_user_context_sends_only_an_unseen_reference_suffix_with_its_source_offs
     reference = ContextReference(
         kind="file",
         path="source.txt",
+        fragment=fragment,
+        source_path="$PROJECT_ROOT/resolved.txt" if fragment else None,
         content="efgh",
         size_bytes=8,
         included_bytes=8,
@@ -2798,6 +2801,10 @@ def test_user_context_sends_only_an_unseen_reference_suffix_with_its_source_offs
     content = sdk.responses.create.call_args.kwargs["input"][0]["content"]
     assert '"payload_start_bytes":4' in content[1]["text"]
     assert content[2]["text"].endswith("\nefgh\n```")
+    if fragment:
+        assert '"path":"source.txt","fragment":"setup"' in content[1]["text"]
+        assert '"source.txt#setup"' in content[2]["text"]
+    assert "resolved.txt" not in repr(content)
 
 
 def test_context_preparation_is_idempotent_and_preserves_source_and_history_metadata():

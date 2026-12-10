@@ -929,12 +929,12 @@ class Loop:
                             size = reference.size_bytes
                             if included < size:
                                 self._interaction.info(
-                                    f"Attached {reference.path}: {included} of {size} bytes"
+                                    f"Attached {reference.label}: {included} of {size} bytes"
                                     "; additional content stays local until read."
                                 )
                             else:
                                 self._interaction.info(
-                                    f"Attached {reference.path}: {included} bytes."
+                                    f"Attached {reference.label}: {included} bytes."
                                 )
                         recovering = self._session_manager.recovery_pending
                         self._session_manager.add_user_message(
@@ -1068,12 +1068,12 @@ class Loop:
                             size = reference.size_bytes
                             if included < size:
                                 self._interaction.info(
-                                    f"Attached {reference.path}: {included} of {size} bytes"
+                                    f"Attached {reference.label}: {included} of {size} bytes"
                                     "; additional content stays local until read."
                                 )
                             else:
                                 self._interaction.info(
-                                    f"Attached {reference.path}: {included} bytes."
+                                    f"Attached {reference.label}: {included} bytes."
                                 )
                         recovering = self._session_manager.recovery_pending
                         await self._session_manager.add_user_message_async(

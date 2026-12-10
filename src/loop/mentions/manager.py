@@ -23,6 +23,7 @@ class MentionManager:
 
     _handlers: dict[str, MentionHandler]
     _link_marker: str | None
+    _fragment_markers: frozenset[str]
 
     def __init__(self, handlers: Iterable[MentionHandler] = ()) -> None:
         registered = tuple(handlers)
@@ -35,6 +36,9 @@ class MentionManager:
         if len(link_markers) > 1:
             raise ValueError("Only one mention handler may accept ordinary Markdown links.")
         self._link_marker = link_markers[0] if link_markers else None
+        self._fragment_markers = frozenset(
+            marker for marker, handler in self._handlers.items() if handler.accepts_path_fragments
+        )
 
     @property
     def markers(self) -> frozenset[str]:
@@ -72,6 +76,7 @@ class MentionManager:
             content,
             {marker: handler.candidates() for marker, handler in self._handlers.items()},
             optional_link_marker=self._link_marker,
+            fragment_markers=self._fragment_markers,
         )
         references = []
         for marker, handler in self._handlers.items():
@@ -100,7 +105,12 @@ class MentionManager:
         candidates = {}
         for marker, handler in self._handlers.items():
             candidates[marker] = await handler.candidates_async()
-        mentions = parse_mentions(content, candidates, optional_link_marker=self._link_marker)
+        mentions = parse_mentions(
+            content,
+            candidates,
+            optional_link_marker=self._link_marker,
+            fragment_markers=self._fragment_markers,
+        )
         references = []
         for marker, handler in self._handlers.items():
             required, optional = self._values_for(marker, mentions)

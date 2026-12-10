@@ -13,6 +13,7 @@ def handler(marker, candidates, references=(), *, accepts_markdown_links=False):
     result = Mock(spec=MentionHandler)
     result.marker = marker
     result.accepts_markdown_links = accepts_markdown_links
+    result.accepts_path_fragments = False
     result.candidates.return_value = candidates
     result.candidates_async = AsyncMock(return_value=candidates)
     result.resolve.return_value = references

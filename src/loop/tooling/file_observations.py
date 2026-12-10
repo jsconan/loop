@@ -17,14 +17,14 @@ class FileView:
     """Retain visible byte ranges belonging to one immutable source version.
 
     Args:
-        version (str): Immutable version identifier of the source file.
-        size (int): Total size of the source file in bytes.
+        version (str | None): Immutable source version, or None when only existence is known.
+        size (int): Total size of the source file in bytes, or zero when unknown.
         ranges (list[tuple[int, bytes]]): List of byte ranges and their content that are visible
             to the model. Each tuple contains the start offset and the corresponding byte content.
             Defaults to an independent empty list.
     """
 
-    version: str
+    version: str | None
     size: int
     ranges: list[tuple[int, bytes]] = field(default_factory=list)
 
@@ -77,8 +77,18 @@ class FileObservations:
                 self.observe_result(calls.pop(item.call_id), item.output)
 
     def _observe_reference(self, reference: ContextReference) -> None:
-        """Retain the reference identity and only bytes delivered as source text."""
+        """Retain existence, complete-file snapshot identities, and delivered source ranges."""
         if reference.kind != "file" or reference.version is None:
+            return
+        if reference.fragment is not None:
+            values = (reference.path, reference.source_path or reference.path)
+            for value in dict.fromkeys(values):
+                try:
+                    path = self._path(value)
+                except OSError, ValueError:
+                    continue
+                self._missing.discard(path)
+                self._files.setdefault(path, FileView(None, 0))
             return
         if reference.handle is not None:
             self._references[reference.handle] = (

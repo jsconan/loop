@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from prompt_toolkit.document import Document
 
+import loop.mentions.handlers as handlers_module
 from loop import (
     CompletionManager,
     ContextReference,
@@ -74,6 +75,7 @@ def test_base_handler_rejects_markdown_links_by_default():
 
     handler = DefaultMentionHandler()
     assert handler.accepts_markdown_links is False
+    assert handler.accepts_path_fragments is False
     assert asyncio.run(handler.candidates_async()) == ()
     assert asyncio.run(handler.resolve_async(("target",))) == ()
     assert asyncio.run(handler.resolve_optional_async(("target",))) == ()
@@ -517,6 +519,116 @@ def test_project_paths_gracefully_resolve_valid_markdown_link_destinations(tmp_p
         content_identity("Guide")[1],
     ]
     assert all(reference.handle for reference in context)
+
+
+def test_project_paths_attach_distinct_sections_and_keep_literal_paths(tmp_path):
+    """Section links snapshot only their headings and deduplicate by path and fragment."""
+    guide = tmp_path / "guide.md"
+    guide.write_text(
+        "# Overview\nIntro.\n\n## Setup\nFirst.\n\n## Setup\nSecond.\n", encoding="utf-8"
+    )
+    (tmp_path / "guide.md#setup").write_text("Literal filename.", encoding="utf-8")
+    (tmp_path / "alias.md").symlink_to(guide)
+    handler = project_paths(tmp_path)
+
+    literal = handler.resolve(("guide.md#setup",))
+    sections = handler.resolve_optional(("guide.md#setup", "alias.md#setup", "guide.md#setup-1"))
+
+    assert literal[0].content == "Literal filename."
+    assert literal[0].fragment is None
+    assert [(ref.path, ref.fragment, ref.content) for ref in sections] == [
+        ("guide.md", "setup", "## Setup\nFirst.\n\n"),
+        ("guide.md", "setup-1", "## Setup\nSecond.\n"),
+    ]
+
+
+def test_explicit_section_mention_probes_the_literal_entry_in_its_bound_parent(
+    tmp_path, monkeypatch
+):
+    """An explicit mention checks the exact basename in the selected directory."""
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Setup\nVisible.\n", encoding="utf-8")
+    parent = tmp_path.stat()
+    entry_exists = handlers_module.path_entry_exists
+
+    def inspect(name, *, dir_fd=None):
+        """Check that the literal lookup uses the admitted directory descriptor."""
+        assert name == Path("guide.md#setup")
+        assert dir_fd is not None
+        status = os.fstat(dir_fd)
+        assert (status.st_dev, status.st_ino) == (parent.st_dev, parent.st_ino)
+        return entry_exists(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(handlers_module, "path_entry_exists", inspect)
+
+    (reference,) = project_paths(tmp_path).resolve(("guide.md#setup",))
+
+    assert reference.content == "# Setup\nVisible.\n"
+
+
+def test_explicit_section_mention_follows_a_link_with_an_encoded_parent(tmp_path):
+    """An absent literal directory allows an explicit mention to use its decoded link."""
+    directory = tmp_path / "reference docs"
+    directory.mkdir()
+    (directory / "guide.md").write_text("# Setup\nVisible.\n", encoding="utf-8")
+
+    (reference,) = project_paths(tmp_path).resolve(("reference%20docs/guide.md#setup",))
+
+    assert reference.path == "reference docs/guide.md"
+    assert reference.content == "# Setup\nVisible.\n"
+
+
+def test_explicit_section_mention_denies_a_changed_parent(tmp_path, monkeypatch):
+    """A failed directory binding cannot redirect an explicit mention to its alternate path."""
+    (tmp_path / "guide.md").write_text("# Setup\nVisible.\n", encoding="utf-8")
+    monkeypatch.setattr(handlers_module, "open_selected_parent", Mock(side_effect=RuntimeError))
+
+    with pytest.raises(PermissionError, match="parent changed while opening"):
+        project_paths(tmp_path).resolve(("guide.md#setup",))
+
+
+def test_section_mentions_follow_only_permitted_files_and_never_fall_back(tmp_path):
+    """Fragment parsing applies the original read, ignore, and containment checks."""
+    root = tmp_path / "project"
+    root.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Setup\nOutside.\n", encoding="utf-8")
+    (root / "linked.md").symlink_to(outside)
+    (root / ".env").write_text("# Setup\nPrivate.\n", encoding="utf-8")
+    (root / ".agentignore").write_text("ignored.md\n", encoding="utf-8")
+    (root / "ignored.md").write_text("# Setup\nIgnored.\n", encoding="utf-8")
+    (root / "guide.md").write_text("# Setup\nVisible.\n", encoding="utf-8")
+    (root / "folder").mkdir()
+    handler = project_paths(root)
+
+    references = handler.resolve_optional(
+        (
+            "%2e%2e/outside.md#setup",
+            "linked.md#setup",
+            ".env#setup",
+            "ignored.md#setup",
+            "guide.md#missing",
+            "folder#setup",
+            "guide.md#setup",
+        )
+    )
+
+    assert [ref.label for ref in references] == ["guide.md#setup"]
+    assert handler.resolve(("guide.md#setup",))[0].content == "# Setup\nVisible.\n"
+    with pytest.raises(ValueError, match="heading anchor 'missing' was not found"):
+        handler.resolve(("guide.md#missing",))
+    with pytest.raises(PermissionError):
+        handler.resolve((".env#setup",))
+
+
+def test_dangling_literal_mention_does_not_select_a_section(tmp_path):
+    """An explicit mention keeps a dangling literal entry distinct from a missing name."""
+    (tmp_path / "guide.md").write_text("# Setup\nLinked.\n", encoding="utf-8")
+    (tmp_path / "guide.md#setup").symlink_to(tmp_path / "missing.md")
+    handler = project_paths(tmp_path)
+
+    with pytest.raises(ValueError, match="is unavailable"):
+        handler.resolve(("guide.md#setup",))
 
 
 def test_skill_handler_exposes_live_candidates_and_rolls_back_failed_activation(tmp_path):

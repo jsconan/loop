@@ -2,6 +2,10 @@
 
 from collections.abc import Mapping, Sequence
 
+from markdown_it.common.normalize_url import normalizeLink
+from markdown_it.helpers import parseLinkDestination, parseLinkTitle
+
+from ..utils import markdown_link_destinations
 from .models import Mention
 
 
@@ -9,6 +13,7 @@ def parse_mentions(
     text: str,
     candidates: Mapping[str, Sequence[str]],
     optional_link_marker: str | None = None,
+    fragment_markers: frozenset[str] = frozenset(),
 ) -> tuple[Mention, ...]:
     """Return bare, explicit, and optional Markdown-link mentions in source order.
 
@@ -21,11 +26,14 @@ def parse_mentions(
             require a known candidate.
         optional_link_marker (str | None): Marker namespace that should gracefully resolve ordinary
             Markdown link destinations. Defaults to ignoring ordinary links.
+        fragment_markers (frozenset[str]): Marker namespaces that accept fragments after exact
+            mention values. Defaults to matching all bare values exactly.
 
     Returns:
         tuple[Mention, ...]: Non-overlapping exact mentions.
     """
     mentions = []
+    link_destinations = None
     index = 0
     while index < len(text):
         marker = text[index]
@@ -37,7 +45,12 @@ def parse_mentions(
             linked = _linked_value(text, index)
             if linked is not None:
                 value, end = linked
-                mentions.append(Mention(optional_link_marker, value, index, end, required=False))
+                if link_destinations is None:
+                    link_destinations = markdown_link_destinations(text)
+                if normalizeLink(value) in link_destinations:
+                    mentions.append(
+                        Mention(optional_link_marker, value, index, end, required=False)
+                    )
                 index = end
                 continue
         if marker not in candidates or (index and text[index - 1].isalnum()):
@@ -55,6 +68,10 @@ def parse_mentions(
                 if marker == "!":
                     index = end
                     continue
+            elif marker in fragment_markers:
+                fragment_end = _fragment_end(text, end)
+                value += text[end:fragment_end]
+                end = fragment_end
             mentions.append(Mention(marker, value, index, end))
             index = end
             continue
@@ -63,7 +80,11 @@ def parse_mentions(
                 value
                 for value in sorted(candidates[marker], key=len, reverse=True)
                 if text.startswith(value, index + 1)
-                and _is_end_boundary(text, index + 1 + len(value))
+                and (
+                    _is_end_boundary(text, index + 1 + len(value))
+                    or marker in fragment_markers
+                    and text.startswith("#", index + 1 + len(value))
+                )
             ),
             None,
         )
@@ -71,6 +92,9 @@ def parse_mentions(
             index += 1
             continue
         end = index + 1 + len(match)
+        if marker in fragment_markers:
+            end = _fragment_end(text, end)
+            match = text[index + 1 : end]
         mentions.append(Mention(marker, match, index, end))
         index = end
     return tuple(mentions)
@@ -100,27 +124,39 @@ def _is_end_boundary(text: str, end: int) -> bool:
     return end == len(text) or text[end].isspace() or text[end] in ",.;:!?)]}"
 
 
+def _fragment_end(text: str, end: int) -> int:
+    """Consume an optional fragment after an exact path mention."""
+    if text.startswith("#", end):
+        end += 1
+        while not _is_end_boundary(text, end):
+            end += 1
+    return end
+
+
 def _markdown_link_destination(text: str, start: int) -> tuple[str, int] | None:
     """Decode a Markdown link destination and its exclusive end offset."""
-    value = []
-    depth = 0
-    index = start + 1
-    while index < len(text):
-        character = text[index]
-        if character.isspace() or character in "<>\x00":
-            return None
-        if character == "\\" and index + 1 < len(text):
-            index += 1
-            character = text[index]
-        elif character == "(":
-            depth += 1
-        elif character == ")":
-            if depth == 0:
-                return "".join(value), index + 1
-            depth -= 1
-        value.append(character)
-        index += 1
+    length = len(text)
+    index = _skip_link_whitespace(text, start + 1)
+    if text.startswith(")", index):
+        return "", index + 1
+    destination = parseLinkDestination(text, index, length)
+    if not destination.ok:
+        return None
+    end = _skip_link_whitespace(text, destination.pos)
+    if end > destination.pos:
+        title = parseLinkTitle(text, end, length)
+        if title.ok:
+            end = _skip_link_whitespace(text, title.pos)
+    if text.startswith(")", end):
+        return destination.str, end + 1
     return None
+
+
+def _skip_link_whitespace(text: str, start: int) -> int:
+    """Skip the whitespace allowed between inline Markdown link components."""
+    while start < len(text) and text[start] in " \t\r\n":
+        start += 1
+    return start
 
 
 def _linked_value(text: str, start: int) -> tuple[str, int] | None:
