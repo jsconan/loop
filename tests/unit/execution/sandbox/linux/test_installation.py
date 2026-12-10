@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -1405,8 +1406,9 @@ def policy_removal(drain, tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "mkdir", mkdir)
 
+    @cache
     def mapped(path):
-        """Translate only the disposable kernel-policy view."""
+        """Reuse lexical translations while leaving kernel metadata and file reads live."""
         return backing / path.relative_to(root) if path.is_relative_to(root) else path
 
     for name, profiles in policies.items():
@@ -1433,8 +1435,9 @@ def policy_removal(drain, tmp_path, monkeypatch):
 
     def metadata(path, *, follow_symlinks=True):
         """Model kernel-owned ancestry and its sole securityfs magic link."""
-        details = real_stat(mapped(path), follow_symlinks=follow_symlinks)
-        if not path.is_relative_to(root):
+        selected = mapped(path)
+        details = real_stat(selected, follow_symlinks=follow_symlinks)
+        if selected == path:
             return details
         values = list(details)
         values[4] = 0
@@ -1475,7 +1478,7 @@ def policy_removal(drain, tmp_path, monkeypatch):
         Path,
         "lstat",
         lambda path: (
-            metadata(path, follow_symlinks=False) if path.is_relative_to(root) else real_lstat(path)
+            metadata(path, follow_symlinks=False) if mapped(path) != path else real_lstat(path)
         ),
     )
     monkeypatch.setattr(
