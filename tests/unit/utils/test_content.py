@@ -24,6 +24,7 @@ from loop.utils.content import (
     encode_content_cursor,
     get_binary,
     read_bounded_text,
+    read_bounded_text_stream,
     register_cached_metadata,
     store_content,
     store_text_stream,
@@ -848,6 +849,37 @@ def test_bounded_text_handles_lines_beyond_eof_and_embedded_binary_data(tmp_path
     assert beyond["end_line"] == 1
     with pytest.raises(ValueError, match="binary"):
         read_bounded_text(binary, start_byte=8_192, start_line=None)
+
+
+def test_markdown_sections_require_continuation_offsets_within_their_bounds(tmp_path):
+    """Explicit section range starts cannot read before the heading or into its sibling."""
+    source = tmp_path / "source.md"
+    text = "# Before\nFirst.\n\n## Setup\nSelected.\n\n## Next\nOutside.\n"
+    source.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="before the selected Markdown section"):
+        read_bounded_text(source, section="setup", start_line=2)
+    with pytest.raises(ValueError, match="outside the selected Markdown section"):
+        read_bounded_text(
+            source, section="setup", start_byte=text.index("## Next"), start_line=None
+        )
+
+
+def test_markdown_section_read_rejects_a_truncated_source(tmp_path, monkeypatch):
+    """A heading located before a concurrent truncation cannot yield a valid page."""
+    source = tmp_path / "source.md"
+    source.write_text("## Setup\nSelected.\n", encoding="utf-8")
+    section_bounds = content_module.markdown_section_bounds
+
+    def truncate_after_lookup(content, fragment):
+        """Truncate the open inode after resolving its section boundaries."""
+        bounds = section_bounds(content, fragment)
+        source.write_bytes(b"")
+        return bounds
+
+    monkeypatch.setattr(content_module, "markdown_section_bounds", truncate_after_lookup)
+    with source.open("rb", buffering=0) as stream, pytest.raises(ValueError, match="File changed"):
+        read_bounded_text_stream(stream, section="setup")
 
 
 @pytest.mark.parametrize("include_version", [False, True])

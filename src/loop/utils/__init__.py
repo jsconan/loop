@@ -83,6 +83,7 @@ __all__ = [
     "parse_command_line",
     "parse_content_cursor",
     "parse_local_markdown_link",
+    "path_entry_exists",
     "payload_digest",
     "private_directory_lock",
     "read_bounded_stream",
@@ -192,6 +193,7 @@ from .path import (
     iter_visible_paths,
     open_selected_file,
     open_selected_parent,
+    path_entry_exists,
     private_directory_lock,
 )
 from .process import (

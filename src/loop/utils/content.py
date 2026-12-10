@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from .. import constants
 from .hashing import sha256_digest
 from .json import load_unique_json
+from .markdown import markdown_section_bounds
 from .models import BoundedTextContent, CachedContentMetadata
 
 _CACHE = TemporaryDirectory(prefix=constants.TEMPORARY_CONTENT_DIRECTORY_PREFIX)
@@ -854,6 +855,7 @@ def _validate_boundaries(
 def read_bounded_text(
     path: Path,
     *,
+    section: str | None = None,
     start_byte: int | None = None,
     start_line: int | None = 1,
     max_lines: int | None = None,
@@ -866,6 +868,8 @@ def read_bounded_text(
 
     Args:
         path (Path): File containing the text to read.
+        section (str | None): Markdown heading fragment without ``#``. Defaults to the whole
+            file. Offsets and line numbers remain relative to the source file.
         start_byte (int | None): Zero-based byte offset for direct access. Mutually exclusive with
             a non-default ``start_line``. At the shared byte-zero/line-one origin, an explicit
             ``max_lines`` selects line mode and otherwise ``start_byte`` selects byte mode.
@@ -888,14 +892,15 @@ def read_bounded_text(
             exceeds the requested ceiling, requested and effective limits identify the adjustment.
 
     Raises:
-        ValueError: If ranges are invalid, both starting modes are selected, the offset is beyond
-            the source or splits a UTF-8 character, selected content is not UTF-8 text, or a
-            versioned source changes.
+        ValueError: A range is invalid, content is not UTF-8 text, the section cannot be
+            selected, or a source changes during section lookup or version capture.
+        UnicodeError: A section's source or encoded anchor is not valid UTF-8.
         TypeError: If ``allow_nul`` is not a boolean.
     """
     with path.open("rb") as stream:
         result = read_bounded_text_stream(
             stream,
+            section=section,
             start_byte=start_byte,
             start_line=start_line,
             max_lines=max_lines,
@@ -904,7 +909,7 @@ def read_bounded_text(
             include_version=include_version,
             allow_nul=allow_nul,
         )
-        if include_version:
+        if include_version or section is not None:
             bound, current = os.fstat(stream.fileno()), path.stat()
             if any(
                 getattr(bound, field) != getattr(current, field)
@@ -917,6 +922,7 @@ def read_bounded_text(
 def read_bounded_text_stream(
     stream: BinaryIO,
     *,
+    section: str | None = None,
     start_byte: int | None = None,
     start_line: int | None = 1,
     max_lines: int | None = None,
@@ -930,6 +936,9 @@ def read_bounded_text_stream(
     Args:
         stream (BinaryIO): Caller-owned seekable regular file opened in binary mode.
             The stream remains open; reading starts at the requested absolute position.
+        section (str | None): Markdown heading fragment without ``#``. Defaults to the whole
+            file. The default start selects the heading. Explicit offsets and later line numbers
+            refer to the original source and must fall inside the section.
         start_byte (int | None): Zero-based byte offset for direct access. Mutually exclusive with
             a non-default ``start_line``. At the shared byte-zero/line-one origin, an explicit
             ``max_lines`` selects line mode and otherwise ``start_byte`` selects byte mode.
@@ -952,9 +961,9 @@ def read_bounded_text_stream(
             exceeds the requested ceiling, requested and effective limits identify the adjustment.
 
     Raises:
-        ValueError: If ranges are invalid, both starting modes are selected, the offset is beyond
-            the source or splits a UTF-8 character, selected content is not UTF-8 text, or a
-            versioned source changes.
+        ValueError: A range is invalid, content is not UTF-8 text, the section cannot be
+            selected, or a source changes during section lookup or version capture.
+        UnicodeError: A section's source or encoded anchor is not valid UTF-8.
         TypeError: If ``allow_nul`` is not a boolean.
     """
     start_byte, start_line = _validate_boundaries(start_byte, start_line, max_lines, max_bytes)
@@ -962,26 +971,37 @@ def read_bounded_text_stream(
         raise TypeError("allow_nul must be a boolean.")
 
     version = None
-    size = os.fstat(stream.fileno()).st_size
-    before = os.fstat(stream.fileno()) if include_version else None
-    if before is not None:
-        size = before.st_size
+    before = os.fstat(stream.fileno())
+    size = before.st_size
     if start_byte is not None and start_byte > size:
         raise ValueError("start_byte is beyond the end of the content.")
-    probe = stream.read(min(size, _SCAN_CHUNK_BYTES))
-    if not allow_nul and b"\0" in probe:
-        raise ValueError("Content appears to be binary.")
     stream.seek(0)
+    first, stop = 0, size
+    first_line = 1
+    if section is not None:
+        document = stream.read(constants.MAX_MARKDOWN_SECTION_BYTES + 1)
+        first, stop = markdown_section_bounds(document, section)
+        first_line += document.count(b"\n", 0, first)
+    else:
+        probe = stream.read(min(size, _SCAN_CHUNK_BYTES))
+        if not allow_nul and b"\0" in probe:
+            raise ValueError("Content appears to be binary.")
     current_line = 1
     if start_byte is not None:
         stream.seek(start_byte)
         start = start_byte
     else:
-        current_line = _seek_to_line(stream, start_line)
+        start_line = first_line if start_line == 1 else start_line
+        if start_line < first_line:
+            raise ValueError("start_line is before the selected Markdown section.")
+        stream.seek(first)
+        current_line = first_line - 1 + _seek_to_line(stream, start_line - first_line + 1)
         start = stream.tell()
+    if section is not None and not first <= start < stop:
+        raise ValueError("The starting position is outside the selected Markdown section.")
 
     chunks = []
-    remaining = max_bytes
+    remaining = min(max_bytes, stop - start)
     lines_read = 0
     stopped_by_lines = False
     split_line = False
@@ -990,7 +1010,7 @@ def read_bounded_text_stream(
         if max_lines is not None and lines_read >= max_lines:
             stopped_by_lines = True
             break
-        chunk = stream.readline(remaining + 1)
+        chunk = stream.readline(min(remaining + 1, stop - stream.tell()))
         if not chunk:
             break
         if len(chunk) > remaining:
@@ -999,7 +1019,7 @@ def read_bounded_text_stream(
                     stream.seek(-len(chunk), 1)
                     break
                 stream.seek(start)
-                chunk = stream.readline(constants.MAX_TOOL_CONTENT_BYTES + 1)
+                chunk = stream.readline(min(constants.MAX_TOOL_CONTENT_BYTES + 1, stop - start))
                 split_line = len(chunk) > constants.MAX_TOOL_CONTENT_BYTES
                 if split_line:
                     stream.seek(-1, 1)
@@ -1026,7 +1046,7 @@ def read_bounded_text_stream(
         if exc.end != len(encoded) or exc.reason != "unexpected end of data":
             raise ValueError("Selected range is not valid UTF-8 text.") from exc
         if exc.start:
-            if end == size:
+            if end == stop:
                 raise ValueError("Selected range is not valid UTF-8 text.") from exc
             omitted = len(encoded) - exc.start
             encoded = encoded[: exc.start]  # pylint: disable=invalid-slice-index
@@ -1047,10 +1067,11 @@ def read_bounded_text_stream(
                     raise ValueError("Selected range is not valid UTF-8 text.") from error
             end = start + len(encoded)
             adjusted_limit = len(encoded)
-    more = end < size
-    if before is not None:
+    more = end < stop
+    if include_version:
         stream.seek(0)
         version = f"sha256:{file_digest(stream, 'sha256').hexdigest()}"
+    if include_version or section is not None:
         fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
         if any(
             getattr(before, field) != getattr(current, field)
@@ -1069,6 +1090,11 @@ def read_bounded_text_stream(
     )
     if version is not None:
         result["version"] = version
+    if section is not None:
+        # Escape anchors that coincide with unset tool arguments so they can be reused.
+        result["section"] = (
+            f"%{ord(section[0]):02X}{section[1:]}" if section in {"none", "null"} else section
+        )
     if adjusted_limit is not None:
         result["requested_max_bytes"] = max_bytes
         result["effective_max_bytes"] = adjusted_limit

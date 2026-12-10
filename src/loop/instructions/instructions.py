@@ -953,21 +953,31 @@ class InstructionsManager:
         start_line: int | None = 1,
         max_lines: int | None = None,
         max_bytes: int = constants.MAX_TOOL_CONTENT_BYTES,
+        section: str | None = None,
     ) -> SkillResourceContentResponse:
         """Read one active skill resource on demand.
 
         Args:
             name (str): Exact active skill name.
-            resource_path (str): Relative resource path beneath the skill root.
+            resource_path (str): Relative resource path beneath the skill root, optionally with
+                a Markdown ``#heading`` fragment.
             start_byte (int | None): Zero-based byte offset, mutually exclusive with a non-default
                 ``start_line``. At the shared origin, ``max_lines`` selects line mode.
             start_line (int | None): One-based starting line for text resources.
             max_lines (int | None): Optional maximum text lines returned from either starting mode.
                 Defaults to no line limit; the first reached line or byte ceiling wins.
             max_bytes (int): Maximum raw content bytes returned.
+            section (str | None): Markdown heading fragment without ``#``, for a literal
+                ``resource_path``.
 
         Returns:
             SkillResourceContentResponse: Resource content or a structured error.
+
+        Raises:
+            OSError: The resource or an applicable instruction cannot be read.
+            UnicodeError: An applicable instruction, section source, or anchor is not valid UTF-8.
+            ValueError: The range or heading is invalid, the selected section source changes, or
+                refreshed instructions exceed their configured budget.
         """
         with self._lock:
             self._refresh_context()
@@ -978,6 +988,7 @@ class InstructionsManager:
                 start_line=start_line,
                 max_lines=max_lines,
                 max_bytes=max_bytes,
+                section=section,
             )
 
     def _refresh(self, working_directory: Path, scope: Path, signature: tuple) -> bool:

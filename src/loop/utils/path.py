@@ -21,6 +21,26 @@ _DARWIN_NEXT_ACL_ENTRY = -1
 _DARWIN_ACL_DENY = 2
 
 
+def path_entry_exists(path: Path, *, dir_fd: int) -> bool:
+    """Check whether a directory entry exists without following its final symlink.
+
+    Args:
+        path (Path): Entry name relative to the selected directory.
+        dir_fd (int): Selected directory descriptor.
+
+    Returns:
+        bool: Whether the entry exists, including a dangling symbolic link.
+
+    Raises:
+        OSError: An error other than a missing entry prevents the check.
+    """
+    try:
+        os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def open_selected_file(root: Path, path: Path, identity: tuple[int, int]) -> int:
     """Open an identity-bound file through no-follow directory descriptors.
 
@@ -73,7 +93,7 @@ def open_selected_file(root: Path, path: Path, identity: tuple[int, int]) -> int
 
 @contextmanager
 def open_selected_parent(path: Path, identity: tuple[int, int] | None = None) -> Iterator[int]:
-    """Pin a real parent directory for a descriptor-relative filesystem mutation.
+    """Pin a real parent directory for a descriptor-relative filesystem operation.
 
     Args:
         path (Path): Absolute normalized destination below the filesystem root.

@@ -27,6 +27,7 @@ _FIELDS_BY_NAME = {
         "size_bytes",
         "encoding",
         "content",
+        "section",
         "start_byte",
         "end_byte",
         "included_bytes",
@@ -175,7 +176,7 @@ def manage_skills(
         ],
         Field(
             description="Skill action: list, activate, deactivate, deactivate_all, "
-            "list_resources, or read_resource."
+            "list_resources, or read_resource. Use list for the full skill catalog."
         ),
     ],
     name: Annotated[
@@ -188,7 +189,8 @@ def manage_skills(
     path: Annotated[
         str | None,
         Field(
-            description="Relative skill resource path for read_resource. "
+            description="Relative path under references/, scripts/, or assets/ for read_resource. "
+            "Include the #heading fragment from a Markdown link and reuse it for continuation. "
             "Use JSON null (unquoted) for other actions."
         ),
     ] = None,
@@ -227,6 +229,14 @@ def manage_skills(
             le=constants.MAX_TOOL_CONTENT_BYTES,
         ),
     ] = constants.MAX_TOOL_CONTENT_BYTES,
+    section: Annotated[
+        str | None,
+        Field(
+            description="Markdown heading fragment without the # for a literal read_resource "
+            "path. Use JSON null (unquoted) or an empty string to accept a #heading suffix in path.",
+        ),
+        BeforeValidator(normalize_optional_null),
+    ] = None,
 ) -> PublicSkillOperationResult:
     """Manage skills and resources; /skills roots are file-tool paths, not shell paths."""
     manager = context.instructions_manager
@@ -270,6 +280,7 @@ def manage_skills(
                 start_line=start_line,
                 max_lines=max_lines,
                 max_bytes=max_bytes,
+                section=section,
             )
         else:
             result = manager.deactivate_skill(name)

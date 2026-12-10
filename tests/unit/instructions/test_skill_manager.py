@@ -605,6 +605,79 @@ def test_text_resource_automatically_completes_small_utf8_page(tmp_path):
     assert resumed["content"] == "z"
 
 
+@pytest.mark.parametrize("directory", ["references", "%72eferences"])
+def test_text_resource_follows_section_and_keeps_continuations_inside_it(tmp_path, directory):
+    """An active skill reads a linked section on demand within its permitted resource tree."""
+    skill_root = tmp_path / "skills" / "example"
+    write_skill(skill_root, "example", "Uses a resource.")
+    guide = skill_root / "references" / "reference docs" / "user guide.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_text(
+        "## Before\nFirst.\n\n## Résumé\nSelected.\n\n## After\nLast.\n", encoding="utf-8"
+    )
+    manager = SkillManager.discover(tmp_path, [tmp_path / "skills"])
+    manager.activate("example")
+    path = f"{directory}/reference%20docs/user%20guide.md#r%C3%A9sum%C3%A9"
+
+    first = manager.read_resource("example", path, max_lines=1)
+    second = manager.read_resource("example", path, start_line=first["next_start_line"])
+
+    assert first["content"] == "## Résumé\n"
+    assert first["path"] == "references/reference docs/user guide.md"
+    assert second["content"] == "Selected.\n\n"
+    assert second["truncated"] is False
+    assert "Selected." not in manager.activated_instructions[0][1]
+    assert manager.read_resource("example", "references/guide%FF.md#setup").code == (
+        "skill.invalid_resource"
+    )
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_present_invalid_literal_resource_does_not_select_a_section(tmp_path, exists):
+    """A blocked or dangling literal resource cannot select a different document."""
+    skill_root = tmp_path / "skills" / "example"
+    write_skill(skill_root, "example", "Uses a resource.")
+    references = skill_root / "references"
+    references.mkdir()
+    (references / "guide.md").write_text("# Setup\nLinked.\n", encoding="utf-8")
+    outside = tmp_path / "fixture.md"
+    if exists:
+        outside.write_text("Fixture.", encoding="utf-8")
+    (references / "guide.md#setup").symlink_to(outside)
+    manager = SkillManager.discover(tmp_path, [tmp_path / "skills"])
+    manager.activate("example")
+
+    assert manager.read_resource("example", "references/guide.md#setup").code == (
+        "skill.invalid_resource"
+    )
+
+
+def test_resource_sections_cannot_follow_escaped_roots_or_fall_back_to_binary(tmp_path):
+    """Selecting a section preserves active-skill containment and text-only semantics."""
+    skill_root = tmp_path / "skills" / "example"
+    write_skill(skill_root, "example", "Uses a resource.")
+    reference = skill_root / "references"
+    reference.mkdir()
+    (reference / "linked.md").symlink_to(tmp_path / "outside.md")
+    (reference / "linked-directory").symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / "outside.md").write_text("# Setup\nOutside.", encoding="utf-8")
+    (reference / "binary.md").write_bytes(b"# Setup\n\0")
+    manager = SkillManager.discover(tmp_path, [tmp_path / "skills"])
+    manager.activate("example")
+
+    assert manager.read_resource("example", "references/linked.md#setup").code == (
+        "skill.invalid_resource"
+    )
+    assert manager.read_resource("example", "//host/guide.md#setup").code == (
+        "skill.invalid_resource"
+    )
+    assert manager.read_resource(
+        "example", "references/linked-directory/outside.md#setup"
+    ).code == ("skill.invalid_resource")
+    with pytest.raises(ValueError, match="binary"):
+        manager.read_resource("example", "references/binary.md#setup")
+
+
 def test_binary_resource_loading_is_bounded_and_validates_ranges(tmp_path):
     """Binary resources use bounded base64 pages and reject incompatible line access."""
     skill_root = tmp_path / "skills" / "binary"

@@ -303,6 +303,47 @@ def test_manage_skills_preserves_literal_resource_names_with_optional_nulls(tmp_
     assert missing["code"] != "skill.name_required"
 
 
+@pytest.mark.parametrize("unset", [None, "", "None", "none", "null", "NuLl"])
+def test_manage_skills_section_selects_from_a_literal_resource_path(tmp_path, unset):
+    """Null-like arguments allow literal filenames while an explicit anchor selects a section."""
+    location = tmp_path / "example" / "SKILL.md"
+    references = location.parent / "references"
+    references.mkdir(parents=True)
+    location.write_text("---\nname: example\ndescription: Example.\n---\nWork.", encoding="utf-8")
+    (references / "guide.md").write_text("# Setup\nSelected.\n# Next\nOutside.", encoding="utf-8")
+    (references / "guide.md#setup").write_text("Literal.", encoding="utf-8")
+    manager = InstructionsManager(
+        skill_manager=SkillManager([Skill("example", "Example.", location)])
+    )
+    manager.activate_skill("example")
+    base = {
+        "action": "read_resource",
+        "name": "example",
+        "start_byte": "",
+        "start_line": "",
+        "max_lines": "",
+    }
+
+    literal = decoded(
+        tool_registry.call(
+            "manage_skills",
+            json.dumps({**base, "path": "references/guide.md#setup", "section": unset}),
+            instructions_manager=manager,
+        )
+    )
+    section = decoded(
+        tool_registry.call(
+            "manage_skills",
+            json.dumps({**base, "path": "references/guide.md", "section": "setup"}),
+            instructions_manager=manager,
+        )
+    )
+
+    assert literal["content"] == "Literal."
+    assert section["section"] == "setup"
+    assert section["content"] == "# Setup\nSelected.\n"
+
+
 def test_manage_skills_validates_mutations_and_runtime_manager():
     """Mutations need a name while every action needs an active instruction manager."""
     interaction = approving_interaction()

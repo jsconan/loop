@@ -9,6 +9,7 @@ from html import escape
 from pathlib import Path
 from threading import RLock
 from typing import Self
+from urllib.parse import unquote
 from uuid import uuid4
 
 from .. import constants
@@ -18,6 +19,9 @@ from ..utils import (
     base64_encode,
     find_project_root,
     is_path_ignored,
+    open_selected_parent,
+    parse_local_markdown_link,
+    path_entry_exists,
     read_bounded_text,
     sha256_digest,
 )
@@ -85,6 +89,40 @@ def _read_skill_instructions(location: Path) -> str:
         location.name,
         require_frontmatter=True,
     )
+
+
+def _is_resource_path(root: Path, path: Path) -> bool:
+    """Check whether a canonical path is inside a skill's resource directories."""
+    return any(
+        path.is_relative_to(root / directory) for directory in constants.RESOURCE_DIRECTORIES
+    )
+
+
+def _resource_file(root: Path, resource_path: str) -> Path | None:
+    """Resolve only files inside the skill's resource directories."""
+    candidate = (root / resource_path).resolve()
+    if _is_resource_path(root, candidate) and candidate.is_file():
+        return candidate
+    return None
+
+
+def _literal_resource_absent(root: Path, requested: Path) -> bool:
+    """Require literal absence within the skill's resource directories before link fallback."""
+    parent = requested.parent.resolve()
+    name = Path(requested.name)
+    if not _is_resource_path(root, parent):
+        # A percent-escaped resource directory can be absent directly under the skill root.
+        if not requested.is_relative_to(root):
+            return False
+        spelling = next(iter(requested.relative_to(root).parts), "")
+        if "%" not in spelling or unquote(spelling) not in constants.RESOURCE_DIRECTORIES:
+            return False
+        parent, name = root, Path(spelling)
+    try:
+        with open_selected_parent(parent / name) as directory:
+            return not path_entry_exists(name, dir_fd=directory)
+    except FileNotFoundError:
+        return True
 
 
 class SkillManager:
@@ -695,12 +733,14 @@ class SkillManager:
         start_line: int | None = 1,
         max_lines: int | None = None,
         max_bytes: int = constants.MAX_TOOL_CONTENT_BYTES,
+        section: str | None = None,
     ) -> SkillResourceContentResponse:
         """Read one active skill resource without adding it to persistent instructions.
 
         Args:
             name (str): Exact active skill name.
-            resource_path (str): Relative path beneath references, scripts, or assets.
+            resource_path (str): Relative path beneath references, scripts, or assets. A link
+                may include a ``#heading`` fragment. An exact filename has precedence.
             start_byte (int | None): Zero-based byte offset, mutually exclusive with a non-default
                 ``start_line``. At the shared origin, ``max_lines`` selects line mode.
             start_line (int | None): One-based starting line for text resources.
@@ -708,22 +748,36 @@ class SkillManager:
                 Defaults to no line limit; the first reached line or byte ceiling wins.
             max_bytes (int): Maximum raw bytes returned, subject to the hard content ceiling.
                 The first UTF-8 character is returned even if it exceeds this limit.
+            section (str | None): Select a Markdown heading by its fragment without ``#``.
+                When provided, interpret ``resource_path`` as a literal filename.
 
         Returns:
             SkillResourceContentResponse: Text or base64 resource content, or a structured error.
                 An initial UTF-8 character exceeding the requested byte limit reports both the
                 requested and effective byte limits.
+
+        Raises:
+            OSError: An authorized resource cannot be read.
+            UnicodeError: A section's source or encoded anchor is not valid UTF-8.
+            ValueError: The range or heading is invalid, or the selected section source changes.
         """
         listed = self.list_resources(name)
         if isinstance(listed, SkillOperationError):
             return listed
         root = Path(listed["skill_root"])
-        candidate = (root / resource_path).resolve()
-        allowed = any(
-            candidate.is_relative_to(root / directory)
-            for directory in constants.RESOURCE_DIRECTORIES
-        )
-        if not allowed or not candidate.is_file():
+        candidate = _resource_file(root, resource_path)
+        if (
+            candidate is None
+            and section is None
+            and ("#" in resource_path or "%" in resource_path)
+            and _literal_resource_absent(root, root / resource_path)
+        ):
+            try:
+                path, section = parse_local_markdown_link(resource_path)
+                candidate = _resource_file(root, path)
+            except ValueError:
+                candidate = None
+        if candidate is None:
             return SkillOperationError(
                 code="skill.invalid_resource",
                 title="Invalid skill resource",
@@ -733,6 +787,7 @@ class SkillManager:
         try:
             bounded = read_bounded_text(
                 candidate,
+                section=section,
                 start_byte=start_byte,
                 start_line=start_line,
                 max_lines=max_lines,
@@ -745,7 +800,7 @@ class SkillManager:
                 **bounded,
             )
         except ValueError as exc:
-            if "binary" not in str(exc):
+            if section is not None or "binary" not in str(exc):
                 raise
             if start_byte is None:
                 start_byte = 0

@@ -44,6 +44,7 @@ class BoundedTextContent(TypedDict):
     end_byte: int
     included_bytes: int
     truncated: bool
+    section: NotRequired[str]
     version: NotRequired[str]
     truncation_reason: NotRequired[Literal["bytes", "lines", "result_limit"]]
     requested_max_bytes: NotRequired[int]

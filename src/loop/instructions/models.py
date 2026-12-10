@@ -436,6 +436,7 @@ class SkillResourceContentResult(TypedDict):
     end_byte: int
     included_bytes: int
     truncated: bool
+    section: NotRequired[str]
     truncation_reason: NotRequired[Literal["bytes", "lines"]]
     requested_max_bytes: NotRequired[int]
     effective_max_bytes: NotRequired[int]
