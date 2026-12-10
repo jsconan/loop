@@ -74,6 +74,7 @@ __all__ = [
     "load_unique_json",
     "load_yaml",
     "local_now",
+    "markdown_section_bounds",
     "matches_digest",
     "new_uuid",
     "normalized_key",
@@ -81,6 +82,7 @@ __all__ = [
     "open_selected_parent",
     "parse_command_line",
     "parse_content_cursor",
+    "parse_local_markdown_link",
     "payload_digest",
     "private_directory_lock",
     "read_bounded_stream",
@@ -163,6 +165,10 @@ from .interaction_context import (
     interaction_run,
 )
 from .json import json_encode, load_unique_json
+from .markdown import (
+    markdown_section_bounds,
+    parse_local_markdown_link,
+)
 from .models import (
     BoundedTextContent,
     CachedContentMetadata,
