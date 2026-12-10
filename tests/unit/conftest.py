@@ -7,10 +7,8 @@ import getpass
 import os
 import pwd
 import socket
-import stat
 import subprocess
 import sys
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Lock
@@ -23,6 +21,7 @@ from prompt_toolkit.buffer import Buffer
 import loop.utils.asyncio as asyncio_utils
 from loop.permissions import PermissionPreset
 from loop.tooling import ToolRegistry
+from tests.run_checks import temporary_test_directory
 
 _EXTERNAL_EVENTS = frozenset(
     {
@@ -50,27 +49,7 @@ _ASYNC_SLEEP = asyncio.sleep
 @pytest.fixture(scope="session")
 def temporary_scratch():
     """Prefer the private Linux runtime filesystem for fast, disposable unit scratch."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if (
-        sys.platform == "linux"
-        and runtime
-        and not any(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP"))
-    ):
-        parent = Path(runtime)
-        try:
-            details = parent.stat()
-            if (
-                parent.is_absolute()
-                and parent.resolve(strict=True) == parent
-                and stat.S_ISDIR(details.st_mode)
-                and stat.S_IMODE(details.st_mode) == 0o700
-                and details.st_uid == os.getuid()
-                and not (os.statvfs(parent).f_flag & os.ST_NOEXEC)
-            ):
-                return tempfile.TemporaryDirectory(prefix="l", dir=parent)
-        except OSError:
-            pass
-    return tempfile.TemporaryDirectory(prefix="l")
+    return temporary_test_directory("l")
 
 
 @pytest.fixture

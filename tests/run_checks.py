@@ -80,6 +80,44 @@ _NATIVE_CASES = {
 }
 
 
+def temporary_test_directory(
+    prefix: str,
+    *,
+    prefer_runtime: bool = True,
+) -> tempfile.TemporaryDirectory[str]:
+    """Allocate disposable test scratch with an optional private Linux runtime parent.
+
+    Args:
+        prefix (str): Prefix for the fresh directory name.
+        prefer_runtime (bool): Try the private runtime directory when no temporary path is set.
+
+    Returns:
+        tempfile.TemporaryDirectory[str]: An owned directory that the caller cleans up.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if (
+        prefer_runtime
+        and sys.platform == "linux"
+        and runtime
+        and not any(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP"))
+    ):
+        parent = Path(runtime)
+        try:
+            details = parent.stat()
+            if (
+                parent.is_absolute()
+                and parent.resolve(strict=True) == parent
+                and stat.S_ISDIR(details.st_mode)
+                and stat.S_IMODE(details.st_mode) == 0o700
+                and details.st_uid == os.getuid()
+                and not (os.statvfs(parent).f_flag & os.ST_NOEXEC)
+            ):
+                return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+        except OSError:
+            pass
+    return tempfile.TemporaryDirectory(prefix=prefix)
+
+
 def _coverage_path(root: Path) -> Path:
     """Keep coverage in launcher scratch or a fresh Loop-owned output destination."""
     output = os.environ.get("LOOP_OUTPUT_DIR")
@@ -102,14 +140,14 @@ def _coverage_path(root: Path) -> Path:
     return path
 
 
-def _environment(root: Path) -> dict[str, str]:
+def _environment(root: Path, inputs: dict[str, str]) -> dict[str, str]:
     """Provide fresh home and report paths plus the explicit test runner inputs."""
     home = root / "home"
     home.mkdir(mode=0o700)
     temporary = root / "tmp"
     temporary.mkdir(mode=0o700)
     return {
-        **{name: os.environ[name] for name in _RUNNER_INPUTS if name in os.environ},
+        **inputs,
         "HOME": str(home),
         "USERPROFILE": str(home),
         "TMPDIR": str(temporary),
@@ -134,14 +172,6 @@ def _native_arguments(environment: dict[str, str], report: Path) -> tuple[str, .
     return (*_COMMON_NATIVE, *platform_cases, f"--junitxml={report}")
 
 
-def _integration_arguments(environment: dict[str, str]) -> tuple[str, ...]:
-    """Run portable integration concurrently and keep host-level qualifications serial."""
-    suite = ("tests/integration",)
-    if any(name.startswith(("LOOP_NATIVE_", "LOOP_MACOS_EGRESS_")) for name in environment):
-        return suite
-    return (*suite, "-n", "auto", "--maxprocesses=4")
-
-
 def _require_native_results(report: Path) -> None:
     """Require positive execution evidence from the selected native tests."""
     cases = list(ET.parse(report).iter("testcase"))
@@ -154,15 +184,20 @@ def _main(arguments: list[str]) -> int:
     if sys.version_info < (3, 14):  # noqa: UP036 - handle direct use with an old interpreter
         raise SystemExit("Loop's test launcher requires Python 3.14 or later.")
     native = arguments == ["--native"]
-    with tempfile.TemporaryDirectory(prefix="loop-checks-") as directory:
+    inputs = {name: os.environ[name] for name in _RUNNER_INPUTS if name in os.environ}
+    host_fixtures = any(name.startswith(("LOOP_NATIVE_", "LOOP_MACOS_EGRESS_")) for name in inputs)
+    prefer_runtime = not (native or host_fixtures or "LOOP_TEST_SCRATCH_ROOT" in inputs)
+    with temporary_test_directory("loop-checks-", prefer_runtime=prefer_runtime) as directory:
         root = Path(directory).resolve(strict=True)
-        environment = _environment(root)
+        environment = _environment(root, inputs)
         report = root / "native.xml"
         selected = arguments
         if native:
             selected = _native_arguments(environment, report)
         elif arguments == ["--integration"]:
-            selected = _integration_arguments(environment)
+            selected = ("tests/integration",)
+            if not host_fixtures:
+                selected += ("-n", "auto", "--maxprocesses=4")
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-m", "pytest", *selected],
             cwd=_PROJECT,
