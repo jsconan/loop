@@ -24,20 +24,30 @@ def test_native_directory_permits_owned_output_and_refuses_unowned_sibling(nativ
     assert not unowned.exists()
 
 
-def test_launcher_uses_private_environment_and_report(tmp_path):
-    """The test launcher isolates inherited settings and preserves outside report data."""
+@pytest.mark.parametrize(
+    ("arguments", "native_opt_in", "worker"),
+    [
+        (("-q", "tests/integration/test_owned_environment.py"), {}, False),
+        (("--integration",), {}, True),
+        (("--integration",), {"LOOP_NATIVE_LINUX_TEST": "installed"}, False),
+    ],
+)
+def test_launcher_uses_private_environment_and_report(tmp_path, arguments, native_opt_in, worker):
+    """Preserve isolated inputs and reports, including serial native and parallel ordinary runs."""
     project = tmp_path / "source"
     tests = project / "tests"
-    tests.mkdir(parents=True)
+    integration = tests / "integration"
+    integration.mkdir(parents=True)
     launcher = tests / "run_checks.py"
     shutil.copyfile(Path(__file__).resolve().parents[1] / "run_checks.py", launcher)
     report = tmp_path / "outside-report"
     report.write_text("original", encoding="utf-8")
-    (project / "test_owned_environment.py").write_text(
+    (integration / "test_owned_environment.py").write_text(
         "import os\n"
         "from pathlib import Path\n"
         "\n"
-        "def test_owned_environment():\n"
+        "def test_owned_environment(pytestconfig):\n"
+        f"    assert hasattr(pytestconfig, 'workerinput') is {worker!r}\n"
         "    assert 'OPENAI_API_KEY' not in os.environ\n"
         "    assert 'LOOP_CONFIG_HOME' not in os.environ\n"
         "    report = Path(os.environ['COVERAGE_FILE'])\n"
@@ -51,10 +61,11 @@ def test_launcher_uses_private_environment_and_report(tmp_path):
         "LOOP_CONFIG_HOME": str(tmp_path / "outside-config"),
         "OPENAI_API_KEY": "fixture",
         "PYTEST_ADDOPTS": "--collect-only",
+        **native_opt_in,
     }
 
     result = subprocess.run(
-        [sys.executable, "-I", "-B", str(launcher), "-q", "test_owned_environment.py"],
+        [sys.executable, "-I", "-B", str(launcher), *arguments],
         cwd=project,
         env=environment,
         capture_output=True,

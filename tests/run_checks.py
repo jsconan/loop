@@ -134,6 +134,14 @@ def _native_arguments(environment: dict[str, str], report: Path) -> tuple[str, .
     return (*_COMMON_NATIVE, *platform_cases, f"--junitxml={report}")
 
 
+def _integration_arguments(environment: dict[str, str]) -> tuple[str, ...]:
+    """Run portable integration concurrently and keep host-level qualifications serial."""
+    suite = ("tests/integration",)
+    if any(name.startswith(("LOOP_NATIVE_", "LOOP_MACOS_EGRESS_")) for name in environment):
+        return suite
+    return (*suite, "-n", "auto", "--maxprocesses=4")
+
+
 def _require_native_results(report: Path) -> None:
     """Require positive execution evidence from the selected native tests."""
     cases = list(ET.parse(report).iter("testcase"))
@@ -150,7 +158,11 @@ def _main(arguments: list[str]) -> int:
         root = Path(directory).resolve(strict=True)
         environment = _environment(root)
         report = root / "native.xml"
-        selected = _native_arguments(environment, report) if native else arguments
+        selected = arguments
+        if native:
+            selected = _native_arguments(environment, report)
+        elif arguments == ["--integration"]:
+            selected = _integration_arguments(environment)
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-m", "pytest", *selected],
             cwd=_PROJECT,

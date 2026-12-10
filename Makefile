@@ -22,7 +22,7 @@ test-architecture:
 	$(TEST_RUNNER) tests/architecture
 
 test-integration:
-	$(TEST_RUNNER) tests/integration
+	$(TEST_RUNNER) --integration
 
 test-native:
 	$(TEST_RUNNER) --native
