@@ -656,6 +656,25 @@ def test_web_requests_use_the_httpx_client_transport(file_download, monkeypatch)
     assert [call.args[0] for call in factory.call_args_list] == [("93.184.216.34",)] * 2
 
 
+@pytest.mark.parametrize("checksum", ["", "None", "nUlL", "0" * 63, "g" * 64])
+def test_fetch_file_rejects_malformed_checksum_before_approval(
+    file_download, monkeypatch, checksum
+):
+    """An invalid checksum string cannot start an unverified download."""
+    download, permissions, confirmation = file_download
+    stream = MagicMock(return_value=stream_response(b"artifact"))
+    monkeypatch.setattr(web_module.httpx.Client, "stream", stream)
+
+    result = download(sha256=checksum)
+
+    assert result["ok"] is False, result
+    assert result["problem"]["code"] == "tool.invalid_arguments"
+    assert result["problem"]["metadata"]["fields"][0]["loc"] == ["sha256"]
+    confirmation.assert_not_called()
+    stream.assert_not_called()
+    assert list(permissions.temporary_directory.iterdir()) == []
+
+
 def test_fetch_file_stages_exact_bytes_with_independent_redirect_approval(
     file_download, monkeypatch
 ):

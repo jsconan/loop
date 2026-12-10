@@ -558,11 +558,10 @@ def fetch_file(
     sha256: Annotated[
         str | None,
         Field(
-            description="Expected SHA-256 from the project's trusted manifest or lockfile. "
+            description="Expected SHA-256 from the trusted manifest or lockfile, as 64 hex digits. "
             "Use JSON null (unquoted) when no checksum is available.",
             pattern=r"^[0-9a-fA-F]{64}$",
         ),
-        BeforeValidator(normalize_optional_null),
     ] = None,
 ) -> FetchedFileResult | Problem:
     """Download an HTTPS file into private session scratch for offline use."""
