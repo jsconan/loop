@@ -2889,7 +2889,7 @@ def test_public_runtime_dependencies_support_custom_package_prefix(
 def test_piped_make_prepares_its_selected_tool(
     public_command, native_workspace, monkeypatch, timed
 ):
-    """A piped build prepares its selected tool without weakening the sandbox."""
+    """A piped build prepares its variable-selected tool under the same sandbox boundary."""
     uv = _QUALIFICATION_UV
     if uv is None or _SYSTEM_MAKE is None:
         pytest.skip("A managed tool and system build tool are required")
@@ -2897,7 +2897,10 @@ def test_piped_make_prepares_its_selected_tool(
     if timed and timeout is None:
         pytest.skip("A timeout executable is required")
     (native_workspace / "Makefile").write_text(
-        f".PHONY: test\ntest:\n\t{shlex.quote(Path(uv).name)} --version\n", encoding="utf-8"
+        f"TOOL = {shlex.quote(Path(uv).name)}\n"
+        "RUN := $(TOOL) --version\n"
+        ".PHONY: test\ntest:\n\t$(RUN)\n",
+        encoding="utf-8",
     )
     monkeypatch.setenv(
         "PATH",
@@ -2973,11 +2976,11 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
             encoding="utf-8",
         )
         (native_workspace / "Makefile").write_text(
+            "CHECK := uv --no-cache run --no-sync pytest -p no:cacheprovider -q\n"
             ".PHONY: test test-architecture\n"
-            "test:\n\tuv --no-cache run --no-sync pytest -p no:cacheprovider -q tests/unit "
+            "test:\n\t$(CHECK) tests/unit "
             "--cov=sample --cov-report=term-missing:skip-covered\n"
-            "test-architecture:\n\tuv --no-cache run --no-sync pytest -p no:cacheprovider -q "
-            "tests/unit\n",
+            "test-architecture:\n\t$(CHECK) tests/unit\n",
             encoding="utf-8",
         )
         (native_workspace / "sample.py").write_text("def value():\n    return 42\n")

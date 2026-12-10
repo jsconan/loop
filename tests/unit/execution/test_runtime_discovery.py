@@ -321,6 +321,32 @@ def test_makefile_discovers_only_selected_literal_phony_recipes(project, monkeyp
     )
 
 
+def test_makefile_expands_recipe_variables_in_make_order(project, monkeypatch):
+    """Use declaration-time values, recipe-time aliases, and each rule's automatic variables."""
+    (project / "Makefile").write_text(
+        "TOOL = initial-tool\n"
+        "CHECK := $(TOOL) 'two words'\n"
+        "RUN = $(QUIET)${TOOL} $(TARGET)\n"
+        "QUIET := @\n"
+        "TARGET = $@\n"
+        ".PHONY: build check unused\n"
+        "build: check check\n\t$(RUN) '$< $^ $+ ${@} $(^)'\n"
+        "check:\n\t${CHECK} $@\n"
+        "unused:\n\t$(shell something-unknown)\n"
+        "TOOL = selected-tool\n"
+    )
+    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_args: True)
+
+    result = discover_makefile_commands(
+        "make build", project, project, "/usr/bin", may_read=_allow_read
+    )
+
+    assert result == (
+        "initial-tool 'two words' check",
+        "selected-tool build 'check check check check build check'",
+    )
+
+
 @pytest.mark.parametrize("withdraw_after_selection", [False, True])
 def test_unreadable_makefile_cannot_supply_candidate_commands(
     project, monkeypatch, withdraw_after_selection
@@ -511,6 +537,7 @@ def test_workspace_command_source_does_not_guess_special_cd_operands(project, de
         ("make test", ".PHONY: test\ntest:\n\t   \n"),
         ("make test", ".PHONY: test\ntest:\n\t\n"),
         ("make test", ".PHONY: test\ntest: dependency%\n\tfixture-tool\n"),
+        ("make test", "DEP = test\n.PHONY: $(DEP)\ntest:\n\tfixture-tool\n"),
         ("make test", ".PHONY: test\ntest: # comment\n\tfixture-tool\n"),
         ("make test", ".PHONY: test\ntest: \\\n dependency\n\tfixture-tool\n"),
         ("make test", ".PHONY: test\n.SUFFIXES:\ntest:\n\tfixture-tool\n"),
@@ -531,6 +558,65 @@ def test_makefile_discovery_declines_ambiguous_selection(project, monkeypatch, s
         discover_makefile_commands(source, workspace, workspace, "/usr/bin", may_read=_allow_read)
         == ()
     )
+
+
+@pytest.mark.parametrize(
+    ("definitions", "recipe"),
+    [
+        ("", "$(TOOL)"),
+        ("TOOL ?= fixture-tool\n", "$(TOOL)"),
+        ("TOOL != fixture-tool\n", "$(TOOL)"),
+        ("TOOL += fixture-tool\n", "$(TOOL)"),
+        ("TOOL = $(shell fixture-tool)\n", "fixture-tool"),
+        ("TOOL := $(eval OTHER = fixture-tool)\n", "fixture-tool"),
+        ("TOOL = $(OTHER)\nOTHER = $(TOOL)\n", "$(TOOL)"),
+        ("TOOL := $(LATER)\nLATER = fixture-tool\n", "$(TOOL)"),
+        ("TOOL := $@\n", "$(TOOL)"),
+        ("TOOL = fixture-tool\n", "$(TOOL:X=Y)"),
+        ("TOOL = fixture-tool\n", '"$$TOOL"'),
+        ("TOOL = fixture-tool; other\n", "$(TOOL)"),
+        ("TOOL = fixture-tool 'unterminated\n", "$(TOOL)"),
+        ("PATH = /alternate\n", "fixture-tool"),
+        ("SHELL := /alternate/shell\n", "fixture-tool"),
+        ("MAKEFLAGS = -n\n", "fixture-tool"),
+        ("VPATH = /alternate\n", "fixture-tool"),
+        ("# Continued comment \\\nTOOL = fixture-tool\n", "$(TOOL)"),
+    ],
+)
+def test_makefile_discovery_declines_ambiguous_expansions(
+    project, monkeypatch, definitions, recipe
+):
+    """Dynamic values or changes to make and shell lookup supply no recipe hints."""
+    (project / "Makefile").write_text(f"{definitions}.PHONY: build\nbuild:\n\t{recipe}\n")
+    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_args: True)
+
+    result = discover_makefile_commands(
+        "TOOL=external-tool make build",
+        project,
+        project,
+        "/usr/bin",
+        may_read=_allow_read,
+        environment_names={"TOOL"},
+    )
+
+    assert result == ()
+
+
+@pytest.mark.parametrize("value", ["", "fixture-tool"])
+def test_makefile_expansion_bounds_repeated_references(project, monkeypatch, value):
+    """Nested references cannot cause unbounded work even when their output is empty."""
+    definitions = [f"V0 = {value}\n"]
+    for level in range(1, 21):
+        reference = f"$(V{level - 1})"
+        definitions.append(f"V{level} = {reference}{reference}\n")
+    (project / "Makefile").write_text("".join(definitions) + ".PHONY: test\ntest:\n\ttool $(V20)\n")
+    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_args: True)
+
+    result = discover_makefile_commands(
+        "make test", project, project, "/usr/bin", may_read=_allow_read
+    )
+
+    assert result == ()
 
 
 def test_makefile_discovery_refuses_unbounded_selected_recipes(project, monkeypatch):

@@ -5400,7 +5400,7 @@ def test_public_automatic_discovery_preserves_a_scoped_reference(
 
 @pytest.mark.parametrize("absolute_awk", [False, True])
 def test_public_make_runs_unrelated_system_tools_in_one_call(public, absolute_awk):
-    """One build request runs separate Perl and awk programs inside the Linux sandbox."""
+    """An indirect build binds separate Perl and awk executables inside the Linux sandbox."""
     if (
         _SYSTEM_MAKE is None
         or not Path("/usr/bin/perl").is_file()
@@ -5410,7 +5410,10 @@ def test_public_make_runs_unrelated_system_tools_in_one_call(public, absolute_aw
     interaction, workspace, generation = public
     awk = "/usr/bin/awk" if absolute_awk else "awk"
     (workspace / "Makefile").write_text(
-        f".PHONY: test\ntest:\n\t@perl -e 'print \"perl\"'\n\t@{awk} 'BEGIN {{ print 23 }}'\n",
+        f"FILTER = {awk}\n"
+        "PRINT := perl\n"
+        ".PHONY: test\ntest:\n\t@$(PRINT) -e 'print shift' '$@'\n"
+        "\t@${FILTER} 'BEGIN { print 23 }'\n",
         encoding="utf-8",
     )
     result = invoke(
@@ -5418,7 +5421,7 @@ def test_public_make_runs_unrelated_system_tools_in_one_call(public, absolute_aw
         f"{_SYSTEM_MAKE} test",
     )
     assert result["ok"], json.dumps(result, indent=2)
-    assert result["result"]["stdout"]["content"] == "perl23\n"
+    assert result["result"]["stdout"]["content"] == "test23\n"
     assert not interaction.prompts
     require_drained(generation)
 

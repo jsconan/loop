@@ -1,4 +1,4 @@
-"""Discover literal shell and build entry points for executable binding."""
+"""Discover statically selected shell and build entry points for executable binding."""
 
 from __future__ import annotations
 
@@ -28,8 +28,30 @@ if TYPE_CHECKING:
 _MAX_METADATA_BYTES = 64 * 1024
 _MAX_INSTALLATION_ENTRIES = 1024
 _MAX_LAUNCHER_HEADER_BYTES = 4096
+_MAX_MAKE_EXPANSION_DEPTH = 32
 _MAKE_WORD = re.compile(r"[A-Za-z0-9_.-]+")
+_MAKE_VARIABLE = r"[A-Za-z_][A-Za-z0-9_]*"
+_MAKE_AUTOMATIC = r"[@<^+]"
+_MAKE_REFERENCE_NAME = rf"{_MAKE_VARIABLE}|{_MAKE_AUTOMATIC}"
+_MAKE_REFERENCE = re.compile(
+    rf"\$(?:\(({_MAKE_REFERENCE_NAME})\)|\{{({_MAKE_REFERENCE_NAME})\}}|({_MAKE_AUTOMATIC}))"
+)
+_MAKE_ASSIGNMENT = re.compile(rf"({_MAKE_VARIABLE})[ \t]*(:=|=)[ \t]*(.*)")
 _MAKE_CONTROL_ENVIRONMENT = frozenset({"MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES"})
+_MAKE_CONTROL_VARIABLES = _MAKE_CONTROL_ENVIRONMENT | {
+    "BASHOPTS",
+    "BASH_ENV",
+    "ENV",
+    "GPATH",
+    "IFS",
+    "MAKE",
+    "MAKELEVEL",
+    "MAKEOVERRIDES",
+    "PATH",
+    "SHELL",
+    "SHELLOPTS",
+    "VPATH",
+}
 _REQUEST_PATH_NAMES = (
     f"{OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}|{TMPDIR_ENVIRONMENT_VARIABLE}|"
     f"{WORKSPACE_ROOT_ENVIRONMENT_VARIABLE}"
@@ -560,7 +582,7 @@ def discover_makefile_commands(
     may_read: Callable[[Path], bool],
     environment_names: Collection[str] = (),
 ) -> tuple[str, ...]:
-    """Suggest literal recipes from a narrowly recognized system make invocation.
+    """Suggest statically expanded recipes from a narrowly recognized system make invocation.
 
     Args:
         source (str): Original command source, never executed for discovery.
@@ -571,8 +593,9 @@ def discover_makefile_commands(
         environment_names (Collection[str]): Variables declared in the command environment.
 
     Returns:
-        tuple[str, ...]: Literal candidate recipes in prerequisite order; an empty tuple means
-            the invocation or makefile cannot be identified safely. Candidates are not authority.
+        tuple[str, ...]: Candidate recipes in prerequisite order. Simple local assignments
+            and known automatic variables are expanded for discovery only. An empty tuple
+            means there are no supported candidates.
     """
     if not _MAKE_CONTROL_ENVIRONMENT.isdisjoint(environment_names):
         return ()
@@ -667,50 +690,43 @@ def discover_makefile_commands(
     if not _exists(makefile):
         return ()
     content = _read_workspace_file(workspace, makefile, may_read)
-    if content is None:
-        return ()
-    try:
-        lines = content.decode("utf-8").splitlines()
-    except UnicodeError:
-        return ()
+    return () if content is None else _makefile_recipes(content, arguments[0])
+
+
+def _makefile_recipes(content: bytes, target: str) -> tuple[str, ...]:
+    """Collect simple phony recipes after bounded, side-effect-free make expansion."""
+    variables: dict[str, tuple[str, bool]] = {}
     rules: dict[str, tuple[tuple[str, ...], list[str]]] = {}
     phony: set[str] = set()
-    current = None
-    for line in lines:
-        if line.startswith("\t"):
-            if current is None:
-                return ()
-            rules[current][1].append(line[1:].lstrip(" \t@+-"))
-            continue
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "\\" in line or "$" in line or "#" in line:
-            return ()
-        name, separator, prerequisites = line.partition(":")
-        parts = prerequisites.split()
-        if not separator or any(_MAKE_WORD.fullmatch(part) is None for part in parts):
-            return ()
-        if name == ".PHONY":
-            phony.update(parts)
-            current = None
-            continue
-        if (
-            _MAKE_WORD.fullmatch(name) is None
-            or name.startswith(".")
-            or name in {"Makefile", "makefile", "GNUmakefile"}
-            or name in rules
-            or len(rules) >= constants.MAX_COMMAND_PATH_COUNT
-        ):
-            return ()
-        current = name
-        rules[name] = (tuple(parts), [])
     commands: list[str] = []
     visiting: set[str] = set()
     visited: set[str] = set()
+    remaining = _MAX_METADATA_BYTES
+
+    def expand(source: str, automatic: dict[str, str], depth: int = 0) -> str:
+        """Resolve only explicit make bindings in the current expansion context."""
+        if depth >= _MAX_MAKE_EXPANSION_DEPTH:
+            raise ValueError("Make variable nesting exceeds the discovery bound.")
+
+        def substitute(match: re.Match[str]) -> str:
+            """Charge both the reference and the expanded text to the shared work budget."""
+            nonlocal remaining
+            name = match[1] or match[2] or match[3]
+            if name in automatic:
+                value = automatic[name]
+            else:
+                value, recursive = variables[name]
+                if recursive:
+                    value = expand(value, automatic, depth + 1)
+            remaining -= 1 + len(value)
+            if remaining < 0:
+                raise ValueError("Make expansion exceeds the discovery work budget.")
+            return value
+
+        return _MAKE_REFERENCE.sub(substitute, source)
 
     def visit(name: str) -> bool:
-        """Collect an explicit, acyclic phony rule and its supported literal recipes."""
+        """Visit an explicit, acyclic phony rule in prerequisite order."""
         if name in visited:
             return True
         if name in visiting or name not in phony or name not in rules:
@@ -719,25 +735,72 @@ def discover_makefile_commands(
         prerequisites, recipes = rules[name]
         if not all(visit(item) for item in prerequisites):
             return False
-        for recipe in recipes:
+        automatic = {
+            "@": name,
+            "<": prerequisites[0] if prerequisites else "",
+            "^": " ".join(dict.fromkeys(prerequisites)),
+            "+": " ".join(prerequisites),
+        }
+        for raw in recipes:
+            recipe = expand(raw, automatic).lstrip(" \t@+-")
             if (
                 len(commands) >= constants.MAX_COMMAND_PATH_COUNT
                 or not recipe
                 or any(char in recipe for char in "\\$`;&|<>\n")
             ):
                 return False
-            try:
-                shlex.split(recipe)
-                if any(token.operator for token in shell_tokens(recipe)):
-                    return False
-            except ValueError:
+            shlex.split(recipe)
+            if any(token.operator for token in shell_tokens(recipe)):
                 return False
             commands.append(recipe)
         visiting.remove(name)
         visited.add(name)
         return True
 
-    return tuple(commands) if visit(arguments[0]) else ()
+    current = None
+    try:
+        for line in content.decode("utf-8").replace("\r\n", "\n").split("\n"):
+            if line.endswith("\\") or "\x00" in line or "\r" in line:
+                return ()
+            if line.startswith("\t"):
+                if current is None:
+                    return ()
+                rules[current][1].append(line[1:])
+                continue
+            line = line.lstrip(" \t")
+            if not line or line.startswith("#"):
+                continue
+            if "\\" in line or "#" in line:
+                return ()
+            if assignment := _MAKE_ASSIGNMENT.fullmatch(line):
+                name, operator, value = assignment.groups()
+                if name in _MAKE_CONTROL_VARIABLES or "$" in _MAKE_REFERENCE.sub("", value):
+                    return ()
+                variables[name] = (value, True) if operator == "=" else (expand(value, {}), False)
+                current = None
+                continue
+            name, separator, prerequisites = line.rstrip(" \t").partition(":")
+            parts = prerequisites.split()
+            if not separator or any(_MAKE_WORD.fullmatch(part) is None for part in parts):
+                return ()
+            if name == ".PHONY":
+                phony.update(parts)
+                current = None
+                continue
+            if (
+                _MAKE_WORD.fullmatch(name) is None
+                or name.startswith(".")
+                or name in {"Makefile", "makefile", "GNUmakefile"}
+                or name in rules
+                or len(rules) >= constants.MAX_COMMAND_PATH_COUNT
+            ):
+                return ()
+            current = name
+            rules[name] = (tuple(parts), [])
+
+        return tuple(commands) if visit(target) else ()
+    except KeyError, ValueError:
+        return ()
 
 
 def _read_workspace_file(

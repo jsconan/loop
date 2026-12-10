@@ -3638,7 +3638,7 @@ def test_makefile_candidate_already_in_system_scope_needs_no_extra_grant(tmp_pat
 def test_makefile_candidate_requests_scoped_authority_in_original_call(
     tmp_path, monkeypatch, decision, policy_case, command
 ):
-    """Makefile scope needs one approval unless a customized legacy ceiling needs review."""
+    """An expanded tool still needs scope approval and review of customized legacy ceilings."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     if policy_case != "new":
@@ -3651,7 +3651,7 @@ def test_makefile_candidate_requests_scoped_authority_in_original_call(
         )
         policy.write_text(payload, encoding="utf-8")
     (workspace / "Makefile").write_text(
-        ".PHONY: test\ntest:\n\tfixture-tool run\n", encoding="utf-8"
+        "TOOL := fixture-tool\n.PHONY: test\ntest:\n\t$(TOOL) $@\n", encoding="utf-8"
     )
     installation = tmp_path / "installation"
     installation.mkdir()
