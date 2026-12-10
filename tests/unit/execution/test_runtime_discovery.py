@@ -7,6 +7,7 @@ import pytest
 
 from loop.execution import runtime_discovery
 from loop.execution.runtime_discovery import (
+    MakefileDiscovery,
     discover_makefile_commands,
     discover_scratch_shell_source,
     selected_workspace_executable,
@@ -18,6 +19,15 @@ from loop.permissions import CommandInspection
 def _allow_read(_path):
     """Allow synthetic discovery fixtures to be read by the planner."""
     return True
+
+
+def _select_make(name, *_args):
+    """Supply a platform-independent system make selection for parser cases."""
+    spelling = Path(name)
+    if spelling.name != "make":
+        return None
+    system_make = Path("/usr/bin/make")
+    return (spelling if spelling.is_absolute() else system_make, system_make)
 
 
 @pytest.fixture
@@ -293,7 +303,12 @@ def test_scratch_script_shell_audit_veto_propagates(tmp_path):
         )
 
 
-def test_makefile_discovers_only_selected_literal_phony_recipes(project, monkeypatch):
+@pytest.mark.parametrize(
+    ("launcher", "spelling"), [("make", "/usr/bin/make"), ("/bin/make", "/bin/make")]
+)
+def test_makefile_discovers_only_selected_literal_phony_recipes(
+    project, monkeypatch, launcher, spelling
+):
     """A simple selected build and its prerequisites suggest their literal commands."""
     workspace = project
     (workspace / "Makefile").write_text(
@@ -303,21 +318,16 @@ def test_makefile_discovers_only_selected_literal_phony_recipes(project, monkeyp
         "unused:\n\tother-tool run\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        runtime_discovery, "_system_make_selected", lambda name, *_: Path(name).name == "make"
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
+
+    result = discover_makefile_commands(
+        f"{launcher} test", workspace, workspace, "/usr/bin", may_read=_allow_read
     )
 
-    assert discover_makefile_commands(
-        "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
-    ) == (
-        "fixture-tool check",
-        "PYTHONDONTWRITEBYTECODE=1 fixture-tool run tests",
-    )
-    assert discover_makefile_commands(
-        "/bin/make test", workspace, workspace, "/usr/bin", may_read=_allow_read
-    ) == (
-        "fixture-tool check",
-        "PYTHONDONTWRITEBYTECODE=1 fixture-tool run tests",
+    assert result == MakefileDiscovery(
+        launcher,
+        (Path(spelling), Path("/usr/bin/make")),
+        ("fixture-tool check", "PYTHONDONTWRITEBYTECODE=1 fixture-tool run tests"),
     )
 
 
@@ -335,13 +345,13 @@ def test_makefile_expands_recipe_variables_in_make_order(project, monkeypatch):
         "unused:\n\t$(shell something-unknown)\n"
         "TOOL = selected-tool\n"
     )
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_args: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
 
     result = discover_makefile_commands(
         "make build", project, project, "/usr/bin", may_read=_allow_read
     )
 
-    assert result == (
+    assert result.recipes == (
         "initial-tool 'two words' check",
         "selected-tool build 'check check check check build check'",
     )
@@ -354,7 +364,7 @@ def test_unreadable_makefile_cannot_supply_candidate_commands(
     """A denied recipe cannot contribute commands before or after descriptor binding."""
     makefile = project / "Makefile"
     makefile.write_text(".PHONY: test\ntest:\n\tfixture-tool check\n")
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_args: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
     decisions = iter((withdraw_after_selection, False))
 
     def may_read(path):
@@ -364,7 +374,7 @@ def test_unreadable_makefile_cannot_supply_candidate_commands(
 
     assert (
         discover_makefile_commands("make test", project, project, "/usr/bin", may_read=may_read)
-        == ()
+        is None
     )
 
 
@@ -372,18 +382,19 @@ def test_makefile_discovers_quoted_parentheses_but_not_shell_operators(project, 
     """Quoted interpreter arguments remain literal while shell grouping stays ambiguous."""
     workspace = project
     makefile = workspace / "Makefile"
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_args: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
     recipe = './.venv/bin/python -c "print(1)"'
     makefile.write_text(f".PHONY: test\ntest:\n\t{recipe}\n")
-    assert discover_makefile_commands(
+    result = discover_makefile_commands(
         "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
-    ) == (recipe,)
+    )
+    assert result.recipes == (recipe,)
     makefile.write_text(".PHONY: test\ntest:\n\t(fixture-tool)\n")
     assert (
         discover_makefile_commands(
             "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
         )
-        == ()
+        is None
     )
 
 
@@ -412,12 +423,11 @@ def test_makefile_discovery_understands_shell_structure(project, monkeypatch, so
     """A fixed initial build retains its tool selection in a simple shell command list."""
     workspace = project
     (workspace / "Makefile").write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
-    monkeypatch.setattr(
-        runtime_discovery, "_system_make_selected", lambda name, *_: Path(name).name == "make"
-    )
-    assert discover_makefile_commands(
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
+    result = discover_makefile_commands(
         source, workspace, workspace, "/usr/bin", may_read=_allow_read
-    ) == ("fixture-tool",)
+    )
+    assert result.recipes == ("fixture-tool",)
 
 
 @pytest.mark.parametrize(
@@ -433,6 +443,8 @@ def test_makefile_discovery_understands_shell_structure(project, monkeypatch, so
         "MFLAGS=-n make test",
         "MAKEFILES=extra.mk make test",
         "MAKEFILES=$OTHER make test",
+        "BASH_ENV=fixture make test",
+        "VPATH=elsewhere make test",
         'MAKEFLAGS="$LOOP_OUTPUT_DIR/default" make test',
         'PATH="$LOOP_OUTPUT_DIR" make test',
         "OUT=$LOOP_OUTPUT_DIR/result make test",
@@ -468,22 +480,25 @@ def test_makefile_discovery_preserves_ambiguous_shell_selection(project, monkeyp
     """Unknown working directories, arguments and PATH changes do not infer build tools."""
     workspace = project
     (workspace / "Makefile").write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
     assert not discover_makefile_commands(
         source, workspace, workspace, "/usr/bin", may_read=_allow_read
     )
 
 
-@pytest.mark.parametrize("name", ["MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES"])
+@pytest.mark.parametrize(
+    "name", ["MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES", "BASH_ENV", "VPATH"]
+)
 def test_makefile_discovery_ignores_uninherited_host_make_controls(project, monkeypatch, name):
     """Host make settings are not inherited by the sandboxed command."""
     workspace = project
     (workspace / "Makefile").write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
     monkeypatch.setenv(name, "configured")
-    assert discover_makefile_commands(
+    result = discover_makefile_commands(
         "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
-    ) == ("fixture-tool",)
+    )
+    assert result.recipes == ("fixture-tool",)
     assert not discover_makefile_commands(
         "make test",
         workspace,
@@ -550,14 +565,29 @@ def test_makefile_discovery_declines_ambiguous_selection(project, monkeypatch, s
     """Options, dynamic recipes and ambiguous rule graphs cannot suggest tool authority."""
     workspace = project
     (workspace / "Makefile").write_text(makefile, encoding="utf-8")
-    monkeypatch.setattr(
-        runtime_discovery, "_system_make_selected", lambda name, *_: Path(name).name == "make"
-    )
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
 
     assert (
         discover_makefile_commands(source, workspace, workspace, "/usr/bin", may_read=_allow_read)
-        == ()
+        is None
     )
+
+
+@pytest.mark.parametrize("separator", ["\v", "\f", "\N{NO-BREAK SPACE}"])
+def test_makefile_discovery_preserves_make_prerequisite_boundaries(project, monkeypatch, separator):
+    """Treat only spaces and tabs as separators between literal prerequisite names."""
+    (project / "Makefile").write_text(
+        f".PHONY: build first second\nbuild: first{separator}second\n"
+        "first:\n\tfirst-tool\nsecond:\n\tsecond-tool\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
+
+    result = discover_makefile_commands(
+        "make build", project, project, "/usr/bin", may_read=_allow_read
+    )
+
+    assert not result
 
 
 @pytest.mark.parametrize(
@@ -588,7 +618,7 @@ def test_makefile_discovery_declines_ambiguous_expansions(
 ):
     """Dynamic values or changes to make and shell lookup supply no recipe hints."""
     (project / "Makefile").write_text(f"{definitions}.PHONY: build\nbuild:\n\t{recipe}\n")
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_args: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
 
     result = discover_makefile_commands(
         "TOOL=external-tool make build",
@@ -599,7 +629,7 @@ def test_makefile_discovery_declines_ambiguous_expansions(
         environment_names={"TOOL"},
     )
 
-    assert result == ()
+    assert result is None
 
 
 @pytest.mark.parametrize("value", ["", "fixture-tool"])
@@ -610,13 +640,13 @@ def test_makefile_expansion_bounds_repeated_references(project, monkeypatch, val
         reference = f"$(V{level - 1})"
         definitions.append(f"V{level} = {reference}{reference}\n")
     (project / "Makefile").write_text("".join(definitions) + ".PHONY: test\ntest:\n\ttool $(V20)\n")
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_args: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
 
     result = discover_makefile_commands(
         "make test", project, project, "/usr/bin", may_read=_allow_read
     )
 
-    assert result == ()
+    assert result is None
 
 
 def test_makefile_discovery_refuses_unbounded_selected_recipes(project, monkeypatch):
@@ -627,13 +657,13 @@ def test_makefile_discovery_refuses_unbounded_selected_recipes(project, monkeypa
         + "\tfixture-tool\n" * (runtime_discovery.constants.MAX_COMMAND_PATH_COUNT + 1),
         encoding="utf-8",
     )
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
 
     assert (
         discover_makefile_commands(
             "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
         )
-        == ()
+        is None
     )
 
 
@@ -667,7 +697,10 @@ def test_makefile_discovery_binds_system_make_and_workspace(project, monkeypatch
         "/usr/bin/make test", workspace, cwd, "/usr/bin", may_read=_allow_read
     )
 
-    assert result == (("fixture-tool",) if case == "selected" else ())
+    if case == "selected":
+        assert result == MakefileDiscovery("/usr/bin/make", resolver, ("fixture-tool",))
+    else:
+        assert result is None
 
 
 def test_makefile_discovery_rejects_higher_priority_makefile(project, monkeypatch):
@@ -675,13 +708,13 @@ def test_makefile_discovery_rejects_higher_priority_makefile(project, monkeypatc
     workspace = project
     (workspace / "Makefile").write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
     (workspace / "GNUmakefile").write_text("test:\n\tother-tool\n")
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
 
     assert (
         discover_makefile_commands(
             "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
         )
-        == ()
+        is None
     )
 
 
@@ -691,7 +724,7 @@ def test_makefile_discovery_rejects_unstable_inputs(project, monkeypatch, fault)
     workspace = project
     makefile = workspace / "Makefile"
     makefile.write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
     if fault == "inaccessible":
         original_stat = Path.lstat
 
@@ -724,7 +757,7 @@ def test_makefile_discovery_refuses_unverifiable_alternate(project, monkeypatch)
     workspace = project
     (workspace / "Makefile").write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
     original_exists = runtime_discovery._exists
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
     monkeypatch.setattr(
         runtime_discovery,
         "_exists",
@@ -740,7 +773,7 @@ def test_makefile_discovery_refuses_unverifiable_alternate(project, monkeypatch)
         discover_makefile_commands(
             "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
         )
-        == ()
+        is None
     )
 
 
@@ -751,12 +784,12 @@ def test_makefile_discovery_refuses_shared_inode_and_propagates_open_veto(projec
     makefile.write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
     hardlink = workspace / "shared"
     os.link(makefile, hardlink)
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
     assert (
         discover_makefile_commands(
             "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
         )
-        == ()
+        is None
     )
     hardlink.unlink()
 
@@ -782,14 +815,14 @@ def test_makefile_discovery_does_not_read_private_workspace_directories(
     (private / "Makefile").write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
     alias = workspace / "alias"
     alias.symlink_to(private, target_is_directory=True)
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
 
     for cwd in (private, alias.resolve()):
         assert (
             discover_makefile_commands(
                 "make test", workspace, cwd, "/usr/bin", may_read=_allow_read
             )
-            == ()
+            is None
         )
 
 
@@ -798,12 +831,12 @@ def test_makefile_discovery_rejects_non_utf8_and_supports_shared_dependencies(pr
     workspace = project
     makefile = workspace / "Makefile"
     makefile.write_bytes(b"\xff")
-    monkeypatch.setattr(runtime_discovery, "_system_make_selected", lambda *_: True)
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
     assert (
         discover_makefile_commands(
             "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
         )
-        == ()
+        is None
     )
     makefile.write_text(
         "# comment\n\n.PHONY: test one two shared\n"
@@ -813,9 +846,10 @@ def test_makefile_discovery_rejects_non_utf8_and_supports_shared_dependencies(pr
         "shared:\n\ttask-shared\n"
     )
 
-    assert discover_makefile_commands(
+    result = discover_makefile_commands(
         "make test", workspace, workspace, "/usr/bin", may_read=_allow_read
-    ) == (
+    )
+    assert result.recipes == (
         "task-shared",
         "task-one",
         "task-two",

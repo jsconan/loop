@@ -1269,25 +1269,24 @@ class CommandExecutionService:
                 raise ValueError("Executable alias changed; look up the tool again.") from exc
         return tuple(item.path for item in identities)
 
-    def _automatic_tool_grants(
+    def _discover_tool_grants(
         self,
         context: ToolContext,
         names: tuple[str, ...],
         workspace: Path,
-        cwd: Path | None = None,
+        cwd: Path,
+        path_value: str,
         *,
         policy_reads: tuple[Path, ...] = (),
-    ) -> tuple[ExecutableGrant, ...]:
-        """Bind verified managed tools named by a shell command."""
-        working_directory = cwd or workspace
-        grants: list[ExecutableGrant] = []
-        path_value = _sandbox_search_path(context)
+    ) -> dict[str, ExecutableGrant]:
+        """Find a single candidate grant for each directly or indirectly selected tool."""
+        grants = {}
         bound_workspace = workspace if context.instructions_manager is not None else None
-        for name in list(dict.fromkeys(names))[: constants.MAX_COMMAND_PATH_COUNT]:
+        for name in dict.fromkeys(names):
             if "/" in name or name in {".", ".."}:
                 continue
             try:
-                match = resolve_host_executable(name, path_value, working_directory)
+                match = resolve_host_executable(name, path_value, cwd)
             except ValueError:
                 continue
             if match is None:
@@ -1296,15 +1295,15 @@ class CommandExecutionService:
                 context,
                 name,
                 path_value,
-                working_directory,
+                cwd,
                 bound_workspace,
                 match=match,
                 optional_metadata=True,
                 policy_reads=policy_reads,
             )
-            if grant is not None and grant.managed_package:
-                grants.append(grant)
-        return tuple(grants)
+            if grant is not None:
+                grants[name] = grant
+        return grants
 
     def _sandbox_path_reads(
         self,
@@ -2880,7 +2879,7 @@ class CommandExecutionService:
                 if context.instructions_manager is not None
                 else context.permission_manager.temporary_directory
             )
-            trusted_system_path = getattr(type(self._backend), "trusted_system_path", None)
+            trusted_system_path = _backend_method(self._backend, "trusted_system_path")
 
             def may_read_project(path: Path) -> bool:
                 """Apply current command read policy to an advisory workspace inspection."""
@@ -2897,7 +2896,7 @@ class CommandExecutionService:
                     scratch,
                     command_cwd,
                     path_value,
-                    lambda path: trusted_system_path(self._backend, path),
+                    trusted_system_path,
                     may_read=lambda path: context.permission_manager.can_inspect_command_path(
                         context.tool_name,
                         scratch,
@@ -2905,7 +2904,7 @@ class CommandExecutionService:
                         directory=False,
                     ),
                 )
-                if prelaunch_failure is None and callable(trusted_system_path)
+                if prelaunch_failure is None and trusted_system_path is not None
                 else None
             )
             if scratch_source is not None:
@@ -2956,11 +2955,9 @@ class CommandExecutionService:
                     eligible_executables = combined
                 else:
                     scratch_source = scratch_analysis = None
-            make_source = child_source or discovery_source
-            make_analysis = child_analysis or discovery_analysis
-            make_recipes = (
+            make_discovery = (
                 discover_makefile_commands(
-                    make_source,
+                    child_source or discovery_source,
                     workspace,
                     command_cwd,
                     path_value,
@@ -2968,47 +2965,34 @@ class CommandExecutionService:
                     environment_names=configured_environment,
                 )
                 if prelaunch_failure is None
-                else ()
+                else None
             )
-            selected_make = (Path("/"), Path("/"))
-            if make_recipes:
-                make_name = make_analysis.executables[0]
-                selection = _selected_executable(make_name, path_value, command_cwd)
-                if (
-                    selection is None
-                    or selection[1] != Path("/usr/bin/make").resolve()
-                    or not callable(trusted_system_path)
-                    or not trusted_system_path(self._backend, selection[0])
-                    or not trusted_system_path(self._backend, selection[1])
+            make_recipes = ()
+            if make_discovery is not None and trusted_system_path is not None:
+                make_name, selection, recipes = make_discovery
+                if _selected_executable(make_name, path_value, command_cwd) == selection and all(
+                    trusted_system_path(path) for path in selection
                 ):
-                    make_recipes = ()
-                else:
-                    selected_make = selection
+                    make_recipes = recipes
             make_identity = ()
             if make_recipes and "/" not in make_name:
                 try:
-                    entries = tuple(Path(item) for item in path_value.split(os.pathsep) if item)
-                    if (
-                        len(entries) != len(path_value.split(os.pathsep))
-                        or any(not path.is_absolute() or ".." in path.parts for path in entries)
-                        or not trusted_system_path(
-                            self._backend, selected_make[0].parent, directory=True
-                        )
+                    entries = tuple(Path(item) for item in path_value.split(os.pathsep))
+                    if any(not path.is_absolute() or ".." in path.parts for path in entries) or (
+                        not trusted_system_path(selection[0].parent, directory=True)
                     ):
                         make_recipes = ()
                     else:
                         for path in entries:
                             path.resolve()
-                        details = selected_make[1].stat()
-                        make_identity = (
-                            (make_name, *selected_make, details.st_dev, details.st_ino),
-                        )
+                        details = selection[1].stat()
+                        make_identity = ((make_name, *selection, details.st_dev, details.st_ino),)
                 except OSError, RuntimeError, ValueError:
                     make_recipes = ()
             make_analyses = tuple(
                 context.permission_manager.analyze_command(recipe) for recipe in make_recipes
             )
-            make_names = tuple(
+            indirect_names = tuple(
                 dict.fromkeys(
                     (
                         *(
@@ -3029,8 +3013,8 @@ class CommandExecutionService:
                     )
                 )
             )
-            if len(make_names) > constants.MAX_COMMAND_PATH_COUNT:
-                make_names = ()
+            if len(indirect_names) > constants.MAX_COMMAND_PATH_COUNT:
+                indirect_names = ()
                 make_recipes = ()
                 prelaunch_failure = CommandProcessResult(
                     SandboxOutcome.UNSUPPORTED,
@@ -3098,14 +3082,12 @@ class CommandExecutionService:
             selected_system_roots = getattr(self._backend, "system_read_roots", ())
             if not isinstance(selected_system_roots, tuple):
                 selected_system_roots = ()
-            if callable(trusted_system_path):
-                for name in make_names:
+            if trusted_system_path is not None:
+                for name in indirect_names:
                     selection = _selected_executable(name, path_value, command_cwd)
                     if selection is not None:
                         try:
-                            trusted = all(
-                                trusted_system_path(self._backend, path) for path in selection
-                            )
+                            trusted = all(trusted_system_path(path) for path in selection)
                         except OSError, ValueError:
                             trusted = False
                         if trusted:
@@ -3130,12 +3112,12 @@ class CommandExecutionService:
                             ):
                                 system_make_names.append(candidate)
                             elif "/" in name:
-                                checker = getattr(
-                                    type(self._backend), "system_executable_requires_alias", None
+                                checker = _backend_method(
+                                    self._backend, "system_executable_requires_alias"
                                 )
                                 try:
-                                    requires_alias = callable(checker) and checker(
-                                        self._backend, *selection, workspace, manual_reads
+                                    requires_alias = checker is not None and checker(
+                                        *selection, workspace, manual_reads
                                     )
                                 except OSError, ValueError:
                                     requires_alias = True
@@ -3151,7 +3133,7 @@ class CommandExecutionService:
                 len(dict.fromkeys((*eligible_executables, *system_make_names)))
                 > constants.MAX_COMMAND_PATH_COUNT
             ):
-                make_names = ()
+                indirect_names = ()
                 make_recipes = ()
                 system_make_names = []
                 prelaunch_failure = CommandProcessResult(
@@ -3195,41 +3177,29 @@ class CommandExecutionService:
             )
             if scope_policy_revision is None and policy_reads:
                 scope_policy_revision = path_policy_revision
-            direct_grants = self._automatic_tool_grants(
+            direct_tool_names = eligible_executables[: constants.MAX_COMMAND_PATH_COUNT]
+            discovered_grants = self._discover_tool_grants(
                 context,
-                eligible_executables,
+                (*direct_tool_names, *indirect_names),
                 workspace,
                 command_cwd,
+                path_value,
                 policy_reads=policy_reads,
             )
-            make_grants = []
-            for name in make_names:
-                if "/" in name:
-                    continue
-                try:
-                    match = resolve_host_executable(name, path_value, command_cwd)
-                except ValueError:
-                    continue
-                if match is None:
-                    continue
-                _, grant = self._discover_executable(
-                    context,
-                    name,
-                    path_value,
-                    command_cwd,
-                    workspace if context.instructions_manager is not None else None,
-                    match=match,
-                    optional_metadata=True,
-                    policy_reads=policy_reads,
-                )
-                if grant is not None:
-                    make_grants.append(grant)
+            indirect_grants = tuple(
+                discovered_grants[name] for name in indirect_names if name in discovered_grants
+            )
             grants = tuple(
                 dict.fromkeys(
                     (
                         *explicit_grants.values(),
-                        *direct_grants,
-                        *make_grants,
+                        *(
+                            grant
+                            for name in direct_tool_names
+                            if (grant := discovered_grants.get(name)) is not None
+                            and grant.managed_package
+                        ),
+                        *indirect_grants,
                     )
                 )
             )
@@ -3523,7 +3493,7 @@ class CommandExecutionService:
                 selected_links = {
                     link
                     for link, _, _ in _executable_directory_links(
-                        (*selected_alias_names, *make_names, *script_discovery.interpreters),
+                        (*selected_alias_names, *indirect_names, *script_discovery.interpreters),
                         path_value,
                         command_cwd,
                     )
@@ -3568,7 +3538,7 @@ class CommandExecutionService:
                 read_context = (
                     f"{read_context}; identified executable folder, including neighboring files"
                 )
-            if make_grants:
+            if indirect_grants:
                 detail = "identified indirect tool folder, including neighboring files"
                 read_context = f"{read_context}; {detail}" if read_context else f"Read {detail}"
             selected_identities = tuple(
@@ -3841,8 +3811,8 @@ class CommandExecutionService:
                     selected = _selected_executable(argv[0], path_value, command_cwd)
                     return (
                         selected is not None
-                        and callable(trusted_system_path)
-                        and all(trusted_system_path(self._backend, path) for path in selected)
+                        and trusted_system_path is not None
+                        and all(trusted_system_path(path) for path in selected)
                     )
 
                 candidate = context.permission_manager.prepare_sandbox_workspace_writes(

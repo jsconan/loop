@@ -18,6 +18,7 @@ from loop.execution import facade as execution_facade
 from loop.execution import jobs as command_jobs
 from loop.execution.facade import _automatic_executable_identities
 from loop.execution.jobs import CommandJob
+from loop.execution.runtime_discovery import MakefileDiscovery
 from loop.execution.sandbox import (
     CommandProcessResult,
     SandboxCapability,
@@ -3536,24 +3537,13 @@ def test_unavailable_executable_link_does_not_create_a_scope(tmp_path, monkeypat
     assert tuple(execution_facade._executable_directory_links(("fixture",), "", tmp_path)) == ()
 
 
-def test_unavailable_managed_executable_does_not_create_a_grant(tmp_path, monkeypatch):
-    """An unusable host lookup cannot create automatic read authority."""
-    service = CommandExecutionService(Mock(), Mock())
-    monkeypatch.setattr(service, "_discover_executable", Mock(side_effect=ValueError("gone")))
-
-    assert (
-        service._automatic_tool_grants(ToolContext(None, "run_command"), ("fixture",), tmp_path)
-        == ()
-    )
-
-
-def test_invalid_automatic_tool_name_does_not_create_a_grant(tmp_path, monkeypatch):
-    """A shell command that is not a valid lookup name does not infer installed authority."""
+@pytest.mark.parametrize("command", ["@fixture", "unavailable-fixture"])
+def test_unavailable_direct_tool_does_not_create_a_grant(tmp_path, monkeypatch, command):
+    """An invalid or absent executable name supplies no automatic read authority."""
     monkeypatch.setenv("PATH", str(tmp_path))
     backend = Mock()
     backend.system_read_roots = ()
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
-    command = "@fixture"
     context = ToolContext(
         Mock(),
         "run_command",
@@ -3585,8 +3575,10 @@ def test_makefile_candidate_already_in_system_scope_needs_no_extra_grant(tmp_pat
     executable.write_text("fixture")
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(tools))
+    make = Path("/usr/bin/make")
+    discovery = MakefileDiscovery(str(make), (make, make.resolve()), ("fixture-tool",))
     monkeypatch.setattr(
-        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: ("fixture-tool",)
+        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: discovery
     )
     original_selection = execution_facade._selected_executable
 
@@ -3603,7 +3595,7 @@ def test_makefile_candidate_already_in_system_scope_needs_no_extra_grant(tmp_pat
         type(backend), "trusted_system_path", lambda *_args, **_kw: True, raising=False
     )
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
-    command = "/usr/bin/make test"
+    command = f"{make} test"
     context = ToolContext(
         Mock(),
         "run_command",
@@ -3633,12 +3625,13 @@ def test_makefile_candidate_already_in_system_scope_needs_no_extra_grant(tmp_pat
         "/usr/bin/make test",
         "/usr/bin/make test 2>&1 | tail -200",
         'REPORT="$LOOP_OUTPUT_DIR/report" /usr/bin/make test',
+        "/usr/bin/make test && fixture-tool",
     ],
 )
 def test_makefile_candidate_requests_scoped_authority_in_original_call(
     tmp_path, monkeypatch, decision, policy_case, command
 ):
-    """An expanded tool still needs scope approval and review of customized legacy ceilings."""
+    """One tool lookup prepares the required approval even when a command names the tool twice."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     if policy_case != "new":
@@ -3659,9 +3652,6 @@ def test_makefile_candidate_requests_scoped_authority_in_original_call(
     tool.write_text("fixture", encoding="utf-8")
     tool.chmod(0o755)
     monkeypatch.setenv("PATH", str(installation))
-    monkeypatch.setattr(
-        "loop.execution.runtime_discovery._system_make_selected", lambda *_args: True
-    )
     backend = Mock()
     backend.system_read_roots = ()
     monkeypatch.setattr(
@@ -3693,6 +3683,7 @@ def test_makefile_candidate_requests_scoped_authority_in_original_call(
 
     result = CommandExecutionService(backend, Mock()).run_command(context, command)
 
+    backend.installed_tool_roots.assert_called_once_with(tool)
     assert interaction.prompt.call_count == (2 if policy_case == "custom_saved" else 1)
     if policy_case == "custom_saved":
         assert interaction.prompt.call_args_list[0].kwargs["index"] == {
@@ -3860,9 +3851,6 @@ def test_repeated_make_recipes_share_bounded_workspace_script_discovery(tmp_path
         script.write_text(f"#!/bin/sh\nexec {child}\n")
         script.chmod(0o755)
     (workspace / "Makefile").write_text(".PHONY: test\ntest:\n" + "\t./fixture-0\n" * 96)
-    monkeypatch.setattr(
-        "loop.execution.runtime_discovery._system_make_selected", lambda *_args: True
-    )
     inspected = []
     original_lstat = Path.lstat
 
@@ -3916,6 +3904,9 @@ def test_unavailable_backend_does_not_request_makefile_candidates(tmp_path, monk
     )
     backend = Mock()
     backend.system_read_roots = ()
+    monkeypatch.setattr(
+        type(backend), "trusted_system_path", lambda *_args, **_kwargs: True, raising=False
+    )
     backend.capability_failure.return_value = CommandProcessResult(
         SandboxOutcome.INVALID, detail="fixture unavailable"
     )
@@ -4028,6 +4019,7 @@ def test_makefile_discovery_binds_bare_make_path_precedence(tmp_path, monkeypatc
     [
         "missing-selection",
         "changed-selection",
+        "changed-spelling",
         "untrusted-file",
         "untrusted-alias",
         "relative-path",
@@ -4077,8 +4069,10 @@ def test_makefile_discovery_falls_back_without_unrelated_authority(tmp_path, mon
         recipes = tuple(f"sh -c candidate-{number}" for number in range(128))
     elif case == "combined-identity-limit":
         recipes = tuple(f"tool-{number}" for number in range(128))
+    spelling = Path("/bin/make") if case == "unlisted-path" else Path("/usr/bin/make")
+    discovery = MakefileDiscovery("make", (spelling, make), recipes)
     monkeypatch.setattr(
-        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: recipes
+        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: discovery
     )
     backend = Mock()
     backend.system_read_roots = (Path("/usr/bin"),)
@@ -4107,7 +4101,7 @@ def test_makefile_discovery_falls_back_without_unrelated_authority(tmp_path, mon
         selected = None
     elif case == "changed-selection":
         selected = (Path("/usr/bin/make"), workspace / "changed")
-    elif case == "unlisted-path":
+    elif case in {"unlisted-path", "changed-spelling"}:
         selected = (Path("/bin/make"), make)
     alternative = workspace / "alternative"
     if case in {
@@ -4266,10 +4260,11 @@ def test_system_alias_preflight_uses_the_same_requested_roots(tmp_path, monkeypa
     )
     checker = Mock(return_value=False)
     monkeypatch.setattr(type(backend), "system_executable_requires_alias", checker, raising=False)
-    monkeypatch.setattr(
-        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: ("/usr/bin/awk",)
-    )
     make = Path("/usr/bin/make").resolve()
+    discovery = MakefileDiscovery("make", (Path("/usr/bin/make"), make), ("/usr/bin/awk",))
+    monkeypatch.setattr(
+        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: discovery
+    )
 
     def select(name, *_args):
         """Keep the absolute system selection distinct from the unavailable PATH name."""

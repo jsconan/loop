@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 import stat
 from collections.abc import Callable, Collection
 from itertools import islice
@@ -37,21 +36,26 @@ _MAKE_REFERENCE = re.compile(
     rf"\$(?:\(({_MAKE_REFERENCE_NAME})\)|\{{({_MAKE_REFERENCE_NAME})\}}|({_MAKE_AUTOMATIC}))"
 )
 _MAKE_ASSIGNMENT = re.compile(rf"({_MAKE_VARIABLE})[ \t]*(:=|=)[ \t]*(.*)")
-_MAKE_CONTROL_ENVIRONMENT = frozenset({"MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES"})
-_MAKE_CONTROL_VARIABLES = _MAKE_CONTROL_ENVIRONMENT | {
-    "BASHOPTS",
-    "BASH_ENV",
-    "ENV",
-    "GPATH",
-    "IFS",
-    "MAKE",
-    "MAKELEVEL",
-    "MAKEOVERRIDES",
-    "PATH",
-    "SHELL",
-    "SHELLOPTS",
-    "VPATH",
-}
+_MAKE_CONTROL_VARIABLES = frozenset(
+    {
+        "BASHOPTS",
+        "BASH_ENV",
+        "ENV",
+        "GNUMAKEFLAGS",
+        "GPATH",
+        "IFS",
+        "MAKE",
+        "MAKEFILES",
+        "MAKEFLAGS",
+        "MAKELEVEL",
+        "MAKEOVERRIDES",
+        "MFLAGS",
+        "PATH",
+        "SHELL",
+        "SHELLOPTS",
+        "VPATH",
+    }
+)
 _REQUEST_PATH_NAMES = (
     f"{OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}|{TMPDIR_ENVIRONMENT_VARIABLE}|"
     f"{WORKSPACE_ROOT_ENVIRONMENT_VARIABLE}"
@@ -77,6 +81,20 @@ class WorkspaceExecutableLink(NamedTuple):
     resolved: Path
     device: int
     inode: int
+
+
+class MakefileDiscovery(NamedTuple):
+    """Keep recipe hints with the launcher that justified inspecting the Makefile.
+
+    Args:
+        executable (str): Literal system make command as written.
+        selection (tuple[Path, Path]): Selected launcher path and canonical executable.
+        recipes (tuple[str, ...]): Supported recipe commands in prerequisite order.
+    """
+
+    executable: str
+    selection: tuple[Path, Path]
+    recipes: tuple[str, ...]
 
 
 def linked_project_installations(
@@ -539,13 +557,15 @@ def discover_scratch_shell_source(
         return None
 
 
-def _system_make_selected(name: str, path_value: str, cwd: Path) -> bool:
-    """Require PATH to select the platform's original system make executable."""
+def _select_system_make(name: str, path_value: str, cwd: Path) -> tuple[Path, Path] | None:
+    """Find the selected executable if it resolves to the platform's system make."""
     try:
         selected = resolve_selected_executable(name, path_value, cwd)
-        return selected is not None and selected[1] == Path("/usr/bin/make").resolve(strict=True)
+        if selected is not None and selected[1] == Path("/usr/bin/make").resolve(strict=True):
+            return selected
     except OSError, RuntimeError, ValueError:
-        return False
+        pass
+    return None
 
 
 def _makefile_shadowed(cwd: Path) -> bool:
@@ -581,7 +601,7 @@ def discover_makefile_commands(
     *,
     may_read: Callable[[Path], bool],
     environment_names: Collection[str] = (),
-) -> tuple[str, ...]:
+) -> MakefileDiscovery | None:
     """Suggest statically expanded recipes from a narrowly recognized system make invocation.
 
     Args:
@@ -590,18 +610,22 @@ def discover_makefile_commands(
         cwd (Path): Canonical directory in which make will run.
         path_value (str): Inherited PATH used to identify the selected make executable.
         may_read (Callable[[Path], bool]): Apply current policy before reading the recipe.
-        environment_names (Collection[str]): Variables declared in the command environment.
+        environment_names (Collection[str]): Variables added to the command environment,
+            excluding the separately bound PATH.
 
     Returns:
-        tuple[str, ...]: Candidate recipes in prerequisite order. Simple local assignments
-            and known automatic variables are expanded for discovery only. An empty tuple
-            means there are no supported candidates.
+        MakefileDiscovery | None: Selected system launcher and candidate recipes, or None
+            when selection is ambiguous or there are no supported candidates. Simple local
+            assignments and known automatic variables are expanded for discovery only.
+
+    Raises:
+        PermissionError: An access check vetoes opening the selected makefile.
     """
-    if not _MAKE_CONTROL_ENVIRONMENT.isdisjoint(environment_names):
-        return ()
+    if not _MAKE_CONTROL_VARIABLES.isdisjoint(environment_names):
+        return None
     source = workspace_command_source(source, workspace, cwd)
     if len(source) > 2 * constants.MAX_COMMAND_PATH_LENGTH or "\r" in source:
-        return ()
+        return None
     try:
         inspection = CommandInspection()
         tokens = shell_tokens(source)
@@ -631,22 +655,22 @@ def discover_makefile_commands(
                             or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token.value) is not None
                         )
                     ):
-                        return ()
+                        return None
                     else:
                         expecting_command = False
                 if expecting_command:
-                    return ()
+                    return None
             else:
                 following = next((token for token in remainder if token.value != "\n"), None)
                 if following is None:
                     if separator in {"&&", "||"}:
-                        return ()
+                        return None
                 elif (
                     following.operator
                     or following.raw in CommandInspection.SHELL_KEYWORDS
                     or not literal_shell_word(following.raw)
                 ):
-                    return ()
+                    return None
             source = source[: tokens[boundary].start]
             tokens = tokens[:boundary]
         analysis = inspection.analyze(source)
@@ -662,10 +686,10 @@ def discover_makefile_commands(
                     else tokens[index + 1].value != "/dev/null"
                 )
             ):
-                return ()
+                return None
         words, _ = inspection.strip_redirections(tokens, ())
     except ValueError:
-        return ()
+        return None
     arguments = analysis.first_executable_arguments
     if (
         not analysis.executables
@@ -676,21 +700,26 @@ def discover_makefile_commands(
         or len(words) < 2
         or words[-2].value != analysis.executables[0]
         or words[-1].value != arguments[0]
-        or any(not _make_assignment_is_static(word.raw) for word in words[:-2])
-        or any(word.value.partition("=")[0] in _MAKE_CONTROL_ENVIRONMENT for word in words[:-2])
+        or any(
+            word.value.partition("=")[0] in _MAKE_CONTROL_VARIABLES
+            or not _make_assignment_is_static(word.raw)
+            for word in words[:-2]
+        )
         or arguments[0].startswith("-")
         or _MAKE_WORD.fullmatch(arguments[0]) is None
         or not cwd.is_relative_to(workspace)
         or is_protected_external_read(cwd.relative_to(workspace))
-        or not _system_make_selected(analysis.executables[0], path_value, cwd)
+        or (selection := _select_system_make(analysis.executables[0], path_value, cwd)) is None
         or _makefile_shadowed(cwd)
     ):
-        return ()
+        return None
     makefile = cwd / "Makefile"
     if not _exists(makefile):
-        return ()
+        return None
     content = _read_workspace_file(workspace, makefile, may_read)
-    return () if content is None else _makefile_recipes(content, arguments[0])
+    if content is not None and (recipes := _makefile_recipes(content, arguments[0])):
+        return MakefileDiscovery(analysis.executables[0], selection, recipes)
+    return None
 
 
 def _makefile_recipes(content: bytes, target: str) -> tuple[str, ...]:
@@ -749,7 +778,6 @@ def _makefile_recipes(content: bytes, target: str) -> tuple[str, ...]:
                 or any(char in recipe for char in "\\$`;&|<>\n")
             ):
                 return False
-            shlex.split(recipe)
             if any(token.operator for token in shell_tokens(recipe)):
                 return False
             commands.append(recipe)
@@ -780,7 +808,8 @@ def _makefile_recipes(content: bytes, target: str) -> tuple[str, ...]:
                 current = None
                 continue
             name, separator, prerequisites = line.rstrip(" \t").partition(":")
-            parts = prerequisites.split()
+            prerequisites = prerequisites.lstrip(" \t")
+            parts = tuple(re.split(r"[ \t]+", prerequisites)) if prerequisites else ()
             if not separator or any(_MAKE_WORD.fullmatch(part) is None for part in parts):
                 return ()
             if name == ".PHONY":
@@ -796,7 +825,7 @@ def _makefile_recipes(content: bytes, target: str) -> tuple[str, ...]:
             ):
                 return ()
             current = name
-            rules[name] = (tuple(parts), [])
+            rules[name] = (parts, [])
 
         return tuple(commands) if visit(target) else ()
     except KeyError, ValueError:
