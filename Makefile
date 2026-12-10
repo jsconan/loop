@@ -11,19 +11,20 @@ check:
 format:
 	uv --no-cache run ruff format .
 
-# Keep test recipes literal for executable discovery before sandbox approval.
+TEST_RUNNER := uv --no-cache run --no-sync python -I -B tests/run_checks.py
+
 test: test-architecture test-unit
 
 test-unit:
-	uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/unit -n auto --maxprocesses=8 --cov=loop --cov-report=term-missing:skip-covered
+	$(TEST_RUNNER) tests/unit -n auto --maxprocesses=8 --cov=loop --cov-report=term-missing:skip-covered
 
 test-architecture:
-	uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/architecture
+	$(TEST_RUNNER) tests/architecture
 
 test-integration:
-	uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/integration
+	$(TEST_RUNNER) tests/integration
 
 test-native:
-	uv --no-cache run --no-sync python -I -B tests/run_checks.py --native
+	$(TEST_RUNNER) --native
 
 test-all: test test-integration
