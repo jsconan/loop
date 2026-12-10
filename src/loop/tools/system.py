@@ -180,20 +180,23 @@ def _run_command_definition(
         "For a missing Git identity, use an owner-configured repository identity or supply "
         "both author and committer fields for that invocation with the user's authorization. "
         f"Set wait_seconds to {settings.command_max_wait_seconds:g} when you need the completed "
-        "result. Use the default for short probes and 0 when you need a job handle immediately. "
+        "result. Use the default for short probes and 0 when you intend to poll the job later. "
         "Run the command directly when you only need to limit displayed output. "
         "Loop returns a bounded preview and retains output for paging. "
         "A pipeline's exit code can reflect only the final stage. "
         "When a pipeline is necessary for verification, use a shell with pipeline failure "
         "detection or check the relevant stage separately. "
         "Check sandbox_diagnostics.recovery and report any degraded execution even with exit zero. "
+        "When parallel execution matters after a serial fallback, include the runtime service "
+        "named by the recovery result in the next review. "
         "Distinguish the checks actually completed from any skipped or failed check. "
         "Resolve a rejected job handle "
         "with inspect_command_jobs before considering a rerun."
     )
     if "egress_origins" in properties:
         definition.instructions += (
-            " Keep network=false for mediated destination approval. Use egress_origins "
+            " Keep ordinary online commands in the foreground for mediated destination review. "
+            "Keep network=false for mediated destination approval. Use egress_origins "
             "to pin the exact HTTP(S) destination list or to authorize "
             "network access for background commands. For exact HTTPS artifacts, "
             "fetch_file stages inputs in private scratch when the runtime cannot use the proxy."
@@ -538,7 +541,14 @@ def run_command(
     )
 
 
-@tool(requires_execution_service=True)
+@tool(
+    requires_execution_service=True,
+    description=(
+        "List this session's retained jobs and unattributed sandbox observations on request. "
+        "A startup denial baseline describes a separate run. Use independent evidence to assign "
+        "timing, cause, or effect to a matching observation."
+    ),
+)
 def inspect_command_jobs(context: ToolContext) -> dict | Problem:
     """List this session's retained jobs, including any unattributed sandbox observations."""
     if context.execution_service is None:

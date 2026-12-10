@@ -49,6 +49,7 @@ Apply the project-wide documentation rules to maintained READMEs and reference d
 - Document initialization behavior and arguments in the class docstring, not `__init__`.
 - Keep private function and method docstrings concise. Add argument, return, or error sections only when the behavior is complex enough to require them; when adding a section, complete it using the same rules as public docstrings.
 - Treat registered tool functions as the deliberate exception: keep their docstrings to the imperative summary because the full docstring becomes the tool description. Argument, return, yield, and type documentation requirements do not apply to tools; put argument details in Pydantic field descriptions instead of an `Args:` section.
+- Keep general model-facing instructions free of specific tool names and calling conventions. Put tool-specific guidance in the corresponding tool definition so the guidance is available with the tool.
 
 After implementing, compare each added or changed callable's docstring with its final signature, return and yield paths, and explicit exceptions. Update stale documentation on the affected public surface without rewriting unrelated docstrings.
 

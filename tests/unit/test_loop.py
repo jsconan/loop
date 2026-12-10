@@ -1472,7 +1472,7 @@ def test_run_attaches_files_but_treats_skill_mentions_as_non_mutating_hints(
     assert effective_catalog.index("<name>review</name>") < effective_catalog.index(
         "<name>lint</name>"
     )
-    assert "When a task matches, call activate_skill(name) before work." in request_instructions
+    assert "Activate matching skills before beginning work." in request_instructions
     assert instructions.request_suffix() is None
     assert loop.session.active_skills == []
     assert interaction.info.call_args_list[0] == call("Attached my app.py: 15 bytes.")

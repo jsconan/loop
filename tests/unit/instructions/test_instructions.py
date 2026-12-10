@@ -514,9 +514,9 @@ def test_runtime_environment_exposes_canonical_prefixes(tmp_path):
     assert "temporary_directory: " + manager.virtual_paths.display(
         str(tmp_path / "temporary")
     ) in prepared(manager)
-    assert "resolve_executable" in prepared(manager)
+    assert "resolve_executable" not in prepared(manager)
     assert "verified managed toolchains" in prepared(manager)
-    assert "grant_reference for executable_grant" in prepared(manager)
+    assert "executable_grant" not in prepared(manager)
     assert "does not prove a host tool is absent" in prepared(manager)
     assert "default sandbox can read workspace files" in prepared(manager)
     assert manager.virtual_paths.resolve("$WORKSPACE_ROOT/source.py") == str(tmp_path / "source.py")

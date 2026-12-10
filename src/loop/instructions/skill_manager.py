@@ -793,7 +793,7 @@ class SkillManager:
         """
         if not self._skills:
             return None
-        header = "<available_skills>\nWhen a task matches, call activate_skill(name) before work.\n"
+        header = "<available_skills>\nActivate matching skills before beginning work.\n"
         footer = "</available_skills>"
         if max_chars < len(header) + len(footer):
             return None
@@ -823,7 +823,7 @@ class SkillManager:
             used += len(entry)
         while True:
             warning = (
-                f"<warning>{omitted} skill(s) omitted; list via manage_skills.</warning>\n"
+                f"<warning>{omitted} skill(s) omitted. Request the full list if needed.</warning>\n"
                 if omitted
                 else ""
             )
