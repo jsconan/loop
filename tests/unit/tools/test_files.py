@@ -884,6 +884,24 @@ def test_optional_null_spelling_does_not_bypass_file_authorization(tmp_path, mon
     assert "private" not in output
 
 
+@pytest.mark.parametrize("tool", ["list_folder", "search_text"])
+def test_file_tools_reject_blank_scalar_include(tmp_path, monkeypatch, tool):
+    """A blank filter cannot admit an unfiltered discovery operation."""
+    (tmp_path / "visible.txt").write_text("needle", encoding="utf-8")
+    discovery = MagicMock(return_value=())
+    monkeypatch.setattr(files_module, "iter_visible_paths", discovery)
+    arguments = {"path": str(tmp_path), "include": ""}
+    if tool == "search_text":
+        arguments["query"] = "needle"
+
+    output = tool_registry.call(tool, json.dumps(arguments))
+
+    failure = problem(output)
+    assert failure["code"] == "tool.invalid_arguments"
+    assert failure["metadata"]["fields"][0]["loc"] == ["include"]
+    discovery.assert_not_called()
+
+
 @pytest.mark.parametrize("spelling", ["None", "nOnE", "null", "NULL"])
 def test_search_text_preserves_literal_globs_when_null_spelling_is_supported(
     tmp_path, monkeypatch, spelling

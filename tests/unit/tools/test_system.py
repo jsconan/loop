@@ -300,7 +300,7 @@ def test_terminal_control_tool_requires_and_uses_the_bound_execution_service():
 
 
 @pytest.mark.parametrize("action", ["write", "eof", "resize"])
-@pytest.mark.parametrize("spelling", ["None", "nOnE", "null", "NULL"])
+@pytest.mark.parametrize("spelling", ["", "None", "nOnE", "null", "NULL"])
 def test_terminal_controls_preserve_literal_input_and_accept_unused_nulls(action, spelling):
     """The write action sends literal text while unused controls become absent."""
     service = MagicMock()
@@ -2164,7 +2164,33 @@ def test_git_creation_requires_an_explicit_workspace_write_root(tmp_path):
     assert problem["code"] == "sandbox.unavailable"
 
 
-@pytest.mark.parametrize("options", [{}, {"git_write": True}])
+def test_run_command_rejects_blank_git_write_before_dispatch(tmp_path):
+    """An empty Git write flag is rejected before approval or execution."""
+    sandbox, host = MagicMock(), MagicMock()
+    interaction = MagicMock()
+    with (
+        closing(PermissionManager(tmp_path)) as permissions,
+        closing(
+            ToolRegistry(
+                [run_command_tool],
+                permission_manager=permissions,
+                execution_service=CommandExecutionService(sandbox, host),
+            )
+        ) as registry,
+    ):
+        result, problem = call(
+            registry, "printf fixture", cwd=str(tmp_path), interaction=interaction, git_write=""
+        )
+
+    assert result is None
+    assert problem["code"] == "tool.invalid_arguments"
+    assert problem["metadata"]["fields"][0]["loc"] == ["git_write"]
+    interaction.prompt.assert_not_called()
+    sandbox.run.assert_not_called()
+    host.run_host_command.assert_not_called()
+
+
+@pytest.mark.parametrize("options", [{}, {"git_write": "nUlL"}, {"git_write": True}])
 def test_public_git_write_asks_before_launch(monkeypatch, registry, tmp_path, options):
     """A direct Git mutation requests its metadata grant before any sandbox child starts."""
     (tmp_path / ".git").mkdir()

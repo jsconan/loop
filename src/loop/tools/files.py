@@ -21,7 +21,7 @@ from ..permissions import (
     OperationPlan,
     PermissionManager,
 )
-from ..tooling import ToolContext, normalize_optional_null, tool
+from ..tooling import ToolContext, normalize_null_spelling, normalize_optional_null, tool
 from ..utils import (
     TextSearchCase,
     VirtualPath,
@@ -887,7 +887,7 @@ def list_folder(
             "Use JSON null (unquoted) for all visible names.",
             max_length=20,
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(normalize_null_spelling),
     ] = None,
 ) -> list[FolderEntry] | Problem:
     """List selected, non-ignored entries in a folder on the local disk."""
@@ -1088,7 +1088,7 @@ def search_text(
             "Use JSON null (unquoted) to search all visible files.",
             max_length=20,
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(normalize_null_spelling),
     ] = None,
     context_lines: Annotated[
         int,

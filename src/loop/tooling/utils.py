@@ -16,13 +16,25 @@ _CONTEXT_ANNOTATIONS = (ToolContext, ToolContext | None)
 
 
 def normalize_optional_null(value: Any) -> Any:
-    """Interpret top-level ``none`` and ``null`` strings case-insensitively as omitted values.
+    """Interpret empty strings and case-insensitive ``none`` and ``null`` as omitted values.
 
     Args:
         value (Any): Raw value supplied for an explicitly marked optional argument.
 
     Returns:
-        Any: None for either exact spelling in any case, or the original value unchanged.
+        Any: None for recognized strings, or the original value unchanged.
+    """
+    return None if isinstance(value, str) and not value else normalize_null_spelling(value)
+
+
+def normalize_null_spelling(value: Any) -> Any:
+    """Interpret case-insensitive ``none`` and ``null`` as omitted values.
+
+    Args:
+        value (Any): Raw value supplied for an optional argument.
+
+    Returns:
+        Any: None for the null spellings, or the original value unchanged.
     """
     if isinstance(value, str) and len(value) == 4 and value.casefold() in {"none", "null"}:
         return None

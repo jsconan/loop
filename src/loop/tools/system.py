@@ -20,6 +20,7 @@ from ..tooling import (
     PlatformArgumentCapability,
     ToolContext,
     ToolRuntimeSettings,
+    normalize_null_spelling,
     normalize_optional_null,
     tool,
 )
@@ -29,7 +30,7 @@ from ..utils.network import normalize_egress_origin
 
 
 def _terminal_content(value: Any, info: ValidationInfo) -> Any:
-    """Omit the null spelling only for terminal actions that cannot accept input text."""
+    """Normalize unset spellings for terminal actions that do not accept input text."""
     if info.data.get("action") in {"resize", "eof", "interrupt", "close"}:
         return normalize_optional_null(value)
     return value
@@ -115,11 +116,6 @@ def _host_command_plan(arguments: dict[str, object]) -> OperationPlan:
             ),
         ),
     )
-
-
-def _command_optional_scope(value: Any) -> Any:
-    """Treat an empty top-level capability argument as no requested capability."""
-    return None if value == "" else normalize_optional_null(value)
 
 
 def _command_path_roots(value: Any) -> Any:
@@ -389,7 +385,7 @@ def run_command(
             "generated names, siblings, temporary files or caches. Use JSON null (unquoted) "
             "for no exact file writes."
         ),
-        BeforeValidator(_command_optional_scope),
+        BeforeValidator(normalize_optional_null),
     ] = None,
     executable_grant: Annotated[
         str | list[str] | None,
@@ -398,7 +394,7 @@ def run_command(
             "tool lookup can return a grant_reference. Copy its exact value here only when "
             "the requested installation needs it."
         ),
-        BeforeValidator(_command_optional_scope),
+        BeforeValidator(normalize_optional_null),
     ] = None,
     network: Annotated[
         bool,
@@ -414,7 +410,7 @@ def run_command(
             description="Include known runtime dependencies in the initial command review "
             "when the command needs them. Use JSON null (unquoted) for ordinary execution."
         ),
-        BeforeValidator(_command_optional_scope),
+        BeforeValidator(normalize_optional_null),
     ] = None,
     ingress_port: Annotated[
         int | None,
@@ -427,7 +423,7 @@ def run_command(
             ge=1,
             le=65535,
         ),
-        BeforeValidator(_command_optional_scope),
+        BeforeValidator(normalize_optional_null),
     ] = None,
     local_ipc: Annotated[
         bool,
@@ -445,7 +441,7 @@ def run_command(
             "unsupported clients fail closed without a host retry. "
             "Pass a list of origins when needed; otherwise use JSON null (unquoted)."
         ),
-        BeforeValidator(_command_optional_scope),
+        BeforeValidator(normalize_optional_null),
     ] = None,
     git_write: Annotated[
         bool | None,
@@ -454,7 +450,7 @@ def run_command(
             "recognized metadata changes for fresh approval. Use true for opaque Git "
             "invocations or repository creation. Use false to suppress the metadata grant."
         ),
-        BeforeValidator(normalize_optional_null),
+        BeforeValidator(normalize_null_spelling),
     ] = None,
     reason: Annotated[
         str | None,

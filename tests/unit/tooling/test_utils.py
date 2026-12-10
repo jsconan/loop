@@ -23,16 +23,16 @@ from loop.tooling import (
 
 
 @pytest.mark.parametrize(
-    "value", [None, " None ", "null ", "n" * 10000, "", 0, ["null"], {"value": "None"}]
+    "value", [None, " None ", "null ", "n" * 10000, 0, ["null"], {"value": "None"}]
 )
 def test_normalize_optional_null_preserves_other_values(value):
     """Non-sentinels and nested values remain unchanged."""
     assert normalize_optional_null(value) is value
 
 
-@pytest.mark.parametrize("value", ["None", "none", "nOnE", "null", "NULL", "NuLl"])
-def test_normalize_optional_null_accepts_case_insensitive_spellings(value):
-    """Both exact sentinel spellings are recognized in any case."""
+@pytest.mark.parametrize("value", ["", "None", "none", "nOnE", "null", "NULL", "NuLl"])
+def test_normalize_optional_null_accepts_empty_and_case_insensitive_spellings(value):
+    """An empty string and either null-like spelling mean unset."""
     assert normalize_optional_null(value) is None
 
 
