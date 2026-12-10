@@ -5,12 +5,19 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import replace
+from html import escape
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Self
 
 from .. import constants
-from ..utils import VirtualPath, run_in_worker_async, sha256_digest
+from ..utils import (
+    VirtualPath,
+    find_project_root,
+    markdown_link_destinations,
+    run_in_worker_async,
+    sha256_digest,
+)
 from .models import (
     AgentInstructionsSource,
     CapturedInstruction,
@@ -402,7 +409,16 @@ class InstructionsManager:
                 workspace=workspace,
                 temporary_directory=temporary_directory,
                 skill_roots=self._skill_manager.activated_locations,
+                project_root=self._instruction_project_root(workspace),
             )
+
+    def _instruction_project_root(self, directory: Path | None) -> Path | None:
+        """Find the enclosing project for inherited document links."""
+        if directory is not None:
+            project = self._workspace_root or find_project_root(directory) or directory
+            if directory.is_relative_to(project):
+                return project
+        return None
 
     @property
     def agents_filenames(self) -> tuple[str, ...]:
@@ -1217,7 +1233,7 @@ class InstructionsManager:
     def _file_section(
         self, kind: str, path: Path, content: str, *, name: str | None = None
     ) -> InstructionSection:
-        """Capture content with its already resolved source and workspace-relative provenance."""
+        """Capture raw source provenance and render an allowed virtual base for links."""
         relative = None
         if self._workspace_root is not None and path.is_relative_to(self._workspace_root):
             relative = path.relative_to(self._workspace_root).as_posix()
@@ -1228,6 +1244,21 @@ class InstructionsManager:
             sha256_digest(content),
             content,
         )
+        if (
+            self._runtime_environment is not None
+            and "[" in content
+            and len(content) <= self._max_bytes
+        ):
+            directory = self._runtime_environment.working_directory
+            workspace_paths = VirtualPath(
+                workspace=directory,
+                project_root=self._instruction_project_root(directory),
+            )
+            source = workspace_paths.display(str(path))
+            if source != VirtualPath.EXTERNAL and markdown_link_destinations(content):
+                content = (
+                    f'<instruction_file path="{escape(source)}">\n{content}\n</instruction_file>'
+                )
         return InstructionSection(kind, content, str(path), reference, name=name)
 
     @staticmethod

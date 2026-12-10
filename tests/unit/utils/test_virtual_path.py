@@ -103,6 +103,21 @@ def test_command_roots_are_ordered_by_longest_virtual_prefix():
     ]
 
 
+def test_project_root_exposes_inherited_document_paths_only_for_reads(tmp_path):
+    """The enclosing project alias round-trips read results and leaves command roots scoped."""
+    nested = tmp_path / "component"
+    document = tmp_path / "docs" / "guide.md"
+    paths = VirtualPath(workspace=nested, project_root=tmp_path)
+    label = f"{VirtualPath.PROJECT}/docs/guide.md"
+
+    assert paths.display(str(document)) == label
+    assert paths.resolve(label, project_read=True) == str(document)
+    assert paths.resolve("guide.md") == str(nested / "guide.md")
+    assert paths.command_roots() == ((VirtualPath.WORKSPACE, nested),)
+    with pytest.raises(ValueError, match="inside a configured virtual root"):
+        paths.resolve(label)
+
+
 @pytest.mark.parametrize(
     "value",
     [

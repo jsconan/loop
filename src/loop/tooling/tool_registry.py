@@ -49,12 +49,14 @@ from ..permissions import (
     OperationPlanner,
     Operations,
     PermissionManager,
+    PolicyDecision,
     ProcessBoundary,
     ProcessTarget,
 )
 from ..telemetry import telemetry_audit
 from ..utils import (
     VirtualPath,
+    VirtualPathArgument,
     WorkerCapacity,
     WorkerEntry,
     bound_tool_result,
@@ -1727,14 +1729,24 @@ class ToolRegistry:
             }
         return bounded(output if value == prepared else json.dumps(prepared, ensure_ascii=False))
 
-    def _plan(self, tool: Tool, arguments: dict[str, object]) -> OperationPlan:
+    def _plan(
+        self,
+        tool: Tool,
+        arguments: dict[str, object],
+        permission_manager: PermissionManager,
+    ) -> OperationPlan:
         """Run and normalize one planner through the synchronous host policy."""
         if tool.operation_planner is None:
             return tool.plan(arguments)
         planned = self._invoke(tool, tool.operation_planner, copy.deepcopy(arguments))
-        return tool.normalize_plan(planned)
+        return self._select_read_entry(tool, tool.normalize_plan(planned), permission_manager)
 
-    async def _plan_async(self, tool: Tool, arguments: dict[str, object]) -> OperationPlan:
+    async def _plan_async(
+        self,
+        tool: Tool,
+        arguments: dict[str, object],
+        permission_manager: PermissionManager,
+    ) -> OperationPlan:
         """Run and normalize one planner through async or bounded-worker dispatch."""
         if tool.operation_planner is None:
             return tool.plan(arguments)
@@ -1744,7 +1756,35 @@ class ToolRegistry:
             copy.deepcopy(arguments),
             operation=tool.name or "tool planner",
         )
-        return tool.normalize_plan(planned)
+        plan = tool.normalize_plan(planned)
+        if plan.read_entry_selection is None:
+            return plan
+        return await self._invoke_async(
+            tool,
+            self._select_read_entry,
+            tool,
+            plan,
+            permission_manager,
+            operation=tool.name or "file entry selection",
+        )
+
+    def _select_read_entry(
+        self,
+        tool: Tool,
+        plan: OperationPlan,
+        permission_manager: PermissionManager,
+    ) -> OperationPlan:
+        """Resolve an initial metadata probe before authorizing the resulting read plan."""
+        select = plan.read_entry_selection
+        if select is None:
+            return plan
+        (literal,) = plan.boundary_operations
+        exists = permission_manager.inspect_read_entry(
+            literal, alternate=plan.read_probe_alternative
+        )
+        if isinstance(exists, PolicyDecision):
+            raise ProblemException(self._authorization_denial(tool, exists.reason))
+        return tool.normalize_plan(select(exists))
 
     def _authorized_plan(
         self,
@@ -1768,7 +1808,7 @@ class ToolRegistry:
                     instructions_manager,
                     command_paths=command_paths,
                 )
-            plan = self._plan(tool, arguments)
+            plan = self._plan(tool, arguments, permission_manager)
             prerequisites = ()
             while True:
                 boundary_denial = permission_manager.check_boundaries(plan.boundary_operations)
@@ -1838,7 +1878,7 @@ class ToolRegistry:
                     instructions_manager,
                     command_paths=command_paths,
                 )
-            plan = await self._plan_async(tool, arguments)
+            plan = await self._plan_async(tool, arguments, permission_manager)
             prerequisites = ()
             while True:
                 boundary_denial = await permission_manager.check_boundaries_async(
@@ -1924,7 +1964,11 @@ class ToolRegistry:
         resolved = {}
         for name, value in arguments.items():
             metadata = tool.arguments_model.model_fields[name].metadata
-            if VirtualPath.METADATA_KEY in metadata:
+            if VirtualPathArgument in metadata:
+                resolved[name] = VirtualPathArgument(
+                    str(value), command_paths or instructions_manager.virtual_paths
+                )
+            elif VirtualPath.METADATA_KEY in metadata:
                 resolved[name] = (command_paths or instructions_manager.virtual_paths).resolve(
                     str(value)
                 )
@@ -1949,7 +1993,7 @@ class ToolRegistry:
                     instructions_manager,
                     command_paths=command_paths,
                 )
-            plan = self._plan(tool, arguments)
+            plan = self._plan(tool, arguments, self._permission_manager)
             prerequisites = ()
             while True:
                 file_operations = tuple(
@@ -2336,17 +2380,20 @@ class ToolRegistry:
             )
         return None
 
-    @staticmethod
-    def _denied_problem(tool: Tool, reason: str) -> str:
+    @classmethod
+    def _denied_problem(cls, tool: Tool, reason: str) -> str:
         """Serialize one centralized authorization denial."""
-        return serialize_tool_problem(
-            Problem(
-                code="tool.denied",
-                title="Tool call denied",
-                detail=f"Tool '{tool.name}' was not executed: {reason}",
-                severity="warning",
-                operation=tool.name,
-            )
+        return serialize_tool_problem(cls._authorization_denial(tool, reason))
+
+    @staticmethod
+    def _authorization_denial(tool: Tool, reason: str) -> Problem:
+        """Build the denial used by planning and operation authorization."""
+        return Problem(
+            code="tool.denied",
+            title="Tool call denied",
+            detail=f"Tool '{tool.name}' was not executed: {reason}",
+            severity="warning",
+            operation=tool.name,
         )
 
     @staticmethod

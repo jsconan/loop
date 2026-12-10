@@ -592,6 +592,8 @@ def _bound_file_result(output: str, source: str) -> tuple[str, str] | None:
     previous_call = page.get("next_tool_call")
     previous_arguments = previous_call.get("arguments") if isinstance(previous_call, dict) else None
     arguments = {"path": path, "start_line": None, "start_byte": start}
+    if "section" in page:
+        arguments["section"] = page["section"]
     if isinstance(previous_arguments, dict):
         arguments.update(
             (key, previous_arguments[key])

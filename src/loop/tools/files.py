@@ -6,6 +6,7 @@ import stat
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import unquote
 
 from pydantic import BeforeValidator, Field
 
@@ -25,6 +26,7 @@ from ..tooling import ToolContext, normalize_null_spelling, normalize_optional_n
 from ..utils import (
     TextSearchCase,
     VirtualPath,
+    VirtualPathArgument,
     content_digest,
     filter_paths_by_globs,
     format_content_diff,
@@ -33,6 +35,7 @@ from ..utils import (
     iter_visible_paths,
     open_selected_file,
     open_selected_parent,
+    parse_local_markdown_link,
     read_bounded_text_stream,
     search_text_paths,
     sha256_digest,
@@ -51,30 +54,30 @@ def _write_preview(path: Path, content: str, existing: str | None) -> str:
     return f"Proposed changes:\n{format_content_diff(existing, content, str(path))}"
 
 
-def _file_plan(action: Action):
-    """Return a planner for one non-mutating filesystem operation."""
-
-    def _plan(arguments: dict[str, object]) -> OperationPlan:
-        path = Path(str(arguments["path"]))
-        resource = str(_lexical_mutation_path(path))
-        normalized = dict(arguments)
-        normalized["path"] = resource
-        return OperationPlan(
-            arguments=normalized,
-            continuation=lambda: _bound_read_plan(normalized, action),
-            operations=(
-                Operation(
-                    tool_id="",
-                    action=action,
-                    target=FileTarget(path=resource),
-                ),
+def _file_plan(
+    arguments: dict[str, object],
+    action: Action,
+) -> OperationPlan:
+    """Require authorization before binding a non-mutating filesystem operation."""
+    resource = str(_lexical_mutation_path(Path(str(arguments["path"]))))
+    normalized = {**arguments, "path": resource}
+    return OperationPlan(
+        arguments=normalized,
+        continuation=partial(_bound_read_plan, normalized, action),
+        operations=(
+            Operation(
+                tool_id="",
+                action=action,
+                target=FileTarget(path=resource),
             ),
-        )
+        ),
+    )
 
-    return _plan
 
-
-def _bound_read_plan(arguments: dict[str, object], action: Action) -> OperationPlan:
+def _bound_read_plan(
+    arguments: dict[str, object],
+    action: Action,
+) -> OperationPlan:
     """Bind an authorized file identity before final permission evaluation and execution."""
     path = Path(str(arguments["path"]))
     try:
@@ -94,6 +97,69 @@ def _bound_read_plan(arguments: dict[str, object], action: Action) -> OperationP
         arguments=arguments,
         operations=(Operation(tool_id="", action=action, target=target),),
     )
+
+
+def _text_read_plan(arguments: dict[str, object]) -> OperationPlan:
+    """Plan the boundary checks for selecting a literal file or a linked section."""
+    target = arguments["path"]
+    if isinstance(target, VirtualPathArgument):
+        value = target.value
+        resolve = partial(target.paths.resolve, project_read=True)
+    else:
+        value, resolve = str(target), str
+    raw_document, separator, fragment = value.partition("#")
+    if arguments.get("section") is not None or not separator:
+        return _file_plan({**arguments, "path": resolve(value)}, Action.FILESYSTEM_READ)
+    linked: OperationPlan | ValueError
+    try:
+        path, section = parse_local_markdown_link(value)
+        linked = _file_plan(
+            {**arguments, "path": resolve(path), "section": section}, Action.FILESYSTEM_READ
+        )
+    except ValueError as exc:
+        linked = exc
+    try:
+        literal = _file_plan({**arguments, "path": resolve(value)}, Action.FILESYSTEM_READ)
+    except ValueError:
+        if (
+            isinstance(linked, OperationPlan)
+            and "%" in raw_document
+            and Path(raw_document).is_absolute()
+        ):
+            # The decoded link names an admitted route. The literal spelling has no virtual root.
+            return linked
+        raise
+    alternative = None
+    if isinstance(linked, OperationPlan):
+        suffix = separator + fragment
+        document = Path(str(linked.arguments["path"]))
+        spelling = Path(str(literal.arguments["path"]))
+        shared = Path(os.path.commonpath((spelling.parent, document.parent)))
+        spelled_document = spelling.relative_to(shared).as_posix().removesuffix(suffix)
+        # A document-only root can cover one entry under a shared directory.
+        if Path(suffix).name == suffix and Path(unquote(spelled_document)) == document.relative_to(
+            shared
+        ):
+            alternative = FileTarget(path=str(document))
+    return OperationPlan(
+        arguments=literal.arguments,
+        boundary_operations=literal.operations,
+        read_probe_alternative=alternative,
+        read_entry_selection=partial(_select_text_read_plan, literal, linked),
+    )
+
+
+def _select_text_read_plan(
+    literal: OperationPlan,
+    linked: OperationPlan | ValueError,
+    exists: bool,
+) -> OperationPlan:
+    """Select the normal read plan from the authorized entry observation."""
+    if exists:
+        return literal
+    if isinstance(linked, ValueError):
+        raise linked
+    return linked
 
 
 def _approved_read_root(context: ToolContext, action: Action) -> FileTarget | None:
@@ -862,7 +928,7 @@ def _delete_selected(path: Path, target: FileTarget) -> None:
 
 @tool(
     actions={Action.FILESYSTEM_LIST},
-    operation_planner=_file_plan(Action.FILESYSTEM_LIST),
+    operation_planner=partial(_file_plan, action=Action.FILESYSTEM_LIST),
     result_presentation=ToolResultPresentationSpec(kind=ToolResultPresentation.TREE),
 )
 def list_folder(
@@ -941,7 +1007,7 @@ def list_folder(
 
 @tool(
     actions={Action.FILESYSTEM_READ},
-    operation_planner=_file_plan(Action.FILESYSTEM_READ),
+    operation_planner=_text_read_plan,
     result_presentation=ToolResultPresentationSpec(kind=ToolResultPresentation.TEXT),
     result_path_fields=(("result", "path"), ("result", "next_tool_call", "arguments", "path")),
 )
@@ -949,9 +1015,13 @@ def read_text_file(
     context: ToolContext,
     path: Annotated[
         str,
-        VirtualPath.METADATA_KEY,
+        VirtualPathArgument,
         Field(
-            description="Path to the text file to read. "
+            description="Text file path or a Markdown link destination such as guide.md#setup. "
+            "Resolve relative links from the directory of the containing file. "
+            "For a literal filename containing #, pass the entire name as path and use JSON null "
+            "for section. Exact filenames take precedence over #heading syntax. "
+            f"Use the supplied {VirtualPath.PROJECT} prefix for inherited instruction links. "
             f"Use {VirtualPath.TEMPORARY}/ for session files."
         ),
     ],
@@ -992,6 +1062,15 @@ def read_text_file(
             le=constants.MAX_TOOL_CONTENT_BYTES,
         ),
     ] = constants.MAX_TOOL_CONTENT_BYTES,
+    section: Annotated[
+        str | None,
+        Field(
+            description="Markdown heading fragment without the # when path is just the filename. "
+            "Use JSON null (unquoted) or an empty string for a whole-file read, including literal "
+            "filenames with #, or when path already includes a link fragment.",
+        ),
+        BeforeValidator(normalize_optional_null),
+    ] = None,
 ) -> FileContentResult | Problem:
     """Read a bounded UTF-8 text range with its complete source version."""
     try:
@@ -1001,6 +1080,7 @@ def read_text_file(
                 path=path,
                 **read_bounded_text_stream(
                     stream,
+                    section=section,
                     start_byte=start_byte,
                     start_line=None if start_byte is not None and start_line == 1 else start_line,
                     max_lines=max_lines,
@@ -1013,15 +1093,18 @@ def read_text_file(
             raise PermissionError("File policy changed while reading.")
         if result["truncated"]:
             next_line = result.get("next_start_line")
+            arguments = {
+                "path": path,
+                "start_line": next_line,
+                "start_byte": result["next_start_byte"] if next_line is None else None,
+                "max_lines": max_lines,
+                "max_bytes": max_bytes,
+            }
+            if "section" in result:
+                arguments["section"] = result["section"]
             result["next_tool_call"] = {
                 "name": context.tool_name,
-                "arguments": {
-                    "path": path,
-                    "start_line": next_line,
-                    "start_byte": result["next_start_byte"] if next_line is None else None,
-                    "max_lines": max_lines,
-                    "max_bytes": max_bytes,
-                },
+                "arguments": arguments,
             }
         context.record_file_read(file_path, result["version"])
         context.observe_file(path)
@@ -1055,7 +1138,7 @@ def read_text_file(
 
 @tool(
     actions={Action.FILESYSTEM_READ},
-    operation_planner=_file_plan(Action.FILESYSTEM_READ),
+    operation_planner=partial(_file_plan, action=Action.FILESYSTEM_READ),
     result_path_fields=(("result", "matches", "*", "path"),),
     requires_execution_service=True,
 )

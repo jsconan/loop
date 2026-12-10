@@ -1,10 +1,12 @@
 """Tests for the built-in file access tools."""
 
+import asyncio
 import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import pytest
 
@@ -720,6 +722,396 @@ def test_read_text_file_returns_content_and_reports_empty_binary_or_failed_reads
     assert (
         problem(read_text_file(str(tmp_path / "missing.txt")))["code"] == "filesystem.path_missing"
     )
+
+
+@pytest.mark.parametrize("heading", ["Setup", "None", "Null"])
+def test_read_text_file_returns_versioned_section_pages(tmp_path, heading):
+    """A link destination selects a versioned source range with confined continuation."""
+    guide = tmp_path / "guide.md"
+    heading_line = f"## {heading}\r\n".encode()
+    source = (
+        b"# Intro\r\nOutside.\r\n\r\n" + heading_line + b"In scope.\r\n\r\n## Next\r\nOutside.\r\n"
+    )
+    guide.write_bytes(source)
+
+    first = json.loads(read_text_file(f"{guide}#{heading.lower()}", max_lines=1))
+    second = json.loads(read_text_file(**first["next_tool_call"]["arguments"]))
+
+    assert first["content"] == heading_line.decode()
+    assert first["version"] == content_digest(source)
+    assert first["start_byte"] == source.index(heading_line)
+    assert first["start_line"] == 4
+    assert second["content"] == "In scope.\r\n"
+    assert second["version"] == first["version"]
+    assert second["size_bytes"] == len(source)
+    assert second["next_start_line"] == 6
+    final = json.loads(read_text_file(**second["next_tool_call"]["arguments"]))
+    assert final["content"] == "\r\n"
+    assert final["truncated"] is False
+
+
+@pytest.mark.parametrize("dispatch", ["sync", "async", "command"])
+@pytest.mark.parametrize("exact_root", [False, True])
+@pytest.mark.parametrize("separator", ["/", "%2F"])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_read_text_file_resolves_encoded_links_through_virtual_paths(
+    tmp_path, dispatch, exact_root, separator, absolute
+):
+    """An encoded link works when both the read grant and root name only its document."""
+    workspace = tmp_path / "workspace #1"
+    docs = workspace / "reference docs"
+    docs.mkdir(parents=True)
+    guide = docs / "user #guide.md"
+    selected = "## Café\nSelected.\n"
+    content = selected + "## Other\nOutside.\n"
+    guide.write_text(content, encoding="utf-8")
+    instructions = InstructionsManager(runtime_environment=RuntimeEnvironment(workspace, None))
+    prefix = quote(str(workspace), safe="/") if absolute else VirtualPath.WORKSPACE
+    path = f"{prefix}/reference%20docs{separator}user%20%23guide.md#caf%C3%A9"
+    limits = PolicyLimits(readable_roots=(str(guide),)) if exact_root else PolicyLimits()
+    permissions = PermissionManager(workspace, configuration=PermissionConfiguration(limits=limits))
+    permissions.set_default(Action.FILESYSTEM_READ, Decision.DENY, scope=PolicyScope.SESSION)
+    permissions.add_rule(
+        PermissionRule(
+            decision=Decision.ALLOW,
+            action=Action.FILESYSTEM_READ,
+            target=FileTarget(path=str(guide)),
+        ),
+        scope=PolicyScope.SESSION,
+    )
+    registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=permissions)
+    payload = json.dumps({"path": path})
+
+    try:
+        if dispatch == "sync":
+            output = registry.call("read_text_file", payload, instructions_manager=instructions)
+        elif dispatch == "async":
+            output = asyncio.run(
+                registry.call_async("read_text_file", payload, instructions_manager=instructions)
+            )
+        else:
+            output = registry.command(
+                "read_text_file", [f"path={path}"], instructions_manager=instructions
+            ).output
+    finally:
+        registry.close()
+
+    result = json.loads(output)
+    displayed = f"{VirtualPath.WORKSPACE}/reference docs/user #guide.md"
+    assert result["ok"] is True, result
+    assert result["result"]["content"] == selected
+    assert result["result"]["path"] == displayed
+    assert result["read_versions"] == {displayed: content_digest(content)}
+
+
+def test_read_text_file_approvals_name_the_selected_document(tmp_path, monkeypatch):
+    """A document-only root allows a section approval naming only the selected document."""
+    guide = tmp_path / "guide.md"
+    guide.write_text("## Setup\nSelected.\n", encoding="utf-8")
+    permissions = PermissionManager(
+        tmp_path,
+        configuration=PermissionConfiguration(limits=PolicyLimits(readable_roots=(str(guide),))),
+    )
+    permissions.set_default(Action.FILESYSTEM_READ, Decision.ASK, scope=PolicyScope.SESSION)
+    request_permission = MagicMock(return_value=ApprovalChoice.ONCE)
+    monkeypatch.setattr(permissions, "request_permission", request_permission)
+    registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=permissions)
+
+    try:
+        output = registry.call(
+            "read_text_file",
+            json.dumps({"path": f"{guide}#setup"}),
+            interaction=MagicMock(spec=ConsoleInteraction),
+        )
+    finally:
+        registry.close()
+
+    result = json.loads(output)
+    assert result["result"]["content"] == "## Setup\nSelected.\n"
+    prompts = [call.args[0] for call in request_permission.call_args_list]
+    assert prompts and all("on 'guide.md'" in prompt for prompt in prompts)
+
+
+@pytest.mark.parametrize("change_directory", [False, True])
+def test_read_text_file_resolves_inherited_instruction_links_with_an_exact_root(
+    tmp_path, change_directory
+):
+    """An authorized inherited section remains resumable at the project root."""
+    nested = tmp_path / "component"
+    nested.mkdir()
+    guide = tmp_path / "guide.md"
+    guide.write_text("## Setup\nSelected.\n## Other\nOutside.\n", encoding="utf-8")
+    instructions = InstructionsManager(
+        runtime_environment=RuntimeEnvironment(nested, None), workspace_root=tmp_path
+    )
+    limits = PolicyLimits(readable_roots=(str(guide),))
+    registry = ToolRegistry(
+        BUILTIN_TOOLS,
+        permission_manager=PermissionManager(
+            tmp_path, configuration=PermissionConfiguration(limits=limits)
+        ),
+    )
+    displayed = f"{VirtualPath.PROJECT}/guide.md"
+
+    try:
+        first = json.loads(
+            registry.call(
+                "read_text_file",
+                json.dumps({"path": f"{displayed}#setup", "max_lines": 1}),
+                instructions_manager=instructions,
+            )
+        )
+        continuation = first["result"]["next_tool_call"]
+        if change_directory:
+            instructions.set_working_directory(tmp_path)
+            with pytest.raises(ValueError, match="inside a configured virtual root"):
+                instructions.virtual_paths.resolve(displayed)
+        second = json.loads(
+            registry.call(
+                continuation["name"],
+                json.dumps(continuation["arguments"]),
+                instructions_manager=instructions,
+            )
+        )
+    finally:
+        registry.close()
+
+    assert first["result"]["content"] == "## Setup\n"
+    assert first["result"]["path"] == displayed
+    assert first["read_versions"] == {displayed: content_digest(guide.read_bytes())}
+    assert second["result"]["content"] == "Selected.\n"
+    assert second["result"]["truncated"] is False
+
+
+@pytest.mark.parametrize("section", ["", "None", "none", "null", "NuLl"])
+def test_read_text_file_accepts_unset_section_strings(tmp_path, section):
+    """Common unset arguments keep the full read even when the file has similarly named headings."""
+    guide = tmp_path / "guide.md"
+    none_section = "## None\nFirst.\n"
+    null_section = "## Null\nSecond.\n"
+    content = none_section + null_section
+    guide.write_text(content, encoding="utf-8")
+
+    result = json.loads(read_text_file(guide, section=section))
+
+    assert result["content"] == content
+
+
+@pytest.mark.parametrize("name", ["guide.md#setup", "guide%FF.md#setup"])
+def test_read_text_file_literal_hash_name_wins_over_the_link(tmp_path, name):
+    """Existing entries retain their exact names even when the name is not a valid link."""
+    guide = tmp_path / "guide.md"
+    guide.write_text("## Setup\nLinked.\n", encoding="utf-8")
+    literal = tmp_path / name
+    literal.write_text("Literal filename.\n\n## Alternate\nLiteral section.\n", encoding="utf-8")
+
+    exact = json.loads(read_text_file(literal))
+    section = json.loads(read_text_file(literal, section="alternate"))
+    literal.unlink()
+    literal.symlink_to(tmp_path / "missing.md")
+    dangling = read_text_file(literal)
+
+    assert exact["content"].startswith("Literal filename.")
+    assert "section" not in exact
+    assert section["content"] == "## Alternate\nLiteral section.\n"
+    assert problem(dangling)["code"] == "filesystem.path_missing"
+
+
+@pytest.mark.parametrize("root", ["guide.md", "guide.md#setup", "unrelated.md"])
+def test_read_text_file_existing_hash_name_requires_its_own_root(tmp_path, root):
+    """A literal file is readable only within its own scope, even if its document is in scope."""
+    (tmp_path / "guide.md").write_text("## Setup\nLinked marker.\n", encoding="utf-8")
+    literal = tmp_path / "guide.md#setup"
+    literal.write_text("Literal marker.\n", encoding="utf-8")
+    permissions = PermissionManager(
+        tmp_path,
+        configuration=PermissionConfiguration(
+            limits=PolicyLimits(readable_roots=(str(tmp_path / root),))
+        ),
+    )
+    registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=permissions)
+
+    try:
+        output = registry.call("read_text_file", json.dumps({"path": str(literal)}))
+    finally:
+        registry.close()
+
+    if root == literal.name:
+        assert json.loads(output)["result"]["content"] == "Literal marker.\n"
+    else:
+        assert problem(output)["code"] == "tool.denied"
+        assert "marker" not in output
+        assert "read_versions" not in json.loads(output)
+
+
+def test_read_text_file_exact_root_limits_the_literal_probe_to_one_name(tmp_path):
+    """A heading fragment cannot use a document-only root to probe another path."""
+    guide = tmp_path / "guide.md"
+    guide.write_text("## Setup\nContent.\n", encoding="utf-8")
+    registry = ToolRegistry(
+        BUILTIN_TOOLS,
+        permission_manager=PermissionManager(
+            tmp_path,
+            configuration=PermissionConfiguration(
+                limits=PolicyLimits(readable_roots=(str(guide),))
+            ),
+        ),
+    )
+
+    try:
+        output = registry.call("read_text_file", json.dumps({"path": f"{guide}#setup/../other.md"}))
+    finally:
+        registry.close()
+
+    assert problem(output)["code"] == "tool.denied"
+    assert "read_versions" not in json.loads(output)
+
+
+def test_read_text_file_checks_exact_root_without_traversing_an_ambiguous_parent(tmp_path):
+    """An encoded sibling directory entry cannot extend a document-only metadata scope."""
+    directory = tmp_path / "reference docs"
+    directory.mkdir()
+    guide = directory / "guide.md"
+    guide.write_text("## Setup\nContent.\n", encoding="utf-8")
+    # Both spellings refer to live directories, so the exact grant cannot settle the ambiguity.
+    (tmp_path / "reference%20docs").symlink_to(tmp_path, target_is_directory=True)
+    limits = PolicyLimits(readable_roots=(str(guide),))
+    registry = ToolRegistry(
+        BUILTIN_TOOLS,
+        permission_manager=PermissionManager(
+            tmp_path, configuration=PermissionConfiguration(limits=limits)
+        ),
+    )
+
+    try:
+        output = registry.call(
+            "read_text_file",
+            json.dumps({"path": str(tmp_path / "reference%20docs/guide.md#setup")}),
+        )
+    finally:
+        registry.close()
+
+    assert problem(output)["code"] == "tool.denied"
+    assert "read_versions" not in json.loads(output)
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_read_text_file_rejects_an_alternate_denied_by_a_read_rule(tmp_path, alias):
+    """A document rule denial holds even when its exact root permits it structurally."""
+    guide = tmp_path / "guide.md"
+    guide.write_text("## Setup\nContent.\n", encoding="utf-8")
+    requested = guide
+    if alias:
+        requested = tmp_path / "alias.md"
+        requested.symlink_to(guide)
+    configuration = PermissionConfiguration(
+        limits=PolicyLimits(readable_roots=(str(guide),)),
+        rules=[
+            PermissionRule(
+                decision=Decision.DENY,
+                action=Action.FILESYSTEM_READ,
+                target=FileTarget(path=str(guide)),
+            )
+        ],
+    )
+    registry = ToolRegistry(
+        BUILTIN_TOOLS,
+        permission_manager=PermissionManager(tmp_path, configuration=configuration),
+    )
+
+    try:
+        output = registry.call("read_text_file", json.dumps({"path": f"{requested}#setup"}))
+    finally:
+        registry.close()
+
+    assert problem(output)["code"] == "tool.denied"
+    assert "filesystem_root boundary" in problem(output)["detail"]
+
+
+@pytest.mark.parametrize("denied", ["document", "literal", "protected", "protected_alias"])
+def test_read_text_file_enforces_policy_for_each_link_spelling(tmp_path, denied):
+    """A heading suffix grants no read authority and cannot bypass a denied literal file."""
+    guide = tmp_path / (".env" if denied == "protected" else "guide.md")
+    guide.write_text("## Setup\nPrivate marker.\n", encoding="utf-8")
+    literal = guide.with_name(f"{guide.name}#setup")
+    if denied == "literal":
+        literal.write_text("Literal marker.", encoding="utf-8")
+    elif denied == "protected_alias":
+        private_file = tmp_path / ".env"
+        private_file.write_text("Protected marker.", encoding="utf-8")
+        literal.symlink_to(private_file)
+    permissions = PermissionManager(tmp_path)
+    if denied in {"document", "literal"}:
+        permissions.add_rule(
+            PermissionRule(
+                decision=Decision.DENY,
+                action=Action.FILESYSTEM_READ,
+                resource=str(literal if denied == "literal" else guide),
+            ),
+            scope=PolicyScope.SESSION,
+        )
+    registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=permissions)
+
+    try:
+        output = registry.call("read_text_file", json.dumps({"path": str(literal)}))
+    finally:
+        registry.close()
+
+    assert problem(output)["code"] == "tool.denied"
+    assert "marker" not in output
+    assert "read_versions" not in json.loads(output)
+
+
+def test_read_text_file_rejects_encoded_traversal_in_a_link_path(tmp_path):
+    """Decoding a local link cannot bypass workspace-relative path validation."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (tmp_path / "outside.md").write_text("## Setup\nOutside.\n", encoding="utf-8")
+    instructions = InstructionsManager(runtime_environment=RuntimeEnvironment(workspace, None))
+    path = f"{VirtualPath.WORKSPACE}/%2E%2E/outside.md#setup"
+
+    output = tool_registry.call(
+        "read_text_file", json.dumps({"path": path}), instructions_manager=instructions
+    )
+
+    assert problem(output)["code"] == "tool.planning_failed"
+    assert "Virtual path escapes its root" in problem(output)["detail"]
+    assert "Outside." not in output
+
+
+def test_read_text_file_rejects_an_encoded_absolute_link_outside_virtual_roots(tmp_path):
+    """Decoding an absolute link still requires an admitted virtual root."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    document = tmp_path / "outside guide.md"
+    document.write_text("## Setup\nOutside.\n", encoding="utf-8")
+    instructions = InstructionsManager(runtime_environment=RuntimeEnvironment(workspace, None))
+    link = f"{quote(str(document), safe='/')}#setup"
+
+    output = tool_registry.call(
+        "read_text_file", json.dumps({"path": link}), instructions_manager=instructions
+    )
+
+    assert problem(output)["code"] == "tool.planning_failed"
+    assert "inside a configured virtual root" in problem(output)["detail"]
+    assert "Outside." not in output
+
+
+def test_result_limited_markdown_section_can_resume_by_absolute_byte(tmp_path):
+    """Serialization overhead cannot drop the section from a generated continuation."""
+    guide = tmp_path / "guide.md"
+    selected = "## Setup\n" + '"' * 12_000 + "\n"
+    guide.write_text("# Before\nOutside.\n\n" + selected + "## Next\nOutside.\n", encoding="utf-8")
+
+    first = json.loads(read_text_file(guide, section="setup"))
+    continuation = first["next_tool_call"]["arguments"]
+    last = json.loads(read_text_file(**continuation))
+
+    assert first["truncation_reason"] == "result_limit"
+    assert continuation["section"] == "setup"
+    assert last["start_byte"] == first["end_byte"]
+    assert last["truncated"] is False
+    assert first["content"] + last["content"] == selected
 
 
 def test_read_text_file_reports_unexpected_io_failures(tmp_path, monkeypatch, caplog):

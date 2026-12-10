@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .process import parse_command_line
@@ -21,6 +22,8 @@ class VirtualPath:
         temporary_directory (Path | None): Physical session scratch addressed by ``$TMPDIR``.
         skill_roots (Mapping[str, Path] | None): Skill resource directories represented below
             ``/skills/<name>``.
+        project_root (Path | None): Project directory exposed as ``$PROJECT_ROOT`` for document
+            reads that can refer to sources above the working directory.
 
     Typed paths resolve before filesystem operations. Physical spellings of configured roots
     are also accepted; they do not grant access beyond the normal authorization checks. Shell
@@ -28,18 +31,22 @@ class VirtualPath:
     """
 
     WORKSPACE = "$WORKSPACE_ROOT"
+    PROJECT = "$PROJECT_ROOT"
     TEMPORARY = "$TMPDIR"
     SKILLS = "/skills"
     EXTERNAL = "<external>"
     METADATA_KEY = "app:virtual-path"
 
     _roots: dict[str, Path]
+    _read_roots: dict[str, Path]
 
     def __init__(
         self,
         workspace: Path | None = None,
         temporary_directory: Path | None = None,
         skill_roots: Mapping[str, Path] | None = None,
+        *,
+        project_root: Path | None = None,
     ) -> None:
         roots = {}
         if workspace is not None:
@@ -50,12 +57,16 @@ class VirtualPath:
             (f"{self.SKILLS}/{name}", root.absolute()) for name, root in (skill_roots or {}).items()
         )
         self._roots = roots
+        self._read_roots = (
+            roots if project_root is None else {**roots, self.PROJECT: project_root.absolute()}
+        )
 
-    def resolve(self, value: str) -> str:
+    def resolve(self, value: str, *, project_read: bool = False) -> str:
         """Resolve a configured prefix, contained physical path, or workspace-relative path.
 
         Args:
             value (str): Model-supplied path within a configured root.
+            project_read (bool): Include the project root for a document read or its result.
 
         Returns:
             str: Local lexical path, preserving leaf symlinks for mutation planners.
@@ -67,15 +78,16 @@ class VirtualPath:
             raise ValueError("Path must be a virtual or workspace-relative path.")
         if value.startswith(("workspace:", "scratch:", "skill:")):  # Detect deprecated path aliases
             raise ValueError("Path aliases are not supported; use a VirtualPath.")
+        roots = self._read_roots if project_read else self._roots
         if value.startswith(("/", "$")):
-            for virtual_root, local_root in self._roots.items():
+            for virtual_root, local_root in roots.items():
                 if value == virtual_root or value.startswith(f"{virtual_root}/"):
                     return self._local_path(local_root, value[len(virtual_root) :].lstrip("/"))
             if value.startswith("/"):
                 candidate = Path(value)
                 if ".." in candidate.parts:
                     raise ValueError("Physical path escapes its root.")
-                for local_root in self._roots.values():
+                for local_root in roots.values():
                     try:
                         spellings = (local_root, local_root.resolve(strict=False))
                     except (
@@ -107,7 +119,7 @@ class VirtualPath:
         if not path.is_absolute():
             return value
         for virtual_root, local_root in sorted(
-            self._roots.items(), key=lambda pair: len(str(pair[1])), reverse=True
+            self._read_roots.items(), key=lambda pair: len(str(pair[1])), reverse=True
         ):
             if path.is_relative_to(local_root):
                 relative = path.relative_to(local_root).as_posix()
@@ -222,7 +234,9 @@ class VirtualPath:
                 ordered from longest to shortest for safe replacement.
         """
         roots = {}
-        for virtual, root in self._roots.items():
+        for virtual, root in self._read_roots.items():
+            if virtual == self.PROJECT and root == self._roots.get(self.WORKSPACE):
+                continue
             for local in (root, root.resolve(strict=False)):
                 for parent in local.parents:
                     if len(parent.parts) > 2:
@@ -255,3 +269,19 @@ class VirtualPath:
             raise ValueError("Virtual path escapes its root.")
         candidate = Path(os.path.abspath(root / suffix))
         return str(candidate)
+
+
+@dataclass(frozen=True)
+class VirtualPathArgument:
+    """Give an operation planner the supplied spelling and its path resolver.
+
+    Use this class as field metadata when the planner owns path syntax and needs to resolve
+    more than one candidate through the same virtual root boundary.
+
+    Args:
+        value (str): Validated tool argument as supplied by the caller.
+        paths (VirtualPath): Virtual path roots captured for this invocation.
+    """
+
+    value: str
+    paths: VirtualPath

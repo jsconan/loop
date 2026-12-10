@@ -1933,6 +1933,9 @@ def test_policy_namespace_requires_explicit_trusted_first_use(tmp_path):
     )
 
     assert manager.evaluate((operation,)).decision is Decision.DENY
+    assert manager.inspect_read_entry(operation).sources == (
+        "namespace:workspace:recovery_required",
+    )
     assert set(manager.policy_status().namespace_errors) == {"workspace", "user"}
     with pytest.raises(PermissionNamespaceError, match="Trusted authorization"):
         manager.initialize_policy_namespace("workspace", workspace_id, authorized=False)
@@ -9989,6 +9992,112 @@ def test_check_boundaries_allows_safe_plans_and_stops_at_first_denial(tmp_path):
     result = manager.check_boundaries((safe, unsafe, safe))
 
     assert result is not None
+    assert result.sources == ("limit:workspace:readable_roots",)
+
+
+def test_read_probe_alternative_does_not_authorize_file_effects(tmp_path):
+    """An alternate read root admits a probe while the literal path's boundaries still apply."""
+    document = tmp_path / "guide.md"
+    literal = tmp_path / "guide.md#setup"
+    manager = PermissionManager(
+        tmp_path,
+        configuration=PermissionConfiguration(
+            limits=PolicyLimits(readable_roots=(str(document),), writable_roots=(str(document),))
+        ),
+    )
+    read = file_operation(Action.FILESYSTEM_READ, literal)
+    write = file_operation(Action.FILESYSTEM_REPLACE, literal)
+    alternate = FileTarget(path=str(document))
+
+    probe = manager.inspect_read_entry(read, alternate=alternate)
+    read_decision = manager.evaluate((read,))
+    write_decision = manager.check_boundaries((write,))
+
+    assert probe is False
+    assert read_decision.sources == ("limit:workspace:readable_roots",)
+    assert write_decision.sources == ("limit:workspace:writable_roots",)
+    with pytest.raises(ValueError, match="requires a file read"):
+        manager.inspect_read_entry(write, alternate=alternate)
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_in_root_read_probe_uses_a_bound_parent(tmp_path, monkeypatch, via_symlink):
+    """An admitted literal entry is inspected relative to its verified directory."""
+    literal = tmp_path / "guide.md#setup"
+    literal.touch()
+    requested = literal
+    if via_symlink:
+        alias = tmp_path / "alias"
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        requested = alias / literal.name
+    parent = tmp_path.stat()
+    manager = PermissionManager(tmp_path)
+
+    def inspect(name, *, dir_fd=None):
+        """Observe the descriptor and entry passed to the filesystem lookup."""
+        assert name == Path(literal.name)
+        assert dir_fd is not None
+        status = os.fstat(dir_fd)
+        assert (status.st_dev, status.st_ino) == (parent.st_dev, parent.st_ino)
+        return True
+
+    monkeypatch.setattr("loop.permissions.manager.path_entry_exists", inspect)
+
+    assert manager.inspect_read_entry(file_operation(Action.FILESYSTEM_READ, requested)) is True
+
+
+def test_read_probe_stops_at_the_resolved_parent_boundary(tmp_path, monkeypatch):
+    """A denial for the resolved spelling prevents opening a directory for the probe."""
+    admitted = tmp_path / "admitted"
+    parent = admitted / "documents"
+    parent.mkdir(parents=True)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    manager = PermissionManager(
+        tmp_path,
+        configuration=PermissionConfiguration(limits=PolicyLimits(readable_roots=(str(admitted),))),
+    )
+    read = file_operation(Action.FILESYSTEM_READ, parent / "guide.md#setup")
+    resolve = Path.resolve
+
+    def resolve_parent(path, *args, **kwargs):
+        """Simulate a different location reported when the probe resolves its parent."""
+        return unrelated if path == parent else resolve(path, *args, **kwargs)
+
+    open_parent = Mock()
+    monkeypatch.setattr(Path, "resolve", resolve_parent)
+    monkeypatch.setattr(manager_module, "open_selected_parent", open_parent)
+
+    result = manager.inspect_read_entry(read)
+
+    assert result.decision is Decision.DENY
+    assert result.sources == ("limit:workspace:readable_roots",)
+    open_parent.assert_not_called()
+
+
+def test_read_probe_denies_a_changed_parent(tmp_path, monkeypatch):
+    """A directory identity failure is a denial rather than evidence of literal absence."""
+    read = file_operation(Action.FILESYSTEM_READ, tmp_path / "guide.md#setup")
+    monkeypatch.setattr(manager_module, "open_selected_parent", Mock(side_effect=RuntimeError))
+
+    result = PermissionManager(tmp_path).inspect_read_entry(read)
+
+    assert result.decision is Decision.DENY
+    assert result.sources == ("boundary:file_parent_changed",)
+
+
+def test_read_probe_rejects_an_unavailable_parent(tmp_path):
+    """A document-only root requires an available directory for literal disambiguation."""
+    parent = tmp_path / "missing"
+    document = parent / "guide.md"
+    manager = PermissionManager(
+        tmp_path,
+        configuration=PermissionConfiguration(limits=PolicyLimits(readable_roots=(str(document),))),
+    )
+    read = file_operation(Action.FILESYSTEM_READ, parent / "guide.md#setup")
+
+    result = manager.inspect_read_entry(read, alternate=FileTarget(path=str(document)))
+
     assert result.sources == ("limit:workspace:readable_roots",)
 
 

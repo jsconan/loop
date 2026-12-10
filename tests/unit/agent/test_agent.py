@@ -2,7 +2,7 @@
 
 import pytest
 
-from loop import Agent, AgentIdentity, AgentInstructions, ToolRegistry, tool
+from loop import BUILTIN_TOOLS, Agent, AgentIdentity, AgentInstructions, ToolRegistry, tool
 
 
 def test_agent_instructions_load_render_and_digest_the_bundled_contract():
@@ -17,6 +17,14 @@ def test_agent_instructions_load_render_and_digest_the_bundled_contract():
     )
     assert instructions.render().endswith("</agent_instructions>")
     assert len(instructions.digest) == 64
+
+
+def test_bundled_agent_instructions_leave_tool_usage_to_registered_definitions():
+    """General instructions give source-relative link guidance without naming built-in tools."""
+    instructions = AgentInstructions.default().content
+
+    assert "Resolve relative links" in instructions
+    assert all(function.__name__ not in instructions for function in BUILTIN_TOOLS)
 
 
 @pytest.mark.parametrize("field", ["content", "version", "source"])

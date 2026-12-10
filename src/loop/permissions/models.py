@@ -482,6 +482,10 @@ class OperationPlan(BaseModel):
         boundary_operations (Operations): Future effects whose non-overridable
             boundaries and model-observation preconditions must be checked before
             prerequisite inspection or further planning.
+        read_probe_alternative (FileTarget | None): Linked document that can admit a scoped
+            probe of the literal path.
+        read_entry_selection (Callable[[bool], OperationPlan] | None): Initial read planner
+            that selects a path after checking the single literal entry in boundary_operations.
         continuation (Callable[[], OperationPlan] | None): Authorized inspection continuation
             producing the next phase, or ``None`` when this plan is executable.
     """
@@ -492,6 +496,8 @@ class OperationPlan(BaseModel):
     operations: Operations = ()
     prerequisite_operations: Operations = ()
     boundary_operations: Operations = ()
+    read_probe_alternative: FileTarget | None = Field(default=None, exclude=True)
+    read_entry_selection: Callable[[bool], OperationPlan] | None = Field(default=None, exclude=True)
     continuation: Callable[[], OperationPlan] | None = Field(default=None, exclude=True)
 
 

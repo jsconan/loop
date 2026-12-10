@@ -71,6 +71,19 @@ def test_builtin_nullable_arguments_explain_strict_schema_values():
             assert "omit" not in description.lower(), f"{definition.name}.{name}"
 
 
+def test_built_in_tool_definitions_explain_how_to_follow_document_links():
+    """The file and skill schemas each describe their own link syntax and scope."""
+    definitions = {item.name: item for item in ToolRegistry(BUILTIN_TOOLS).definitions()}
+    files = definitions["read_text_file"].parameters["properties"]
+    skills = definitions["manage_skills"].parameters["properties"]
+
+    assert "guide.md#setup" in files["path"]["description"]
+    assert "literal filename containing #" in files["path"]["description"]
+    assert "path already includes a link fragment" in files["section"]["description"]
+    assert "references/, scripts/, or assets/" in skills["path"]["description"]
+    assert "#heading" in skills["path"]["description"]
+
+
 def test_default_registry_factory_returns_isolated_configured_registries(monkeypatch):
     """Each factory call registers all built-ins with independently injected runtime state."""
     interaction = Mock(spec=Interaction)

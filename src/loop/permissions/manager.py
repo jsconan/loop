@@ -63,6 +63,8 @@ from ..utils import (
     load_yaml,
     local_now,
     open_selected_file,
+    open_selected_parent,
+    path_entry_exists,
     run_in_worker_async,
     sha256_digest,
 )
@@ -5644,7 +5646,8 @@ class PermissionManager:
         if not isinstance(operation.target, FileTarget):
             return self._boundary_decision(operation)
         denial, cancellation = await self._run_blocking_settled_async(
-            self._boundary_decision, operation
+            self._boundary_decision,
+            operation,
         )
         if cancellation is not None:
             raise cancellation
@@ -8466,6 +8469,85 @@ class PermissionManager:
                 os.close(descriptor)
                 raise
             return selected, descriptor
+
+    def inspect_read_entry(
+        self,
+        operation: Operation,
+        *,
+        alternate: FileTarget | None = None,
+    ) -> bool | PolicyDecision:
+        """Check a literal file entry while keeping content authorization on the selected file.
+
+        Args:
+            operation (Operation): Typed read of the literal path.
+            alternate (FileTarget | None): The linked file that may justify a scoped probe when
+                the literal path is outside the configured read roots.
+
+        Returns:
+            bool | PolicyDecision: Whether the entry exists, or the denial of an unsafe probe.
+
+        Raises:
+            ValueError: The operation does not describe a file read.
+            OSError: An admitted literal entry cannot be inspected.
+        """
+        target = operation.target
+        if operation.action is not Action.FILESYSTEM_READ or not isinstance(target, FileTarget):
+            raise ValueError("An entry probe requires a file read.")
+        with self._policy_lock:
+            if namespace := self._namespace_recovery_decision():
+                return namespace
+            path = Path(target.path)
+            denial = self._boundary_decision(operation)
+            if denial is None:
+                return self._inspect_literal_entry(path, operation)
+            if (
+                alternate is None
+                or denial.sources != self._limit_denial("filesystem_root", "readable_roots").sources
+            ):
+                return denial
+            return False if self._linked_entry_absent(path, operation, alternate) else denial
+
+    def _inspect_literal_entry(self, path: Path, operation: Operation) -> bool | PolicyDecision:
+        """Recheck an aliased parent and inspect its one entry through a bound descriptor."""
+        bound = path.parent.resolve() / path.name
+        try:
+            status = bound.parent.lstat()
+        except FileNotFoundError:
+            status = None
+        if bound != path:
+            rebound = operation.model_copy(update={"target": FileTarget(path=str(bound))})
+            if denial := self._boundary_decision(rebound):
+                return denial
+        if status is None:
+            return False
+        try:
+            with open_selected_parent(bound, (status.st_dev, status.st_ino)) as directory:
+                return path_entry_exists(Path(bound.name), dir_fd=directory)
+        except FileNotFoundError, RuntimeError:
+            return self._boundary_denial("file_parent_changed")
+
+    def _linked_entry_absent(
+        self,
+        literal: Path,
+        operation: Operation,
+        alternate: FileTarget,
+    ) -> bool:
+        """Inspect at most one entry from a bound directory on the document's path."""
+        document = Path(alternate.path)
+        ancestor = Path(os.path.commonpath((literal.parent, document.parent)))
+        name = Path(literal.relative_to(ancestor).parts[0])
+        try:
+            parent = ancestor.resolve(strict=True)
+            status = parent.stat()
+            bound_document = parent / document.relative_to(ancestor)
+            for path in dict.fromkeys((document, bound_document, bound_document.resolve())):
+                check = operation.model_copy(update={"target": FileTarget(path=str(path))})
+                if self._evaluate_operation(check).decision is Decision.DENY:
+                    return False
+            with open_selected_parent(parent / name, (status.st_dev, status.st_ino)) as directory:
+                return not path_entry_exists(name, dir_fd=directory)
+        except OSError, RuntimeError:
+            return False
 
     def check_boundaries(self, operations: Operations) -> PolicyDecision | None:
         """Return the first non-overridable boundary denial for planned effects.

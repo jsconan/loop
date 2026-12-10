@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Sequence
+from typing import cast
 from urllib.parse import unquote, urlsplit
 
 import regex
@@ -13,6 +14,23 @@ from .. import constants
 
 _HEADING_PUNCTUATION = regex.compile(r"[^\p{L}\p{M}\p{N}_ -]")
 _LINE_ENDING = re.compile(rb"\r\n?|\n")
+
+
+def markdown_link_destinations(content: str) -> frozenset[str]:
+    """Collect destinations of active links from a CommonMark document.
+
+    Args:
+        content (str): Markdown source.
+
+    Returns:
+        frozenset[str]: Normalized destinations from parsed links.
+    """
+    return frozenset(
+        cast(str, child.attrGet("href"))
+        for token in MarkdownIt("commonmark").parse(content)
+        for child in token.children or ()
+        if child.type == "link_open"
+    )
 
 
 def parse_local_markdown_link(destination: str) -> tuple[str, str | None]:

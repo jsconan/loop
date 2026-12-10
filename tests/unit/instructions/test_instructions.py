@@ -707,6 +707,77 @@ def test_observed_file_changes_scope_and_rediscovers_nested_sources(tmp_path):
     assert changes[1] == f"Added instruction source '{(nested / 'AGENTS.md').resolve()}'."
 
 
+def test_linked_instruction_files_have_a_virtual_source_without_loading_the_target(tmp_path):
+    """Inherited, nested, and skill links have resolvable source bases without eager imports."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "AGENTS.md").write_text("Root [guide](root.md#part).", encoding="utf-8")
+    nested = tmp_path / "component"
+    nested.mkdir()
+    link = "[Guide](guide.md#setup)"
+    (nested / "AGENTS.md").write_text(link, encoding="utf-8")
+    (nested / "guide.md").write_text("## Setup\nOn demand only.", encoding="utf-8")
+    write_skill(
+        nested / ".agents" / "skills" / "example",
+        "example",
+        "[Guide](../../../guide.md#setup)",
+    )
+    manager = configured_discovered(nested)
+    manager.set_runtime_environment(RuntimeEnvironment(nested, None))
+    manager.activate_skill("example")
+
+    snapshot = manager.prepare(configured_agent())
+    project = next(
+        section
+        for section in snapshot.sections
+        if section.content.endswith(f"{link}\n</instruction_file>")
+    )
+    skill = next(section for section in snapshot.sections if section.kind == "active_skill")
+
+    assert f'<instruction_file path="{VirtualPath.WORKSPACE}/AGENTS.md">' in project.render()
+    assert f'<instruction_file path="{VirtualPath.PROJECT}/AGENTS.md">' in snapshot.content
+    assert project.reference.captured_content == link
+    assert f"{VirtualPath.WORKSPACE}/.agents/skills/example/SKILL.md" in skill.render()
+    assert "On demand only." not in snapshot.content
+    assert str(tmp_path) not in snapshot.content
+
+
+def test_inherited_instruction_code_example_stays_plain_text(tmp_path):
+    """An inherited instruction file with only an inline link example needs no source label."""
+    (tmp_path / ".git").mkdir()
+    content = "Refer to the `[link](document.md#heading)` syntax."
+    (tmp_path / "AGENTS.md").write_text(content, encoding="utf-8")
+    nested = tmp_path / "component"
+    nested.mkdir()
+    manager = configured_discovered(nested)
+    manager.set_runtime_environment(RuntimeEnvironment(nested, None))
+
+    assert (
+        next(
+            section.content
+            for section in manager.prepare(configured_agent()).sections
+            if section.kind == "agents"
+        )
+        == content
+    )
+
+
+def test_project_read_alias_requires_a_working_directory_in_the_project(tmp_path):
+    """An unrelated working directory cannot use the configured project's read alias."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    manager = InstructionsManager(
+        runtime_environment=RuntimeEnvironment(other, None), workspace_root=workspace
+    )
+
+    paths = manager.virtual_paths
+
+    assert paths.resolve(f"{VirtualPath.WORKSPACE}/guide.md") == str(other / "guide.md")
+    with pytest.raises(ValueError, match="inside a configured virtual root"):
+        paths.resolve(f"{VirtualPath.PROJECT}/guide.md", project_read=True)
+
+
 def test_observed_external_output_preserves_nested_workspace_skill_scope(tmp_path):
     """Linked build output stays data while workspace observations still discover nested skills."""
     workspace = tmp_path / "project"
@@ -1029,6 +1100,26 @@ def test_activation_rolls_back_when_complete_instructions_exceed_budget(tmp_path
     assert result.metadata["required_bytes"] > result.metadata["max_bytes"]
     assert manager.instructions == baseline
     assert skill_manager.activated == 0
+
+
+def test_activation_rejects_an_oversized_linked_body_before_parsing_links(tmp_path, monkeypatch):
+    """The instruction budget bounds Markdown parsing during skill activation."""
+    skill = write_skill(tmp_path / "large", "large", "[Guide](reference.md#setup)\n" + "x" * 4096)
+    manager = configured_manager(
+        skill_manager=SkillManager([skill]),
+        runtime_environment=RuntimeEnvironment(tmp_path, None),
+        max_bytes=2048,
+    )
+
+    def report_unexpected_parse(content):
+        """Detect any parse of an instruction body that cannot fit the budget."""
+        pytest.fail("Oversized instructions reached the Markdown parser.")
+
+    monkeypatch.setattr(instructions_module, "markdown_link_destinations", report_unexpected_parse)
+    result = manager.activate_skill("large")
+
+    assert result.code == "skill.instruction_budget_exceeded"
+    assert manager.active_skill_identities == []
 
 
 def test_deactivation_is_idempotent_and_unknown_skills_remain_errors(tmp_path):

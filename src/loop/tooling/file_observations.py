@@ -210,7 +210,7 @@ class FileObservations:
 
     def _path(self, value: str) -> str:
         """Resolve an observed path using the same mutation spelling as the planner."""
-        path = Path(self._paths.resolve(value))
+        path = Path(self._paths.resolve(value, project_read=True))
         return str(path.parent.resolve() / path.name)
 
     def _record(self, path: str, version: str, size: int, start: int, content: str) -> None:

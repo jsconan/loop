@@ -28,6 +28,7 @@ __all__ = [
     "ValueHolder",
     "ValueReference",
     "VirtualPath",
+    "VirtualPathArgument",
     "WorkerCapacity",
     "WorkerEntry",
     "YAMLError",
@@ -74,6 +75,7 @@ __all__ = [
     "load_unique_json",
     "load_yaml",
     "local_now",
+    "markdown_link_destinations",
     "markdown_section_bounds",
     "matches_digest",
     "new_uuid",
@@ -167,6 +169,7 @@ from .interaction_context import (
 )
 from .json import json_encode, load_unique_json
 from .markdown import (
+    markdown_link_destinations,
     markdown_section_bounds,
     parse_local_markdown_link,
 )
@@ -230,5 +233,5 @@ from .value_holder import (
     ValueHolder,
     ValueReference,
 )
-from .virtual_path import VirtualPath
+from .virtual_path import VirtualPath, VirtualPathArgument
 from .yaml import YAMLError, dump_yaml, load_yaml
