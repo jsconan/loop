@@ -695,6 +695,35 @@ def test_shell_pipeline_and_nested_child(native_command, native_workspace):
     assert result.stdout == "HELLO\nworkspace-ok"
 
 
+def test_shebang_through_tmp_alias_preserves_read_scope(
+    native_command, native_workspace, native_directory
+):
+    """Resolve a script interpreter through the stock alias while confining its siblings."""
+    temporary_root = Path("/private/tmp")
+    fixture = native_directory(temporary_root)
+    runtime = fixture / "runtime"
+    runtime.mkdir()
+    (runtime / "shell").symlink_to("/bin/sh")
+    outside = fixture / "outside"
+    outside.write_text("private fixture", encoding="utf-8")
+    temporary_alias = Path("/tmp")
+    interpreter = temporary_alias / runtime.relative_to(temporary_root) / "shell"
+    outside_alias = shlex.quote(str(temporary_alias / outside.relative_to(temporary_root)))
+    script = native_workspace / "launcher"
+    script.write_text(f"#!{interpreter}\nprintf interpreter-ready\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    result = native_command(
+        f"./launcher && ! /usr/bin/stat {outside_alias} && ! /bin/cat {outside_alias}",
+        read_roots=(runtime,),
+    )
+
+    assert result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 0, result
+    assert result.stdout == "interpreter-ready"
+    assert str(outside) in result.stderr or outside_alias in result.stderr
+    assert outside.read_text(encoding="utf-8") == "private fixture"
+
+
 def test_nested_permissive_sandbox_cannot_remove_parent_confinement(native_command):
     """Launching another sandbox never grants access denied by the command's parent policy."""
     result = native_command(

@@ -69,6 +69,7 @@ _NATIVE_CASES = {
             "tests/integration/macos/test_command_jobs.py::"
             "test_native_command_default_wait_continues_same_process"
         ),
+        "tests/integration/macos/test_sandbox.py::test_shebang_through_tmp_alias_preserves_read_scope",
     ),
     "linux": (
         f"{_INSTALLED}::test_installed_receiver_matches_checkout",

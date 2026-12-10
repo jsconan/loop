@@ -104,7 +104,9 @@ _SHELL_WRAPPER_PREFIX = (
 )
 _SHELL_WRAPPER = _SHELL_WRAPPER_PREFIX + '"$1"'
 _POLICY_VERSION = "macos-seatbelt-v7"
-_PRIVATE_TEMP_ROOT = Path("/private/tmp")
+_SYSTEM_TEMP_ROOT = Path("/private/tmp")
+_SYSTEM_TEMP_ALIAS = Path("/tmp")
+_PRIVATE_TEMP_ROOT = _SYSTEM_TEMP_ROOT
 _ATTEMPT_RUNTIME_PREFIX = "loop-run-"
 _NATIVE_POOLS_SERVICE = "process_pools"
 _LOCAL_SOCKET_DIRECTORY_ENVIRONMENT_VARIABLE = "LOOP_LOCAL_SOCKET_DIR"
@@ -1439,17 +1441,18 @@ def _search_roots(request: SandboxRequest) -> tuple[tuple[Path, Path], ...]:
     """Select safe lookup-only PATH roots without widening read authority."""
     roots = []
     home = _trusted_home()
+    shared = {Path("/private"), _SYSTEM_TEMP_ROOT, _SYSTEM_TEMP_ALIAS, Path("/var")}
     for path, real in request.path_roots:
         if (
             home.is_relative_to(path)
-            or path in {Path("/private"), Path("/private/tmp"), Path("/tmp"), Path("/var")}
+            or path in shared
             or (
                 is_protected_external_read(path)
                 and not any(path.is_relative_to(system) for system in _SYSTEM_READ_ROOTS)
             )
         ) or (
             home.is_relative_to(real)
-            or real in {Path("/private"), Path("/private/tmp"), Path("/tmp"), Path("/var")}
+            or real in shared
             or (
                 is_protected_external_read(real)
                 and not any(real.is_relative_to(system) for system in _SYSTEM_READ_ROOTS)
@@ -1620,6 +1623,15 @@ def _profile(
             for path in (endpoint, *endpoint.parents)
         )
     )
+    # The kernel checks the lexical symlink when it opens a script interpreter.
+    if (
+        _SYSTEM_TEMP_ROOT in ancestors
+        and not request.denies_path(_SYSTEM_TEMP_ROOT)
+        and not request.denies_path(_SYSTEM_TEMP_ALIAS)
+    ):
+        search_metadata += (
+            f" (require-all (literal {_literal(_SYSTEM_TEMP_ALIAS)}) (vnode-type SYMLINK))"
+        )
     search_metadata_rule = (
         f"(allow file-read-metadata {search_metadata})" if search_metadata.strip() else ""
     )

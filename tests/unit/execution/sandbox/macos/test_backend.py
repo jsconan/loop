@@ -3814,6 +3814,44 @@ def test_backend_omits_private_search_root_through_symlink(monkeypatch, tmp_path
     assert f'(literal "{alias}")' not in metadata
 
 
+@pytest.mark.parametrize(
+    ("scope", "allowed"),
+    [("selected", True), ("unrelated", False), ("deny-target", False), ("deny-alias", False)],
+)
+def test_backend_limits_system_temp_alias_to_lookup_metadata(monkeypatch, tmp_path, scope, allowed):
+    """Authorize only the system symlink's metadata and respect both hard-denied spellings."""
+    temporary_root = tmp_path.parent / "system-temp"
+    search = temporary_root / "commands"
+    search.mkdir(parents=True)
+    alias = tmp_path.parent / "system-temp-alias"
+    alias.symlink_to(temporary_root, target_is_directory=True)
+    monkeypatch.setattr(macos_backend, "_SYSTEM_TEMP_ROOT", temporary_root)
+    monkeypatch.setattr(macos_backend, "_SYSTEM_TEMP_ALIAS", alias)
+    monkeypatch.setattr(
+        macos_backend.subprocess, "run", MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+    )
+    popen = MagicMock(return_value=Process())
+    monkeypatch.setattr(macos_backend.subprocess, "Popen", popen)
+    hard_denied = {"deny-target": (temporary_root,), "deny-alias": (alias,)}.get(scope, ())
+    environment = {"PATH": "/usr/bin" if scope == "unrelated" else str(search), "LANG": "C"}
+
+    result = MacOSSeatbeltBackend().run(
+        request(tmp_path, environment=environment, hard_denied_paths=hard_denied)
+    )
+
+    assert result.outcome is SandboxOutcome.COMPLETED
+    profile = popen.call_args.args[0][2]
+    metadata = next(
+        line for line in profile.splitlines() if line.startswith("(allow file-read-metadata ")
+    )
+    data_and_exec = next(
+        line for line in profile.splitlines() if line.startswith("(allow file-read* ")
+    )
+    alias_filter = f'(require-all (literal "{alias}") (vnode-type SYMLINK))'
+    assert (alias_filter in metadata) is allowed
+    assert str(alias) not in data_and_exec
+
+
 @pytest.mark.parametrize("macos_environment", ["real_home"], indirect=True)
 def test_backend_fails_closed_when_account_home_is_unavailable(monkeypatch, tmp_path):
     """Missing trusted account home invalidates native preparation before launch."""
