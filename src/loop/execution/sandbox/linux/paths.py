@@ -209,7 +209,7 @@ def conventional_tmp_available(
 def _conventional_tmp_source(
     request: SandboxRequest,
     scratch: Path,
-) -> Generator[tuple[Path, int, tuple[int, ...]], None, None]:
+) -> Generator[tuple[Path, int, tuple[int, ...]]]:
     """Create and pin the exact private session subtree without following links."""
     path = scratch / SESSION_CONVENTIONAL_TMP_NAME
     with ExitStack() as opened:
@@ -1200,7 +1200,7 @@ def bind_paths(
     runtime_roots: tuple[Path, ...] = (),
     projected_workspace: bool = False,
     closing_links: LinkBatchVerifier | None = None,
-) -> Generator[tuple[PathInspection, dict[Path, int]], None, None]:
+) -> Generator[tuple[PathInspection, dict[Path, int]]]:
     """Inspect approved paths and pin the fixed mount sources for native setup.
 
     The caller must bind the selected hardlink sources after measuring the launch budget.
@@ -1271,7 +1271,7 @@ def mount_arguments(
     observe_ignore_guards: Callable[[OutputIgnoreGuards | None], None] | None = None,
     projected_workspace: bool = False,
     closing_links: LinkBatchVerifier | None = None,
-) -> Generator[tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int], None, None]:
+) -> Generator[tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int]]:
     """Prepare descriptor-backed request mounts without granting native launch authority.
 
     Bind approved roots at their canonical spellings, outer roots before nested roots. A path
