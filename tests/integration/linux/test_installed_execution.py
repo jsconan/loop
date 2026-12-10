@@ -2489,6 +2489,49 @@ def test_native_approved_account_links_keep_shared_files_read_only(
     require_drained(generation)
 
 
+def test_native_private_temporary_hardlink_peers_remain_read_only(
+    installation, public, native_directory
+):
+    """Use approved private temporary names as metadata while keeping their data unmounted."""
+    backend, generation = installation
+    temporary = Path("/tmp")
+    _, workspace, _ = public
+    scratch = native_directory(temporary)
+    peers = native_directory(temporary)
+    peer = peers / "shared"
+    peer.write_text("verified shared data")
+    local = workspace / "shared"
+    local.hardlink_to(peer)
+    source = (
+        "set -e; "
+        f"test ! -e {shlex.quote(str(peer))}; "
+        "if (printf edit > shared) 2>/dev/null; then exit 7; fi; "
+        "cat shared; printf done > ordinary-output"
+    )
+    request = native_request(backend, workspace, scratch, source, seconds=30)
+
+    denied = backend.run(request)
+    assert denied.outcome is SandboxOutcome.INVALID and not denied.possible_effects, denied
+    assert not (workspace / "ordinary-output").exists()
+
+    approved = replace(
+        request.with_backend_options(("shared_dependencies",), (temporary,)), permission_revision=1
+    )
+    peers.chmod(0o755)
+    public = backend.run(approved)
+    assert public.outcome is SandboxOutcome.INVALID and not public.possible_effects, public
+    assert not (workspace / "ordinary-output").exists()
+
+    peers.chmod(0o700)
+    result = backend.run(approved)
+    assert result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 0, result
+    assert result.stdout == "verified shared data"
+    assert (workspace / "ordinary-output").read_text() == "done"
+    assert local.samefile(peer) and peer.stat().st_nlink == 2
+    assert peer.read_text() == "verified shared data"
+    require_drained(generation)
+
+
 def test_public_denied_directory_conceals_links_without_blocking_workspace_commands(
     public, tmp_path, monkeypatch
 ):

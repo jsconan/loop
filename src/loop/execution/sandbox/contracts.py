@@ -76,6 +76,7 @@ NATIVE_REQUEST_FEATURES = (
     "attempt-ingress-v1",
     "sandbox-exact-write-files-v1",
     "hardlink-sources-v2",
+    "private-temporary-hardlink-sources-v1",
 )
 NATIVE_RESULT_SCHEMAS = (1,)
 # The client may decode more result schemas than this retained receiver can emit.

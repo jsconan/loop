@@ -75,6 +75,7 @@ _NATIVE_CASES = {
         f"{_INSTALLED}::test_installed_receiver_matches_checkout",
         f"{_INSTALLED}::test_installed_receiver_runs_the_selected_python",
         f"{_INSTALLED}::test_public_make_runs_unrelated_system_tools_in_one_call",
+        f"{_INSTALLED}::test_native_private_temporary_hardlink_peers_remain_read_only",
         f"{_INSTALLED}::test_public_command_default_wait_continues_same_process",
     ),
 }

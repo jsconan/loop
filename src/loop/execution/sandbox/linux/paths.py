@@ -36,7 +36,11 @@ from ....permissions.protection import (
     is_protected_external_read,
     open_alias_directory,
 )
-from ....sandbox_catalog import hardlink_source_paths, hardlink_sources_within_roots
+from ....sandbox_catalog import (
+    hardlink_source_paths,
+    hardlink_sources_within_roots,
+    temporary_hardlink_sources,
+)
 from ..constants import TMPDIR_ENVIRONMENT_VARIABLE
 from .alias_hints import AliasDirectoryHints, LinkWitness, review_scope
 from .constants import (
@@ -46,6 +50,7 @@ from .constants import (
     NATIVE_SCRATCH_PATH,
     SESSION_CONVENTIONAL_TMP_NAME,
 )
+from .host import protected_path
 from .mountinfo import MINIMUM_MOUNTINFO_FIELDS, read_mountinfo
 
 if TYPE_CHECKING:
@@ -60,6 +65,7 @@ _BUBBLEWRAP_MAX_OPTIONS_AND_ARGUMENTS = 9_000
 _HARDLINK_BIND_ARGUMENTS = 3  # --ro-bind-fd, descriptor, target
 _HARDLINK_BIND_ARGUMENT_BYTES = len("--ro-bind-fd") + 2 * (_POINTER_BYTES + 1)
 _INODE_IDENTITY = struct.Struct("=QQ")
+_SHARED_DEPENDENCIES = ("shared_dependencies",)
 
 
 class OutputIgnoreGuards(NamedTuple):
@@ -824,6 +830,28 @@ def _hardlink_mounts(
     return frozenset(mounts)
 
 
+def require_temporary_hardlink_root(path: Path, details: os.stat_result) -> None:
+    """Authenticate the Linux directory that contains optional private metadata sources.
+
+    Args:
+        path (Path): Fixed host temporary directory declared by the Linux backend.
+        details (os.stat_result): No-follow metadata for the candidate directory.
+
+    Raises:
+        ValueError: The directory lacks administrator-owned sticky authority.
+        OSError: Required host metadata is unavailable.
+    """
+    required = stat.S_ISVTX | stat.S_IWOTH
+    if (
+        not stat.S_ISDIR(details.st_mode)
+        or details.st_uid != 0
+        or details.st_mode & required != required
+        or path.resolve(strict=True) != path
+        or protected_path(path.parent, directory=True) != path.parent
+    ):
+        raise ValueError("Linux temporary hardlink metadata requires a protected sticky root.")
+
+
 def _inspect_external_aliases(
     request: SandboxRequest,
     roots: tuple[Path, ...],
@@ -831,9 +859,12 @@ def _inspect_external_aliases(
     relevant: Callable[[str], bool],
     directories: frozenset[str] | None,
 ) -> frozenset[str]:
-    """Verify unresolved visible links against the approved account metadata scope."""
+    """Verify unresolved visible links against the approved metadata scope."""
     sources = request.hardlink_sources
     uid, gid = os.getuid(), os.getgid()
+    accounts = hardlink_source_paths(_SHARED_DEPENDENCIES, "linux")
+    (temporary,) = temporary_hardlink_sources(_SHARED_DEPENDENCIES, "linux")
+    temporary_name, temporary_prefix = str(temporary), f"{temporary}/"
     protection = request.protected_paths
     protected_names = frozenset((*protection.instruction_names, *protection.files))
     protected_suffixes = tuple(f"/{name}" for name in protection.directories)
@@ -852,16 +883,57 @@ def _inspect_external_aliases(
             details.st_mode & constants.GROUP_AND_OTHER_WRITE_MODE_MASK
         )
 
+    def private_temporary_directory(details: os.stat_result) -> bool:
+        """Require ordinary callers to have no access to the first temporary subtree."""
+        return (
+            stat.S_ISDIR(details.st_mode)
+            and details.st_uid == uid
+            and stat.S_IMODE(details.st_mode) == constants.PRIVATE_DIRECTORY_MODE
+        )
+
+    def is_temporary_source(path: Path) -> bool:
+        """Preserve the existing account checks even if the account home is under /tmp."""
+        return path.is_relative_to(temporary) and not any(
+            path.is_relative_to(account) for account in accounts
+        )
+
+    def temporary_child(path: str) -> bool:
+        """Distinguish direct children from names inside a qualified private branch."""
+        return (
+            temporary_walk
+            and path.startswith(temporary_prefix)
+            and "/" not in path[len(temporary_prefix) :]
+        )
+
+    def no_access_acl(descriptor: int) -> bool:
+        """Require a successful absence check for the pinned Linux directory."""
+        try:
+            os.getxattr(descriptor, _ACCESS_ACL)
+        except OSError as error:
+            return error.errno == errno.ENODATA
+        return False
+
     def require_controlled_source(source: Path, details: os.stat_result) -> None:
-        """Check original account authority again when starting a source walk."""
+        """Check original source authority again when starting a metadata walk."""
         if (
             source.resolve(strict=True) != source
             or not stat.S_ISDIR(details.st_mode)
-            or details.st_uid != uid
-            or not controlled(details)
             or request.denies_path(source)
             or any(control_entry(str(path)) for path in (source, *source.parents))
         ):
+            raise ValueError("Linux hardlink source is not an owner-controlled account directory.")
+        if is_temporary_source(source):
+            if source == temporary:
+                require_temporary_hardlink_root(temporary, details)
+                return
+            require_temporary_hardlink_root(temporary, temporary.lstat())
+            branch = temporary / source.relative_to(temporary).parts[0]
+            with open_alias_directory(branch, _DIRECTORY_FLAGS) as descriptor:
+                if not private_temporary_directory(os.fstat(descriptor)) or not no_access_acl(
+                    descriptor
+                ):
+                    raise ValueError("Linux temporary hardlink source is not private.")
+        if details.st_uid != uid or not controlled(details):
             raise ValueError("Linux hardlink source is not an owner-controlled account directory.")
         for directory in source.parents:
             parent = directory.lstat()
@@ -876,13 +948,17 @@ def _inspect_external_aliases(
     mounted = {Path(fields[4]) for fields in mounts} - set(sources)
     mounted_paths = {str(path) for path in mounted}
     owner_only: list[str] = []
+    temporary_walk = False
 
     def denied_peer(path: str, details: os.stat_result, source_root: bool) -> bool:
         """Apply policy and stop at native mount boundaries, including mounted files."""
+        nonlocal temporary_walk
         directory = stat.S_ISDIR(details.st_mode)
         # A fresh source walk must establish its own ancestor evidence.
         if source_root:
-            require_controlled_source(Path(path), details)
+            source = Path(path)
+            require_controlled_source(source, details)
+            temporary_walk = is_temporary_source(source)
             owner_only.clear()
         if directory:
             # Leaves are checked while their admitted parent is still being enumerated.
@@ -894,6 +970,10 @@ def _inspect_external_aliases(
             Path(path)
         ):
             return True
+        if temporary_child(path) and not private_temporary_directory(details):
+            return True
+        if source_root and temporary_walk and path == temporary_name:
+            return False
         # A same-account, same-group name may supply metadata. The closed census checks
         # every witness, and the launcher never mounts a metadata source.
         if (details.st_uid not in (0, uid) or (not owner_only and not controlled(details))) and (
@@ -906,15 +986,16 @@ def _inspect_external_aliases(
             owner_only.append(path.rstrip("/") + "/")
         return False
 
-    def qualify_directory(descriptor: int, details: os.stat_result) -> bool:
+    def qualify_directory(path: str, descriptor: int, details: os.stat_result) -> bool:
         """Check that the pinned group-write authority has no extended access list."""
-        if owner_only or controlled(details):
-            return True
-        try:
-            os.getxattr(descriptor, _ACCESS_ACL)
-        except OSError as error:
-            return error.errno == errno.ENODATA
-        return False
+        if temporary_child(path):
+            return no_access_acl(descriptor)
+        return (
+            (temporary_walk and path == temporary_name)
+            or bool(owner_only)
+            or controlled(details)
+            or no_access_acl(descriptor)
+        )
 
     discovered = inventory.search(
         sources,
@@ -1015,7 +1096,8 @@ def prepare_paths(
     if request.hardlink_sources and (
         request.permission_revision is None
         or not hardlink_sources_within_roots(
-            request.hardlink_sources, hardlink_source_paths(("shared_dependencies",), "linux")
+            request.hardlink_sources,
+            hardlink_source_paths(_SHARED_DEPENDENCIES, "linux", include_temporary=True),
         )
     ):
         raise ValueError("Unapproved Linux hardlink source.")

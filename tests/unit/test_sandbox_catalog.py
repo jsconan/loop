@@ -43,6 +43,10 @@ def test_hardlink_sources_use_account_home_for_selected_native_options(tmp_path,
         "loop.sandbox_catalog.pwd.getpwuid", lambda _: SimpleNamespace(pw_dir=str(tmp_path))
     )
     assert hardlink_source_paths(("shared_dependencies",), "linux") == (tmp_path,)
+    assert hardlink_source_paths(("shared_dependencies",), "linux", include_temporary=True) == (
+        tmp_path,
+        Path("/tmp"),
+    )
     assert not hardlink_source_paths(("shared_dependencies",), "darwin")
     assert not hardlink_source_paths((), "linux")
 

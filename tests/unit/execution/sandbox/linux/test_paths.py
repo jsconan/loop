@@ -362,7 +362,7 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
     mountinfo = Mock(side_effect=[first, changed if case == "changed-mountinfo" else first])
     monkeypatch.setattr(linux_paths, "read_mountinfo", mountinfo)
     resolved = tmp_path / "another-account" if case == "wrong-account" else account
-    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (resolved,))
+    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_, **_options: (resolved,))
     if refusal is None:
         assert prepare_paths(request, scratch)[:4] == ((), (), (), {str(alias): source.stat()})
     else:
@@ -385,6 +385,121 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
     )
 
 
+@pytest.mark.parametrize(
+    ("case", "refusal"),
+    [
+        ("approved", None),
+        ("narrow-private", None),
+        ("account-only", "names outside the verified scope"),
+        ("regular-child", "names outside the verified scope"),
+        ("public-child", "names outside the verified scope"),
+        ("foreign-child", "names outside the verified scope"),
+        ("private-name", "names outside the verified scope"),
+        ("denied-child", "names outside the verified scope"),
+        ("child-acl", "names outside the verified scope"),
+        ("narrow-public", "source is not private"),
+        ("non-sticky", "requires a protected sticky root"),
+    ],
+)
+def test_temporary_peers_require_an_approved_private_branch(
+    bound, tmp_path, monkeypatch, case, refusal
+):
+    """Accept only authorized metadata peers under a real private temporary branch."""
+    create, workspace, scratch = bound
+    account, temporary = tmp_path / "account", tmp_path / "host-temporary"
+    branch = temporary / (".loop" if case == "private-name" else "branch")
+    account.mkdir(mode=0o700)
+    temporary.mkdir()
+    branch.mkdir(mode=0o700)
+    temporary.chmod(0o777 if case == "non-sticky" else 0o1777)
+    if case in {"public-child", "narrow-public"}:
+        branch.chmod(0o755)
+    visible = workspace / "data"
+    visible.write_text("shared data")
+    (account / "peer").hardlink_to(visible)
+    peer = (temporary if case == "regular-child" else branch) / "peer"
+    peer.hardlink_to(visible)
+    anchor, owner = temporary.stat(), branch.stat()
+    lstat, fstat = Path.lstat, os.fstat
+
+    def owner_metadata(details):
+        """Model the root-owned sticky anchor and a foreign directory without root privileges."""
+        if os.path.samestat(details, anchor):
+            uid = 0
+        elif case == "foreign-child" and os.path.samestat(details, owner):
+            uid = os.getuid() + 1
+        else:
+            return details
+        values = list(details)
+        values[4] = uid
+        return os.stat_result(
+            values, {"st_mtime_ns": details.st_mtime_ns, "st_ctime_ns": details.st_ctime_ns}
+        )
+
+    def getxattr(descriptor, _name):
+        """Return an access ACL only for the selected private branch."""
+        if case == "child-acl" and os.path.samestat(fstat(descriptor), owner):
+            return b"managed-access-acl"
+        raise OSError(errno.ENODATA, "no extended ACL")
+
+    if case == "foreign-child":
+        scandir = os.scandir
+
+        @contextmanager
+        def foreign_directory(descriptor):
+            """Present the same foreign owner in both the directory entry and its descriptor."""
+            with scandir(descriptor) as entries:
+                if isinstance(descriptor, int) and os.path.samestat(fstat(descriptor), anchor):
+                    yield (
+                        SimpleNamespace(
+                            name=entry.name,
+                            inode=entry.inode,
+                            is_dir=entry.is_dir,
+                            stat=Mock(return_value=owner_metadata(owner)),
+                        )
+                        if entry.name == branch.name
+                        else entry
+                        for entry in entries
+                    )
+                else:
+                    yield entries
+
+        monkeypatch.setattr(os, "scandir", foreign_directory)
+    monkeypatch.setattr(Path, "lstat", lambda path: owner_metadata(lstat(path)))
+    monkeypatch.setattr(os, "fstat", lambda desc: owner_metadata(fstat(desc)))
+    monkeypatch.setattr(os, "getxattr", getxattr)
+    monkeypatch.setattr(linux_paths, "protected_path", lambda path, **_kwargs: path)
+    monkeypatch.setattr(linux_paths, "temporary_hardlink_sources", lambda *_: (temporary,))
+    monkeypatch.setattr(
+        linux_paths,
+        "hardlink_source_paths",
+        lambda *_, include_temporary=False: (
+            (account, temporary) if include_temporary else (account,)
+        ),
+    )
+    monkeypatch.setattr(
+        linux_paths,
+        "read_mountinfo",
+        lambda: [["1", "0", "1:0", "/", "/", "rw", "-", "ext4", "disk", "rw"]],
+    )
+    sources = {
+        "account-only": (account,),
+        "narrow-private": (account, branch),
+        "narrow-public": (account, branch),
+    }.get(case, (account, temporary))
+    request = create(
+        permission_revision=1,
+        hard_denied_paths=(branch,) if case == "denied-child" else (),
+    ).with_backend_options((), sources)
+
+    if refusal is None:
+        assert prepare_paths(request, scratch).hardlinked == {str(visible): visible.stat()}
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            prepare_paths(request, scratch)
+    assert visible.stat().st_nlink == 3
+
+
 @pytest.mark.parametrize("concealed", [False, True])
 def test_cache_is_unused_when_all_visible_links_are_accounted_for(
     bound, tmp_path, monkeypatch, concealed
@@ -405,7 +520,7 @@ def test_cache_is_unused_when_all_visible_links_are_accounted_for(
     ).with_backend_options((), (cache,))
     mountinfo = Mock(side_effect=AssertionError("Unexpected cache inspection."))
     monkeypatch.setattr(linux_paths, "read_mountinfo", mountinfo)
-    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (cache,))
+    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_, **_options: (cache,))
 
     _, private, _, immutable = prepare_paths(request, scratch)[:4]
     assert (directory in private) is concealed
@@ -439,7 +554,7 @@ def test_linux_peer_directory_hints_still_require_a_complete_current_view(
     request = create(hard_denied_paths=denial, permission_revision=1).with_backend_options(
         (), (account,)
     )
-    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (account,))
+    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_, **_options: (account,))
     mounts = Mock(return_value=[["1", "0", "1:0", "/", "/", "rw", "-", "ext4", "disk", "rw"]])
     monkeypatch.setattr(linux_paths, "read_mountinfo", mounts)
     scans = []
@@ -502,7 +617,7 @@ def test_native_inventory_clears_review_hint_after_a_peer_directory_moves(
     runtime = tmp_path / "runtime"
     (runtime / "user" / str(os.getuid())).mkdir(mode=0o700, parents=True)
     monkeypatch.setattr(host, "SYSTEM_RUNTIME_DIRECTORY", runtime)
-    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (account,))
+    monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_, **_options: (account,))
     monkeypatch.setattr(
         linux_paths,
         "read_mountinfo",
@@ -2334,7 +2449,9 @@ def test_fresh_session_data_scan_keeps_shared_files_within_its_own_scope(
     else:
         peer = (workspace if aliases == "workspace" else tmp_path) / "shared"
         peer.hardlink_to(scratch / "library")
-        monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_: (tmp_path,))
+        monkeypatch.setattr(
+            linux_paths, "hardlink_source_paths", lambda *_, **_options: (tmp_path,)
+        )
         mountinfo = Mock(side_effect=AssertionError("Scratch peers cannot use account lookup."))
         monkeypatch.setattr(linux_paths, "read_mountinfo", mountinfo)
         account_lookup = create(

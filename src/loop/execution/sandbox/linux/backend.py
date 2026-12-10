@@ -23,7 +23,11 @@ from typing import TYPE_CHECKING
 from .... import constants
 from ....constants import NATIVE_FILE_READ_CHUNK_BYTES, NATIVE_INSTALLATION_DIRECTORY
 from ....permissions.protection import IncompleteHardlinkAliases, open_alias_directory
-from ....sandbox_catalog import hardlink_source_paths, hardlink_sources_within_roots
+from ....sandbox_catalog import (
+    hardlink_source_paths,
+    hardlink_sources_within_roots,
+    temporary_hardlink_sources,
+)
 from ....utils.process import ProcessCapture, ProcessCaptureStatus, is_finite_deadline
 from ....utils.virtual_path import VirtualPath
 from ..constants import (
@@ -63,7 +67,7 @@ from .host import (
 )
 from .management import boot_activation_state
 from .namespace import _runtime_executable_aliases
-from .paths import prepare_paths
+from .paths import prepare_paths, require_temporary_hardlink_root
 from .receiver_python import installed_python
 from .records import read_generation
 from .runtime import (
@@ -136,6 +140,7 @@ class LinuxNativeBackend:
     _record: Path
     _authority_seen: bool
     _alias_requirement: tuple[str, LinkWitness] | None
+    _supports_temporary_hardlinks: bool
     supports_live_origin_review: bool
     capabilities = frozenset(
         {
@@ -153,6 +158,7 @@ class LinuxNativeBackend:
         self._record = record
         self._authority_seen = False
         self.supports_live_origin_review = False
+        self._supports_temporary_hardlinks = False
         self._alias_requirement = None
 
     def qualification_layout(self) -> QualificationProbeLayout:
@@ -371,8 +377,8 @@ class LinuxNativeBackend:
         """
         return runtime_read_roots()
 
-    def inferred_options(self, request: SandboxRequest) -> tuple[str, ...]:
-        """Offer account metadata only when strict admission finds visible unresolved hardlinks.
+    def inferred_options(self, request: SandboxRequest) -> dict[str, tuple[Path, ...]]:
+        """Offer metadata only when strict admission finds visible unresolved hardlinks.
 
         Use the receiver's path checks with no cache authority. The receiver repeats those checks
         after approval and refuses incomplete, denied, or changed paths before command entry.
@@ -381,10 +387,11 @@ class LinuxNativeBackend:
             request (SandboxRequest): Bound command scope with current file protections.
 
         Returns:
-            tuple[str, ...]: Optional metadata authority to propose, or an empty strict scope.
+            dict[str, tuple[Path, ...]]: Options to propose and any additional metadata roots
+                the installed receiver can verify.
         """
         if "shared_dependencies" not in self.backend_options or request.scratch_root is None:
-            return ()
+            return {}
         view = review_scope(request)
         recent = self._alias_requirement
         if (
@@ -392,14 +399,14 @@ class LinuxNativeBackend:
             and recent[0] == view
             and self._current_review_witness(request, recent[1])
         ):
-            return ("shared_dependencies",)
+            return self._shared_dependency_proposal()
         self._alias_requirement = None
         workspace = request.workspace
         with AliasDirectoryHints.open(workspace, ()) as hints:
             saved = hints.review_witness(view) if hints is not None else None
             if saved is not None and self._current_review_witness(request, saved):
                 self._alias_requirement = view, saved
-                return ("shared_dependencies",)
+                return self._shared_dependency_proposal()
             try:
                 strict = replace(
                     request,
@@ -420,10 +427,22 @@ class LinuxNativeBackend:
                     self._alias_requirement = view, witness
                     if hints is not None and path.is_relative_to(workspace):
                         hints.store_review_witness(view, witness)
-                return ("shared_dependencies",)
+                return self._shared_dependency_proposal()
             except OSError, RuntimeError, ValueError:
                 pass
-        return ()
+        return {}
+
+    def _shared_dependency_proposal(self) -> dict[str, tuple[Path, ...]]:
+        """Keep the account proposal when an optional temporary root is unavailable."""
+        roots = []
+        if self._supports_temporary_hardlinks:
+            for path in temporary_hardlink_sources(("shared_dependencies",), "linux"):
+                try:
+                    require_temporary_hardlink_root(path, path.lstat())
+                except OSError, ValueError:
+                    continue
+                roots.append(path)
+        return {"shared_dependencies": tuple(roots)}
 
     @staticmethod
     def _current_review_witness(request: SandboxRequest, saved: LinkWitness) -> bool:
@@ -633,9 +652,12 @@ class LinuxNativeBackend:
             request (SandboxRequest): Owned request whose denied effects were verified.
         """
         del request
-        write_files, shared_dependencies, self.supports_live_origin_review = (
-            installed_optional_support(self._record)
-        )
+        (
+            write_files,
+            shared_dependencies,
+            self.supports_live_origin_review,
+            self._supports_temporary_hardlinks,
+        ) = installed_optional_support(self._record)
         if write_files:
             self.capabilities |= {SandboxCapability.WRITE_FILES}
         self.backend_options = ("shared_dependencies",) if shared_dependencies else ()
@@ -729,7 +751,11 @@ class LinuxNativeBackend:
                     or request.permission_revision is None
                     or not hardlink_sources_within_roots(
                         request.hardlink_sources,
-                        hardlink_source_paths(request.backend_options, "linux"),
+                        hardlink_source_paths(
+                            request.backend_options,
+                            "linux",
+                            include_temporary=self._supports_temporary_hardlinks,
+                        ),
                     )
                 ):
                     return CommandProcessResult(

@@ -68,14 +68,17 @@ def test_backend_declares_nested_seccomp_without_advertising_namespace_controls(
 @pytest.mark.parametrize("write_file_support", [False, True])
 @pytest.mark.parametrize("shared_dependencies", [False, True])
 @pytest.mark.parametrize("live_review", [False, True])
+@pytest.mark.parametrize("temporary_support", [False, True])
 def test_backend_qualification_uses_installed_run_contract(
-    backend, monkeypatch, write_file_support, shared_dependencies, live_review
+    backend, monkeypatch, write_file_support, shared_dependencies, live_review, temporary_support
 ):
     """Generic selection probes Linux through the ordinary installed receiver path."""
     expected = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=1)
     run = Mock(return_value=expected)
     monkeypatch.setattr(backend, "run", run)
-    support = Mock(return_value=(write_file_support, shared_dependencies, live_review))
+    support = Mock(
+        return_value=(write_file_support, shared_dependencies, live_review, temporary_support)
+    )
     monkeypatch.setattr(linux, "installed_optional_support", support)
     probe = Mock(spec=SandboxRequest)
     assert backend.qualification_probe(probe) is expected
@@ -392,13 +395,13 @@ def test_linux_backend_infers_metadata_only_for_visible_unresolved_links(
         hard_denied_paths=(masked,),
     )
     monkeypatch.setattr(linux, "runtime_read_roots", lambda: ())
-    assert backend.inferred_options(request) == ()
+    assert backend.inferred_options(request) == {}
     backend.backend_options = ("shared_dependencies",)
-    assert backend.inferred_options(replace(request, scratch_root=None)) == ()
+    assert backend.inferred_options(replace(request, scratch_root=None)) == {}
     if view == "changed":
         workspace.rename(tmp_path / "previous")
         workspace.mkdir()
-    expected = ("shared_dependencies",) if view == "outside" else ()
+    expected = {"shared_dependencies": ()} if view == "outside" else {}
     assert backend.inferred_options(request) == expected
     if view == "outside":
         prepare = Mock(wraps=linux.prepare_paths)
@@ -406,7 +409,7 @@ def test_linux_backend_infers_metadata_only_for_visible_unresolved_links(
         assert backend.inferred_options(request) == expected
         prepare.assert_not_called()
         marker.unlink()
-        assert backend.inferred_options(request) == ()
+        assert backend.inferred_options(request) == {}
         prepare.assert_called_once()
 
 
@@ -443,10 +446,10 @@ def test_linux_backend_does_not_reuse_advisory_evidence_without_a_live_name(
     monkeypatch.setattr(linux, "runtime_read_roots", lambda: ())
     monkeypatch.setattr(linux, "prepare_paths", prepare)
     backend.backend_options = ("shared_dependencies",)
-    assert backend.inferred_options(request) == ("shared_dependencies",)
+    assert backend.inferred_options(request) == {"shared_dependencies": ()}
     name.unlink()
-    assert backend.inferred_options(request) == ("shared_dependencies",)
-    assert backend.inferred_options(request) == ()
+    assert backend.inferred_options(request) == {"shared_dependencies": ()}
+    assert backend.inferred_options(request) == {}
     assert prepare.call_count == 3
 
 
@@ -497,7 +500,7 @@ def test_new_linux_backend_validates_a_saved_review_witness(backend, tmp_path, m
         workspace_id="workspace",
     )
     backend.backend_options = ("shared_dependencies",)
-    assert backend.inferred_options(request) == ("shared_dependencies",)
+    assert backend.inferred_options(request) == {"shared_dependencies": ()}
     if case == "removed":
         name.unlink()
     elif case == "single":
@@ -539,11 +542,48 @@ def test_new_linux_backend_validates_a_saved_review_witness(backend, tmp_path, m
     options = fresh.inferred_options(request)
 
     assert options == (
-        ("shared_dependencies",)
+        {"shared_dependencies": ()}
         if case in {"current", "stale-inode", "unrelated", "outside-hint", "protected-hint"}
-        else ()
+        else {}
     )
     assert prepared.call_count == (0 if case in {"current", "unrelated"} else 1)
+
+
+@pytest.mark.parametrize("root", ["available", "missing", "unsafe"])
+def test_linux_backend_proposes_only_available_temporary_metadata(
+    backend, tmp_path, monkeypatch, root
+):
+    """Offer the extra source only when the authenticated receiver and root support it."""
+    workspace, scratch, temporary = (tmp_path / role for role in ("project", "scratch", "temp"))
+    workspace.mkdir()
+    scratch.mkdir(mode=0o700)
+    if root != "missing":
+        temporary.mkdir()
+    monkeypatch.setattr(linux, "temporary_hardlink_sources", lambda *_: (temporary,))
+    validator = Mock(side_effect=ValueError("unsafe")) if root == "unsafe" else Mock()
+    monkeypatch.setattr(linux, "require_temporary_hardlink_root", validator)
+    monkeypatch.setattr(linux, "runtime_read_roots", lambda: ())
+    monkeypatch.setattr(linux, "prepare_paths", Mock(side_effect=linux.IncompleteHardlinkAliases()))
+    monkeypatch.setattr(linux, "installed_optional_support", lambda _: (True, True, False, True))
+    request = SandboxRequest.create(
+        source=":",
+        cwd=workspace,
+        workspace=workspace,
+        read_roots=(),
+        write_roots=(),
+        network=False,
+        scratch_root=scratch,
+        environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(scratch)},
+        policy_version="linux-v1",
+        deadline=20,
+        workspace_id="workspace",
+    )
+    backend.complete_qualification(request)
+
+    assert backend.inferred_options(request) == {
+        "shared_dependencies": (temporary,) if root == "available" else ()
+    }
+    assert validator.call_count == int(root != "missing")
 
 
 @pytest.mark.parametrize(
@@ -561,7 +601,7 @@ def test_linux_backend_binds_only_negotiated_reviewed_cache_option(
     scratch.mkdir(mode=0o700)
     options = ("shared_dependencies",)
     backend.backend_options = () if case == "missing-feature" else options
-    monkeypatch.setattr(linux, "hardlink_source_paths", lambda *_: (cache,))
+    monkeypatch.setattr(linux, "hardlink_source_paths", lambda *_, **_options: (cache,))
     selected = {"missing-option": (), "other-option": ("other",)}.get(case, options)
     request = SandboxRequest.create(
         source=":",

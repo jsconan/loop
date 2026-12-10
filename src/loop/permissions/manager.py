@@ -1247,7 +1247,7 @@ class PermissionManager:
     def _requested_sandbox_option_limit(self, request: SandboxRequest) -> str | None:
         """Check each requested host service against its bound workspace and current policy."""
         try:
-            source_paths = hardlink_source_paths(request.backend_options)
+            source_paths = hardlink_source_paths(request.backend_options, include_temporary=True)
         except ValueError as error:
             return str(error)
         if not hardlink_sources_within_roots(request.hardlink_sources, source_paths):
@@ -1266,14 +1266,20 @@ class PermissionManager:
                 return f"Workspace opt-in is off for {SANDBOX_OPTIONS[name]['label']}."
         return None
 
-    def sandbox_hardlink_sources(self, options: tuple[str, ...]) -> tuple[Path, ...]:
-        """Select metadata roots within the current account authority and hard read ceiling.
+    def sandbox_hardlink_sources(
+        self,
+        options: tuple[str, ...],
+        *,
+        additional: tuple[Path, ...] = (),
+    ) -> tuple[Path, ...]:
+        """Select metadata roots within the current authority and hard read ceiling.
 
         Args:
             options (tuple[str, ...]): Native options proposed for one command.
+            additional (tuple[Path, ...]): Additional roots proposed by the qualified backend.
 
         Returns:
-            tuple[Path, ...]: Account roots or their readable directory subscopes. The command
+            tuple[Path, ...]: Metadata roots or their readable directory subscopes. The command
                 still requires normal sandbox policy review before using them.
 
         Raises:
@@ -1283,6 +1289,14 @@ class PermissionManager:
         if not roots:
             return ()
         with self._policy_lock:
+            if additional:
+                blocked = (*self._sandbox_hard_paths(), *self._protected_read_roots)
+                allowed = (
+                    root
+                    for root in additional
+                    if not any(root.is_relative_to(path) for path in blocked)
+                )
+                roots = tuple(dict.fromkeys((*roots, *allowed)))
             effective = self.effective_configuration
             if effective.limit_classifications.readable_roots is not LimitClassification.HARD:
                 return roots
@@ -1291,10 +1305,13 @@ class PermissionManager:
                 for configured in effective.limits.readable_roots
                 if (path := self._root_path(configured)) is not None and path.is_dir()
             )
-            (account,) = roots
-            if any(account.is_relative_to(path) for path in readable):
-                return roots
-            return tuple(dict.fromkeys(path for path in readable if path.is_relative_to(account)))
+            selected = (
+                (root,)
+                if any(root.is_relative_to(path) for path in readable)
+                else tuple(path for path in readable if path.is_relative_to(root))
+                for root in roots
+            )
+            return tuple(dict.fromkeys(path for candidates in selected for path in candidates))
 
     def _has_sandbox_option(self, request: SandboxRequest, name: str) -> bool:
         """Check proposed resources and existing enrolled or command-scoped permissions."""
@@ -1337,7 +1354,7 @@ class PermissionManager:
         supported: tuple[str, ...],
         *,
         project: bool,
-        infer: Callable[[SandboxRequest], tuple[str, ...]] | None = None,
+        infer: Callable[[SandboxRequest], dict[str, tuple[Path, ...]]] | None = None,
         saved: bool = False,
     ) -> SandboxRequest:
         """Prepare eligible backend resources for one complete command approval.
@@ -1346,8 +1363,8 @@ class PermissionManager:
             request (SandboxRequest): Current command with its runtime and path scope.
             supported (tuple[str, ...]): Option names available on the installed backend.
             project (bool): Whether the command invokes the project's own tools.
-            infer (Callable[[SandboxRequest], tuple[str, ...]] | None): Optional backend check
-                for resources warranted by current filesystem evidence.
+            infer (Callable[[SandboxRequest], dict[str, tuple[Path, ...]]] | None): Optional
+                backend proposals with additional metadata roots warranted for review.
             saved (bool): Preserve the owner's saved command scope without inheriting ordinary
                 workspace or command choices.
 
@@ -1368,10 +1385,10 @@ class PermissionManager:
                     for name in supported
                 ):
                     preview = self._bind_sandbox_protection(request, self._policy_revision)
-        inferred = infer(preview) if preview is not None else ()
+        inferred = infer(preview) if preview is not None else {}
         with self._policy_lock:
             if preview is not None and preview.permission_revision != self._policy_revision:
-                inferred = ()
+                inferred = {}
             explicit = request.backend_options
             if request.workspace != self._workspace_root or request.permission_revision not in (
                 None,
@@ -1414,7 +1431,8 @@ class PermissionManager:
                 options = tuple(sorted((*request.backend_options, name)))
                 try:
                     proposed = request.with_backend_options(
-                        options, self.sandbox_hardlink_sources(options)
+                        options,
+                        self.sandbox_hardlink_sources(options, additional=inferred.get(name, ())),
                     )
                 except OSError, ValueError:
                     continue

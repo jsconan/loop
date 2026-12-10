@@ -1506,14 +1506,16 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     )
     name = "shared_dependencies"
     monkeypatch.setattr(
-        manager_module, "hardlink_source_paths", lambda names: (cache,) if name in names else ()
+        manager_module,
+        "hardlink_source_paths",
+        lambda names, **_options: (cache,) if name in names else (),
     )
     strict = native_request(workspace, read_roots=(), write_roots=())
     monkeypatch.setitem(SANDBOX_OPTIONS[name], "automatic", True)
     assert manager.prepare_sandbox_options(strict, (name,), project=False) is strict
     cache.mkdir()
     assert manager.prepare_sandbox_options(strict, (name,), project=False) is strict
-    infer = Mock(return_value=(name,))
+    infer = Mock(return_value={name: ()})
     selected = manager.prepare_sandbox_options(strict, (name,), project=False, infer=infer)
     assert selected.hardlink_sources == (cache,)
     assert manager.sandbox_scope_limit(selected) is None
@@ -1540,7 +1542,7 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     ).hardlink_sources == (cache,)
     assert infer.call_args.args[0].permission_revision == manager.egress_policy_revision()
     assert (
-        manager.prepare_sandbox_options(strict, (name,), project=False, infer=lambda _: ())
+        manager.prepare_sandbox_options(strict, (name,), project=False, infer=lambda _: {})
         is strict
     )
     unready = replace(strict, permission_revision=manager.egress_policy_revision() + 1)
@@ -1551,7 +1553,7 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     def revise(_request):
         """Replace the observed revision before inferred authority can be used."""
         manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
-        return (name,)
+        return {name: ()}
 
     assert manager.prepare_sandbox_options(strict, (name,), project=False, infer=revise) is strict
     cache.rmdir()
@@ -1571,7 +1573,7 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     assert manager.update_limit_values("readable_roots", str(cache.parent), add=True)
     assert manager.sandbox_hardlink_sources((name,)) == (cache,)
 
-    def absent_account(_options):
+    def absent_account(_options, **_settings):
         """Simulate an unmapped operating system account after enrollment."""
         raise ValueError("The account home is unavailable.")
 
@@ -1580,6 +1582,40 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     assert "account home" in manager.sandbox_scope_limit(
         replace(selected, permission_revision=manager.egress_policy_revision())
     )
+
+
+def test_temporary_metadata_proposal_respects_hard_limits_and_denials(tmp_path, monkeypatch):
+    """Keep the account proposal when additional metadata roots exceed workspace authority."""
+    workspace, account, temporary = (tmp_path / name for name in ("workspace", "home", "temp"))
+    for path in (workspace, account, temporary):
+        path.mkdir()
+    arguments, _, _ = durable_policy_inputs(workspace)
+    manager = PermissionManager(**arguments, bootstrap_pristine_policy=True)
+    name = "shared_dependencies"
+    monkeypatch.setattr(
+        manager_module,
+        "hardlink_source_paths",
+        lambda names, include_temporary=False: (
+            ((account, temporary) if include_temporary else (account,)) if name in names else ()
+        ),
+    )
+    request = native_request(workspace, read_roots=(), write_roots=())
+    infer = Mock(return_value={name: (temporary,)})
+
+    proposed = manager.prepare_sandbox_options(request, (name,), project=False, infer=infer)
+    assert proposed.hardlink_sources == (account, temporary)
+    assert manager.sandbox_scope_limit(proposed) is None
+
+    manager.classify_limit("readable_roots", LimitClassification.HARD)
+    assert manager.update_limit_values("readable_roots", str(account), add=True)
+    bounded = manager.prepare_sandbox_options(request, (name,), project=False, infer=infer)
+    assert bounded.hardlink_sources == (account,)
+    assert manager.update_limit_values("readable_roots", str(temporary), add=True)
+    assert manager.update_sandbox_paths(
+        ApprovalChoice.WORKSPACE, {str(temporary): SandboxPathAccess.DENY}
+    )
+    denied = manager.prepare_sandbox_options(request, (name,), project=False, infer=infer)
+    assert denied.hardlink_sources == (account,)
 
 
 def test_workspace_command_write_scope_is_persistent_bound_and_revocable(tmp_path):

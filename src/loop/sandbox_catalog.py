@@ -57,16 +57,20 @@ def sandbox_options(platform: str | None = None) -> dict[str, dict[str, str | bo
 
 
 def hardlink_source_paths(
-    options: tuple[str, ...], platform: str | None = None
+    options: tuple[str, ...],
+    platform: str | None = None,
+    *,
+    include_temporary: bool = False,
 ) -> tuple[Path, ...]:
     """Return the backend-declared bounds for metadata lookup by selected options.
 
     Args:
         options (tuple[str, ...]): Selected option keys.
         platform (str | None): Operating system identifier, defaulting to the current host.
+        include_temporary (bool): Include declared metadata bounds for temporary storage.
 
     Returns:
-        tuple[Path, ...]: Account roots that may contain approved metadata sources.
+        tuple[Path, ...]: Roots that may contain approved metadata sources.
 
     Raises:
         ValueError: The operating system cannot identify the account home.
@@ -85,7 +89,31 @@ def hardlink_source_paths(
         raise ValueError(
             "The account home for the selected sandbox access is unavailable."
         ) from error
-    return tuple(home / source for source in sources)
+    account = tuple(home / source for source in sources)
+    if include_temporary:
+        return (*account, *temporary_hardlink_sources(options, platform))
+    return account
+
+
+def temporary_hardlink_sources(
+    options: tuple[str, ...],
+    platform: str | None = None,
+) -> tuple[Path, ...]:
+    """Return the declared temporary bounds for backend-validated metadata lookup.
+
+    Args:
+        options (tuple[str, ...]): Selected option keys.
+        platform (str | None): Operating system identifier, defaulting to the current host.
+
+    Returns:
+        tuple[Path, ...]: Fixed directory bounds. Each backend validates its live sources.
+    """
+    declarations = sandbox_options(platform)
+    return tuple(
+        Path(declarations[name]["temporary_hardlink_source"])
+        for name in options
+        if "temporary_hardlink_source" in declarations.get(name, {})
+    )
 
 
 def hardlink_sources_within_roots(sources: tuple[Path, ...], roots: tuple[Path, ...]) -> bool:
