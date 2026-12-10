@@ -13,6 +13,7 @@ from pathlib import Path
 from .constants import (
     BOOT_FILENAME,
     CACHE_LOCK_FILENAME,
+    LINUX_ARTIFACT_DIRECTORY,
     OUTPUT_LOCK_FILENAME,
     OUTPUT_VIEW_FILENAME,
     PACKAGE_ARTIFACT_PREFIX,
@@ -171,3 +172,22 @@ def runtime_catalog(
     validate_generation_catalog(directory, catalog, executable)
     sources, source = runtime_policy_sources(directory, generation)
     return catalog, executable, sources, source
+
+
+def setup_import_snapshot(runtime: dict[str, bytes]) -> dict[str, bytes]:
+    """Include privileged setup imports in a separate snapshot of the retained runtime.
+
+    Args:
+        runtime (dict[str, bytes]): Retained runtime file names and contents.
+
+    Returns:
+        dict[str, bytes]: Runtime files and packaged source used only during setup.
+
+    Raises:
+        OSError: A required packaged source cannot be read.
+    """
+    package = files(PACKAGE_NAMESPACE).joinpath("execution/sandbox/linux")
+    snapshot = runtime.copy()
+    for name in ("catalog.py", "managed_bubblewrap.py", "managed_python.py", "setup.py"):
+        snapshot[LINUX_ARTIFACT_DIRECTORY + name] = package.joinpath(name).read_bytes()
+    return snapshot

@@ -136,3 +136,17 @@ def test_catalog_invalid_literal_identity_refuses_before_reads(helper, directory
     with pytest.raises(ValueError, match="Invalid fixed runtime catalog"):
         linux_catalog.runtime_catalog(Path(directory), generation)
     helper.assert_not_called()
+
+
+def test_setup_snapshot_keeps_privileged_imports_out_of_retained_runtime():
+    """Include setup dependencies in the temporary snapshot while preserving retained files."""
+    runtime = {"loop/__init__.py": b"", "loop_receiver.py": b"receiver"}
+
+    snapshot = linux_catalog.setup_import_snapshot(runtime)
+
+    assert runtime == {"loop/__init__.py": b"", "loop_receiver.py": b"receiver"}
+    assert {name: snapshot[name] for name in runtime} == runtime
+    assert (
+        b"def prepare_receiver_python"
+        in snapshot[linux_constants.LINUX_ARTIFACT_DIRECTORY + "managed_python.py"]
+    )

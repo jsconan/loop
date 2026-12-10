@@ -2,12 +2,12 @@
 
 import subprocess
 import sys
-from importlib.resources import files
 from pathlib import Path
 
 import pytest
 
-from loop.execution.sandbox.linux.catalog import runtime_catalog
+from loop.execution.sandbox.linux.catalog import runtime_catalog, setup_import_snapshot
+from loop.execution.sandbox.linux.constants import RECEIVER_FILENAME, UNINSTALLER_FILENAME
 
 pytestmark = [
     pytest.mark.integration,
@@ -23,29 +23,25 @@ def test_catalog_imports_without_application_or_site_packages(tmp_path):
         "native_test",
         management_only=True,
     )
-    package = files("loop")
-    for name in ("catalog.py", "managed_bubblewrap.py", "setup.py"):
-        contents["loop/execution/sandbox/linux/" + name] = package.joinpath(
-            "execution/sandbox/linux/" + name
-        ).read_bytes()
-    for name, data in contents.items():
+    for name, data in setup_import_snapshot(contents).items():
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     result = subprocess.run(
         [
-            "/usr/bin/python3",
+            sys.executable,
             "-I",
             "-S",
             "-B",
             "-c",
             (
-                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "import runpy, sys; sys.path.insert(0, sys.argv[1]); "
                 "from loop.execution.sandbox.linux import setup, management, runtime; "
-                "import runpy; runpy.run_path(sys.argv[1]+'/loop_receiver.py'); "
-                "runpy.run_path(sys.argv[1]+'/loop_uninstall.py')"
+                "runpy.run_path(sys.argv[2]); runpy.run_path(sys.argv[3])"
             ),
             str(tmp_path),
+            str(tmp_path / RECEIVER_FILENAME),
+            str(tmp_path / UNINSTALLER_FILENAME),
         ],
         capture_output=True,
         text=True,

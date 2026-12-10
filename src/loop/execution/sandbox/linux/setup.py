@@ -26,11 +26,10 @@ from ....constants import (
 )
 from ....utils.json import load_unique_json
 from .admission import GenerationAdmission
-from .catalog import runtime_catalog
+from .catalog import runtime_catalog, setup_import_snapshot
 from .constants import (
     COMPILER_LOCK_FILENAME,
     INITIAL_USER_NAMESPACE_UID_MAP,
-    LINUX_ARTIFACT_DIRECTORY,
     MANAGEMENT_LOCK_FILENAME,
     MANAGEMENT_RECORD_NAME,
     NATIVE_RESERVATIONS_DIRECTORY_NAME,
@@ -508,14 +507,8 @@ def manage_setup(
         if interpreter.bundle:
             executables.add(MANAGED_PYTHON_EXECUTABLE)
         validate_generation_catalog(_DIRECTORY, contents, executables)
-    # The temporary privileged import snapshot includes these orchestration owners; the retained
-    # runtime remains the smaller catalog needed by its receiver and app-absent uninstaller.
     package = files(PACKAGE_NAMESPACE)
-    snapshot = {**contents}
-    for name in ("catalog.py", "managed_bubblewrap.py", "managed_python.py", "setup.py"):
-        snapshot[LINUX_ARTIFACT_DIRECTORY + name] = package.joinpath(
-            "execution/sandbox/linux/" + name
-        ).read_bytes()
+    snapshot = setup_import_snapshot(contents)
     data = json.dumps(
         {
             "contents": {
