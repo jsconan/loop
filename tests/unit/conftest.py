@@ -219,6 +219,7 @@ def deny_external_resources(unit_patch, isolated_environment):
     unit_patch.setattr(subprocess, "Popen", forbidden_resource)
     unit_patch.setattr("builtins.input", forbidden_resource)
     unit_patch.setattr(getpass, "getpass", forbidden_resource)
+    os_bindings = vars(os)
     for name in (
         "system",
         "fork",
@@ -241,8 +242,8 @@ def deny_external_resources(unit_patch, isolated_environment):
         "spawnlp",
         "spawnlpe",
     ):
-        if hasattr(os, name):
-            unit_patch.setattr(os, name, forbidden_resource)
+        if name in os_bindings:
+            unit_patch.setitem(os_bindings, name, forbidden_resource)
     unit_patch.setattr(os, "kill", forbidden_resource)
     if hasattr(os, "killpg"):
         unit_patch.setattr(os, "killpg", forbidden_resource)
@@ -385,7 +386,7 @@ def clock_bindings():
     import time
 
     return tuple(
-        (module, alias, "module" if value is time else value.__name__)
+        (vars(module), alias, "module" if value is time else value.__name__)
         for name, module in tuple(sys.modules.items())
         if module is not None and name.startswith(("loop.", "tests.unit."))
         for alias, value in tuple(vars(module).items())
@@ -419,8 +420,10 @@ def controlled_time(unit_patch, clock_bindings):
             "sleep": reject_sleep,
         }
     )
-    for module, alias, kind in clock_bindings:
-        unit_patch.setattr(module, alias, boundary if kind == "module" else getattr(boundary, kind))
+    for bindings, alias, kind in clock_bindings:
+        unit_patch.setitem(
+            bindings, alias, boundary if kind == "module" else getattr(boundary, kind)
+        )
     unit_patch.setattr(asyncio, "sleep", yield_without_sleep)
     timestamps = count()
 
@@ -536,7 +539,7 @@ def private_path_bindings():
     from loop.permissions.protection import is_hard_resource, is_protected_external_read
 
     return tuple(
-        (module, alias, value)
+        (vars(module), alias, value)
         for name, module in tuple(sys.modules.items())
         if module is not None and name.startswith(("loop.", "tests.unit."))
         for alias, value in tuple(vars(module).items())
@@ -570,5 +573,5 @@ def isolated_private_path_classifier(unit_patch, case_root, private_path_binding
             scratch_data=scratch_data,
         )
 
-    for module, alias, value in private_path_bindings:
-        unit_patch.setattr(module, alias, classify if value is original else hard_resource)
+    for bindings, alias, value in private_path_bindings:
+        unit_patch.setitem(bindings, alias, classify if value is original else hard_resource)
