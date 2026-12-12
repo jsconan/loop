@@ -5,8 +5,6 @@ description: Write, update, reorganize, diagnose, and verify isolated pytest arc
 
 # Testing
 
-Tests, including `pytest.mark.parametrize` declarations, are exempt from the source signature and call layout rule. Use the normal formatter layout there.
-
 Preserve 100% statement and branch coverage for active source code. Test supported behavior, edge cases, error paths, and branches. Never lower, bypass, exclude, or weaken coverage requirements to make checks pass. Do not test passive `__init__.py` barrel files unless they contain active behavior.
 
 ## Place tests by ownership
@@ -77,10 +75,4 @@ Measure the complete unit run, including collection, against the 30-second budge
 
 For architecture and unit changes, run `make test` to execute architecture checks and the complete unit suite with strict coverage. Run `make test-architecture` for architecture checks alone. Use `make test-integration` for ordinary integration or `make test-all` for strict portable checks and ordinary integration together. For native sandbox changes, run `make test-native` on prepared hosts for the affected platforms. For additional native cases, consult the relevant [macOS prerequisites](../../../tests/README.md#native-macos-writer-prerequisites) or [Linux setup](../../../tests/README.md#native-linux-test-setup).
 
-After changing tests, run:
-
-```shell
-uv --no-cache run --no-sync ruff format tests
-uv --no-cache run --no-sync ruff check tests
-git diff --check
-```
+After changing tests, run the [project formatting and lint workflow](../../../docs/development.md#formatting-and-linting).

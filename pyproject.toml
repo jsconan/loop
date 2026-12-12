@@ -40,9 +40,7 @@ classifiers = [
 loop = "loop.main:run_application"
 
 [project.optional-dependencies]
-tools = [
-    "ripgrep>=15.1.0",
-]
+tools = ["ripgrep>=15.1.0"]
 
 [dependency-groups]
 dev = [
@@ -64,6 +62,9 @@ packages = ["src/loop"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.format]
+skip-magic-trailing-comma = false
 
 [tool.black]
 line-length = 100
@@ -105,7 +106,14 @@ disable = [
 ]
 
 [tool.pytest.ini_options]
-addopts = ["-ra", "-q", "--strict-markers", "--import-mode=importlib", "-p", "no:cacheprovider"]
+addopts = [
+    "-ra",
+    "-q",
+    "--strict-markers",
+    "--import-mode=importlib",
+    "-p",
+    "no:cacheprovider",
+]
 pythonpath = ["src", "."]
 markers = [
     "integration: exercises real OS or dependency boundaries in disposable scratch",

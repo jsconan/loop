@@ -10,8 +10,7 @@ Trace the affected source path and its callers before choosing a solution. Imple
 ## Implement the behavior
 
 - Use Python 3.14 or later for the application, privileged Linux setup, and the retained sandbox runtime.
-- Keep Python source lines within the configured 100-character limit, including comments and docstrings. Formatter success alone does not guarantee compliance; verify line lengths explicitly.
-- Put function and method signatures and calls on one line when the complete line fits. Otherwise use a multiline layout with one parameter or argument per line, a trailing comma, and closing delimiters on their own line. Preserve valid syntax for generator expressions and multiline arguments.
+- Keep Python source lines within the configured line length. Check line lengths explicitly, including in comments and docstrings that Ruff may leave intact.
 - Prefer descriptive named constants for policy values, limits, timeouts, and repeated meaningful literals. Reuse existing constants with matching semantics; leave structural values inline when naming them adds no meaning, and do not introduce unnecessary configuration or abstractions. Keep constants in the closest appropriate shared scope: module-local values stay with their callers, and values shared within a feature stay in that feature. Place constants in the main application constants module only when they need central configuration; do not centralize endemic values merely because they are constants.
 - Use CapWords for classes and short lowercase names for modules, adding underscores when they improve readability. Prefix intentionally internal classes, modules, functions, methods, and attributes with one leading underscore so their private status is clear. Reserve double-leading underscores for avoiding name clashes with subclasses, except for required special names such as `__init__.py`.
 - Follow PEP 8 for all Python source: preserve its naming, indentation, whitespace, blank-line, import-grouping, line-length, and module-ordering conventions. Treat Ruff's configured PEP 8 checks as required, and resolve violations rather than suppressing them without a documented, code-specific reason.
@@ -66,12 +65,4 @@ Preserve observability when changing operational activity, failures, auditable d
 
 Define an observable success criterion. Verify the implemented behavior with an ad-hoc smoke test in a realistic application flow as well as automated checks, following the testing skill; do not treat unit or regression checks alone as proof of working product behavior. Include docstring completeness in the check whenever a public signature or behavior changes. Use the testing skill to select affected architecture, unit, and integration checks. Run focused checks first, then broaden verification according to the risk. Use the testing skill when test code must be added or changed.
 
-After changing code, run:
-
-```shell
-uv --no-cache run --no-sync ruff format src
-uv --no-cache run --no-sync ruff check src
-git diff --check
-```
-
-Address any linter or formatting issues before committing.
+After changing code, run the [project formatting and lint workflow](../../../docs/development.md#formatting-and-linting). Address any issues before committing.

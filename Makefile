@@ -10,6 +10,8 @@ check:
 
 format:
 	uv --no-cache run ruff format .
+	uv --no-cache run ruff check --select COM812 --fix .
+	uv --no-cache run ruff format .
 
 TEST_RUNNER := uv --no-cache run --no-sync python -I -B tests/run_checks.py
 
