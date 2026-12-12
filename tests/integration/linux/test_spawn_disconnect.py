@@ -177,7 +177,9 @@ connection.sendall(b'X')
     ],
 )
 def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(
-    tmp_path, user_manager_environment, control
+    tmp_path,
+    user_manager_environment,
+    control,
 ):
     """Bind pre-launch identity and drain stalled work on disconnect or observer failure."""
     source = tmp_path / "service.py"
@@ -230,7 +232,8 @@ def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(
         connection.settimeout(6)
         with connection:
             ready, ancillary, flags, _ = connection.recvmsg(
-                1, socket.CMSG_SPACE(struct.calcsize("3i"))
+                1,
+                socket.CMSG_SPACE(struct.calcsize("3i")),
             )
             assert ready == b"R" and not flags & socket.MSG_CTRUNC
             assert len(ancillary) == 1
@@ -262,7 +265,8 @@ def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(
                 else:
                     assert sender == main
                     extra, credentials, extra_flags, _ = connection.recvmsg(
-                        1, socket.CMSG_SPACE(struct.calcsize("3i"))
+                        1,
+                        socket.CMSG_SPACE(struct.calcsize("3i")),
                     )
                     assert extra == b"X" and not extra_flags & socket.MSG_CTRUNC
                     assert len(credentials) == 1
@@ -275,7 +279,8 @@ def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(
             else:
                 assert sender == main
                 group_directory = os.open(
-                    group, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                    group,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                 )
                 original_group = os.fstat(group_directory)
                 mount_ids = read_descriptor_mount_ids(group_directory)
@@ -298,7 +303,9 @@ def test_disconnect_guard_covers_stalled_spawn_in_owned_systemd_scope(
                 original_process = os.fstat(process_directory)
                 assert original_process.st_uid == os.getuid()
                 membership = os.open(
-                    "cgroup", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=process_directory
+                    "cgroup",
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=process_directory,
                 )
                 try:
                     assert (
@@ -481,11 +488,17 @@ def test_service_cgroup_path_can_be_reused_after_original_removal(user_manager_e
         directory = os.open(group, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         original = os.fstat(directory)
         events = os.open(
-            "cgroup.events", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory
+            "cgroup.events",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=directory,
         )
         assert b"populated 1\n" in os.pread(events, 4096, 0)
         subprocess.run(
-            manager + ["stop", unit], check=True, capture_output=True, timeout=6, env=environment
+            manager + ["stop", unit],
+            check=True,
+            capture_output=True,
+            timeout=6,
+            env=environment,
         )
         deadline = time.monotonic() + 5
         while group.exists() and time.monotonic() < deadline:
@@ -501,7 +514,12 @@ def test_service_cgroup_path_can_be_reused_after_original_removal(user_manager_e
         deadline = time.monotonic() + 5
         while True:
             restarted = subprocess.run(
-                starter, check=False, capture_output=True, text=True, timeout=6, env=environment
+                starter,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=6,
+                env=environment,
             )
             if restarted.returncode == 0:
                 break

@@ -104,8 +104,8 @@ def _external_reference_session(content: bytes) -> Session:
     """Return a session whose serialized reference content must come from its store."""
     session = Session(
         messages=[
-            Message(role="user", content="Inspect this.", context=(_context_reference(content),))
-        ]
+            Message(role="user", content="Inspect this.", context=(_context_reference(content),)),
+        ],
     )
     return Session.deserialize(session.serialize())
 
@@ -117,7 +117,7 @@ def test_markdown_export_keeps_the_recall_marker_without_the_recalled_turn(tmp_p
             Message(role="user", content="Earlier prompt"),
             Message(role="user", content="Discarded prompt"),
             Message(role="assistant", content="Discarded answer"),
-        ]
+        ],
     )
     event_id, _ = session.latest_user_message
     assert session.rewind_user_message(message_event_id=event_id) == "Discarded prompt"
@@ -226,13 +226,14 @@ def test_markdown_export_renders_timeline_and_omits_private_payloads(tmp_path):
 
 @pytest.mark.parametrize("provider_metadata", [False, True])
 def test_export_interleaves_legacy_request_metrics_with_assistant_and_tool_events(
-    tmp_path, provider_metadata
+    tmp_path,
+    provider_metadata,
 ):
     """Run-summary metrics follow their response and precede tools from the same request."""
     when = datetime(2026, 8, 20, tzinfo=UTC)
     session = Session(messages=[Message(role="user", content="Run the three tools.")])
     session.events.append(
-        RunStartedEvent(id="start", created_at=when, run_id="run", started_at=when)
+        RunStartedEvent(id="start", created_at=when, run_id="run", started_at=when),
     )
     metrics = tuple(
         ModelCallMetrics(duration_seconds=seconds, usage=Usage(total_tokens=count))
@@ -281,7 +282,7 @@ def test_export_interleaves_legacy_request_metrics_with_assistant_and_tool_event
                 message_count=3,
                 item_count=len(session.messages),
             ),
-        )
+        ),
     )
     stored = json.loads(session.serialize())
     stored["version"] = 18
@@ -332,7 +333,7 @@ def test_export_keeps_consecutive_legacy_run_statistics_with_their_runs(tmp_path
                     message_count=len(session.messages),
                     item_count=len(session.messages),
                 ),
-            )
+            ),
         )
     target = tmp_path / "transcript.md"
 
@@ -363,14 +364,15 @@ def test_export_places_only_attributable_legacy_measurements(tmp_path, boundary)
                 settings=WindowSettings(agent_name="Loop"),
                 baseline=InstructionsManager().prepare(Agent("Loop")),
                 tools=(),
-            )
+            ),
         )
     for position, (text, usage) in enumerate(
-        [("First answer.", first), ("Second answer.", second)], 1
+        [("First answer.", first), ("Second answer.", second)],
+        1,
     ):
         if boundary == "dispatch":
             session.dispatches.append(
-                ModelDispatch(id=f"request-{position}", window_id="window", position=position)
+                ModelDispatch(id=f"request-{position}", window_id="window", position=position),
             )
         session.add_message(
             Message(
@@ -380,7 +382,7 @@ def test_export_places_only_attributable_legacy_measurements(tmp_path, boundary)
                     response_id=None if boundary == "dispatch" else f"response-{position}",
                     usage=usage,
                 ),
-            )
+            ),
         )
     reported = (
         (second, Usage(total_tokens=200), first)
@@ -404,7 +406,7 @@ def test_export_places_only_attributable_legacy_measurements(tmp_path, boundary)
                 message_count=3,
                 item_count=len(session.messages),
             ),
-        )
+        ),
     )
     target = tmp_path / "legacy.md"
 
@@ -446,14 +448,18 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
             model="first-model",
             usage=first_usage,
             metrics=ResponseMetrics(duration_seconds=2, time_to_first_chunk_seconds=0.25),
-        )
+        ),
     )
     session.add_tool_call_event("call")
     session.add_message(ToolResult(call_id="call", output="failure"))
     session.events.append(
         ToolExecutionCompletedEvent(
-            id="tool-end", created_at=when, call_id="call", succeeded=False, duration_seconds=0.5
-        )
+            id="tool-end",
+            created_at=when,
+            call_id="call",
+            succeeded=False,
+            duration_seconds=0.5,
+        ),
     )
     answer = Message(role="assistant", content="Done.")
     session.add_message(
@@ -463,7 +469,7 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
             items=(answer,),
             usage=Usage(input_tokens=1200, cached_tokens=0),
             metrics=ResponseMetrics(duration_seconds=1),
-        )
+        ),
     )
     calls = session.active_run_model_metrics()
     if finished:
@@ -485,7 +491,7 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
                     model="first-model",
                     context_window=8192,
                 ),
-            )
+            ),
         )
     archive = tmp_path / "session.zip"
     markdown = tmp_path / "session.md"
@@ -544,7 +550,7 @@ def test_export_compacts_blank_lines_in_prose_and_preserves_literal_content(tmp_
             ToolResult(call_id="empty", output=""),
             Message(role="assistant", content="\n\t\n"),
             Message(role="user", content="Next"),
-        ]
+        ],
     )
     target = tmp_path / "transcript.md"
 
@@ -595,7 +601,7 @@ def test_export_keeps_provider_identifiers_in_single_code_spans(tmp_path):
         messages=[
             ToolCall(call_id=identifier, name="tool`\n### fake", arguments="{}"),
             ToolResult(call_id=identifier, output="ok"),
-        ]
+        ],
     )
     session.events.append(
         InteractionRequestedEvent(
@@ -605,7 +611,7 @@ def test_export_keeps_provider_identifiers_in_single_code_spans(tmp_path):
             session_id=session.id,
             operation_id=identifier,
             kind="confirm",
-        )
+        ),
     )
     target = tmp_path / "transcript.md"
     export_session(session, MemorySessionStore(), target)
@@ -646,7 +652,7 @@ def test_export_distinguishes_json_labels_from_literal_identifiers(tmp_path):
         messages=[
             ToolResult(call_id="a\nb", output="first"),
             ToolResult(call_id='JSON "a\\nb"', output="second"),
-        ]
+        ],
     )
     target = tmp_path / "transcript.md"
     export_session(session, MemorySessionStore(), target)
@@ -665,7 +671,7 @@ def test_export_preserves_ordered_decisions_without_secret_answers(tmp_path):
         messages=[
             ToolCall(call_id="call-1", name="run_command", arguments='{"command":"make test"}'),
             ToolResult(call_id="call-1", output='{"boundary":"sandbox"}'),
-        ]
+        ],
     )
     items = [event for event in session.events if isinstance(event, ConversationItemEvent)]
     session.events = [
@@ -772,12 +778,15 @@ def test_export_omits_interactive_wait_without_ordered_timestamps(tmp_path, requ
                 request_id="request",
                 session_id=session.id,
                 kind="prompt",
-            )
+            ),
         )
     session.events.append(
         InteractionSettledEvent(
-            id="response-event", created_at=created_at, request_id="request", outcome="failed"
-        )
+            id="response-event",
+            created_at=created_at,
+            request_id="request",
+            outcome="failed",
+        ),
     )
     target = tmp_path / "transcript.md"
 
@@ -800,7 +809,7 @@ def test_markdown_export_omits_empty_reasoning_and_marks_unplaced_calls(tmp_path
                 id="tool-start",
                 created_at=datetime(2026, 8, 20, tzinfo=UTC),
                 call_id="pending",
-            )
+            ),
         ],
     )
     target = tmp_path / "pending.md"
@@ -840,7 +849,7 @@ def test_export_places_unpresented_calls_before_their_saved_outcomes(tmp_path):
                 message_count=2,
                 item_count=len(session.messages),
             ),
-        )
+        ),
     )
     target = tmp_path / "cancelled.md"
 
@@ -865,7 +874,7 @@ def test_export_places_unpresented_calls_before_their_saved_outcomes(tmp_path):
 def test_markdown_export_includes_reasoning_text_without_a_summary(tmp_path, recorded):
     """Markdown preserves displayed reasoning from recorded and unplaced session items."""
     session = Session(
-        messages=[Reasoning(content="Visible reasoning", encrypted_content="opaque-state")]
+        messages=[Reasoning(content="Visible reasoning", encrypted_content="opaque-state")],
     )
     session = Session.deserialize(session.serialize())
     if not recorded:
@@ -886,8 +895,8 @@ def test_markdown_export_formats_json_tool_results_for_readability(tmp_path):
             ToolResult(
                 call_id="structured-result",
                 output='{"ok":true,"result":{"answer":42,"items":[1,2]}}',
-            )
-        ]
+            ),
+        ],
     )
     target = tmp_path / "tool-result.md"
 
@@ -940,7 +949,7 @@ def test_archive_export_contains_versioned_session_and_verified_artifacts(tmp_pa
         messages=[
             Message(role="user", content="Question", context=(reference,)),
             Reasoning(content="archive continuation state", encrypted_content="encrypted-state"),
-        ]
+        ],
     )
     target = tmp_path / "nested" / "session.zip"
 
@@ -1079,8 +1088,8 @@ def test_archive_export_rejects_artifact_size_mismatch(tmp_path):
     )
     session = Session.deserialize(
         Session(
-            messages=[Message(role="user", content="Question", context=(reference,))]
-        ).serialize()
+            messages=[Message(role="user", content="Question", context=(reference,))],
+        ).serialize(),
     )
     store = Mock(spec=SessionStore)
     store.load_reference.return_value = content
@@ -1108,8 +1117,8 @@ def test_archive_export_rejects_incomplete_artifact_identity(tmp_path, monkeypat
                         version=None,
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
     monkeypatch.setattr(
         session,

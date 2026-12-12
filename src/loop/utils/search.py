@@ -278,7 +278,7 @@ def _search_native(
                     "smart": "--smart-case",
                     "sensitive": "--case-sensitive",
                     "insensitive": "--ignore-case",
-                }[case]
+                }[case],
             )
             if context_lines:
                 arguments.extend(("--context", str(context_lines)))
@@ -301,7 +301,7 @@ def _search_native(
                     if truncated:
                         break
                     raise RuntimeError(
-                        "Native search returned invalid structured output."
+                        "Native search returned invalid structured output.",
                     ) from None
                 kind = event.get("type")
                 if kind not in {"match", "context"}:

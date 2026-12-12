@@ -204,7 +204,7 @@ class ConfigurationCommands:
                 self.config_async,
                 name="config",
                 capabilities=frozenset(
-                    {CommandCapability.CONTEXT_READ, CommandCapability.CONTEXT_UPDATE}
+                    {CommandCapability.CONTEXT_READ, CommandCapability.CONTEXT_UPDATE},
                 ),
                 completion=CommandCompletion(
                     values=(
@@ -256,15 +256,18 @@ class ConfigurationCommands:
         """
         return (
             CompletionProviderRegistration(
-                "configuration_public_entries", self._public_entry_values
+                "configuration_public_entries",
+                self._public_entry_values,
             ),
             CompletionProviderRegistration("configuration_read_entries", self._read_entry_values),
             CompletionProviderRegistration("configuration_all_entries", self._all_entry_values),
             CompletionProviderRegistration(
-                "configuration_secret_entries", self._secret_entry_values
+                "configuration_secret_entries",
+                self._secret_entry_values,
             ),
             SchemaCompletionProviderRegistration(
-                "configuration_arguments", self._configuration_arguments
+                "configuration_arguments",
+                self._configuration_arguments,
             ),
         )
 
@@ -372,16 +375,17 @@ class ConfigurationCommands:
             if action in {"secret", "reset", "reload"}:
                 raise CommandArgumentError(
                     f"'/config {action}' cannot run while the agent is working because it may "
-                    "prompt or replace active runtime settings. Wait for the run to pause."
+                    "prompt or replace active runtime settings. Wait for the run to pause.",
                 )
             if action == "set" and path is not None and context.capabilities is not None:
                 entry = next(
-                    (item for item in self._configuration.entries if item.path == path), None
+                    (item for item in self._configuration.entries if item.path == path),
+                    None,
                 )
                 if entry is not None and not entry.required_capabilities <= context.capabilities:
                     raise CommandArgumentError(
                         f"Configuration field '{path}' cannot be changed while the agent is "
-                        "working; its owner requires an idle session."
+                        "working; its owner requires an idle session.",
                     )
         if action is None:
             self._show(context, None, scope)
@@ -476,7 +480,8 @@ class ConfigurationCommands:
         if scope is not None:
             return scope
         selected = await require_async_interaction(
-            context.interaction, "configuration scope selection"
+            context.interaction,
+            "configuration scope selection",
         ).prompt_async(
             "Choose configuration scope:",
             choices={
@@ -508,7 +513,8 @@ class ConfigurationCommands:
         target = path if path is not None else "all configuration entries"
         return (
             await require_async_interaction(
-                context.interaction, "configuration reset confirmation"
+                context.interaction,
+                "configuration reset confirmation",
             ).confirm_async(f"Reset {target} for {scope}?", default=False)
             is True
         )
@@ -523,7 +529,7 @@ class ConfigurationCommands:
         if scope == "session":
             settings = self._configuration.reset_all(scope=scope)
             applied = await self._apply_effect_settled_async(
-                lambda: self._apply_paths_async(context, paths, settings)
+                lambda: self._apply_paths_async(context, paths, settings),
             )
             statuses = set(applied.values())
         else:
@@ -547,7 +553,9 @@ class ConfigurationCommands:
                         context,
                         self._load_reload,
                         lambda settings, prior=previous: self._apply_changes_async(
-                            context, prior, settings
+                            context,
+                            prior,
+                            settings,
                         ),
                     )
                 break
@@ -676,7 +684,7 @@ class ConfigurationCommands:
                 result = pending.result()
             except BaseException as error:
                 cancellation.add_note(
-                    f"Configuration persistence also stopped with {type(error).__name__}."
+                    f"Configuration persistence also stopped with {type(error).__name__}.",
                 )
                 raise cancellation from error
             await self._apply_effect_settled_async(lambda: apply(result), cancellation=cancellation)
@@ -701,7 +709,7 @@ class ConfigurationCommands:
         except BaseException as error:
             if cancellation is not None:
                 cancellation.add_note(
-                    f"Configuration application also stopped with {type(error).__name__}."
+                    f"Configuration application also stopped with {type(error).__name__}.",
                 )
                 raise cancellation from error
             raise
@@ -721,7 +729,8 @@ class ConfigurationCommands:
                 continue
             for field_name in section.annotation.model_fields:
                 if getattr(getattr(previous, section_name), field_name) != getattr(
-                    getattr(current, section_name), field_name
+                    getattr(current, section_name),
+                    field_name,
                 ):
                     paths.append(f"{section_name}.{field_name}")
         return tuple(paths)
@@ -741,7 +750,7 @@ class ConfigurationCommands:
                 raise CommandArgumentError(f"Unknown configuration field '{path}'.")
             if entry.secret:
                 raise CommandArgumentError(
-                    "Secret fields are not displayed with 'get'. Use 'secret' to update them."
+                    "Secret fields are not displayed with 'get'. Use 'secret' to update them.",
                 )
             entries = (entry,)
         scoped = self._configuration.scoped_values(scope) if scope is not None else None
@@ -797,11 +806,11 @@ class ConfigurationCommands:
         if path == "app.allow_direct_host_execution" and value.strip().lower() == "true":
             context.interaction.warning(
                 "Host commands run unrestricted. With YOLO enabled, eligible host requests "
-                "run without a prompt; sandbox resource denials do not apply."
+                "run without a prompt; sandbox resource denials do not apply.",
             )
         if self._is_secret(path) and not allow_secret:
             raise CommandArgumentError(
-                "Use the secret operation to update secret configuration fields."
+                "Use the secret operation to update secret configuration fields.",
             )
         if path == "app.yolo":
             if scope == "workspace":
@@ -826,12 +835,12 @@ class ConfigurationCommands:
                     else nullcontext(None) as rollback
                 ):
                     status = await self._apply_effect_settled_async(
-                        lambda: self._activate_yolo_async(context, scope, was_active, rollback)
+                        lambda: self._activate_yolo_async(context, scope, was_active, rollback),
                     )
             elif scope == "session":
                 settings = self._configuration.set_session(path, value)
                 status = await self._apply_effect_settled_async(
-                    lambda: self._apply_setting_async(context, path, settings)
+                    lambda: self._apply_setting_async(context, path, settings),
                 )
             else:
                 _, status = await self._run_blocking_with_effect_async(
@@ -852,7 +861,7 @@ class ConfigurationCommands:
             ):
                 context.interaction.warning(
                     "An active run may retain authority already admitted to running jobs; "
-                    "stop the run to withdraw that authority immediately."
+                    "stop the run to withdraw that authority immediately.",
                 )
 
     async def _activate_yolo_async(
@@ -865,11 +874,11 @@ class ConfigurationCommands:
         """Apply before publication and validate again under the durable destination lock."""
         previous = self._configuration.effective
         previous_runtime = previous.model_copy(
-            update={"app": previous.app.model_copy(update={"yolo": was_active})}
+            update={"app": previous.app.model_copy(update={"yolo": was_active})},
         )
         enabled = scope == "session" or self._configuration.source_for("app.yolo") != "session"
         candidate = previous.model_copy(
-            update={"app": previous.app.model_copy(update={"yolo": enabled or previous.app.yolo})}
+            update={"app": previous.app.model_copy(update={"yolo": enabled or previous.app.yolo})},
         )
         try:
             status = await self._apply_setting_async(context, "app.yolo", candidate)
@@ -911,7 +920,8 @@ class ConfigurationCommands:
         if not self._is_secret(path):
             raise CommandArgumentError(f"Configuration field '{path}' is not a secret.")
         secret_value = await require_async_interaction(
-            context.interaction, "secret configuration input"
+            context.interaction,
+            "secret configuration input",
         ).prompt_async(f"Enter {path}:", secret=True)
         if secret_value is False:
             context.interaction.info(f"Secret {path} was not changed.")
@@ -920,7 +930,11 @@ class ConfigurationCommands:
         if selected_scope is not None:
             async with self._mutation_async():
                 await self._set_async(
-                    context, path, str(secret_value), selected_scope, allow_secret=True
+                    context,
+                    path,
+                    str(secret_value),
+                    selected_scope,
+                    allow_secret=True,
                 )
 
     def _is_secret(self, path: str) -> bool:
@@ -936,7 +950,7 @@ class ConfigurationCommands:
             if scope == "session":
                 settings = self._configuration.reset_session(path)
                 status = await self._apply_effect_settled_async(
-                    lambda: self._apply_setting_async(context, path, settings)
+                    lambda: self._apply_setting_async(context, path, settings),
                 )
             else:
                 _, status = await self._run_blocking_with_effect_async(

@@ -113,7 +113,7 @@ def host(monkeypatch):
             ProcessCaptureStatus.COMPLETED,
             0,
             "1 libs found\n\tlibseccomp.so.2 (libc6) => /lib/libseccomp.so.2\n",
-        )
+        ),
     )
     monkeypatch.setattr(linux_host, "supervise_process", capture)
     return SimpleNamespace(process=process, capture=capture, details=details)
@@ -160,7 +160,10 @@ def test_library_candidates_refuses_incomplete_discovery(host, result):
     ],
 )
 def test_library_candidates_refuses_missing_or_relative_library(
-    host, inventory, exception, message
+    host,
+    inventory,
+    exception,
+    message,
 ):
     """Only a discovered absolute libseccomp path may be loaded."""
     host.capture.return_value = ProcessCapture(ProcessCaptureStatus.COMPLETED, 0, inventory)
@@ -169,7 +172,8 @@ def test_library_candidates_refuses_missing_or_relative_library(
 
 
 @pytest.mark.parametrize(
-    "scenario", ["owner", "write", "setuid", "directory", "hardlink", "capability"]
+    "scenario",
+    ["owner", "write", "setuid", "directory", "hardlink", "capability"],
 )
 @pytest.mark.parametrize("target", ["linker", "library"])
 def test_library_candidates_refuses_unsafe_host_authority(host, monkeypatch, scenario, target):
@@ -672,8 +676,8 @@ def test_bind_host_file_refuses_drift_during_preparation(binding, monkeypatch, w
                         ),
                         (fields[0], fields[1] + 1, *fields[2:]),
                         strict=True,
-                    )
-                )
+                    ),
+                ),
             )
 
         monkeypatch.setattr(os, "fstat", changed)
@@ -826,7 +830,11 @@ def managed_helper(monkeypatch):
     monkeypatch.setattr(linux_host.fcntl, "fcntl", sealed)
     monkeypatch.setattr(linux_host, "_require_bubblewrap_version", version)
     return SimpleNamespace(
-        data=data, staged=staged, written=written, sealed=sealed, version=version
+        data=data,
+        staged=staged,
+        written=written,
+        sealed=sealed,
+        version=version,
     )
 
 
@@ -843,7 +851,9 @@ def test_managed_bubblewrap_is_verified_before_execution(managed_helper):
 
 @pytest.mark.parametrize(("machine", "architecture"), [("x86_64", "amd64"), ("aarch64", "arm64")])
 def test_managed_bubblewrap_selection_uses_architecture_without_distribution_metadata(
-    monkeypatch, machine, architecture
+    monkeypatch,
+    machine,
+    architecture,
 ):
     """A Linux machine selects reviewed bytes independently of distribution metadata."""
     monkeypatch.setattr(linux_host, "sys", SimpleNamespace(platform="linux"))
@@ -912,13 +922,17 @@ def test_managed_bubblewrap_refuses_incomplete_compatibility(managed_helper, cas
 
 @pytest.mark.parametrize("older_managed", [False, True])
 def test_reviewed_external_helper_requires_pinned_system_bytes(
-    managed_helper, monkeypatch, older_managed
+    managed_helper,
+    monkeypatch,
+    older_managed,
 ):
     """Host fallback must match the pinned installed helper, including a previous managed build."""
     digest = hashlib.sha256(b"external").hexdigest()
     if older_managed:
         monkeypatch.setattr(
-            linux_host, "_OLDER_MANAGED_BUBBLEWRAP_DIGESTS", {"aarch64": frozenset({digest})}
+            linux_host,
+            "_OLDER_MANAGED_BUBBLEWRAP_DIGESTS",
+            {"aarch64": frozenset({digest})},
         )
     helper = Mock(digest=digest)
     binding = Mock(return_value=helper)
@@ -953,14 +967,18 @@ def test_partial_helper_recovers_only_trusted_staged_bytes(managed_helper, monke
 
 
 def test_older_managed_generation_stays_usable_after_manifest_update(
-    managed_helper, monkeypatch, tmp_path
+    managed_helper,
+    monkeypatch,
+    tmp_path,
 ):
     """Previously reviewed protected bytes remain recognized after a later release."""
     path = tmp_path / "helper"
     path.write_bytes(b"older fixed helper")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     monkeypatch.setattr(
-        linux_host, "_OLDER_MANAGED_BUBBLEWRAP_DIGESTS", {"aarch64": frozenset({digest})}
+        linux_host,
+        "_OLDER_MANAGED_BUBBLEWRAP_DIGESTS",
+        {"aarch64": frozenset({digest})},
     )
     assert linux_host.is_managed_bubblewrap(digest)
     bound = SimpleNamespace(
@@ -1059,7 +1077,9 @@ def test_runtime_read_roots_covers_lib64_and_protected_aliases(host, monkeypatch
     """Separate lib64 layouts and merged distribution aliases retain literal mount spellings."""
     host.details.st_mode = stat.S_IFDIR | 0o755
     monkeypatch.setattr(
-        Path, "resolve", lambda self, **options: Path("/usr/bin") if self == Path("/bin") else self
+        Path,
+        "resolve",
+        lambda self, **options: Path("/usr/bin") if self == Path("/bin") else self,
     )
     roots = linux_host.runtime_read_roots()
     assert roots == tuple(map(Path, ["/usr", "/bin", "/usr/bin", "/sbin", "/lib", "/lib64"]))
@@ -1076,7 +1096,9 @@ def test_runtime_read_roots_omits_absent_optional_directories(host, monkeypatch)
 def installed(tmp_path, monkeypatch):
     """Construct disposable installed artifacts while isolating the host trust boundary."""
     monkeypatch.setattr(
-        linux_host, "protected_path", lambda path, **options: path.resolve(strict=True)
+        linux_host,
+        "protected_path",
+        lambda path, **options: path.resolve(strict=True),
     )
     monkeypatch.setattr(linux_host.os, "listxattr", lambda path: [], raising=False)
     roles = (
@@ -1221,7 +1243,8 @@ def test_installation_files_rejects_oversized_receipt_before_read(installed):
 
 
 def test_installation_files_bounds_actual_read_even_if_metadata_understates_size(
-    installed, monkeypatch
+    installed,
+    monkeypatch,
 ):
     """A size race cannot widen receipt decoding beyond the fixed read ceiling."""
     pread = os.pread
@@ -1364,7 +1387,8 @@ def test_compile_policy_source_preserves_binary_and_bounds_every_launch(policy_c
 
 @pytest.mark.parametrize("level", [0, 1, 3, 10, 20, 255])
 def test_compile_policy_source_recompiles_compressed_container_without_compression(
-    policy_compiler, level
+    policy_compiler,
+    level,
 ):
     """Compressed containers with any level byte are recompiled within the original budget."""
     compressed = b"\x01" + bytes([level]) + b"\x00" * 6 + b"\x28\xb5\x2f\xfdpayload"
@@ -1411,7 +1435,8 @@ def test_compile_policy_source_honors_deadline_before_uncompressed_retry(policy_
 
 
 @pytest.mark.parametrize(
-    "cause", ["source", "type", "empty", "expired", "discovery_deadline", "drift"]
+    "cause",
+    ["source", "type", "empty", "expired", "discovery_deadline", "drift"],
 )
 def test_compile_policy_source_refuses_unsafe_or_expired_preparation(policy_compiler, cause):
     """Unsafe inputs and stale preparation budgets never start the parser."""
@@ -1521,7 +1546,7 @@ def test_elevation_binding_only_allows_fixed_sudo_setuid_leaf(host, monkeypatch,
     monkeypatch.setattr(Path, "stat", metadata)
     if case in {"safe", "plain"}:
         assert linux_host.protected_path(Path("/usr/bin/sudo"), system_elevation=True) == Path(
-            "/usr/bin/sudo"
+            "/usr/bin/sudo",
         )
         if case == "safe":
             with pytest.raises(ValueError, match="Unsafe native host authority"):
@@ -1583,7 +1608,7 @@ def resolver(tmp_path, monkeypatch):
     passwd = tmp_path / "passwd"
     passwd.write_text(
         "ordinary:x:1000:1000:René:/home/ordinary:/bin/sh\n"
-        "systemd-resolve:x:992:992:resolver:/:/usr/sbin/nologin\n"
+        "systemd-resolve:x:992:992:resolver:/:/usr/sbin/nologin\n",
     )
     authority = linux_host.HostFile(passwd, (), "unused")
     state = SimpleNamespace(
@@ -1641,10 +1666,14 @@ def resolver(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "lstat", metadata)
     monkeypatch.setattr(Path, "exists", lambda path: True)
     monkeypatch.setattr(
-        Path, "stat", lambda path: original_stat(data if path == state.target else path)
+        Path,
+        "stat",
+        lambda path: original_stat(data if path == state.target else path),
     )
     monkeypatch.setattr(
-        os, "open", lambda path, flags: original_open(data if path == state.target else path, flags)
+        os,
+        "open",
+        lambda path, flags: original_open(data if path == state.target else path, flags),
     )
     monkeypatch.setattr(os, "getuid", lambda: 1000)
     monkeypatch.setattr(os, "listxattr", lambda path: [], raising=False)
@@ -1654,13 +1683,18 @@ def resolver(tmp_path, monkeypatch):
 @pytest.mark.parametrize("protected", [False, True])
 @pytest.mark.parametrize("relative", [False, True])
 def test_runtime_resolver_binds_only_root_or_authenticated_service_data(
-    resolver, monkeypatch, protected, relative
+    resolver,
+    monkeypatch,
+    protected,
+    relative,
 ):
     """Fixed service files retain exact byte and inode authority without widening tool trust."""
     resolver.protected = protected
     if relative:
         monkeypatch.setattr(
-            Path, "readlink", lambda path: Path("../run/systemd/resolve/stub-resolv.conf")
+            Path,
+            "readlink",
+            lambda path: Path("../run/systemd/resolve/stub-resolv.conf"),
         )
     bound = linux_host.runtime_read_files()[0][1]
     assert bound.path == (resolver.data if protected else resolver.target)

@@ -24,7 +24,7 @@ def test_virtual_paths_preserve_identity_without_disclosing_local_roots(tmp_path
     assert paths.display("notes.txt") == "notes.txt"
     assert paths.display(str(tmp_path.parent / "external")) == "<external>"
     assert paths.resolve_command(
-        "git -C '$WORKSPACE_ROOT' --root='$WORKSPACE_ROOT/config.toml' '$TMPDIR/output.txt'"
+        "git -C '$WORKSPACE_ROOT' --root='$WORKSPACE_ROOT/config.toml' '$TMPDIR/output.txt'",
     ) == shlex.join(
         (
             "git",
@@ -32,7 +32,7 @@ def test_virtual_paths_preserve_identity_without_disclosing_local_roots(tmp_path
             str(tmp_path),
             f"--root={tmp_path}/config.toml",
             f"{scratch}/output.txt",
-        )
+        ),
     )
     link = tmp_path / "link"
     link.symlink_to(tmp_path.parent, target_is_directory=True)
@@ -53,7 +53,7 @@ def test_virtual_paths_preserve_identity_without_disclosing_local_roots(tmp_path
 
     assert paths.metadata({"other": "value"}, (("missing",),)) == {"other": "value"}
     assert paths.metadata({"items": "not-a-list"}, (("items", "*", "path"),)) == {
-        "items": "not-a-list"
+        "items": "not-a-list",
     }
     assert paths.metadata({"path": 42}, (("path",),)) == {"path": 42}
 
@@ -210,7 +210,9 @@ def test_physical_root_aliases_remain_contained_and_preserve_symlink_leaves(tmp_
 
 @pytest.mark.parametrize("failure", [OSError, RuntimeError])
 def test_physical_root_resolution_failure_does_not_authorize_an_unknown_path(
-    tmp_path, monkeypatch, failure
+    tmp_path,
+    monkeypatch,
+    failure,
 ):
     """An unavailable canonical alias never expands physical path authority."""
     root = tmp_path / "workspace"

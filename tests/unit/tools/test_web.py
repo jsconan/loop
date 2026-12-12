@@ -172,7 +172,9 @@ def test_web_response_errors_do_not_echo_the_exact_redirect(monkeypatch, failure
         request = httpx.Request("GET", target)
         response = stream_response(b"denied", status=403)
         response.raise_for_status.side_effect = httpx.HTTPStatusError(
-            target, request=request, response=httpx.Response(403, request=request)
+            target,
+            request=request,
+            response=httpx.Response(403, request=request),
         )
     else:
         response = httpx.ReadError(target)
@@ -328,7 +330,9 @@ def test_fetch_content_requires_an_authorized_network_target_for_each_redirect(m
             if mode == "missing"
             else (
                 Operation(
-                    tool_id="", action=Action.FILESYSTEM_READ, target=FileTarget(path="/file")
+                    tool_id="",
+                    action=Action.FILESYSTEM_READ,
+                    target=FileTarget(path="/file"),
                 ),
             ),
         ),
@@ -405,7 +409,8 @@ def test_fetch_content_denies_private_addresses_resolved_after_approval(monkeypa
     ],
 )
 def test_fetch_content_fails_closed_when_resolution_returns_no_usable_addresses(
-    monkeypatch, resolver
+    monkeypatch,
+    resolver,
 ):
     """An approved hostname must still resolve to a usable address before connecting."""
     confirm = MagicMock(return_value=True)
@@ -615,7 +620,7 @@ def file_download(tmp_path, monkeypatch):
     with closing(PermissionManager(tmp_path)) as permissions:
         scratch = permissions.temporary_directory
         instructions = InstructionsManager(
-            runtime_environment=RuntimeEnvironment(tmp_path, scratch)
+            runtime_environment=RuntimeEnvironment(tmp_path, scratch),
         )
 
         def download(url="https://files.example/package", path="$TMPDIR/package", **arguments):
@@ -629,7 +634,7 @@ def file_download(tmp_path, monkeypatch):
                     instructions_manager=instructions,
                     permission_manager=permissions,
                     cancellation_event=event,
-                )
+                ),
             )
 
         yield download, permissions, confirmation
@@ -640,8 +645,10 @@ def test_web_requests_use_the_httpx_client_transport(file_download, monkeypatch)
     download, permissions, _ = file_download
     handler = MagicMock(
         side_effect=lambda request: httpx.Response(
-            200, headers={"Content-Type": "text/plain"}, stream=httpx.ByteStream(b"checked data")
-        )
+            200,
+            headers={"Content-Type": "text/plain"},
+            stream=httpx.ByteStream(b"checked data"),
+        ),
     )
     factory = MagicMock(side_effect=lambda *_, **_options: httpx.MockTransport(handler))
     monkeypatch.setattr(web_module, "PinnedAddressTransport", factory)
@@ -658,7 +665,9 @@ def test_web_requests_use_the_httpx_client_transport(file_download, monkeypatch)
 
 @pytest.mark.parametrize("checksum", ["", "None", "nUlL", "0" * 63, "g" * 64])
 def test_fetch_file_rejects_malformed_checksum_before_approval(
-    file_download, monkeypatch, checksum
+    file_download,
+    monkeypatch,
+    checksum,
 ):
     """An invalid checksum string cannot start an unverified download."""
     download, permissions, confirmation = file_download
@@ -676,7 +685,8 @@ def test_fetch_file_rejects_malformed_checksum_before_approval(
 
 
 def test_fetch_file_stages_exact_bytes_with_independent_redirect_approval(
-    file_download, monkeypatch
+    file_download,
+    monkeypatch,
 ):
     """Binary bytes, digest and path match the committed file after approved HTTPS redirection."""
     download, permissions, confirmation = file_download
@@ -712,7 +722,8 @@ def test_fetch_file_stages_exact_bytes_with_independent_redirect_approval(
 
 
 def test_fetch_file_checks_time_spent_approving_redirect_before_reconnecting(
-    file_download, monkeypatch
+    file_download,
+    monkeypatch,
 ):
     """A redirect approved after the transfer deadline sends no request to its destination."""
     download, permissions, confirmation = file_download
@@ -735,7 +746,8 @@ def test_fetch_file_checks_time_spent_approving_redirect_before_reconnecting(
 
 
 def test_fetch_file_refuses_unavailable_protected_storage_before_opening_response(
-    file_download, monkeypatch
+    file_download,
+    monkeypatch,
 ):
     """A destination on an unsupported filesystem cannot consume a network transfer."""
     download, permissions, _ = file_download
@@ -753,7 +765,8 @@ def test_fetch_file_refuses_unavailable_protected_storage_before_opening_respons
 
 
 @pytest.mark.parametrize(
-    "stage", ["first", "redirect", "cancelled", "saturated", "start_error", "resolver_error"]
+    "stage",
+    ["first", "redirect", "cancelled", "saturated", "start_error", "resolver_error"],
 )
 def test_fetch_file_bounds_outstanding_dns_work(file_download, monkeypatch, stage):
     """A stopped lookup cannot open an HTTP stream or free a still-occupied resolver slot."""
@@ -798,7 +811,9 @@ def test_fetch_file_bounds_outstanding_dns_work(file_download, monkeypatch, stag
     monkeypatch.setattr(web_module.httpx.Client, "stream", stream)
     if stage == "resolver_error":
         monkeypatch.setattr(
-            web_module.socket, "getaddrinfo", Mock(side_effect=web_module.socket.gaierror)
+            web_module.socket,
+            "getaddrinfo",
+            Mock(side_effect=web_module.socket.gaierror),
         )
     result = download(cancellation_event=cancelled)
     assert result["problem"]["code"] == "network.file_download_failed"
@@ -820,7 +835,9 @@ def test_fetch_file_bounds_outstanding_dns_work(file_download, monkeypatch, stag
 
 @pytest.mark.parametrize("mode", ["denied", "downgrade", "private", "hard_limit"])
 def test_fetch_file_rechecks_redirect_boundaries_before_connecting(
-    file_download, monkeypatch, mode
+    file_download,
+    monkeypatch,
+    mode,
 ):
     """Refused or unsafe HTTPS redirects never connect or publish an artifact."""
     download, permissions, confirmation = file_download
@@ -845,7 +862,7 @@ def test_fetch_file_rechecks_redirect_boundaries_before_connecting(
                     None,
                     None,
                     ("127.0.0.1" if host == "127.0.0.1" else "93.184.216.34", 0),
-                )
+                ),
             ],
         )
     stream = MagicMock(return_value=redirect_response(url))
@@ -947,7 +964,10 @@ def test_fetch_file_requires_exact_network_and_file_authority(file_download, mon
     ],
 )
 def test_fetch_file_discards_incomplete_or_unverified_data(
-    file_download, monkeypatch, mode, message
+    file_download,
+    monkeypatch,
+    mode,
+    message,
 ):
     """Failed downloads leave no target, provisional data, or file version in scratch."""
     download, permissions, _ = file_download
@@ -990,7 +1010,9 @@ def test_fetch_file_discards_incomplete_or_unverified_data(
 
 @pytest.mark.parametrize("redirect", [False, True])
 def test_fetch_file_honors_hard_policy_changed_during_the_response(
-    file_download, monkeypatch, redirect
+    file_download,
+    monkeypatch,
+    redirect,
 ):
     """Tightening the exact-origin policy while reading stops file publication."""
     download, permissions, _ = file_download
@@ -1013,7 +1035,9 @@ def test_fetch_file_honors_hard_policy_changed_during_the_response(
 
 
 def test_fetch_file_cannot_publish_into_a_retired_scratch_directory(
-    file_download, tmp_path, monkeypatch
+    file_download,
+    tmp_path,
+    monkeypatch,
 ):
     """A session change during a response invalidates the previous destination."""
     download, permissions, _ = file_download
@@ -1138,10 +1162,13 @@ def test_read_cached_content_reports_invalid_cursors_and_selectors(monkeypatch):
 
     malformed = read_cached_content(fetched["handle"], cursor="invalid")
     conflicting = read_cached_content(
-        fetched["handle"], cursor=fetched.get("next_cursor", "invalid"), start_line=1
+        fetched["handle"],
+        cursor=fetched.get("next_cursor", "invalid"),
+        start_line=1,
     )
     beyond_end = read_cached_content(
-        fetched["handle"], cursor=encode_content_cursor(fetched["handle"], 7)
+        fetched["handle"],
+        cursor=encode_content_cursor(fetched["handle"], 7),
     )
 
     assert "Invalid cached content cursor" in malformed
@@ -1153,7 +1180,7 @@ def test_read_cached_content_accepts_optional_null_spellings_and_keeps_real_curs
     """Nullable selectors preserve bounded continuation and reject other malformed cursors."""
     handle = store_content("first\nsecond\n", "fixture")
     spelled = json.loads(
-        read_cached_content(handle, cursor="None", start_line="None", max_lines="None")
+        read_cached_content(handle, cursor="None", start_line="None", max_lines="None"),
     )
     actual = json.loads(read_cached_content(handle, cursor=None, start_line=None, max_lines=None))
     assert spelled == actual
@@ -1168,7 +1195,7 @@ def test_read_cached_content_accepts_a_cursor_without_repeating_its_handle():
     handle = store_content("first\nsecond\n", "fixture")
     cursor = encode_content_cursor(handle, 6)
     continued = json.loads(
-        tool_registry.call("read_cached_content", json.dumps({"cursor": cursor}))
+        tool_registry.call("read_cached_content", json.dumps({"cursor": cursor})),
     )
     assert continued["ok"]
     assert continued["result"]["content"] == "second\n"
@@ -1256,7 +1283,9 @@ def test_cached_content_rechecks_hard_policy_at_execution(tmp_path, monkeypatch,
     assert "permission authority is unavailable" in missing.detail
     assert "Could not read cached content" in caplog.text
     context = ToolContext(
-        None, "read_cached_content", permission_manager=PermissionManager(tmp_path)
+        None,
+        "read_cached_content",
+        permission_manager=PermissionManager(tmp_path),
     )
     assert web_module.read_cached_content(context, handle).code == "tool.denied"
     public = tmp_path / "public"

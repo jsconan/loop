@@ -104,7 +104,8 @@ def native(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "failure", [None, "name", "uid", "level", "mapping", "api", "native", "enforcement"]
+    "failure",
+    [None, "name", "uid", "level", "mapping", "api", "native", "enforcement"],
 )
 def test_enter_bootstrap_requires_exact_mapping_native_authority_and_enforcement(native, failure):
     """Only an authenticated native stack in the exact enforcing mapped setup can return."""
@@ -138,7 +139,10 @@ def test_enter_bootstrap_requires_exact_mapping_native_authority_and_enforcement
         }[failure]
         with pytest.raises(error, match=message):
             linux_bootstrap.enter_bootstrap(
-                native["authority"], namespace, uid, namespace_level=level
+                native["authority"],
+                namespace,
+                uid,
+                namespace_level=level,
             )
         if failure in ("name", "uid", "level", "mapping"):
             assert native["events"] == []
@@ -322,7 +326,13 @@ def test_load_cached_payload_refuses_overbudget_existing_profile(cache):
     cache["add"]("payload")
     with pytest.raises(OSError, match="policy bytes exceed capacity"):
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1, aggregate_limit=8
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
+            aggregate_limit=8,
         )
 
 
@@ -476,7 +486,12 @@ def test_load_cached_payload_rejects_unbounded_or_invalid_inputs(cache, data, lo
     """Invalid bounds and lock paths fail before admission or lock acquisition."""
     with pytest.raises(ValueError, match="Invalid policy cache input"):
         linux_bootstrap.load_cached_payload(
-            "payload", data, "loop_sandbox", 1000, lock or cache["lock"], capacity
+            "payload",
+            data,
+            "loop_sandbox",
+            1000,
+            lock or cache["lock"],
+            capacity,
         )
     assert not cache["loads"] and not cache["closed"]
 
@@ -523,7 +538,12 @@ def test_load_cached_payload_rejects_nonregular_lock(cache, monkeypatch):
     monkeypatch.setattr(os, "fstat", nonregular_lock)
     with pytest.raises(ValueError, match="Invalid policy cache lock"):
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
     assert not cache["loads"] and len(cache["closed"]) == 1
 
@@ -533,7 +553,12 @@ def test_load_cached_payload_refuses_busy_lock(cache):
     cache["flock"].side_effect = BlockingIOError(errno.EWOULDBLOCK, "busy")
     with pytest.raises(BlockingIOError, match="busy"):
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
     assert not cache["loads"] and len(cache["closed"]) == 1
 
@@ -545,7 +570,13 @@ def test_load_cached_payload_waits_for_busy_lock(cache, monkeypatch):
     sleep = Mock()
     monkeypatch.setattr(linux_bootstrap.time, "sleep", sleep)
     assert linux_bootstrap.load_cached_payload(
-        "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1, deadline=20
+        "payload",
+        b"compiled",
+        "loop_sandbox",
+        1000,
+        cache["lock"],
+        1,
+        deadline=20,
     )
     sleep.assert_called_once_with(0.01)
     assert cache["loads"] == [b"compiled"]
@@ -559,7 +590,13 @@ def test_load_cached_payload_stops_at_lock_deadline(cache, monkeypatch, when):
     monkeypatch.setattr(linux_bootstrap.time, "monotonic", lambda: 20)
     with pytest.raises(TimeoutError, match="Policy admission deadline expired"):
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1, deadline=20
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
+            deadline=20,
         )
     assert not cache["loads"] and len(cache["closed"]) == 1
 
@@ -573,7 +610,12 @@ def test_load_cached_payload_rejects_different_loaded_bytes(cache, when):
         cache["after_load"] = lambda data: cache["add"]("payload", b"weaker")
     with pytest.raises(ValueError, match="Loaded policy differs"):
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
     assert len(cache["loads"]) == (when == "new")
 
@@ -583,12 +625,22 @@ def test_load_cached_payload_refuses_new_variant_at_capacity_but_reuses_existing
     cache["add"]("other")
     with pytest.raises(OSError, match="administrator refresh required") as caught:
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
     assert caught.value.errno == errno.ENOSPC
     assert (
         linux_bootstrap.load_cached_payload(
-            "other", b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            "other",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
         is False
     )
@@ -601,7 +653,12 @@ def test_load_cached_payload_accepts_maximum_length_profile_name(cache):
     cache["add"](name)
     assert (
         linux_bootstrap.load_cached_payload(
-            name, b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            name,
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
         is False
     )
@@ -640,7 +697,12 @@ def test_load_cached_payload_rejects_invalid_kernel_inventory(cache, change, mes
         (entry / "name").write_bytes(b"x" * 130)
     with pytest.raises(ValueError, match=message):
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
     assert not cache["loads"]
 
@@ -650,7 +712,12 @@ def test_load_cached_payload_accepts_empty_child_inventory(cache):
     (cache["directory"] / "bootstrap/profiles").mkdir()
     assert (
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
         is True
     )
@@ -676,7 +743,12 @@ def test_load_cached_payload_stops_on_failed_or_unverifiable_admission(cache, fa
     exception, message = expected[failure]
     with pytest.raises(exception, match=message):
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 1
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            1,
         )
     assert len(cache["closed"]) == 1
 
@@ -702,7 +774,11 @@ def test_enter_payload_revokes_authority_in_explicit_nested_context(native):
     native["reads"]["/sys/kernel/security/apparmor/.ns_level"] = "2\n"
     assert (
         linux_bootstrap.enter_payload(
-            native["authority"], "payload", "loop_sandbox", 1000, namespace_level=2
+            native["authority"],
+            "payload",
+            "loop_sandbox",
+            1000,
+            namespace_level=2,
         )
         is None
     )
@@ -719,7 +795,11 @@ def test_enter_payload_rejects_unsupported_namespace_depth_without_revocation(na
     """Unsupported depths cannot reach native authority changes or profile stacking."""
     with pytest.raises(ValueError, match="Invalid payload transition identity"):
         linux_bootstrap.enter_payload(
-            native["authority"], "payload", "loop_sandbox", 1000, namespace_level=level
+            native["authority"],
+            "payload",
+            "loop_sandbox",
+            1000,
+            namespace_level=level,
         )
     assert native["events"] == []
 
@@ -917,7 +997,8 @@ def activation(cache, native, monkeypatch, tmp_path):
 
     state = SimpleNamespace(
         bootstrap=SimpleNamespace(
-            identity=(1, 2, 0o100444, 1, 8, 1, 1), open_verified=Mock(side_effect=verified)
+            identity=(1, 2, 0o100444, 1, 8, 1, 1),
+            open_verified=Mock(side_effect=verified),
         ),
         lock=SimpleNamespace(
             path=cache["lock"],
@@ -960,7 +1041,7 @@ def test_activate_payload_authenticates_loads_and_enters_irreversibly(activation
     native = activation.native
     native["statuses"] = [native["statuses"][0]] * 3 + [
         "".join(f"{key}: 0\n" for key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"))
-        + "NoNewPrivs: 1\n"
+        + "NoNewPrivs: 1\n",
     ] * 2
     activate(activation)
     assert activation.cache["loads"] == [b"compiled"]
@@ -969,7 +1050,8 @@ def test_activate_payload_authenticates_loads_and_enters_irreversibly(activation
 
 
 @pytest.mark.parametrize(
-    "change", ["metadata", "empty", "oversized", "loaded", "lock", "drift", "postload"]
+    "change",
+    ["metadata", "empty", "oversized", "loaded", "lock", "drift", "postload"],
 )
 def test_activate_payload_refuses_unauthenticated_bootstrap(activation, monkeypatch, change):
     """Absent, changed and oversized bootstrap authority never reaches payload entry."""
@@ -1055,10 +1137,13 @@ def test_activate_payload_refuses_missing_installation_reservation(activation):
 
 
 @pytest.mark.parametrize(
-    "case", ["invalid-fd", "wrong-family", "wrong-type", "not-paired", "valid"]
+    "case",
+    ["invalid-fd", "wrong-family", "wrong-type", "not-paired", "valid"],
 )
 def test_activate_payload_preserves_only_a_valid_private_egress_bridge(
-    activation, monkeypatch, case
+    activation,
+    monkeypatch,
+    case,
 ):
     """The protected bootstrap admits one verified socket pair and closes other setup FDs."""
     channel = Mock()
@@ -1150,7 +1235,13 @@ def test_load_cached_payload_refuses_invalid_reserved_byte_limit(cache, limit):
     """A trusted reservation cannot widen the namespace beyond finite installation bounds."""
     with pytest.raises(ValueError, match="Invalid policy cache input"):
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 31, aggregate_limit=limit
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            31,
+            aggregate_limit=limit,
         )
 
 
@@ -1158,7 +1249,13 @@ def test_load_cached_payload_enforces_smaller_reserved_byte_limit(cache):
     """Namespace admission uses the actual reserved budget rather than the default ceiling."""
     with pytest.raises(OSError) as caught:
         linux_bootstrap.load_cached_payload(
-            "payload", b"compiled", "loop_sandbox", 1000, cache["lock"], 31, aggregate_limit=8
+            "payload",
+            b"compiled",
+            "loop_sandbox",
+            1000,
+            cache["lock"],
+            31,
+            aggregate_limit=8,
         )
     assert caught.value.errno == errno.ENOSPC
     assert not cache["loads"]
@@ -1188,7 +1285,7 @@ def test_execute_payload_requires_activation_and_original_deadline(monkeypatch, 
     clock = Mock(side_effect=[30 if failure == "expired" else 10, 30 if failure == "late" else 10])
     monkeypatch.setattr(linux_bootstrap.time, "monotonic", clock)
     activation = Mock(
-        side_effect=ValueError("activation refused") if failure == "activation" else None
+        side_effect=ValueError("activation refused") if failure == "activation" else None,
     )
     monkeypatch.setattr(linux_bootstrap, "activate_payload", activation)
     enter = Mock()
@@ -1363,7 +1460,7 @@ def test_payload_environment_maps_generated_paths_to_namespace_scratch():
                 "HOME": "/tmp/loop-scratch-one",
                 "XDG_CACHE_HOME": "/tmp/loop-scratch-one/cache",
                 "COVERAGE_FILE": "/tmp/loop-scratch-one/.coverage",
-            }
+            },
         ),
     )
 
@@ -1423,7 +1520,8 @@ def test_payload_environment_refuses_invalid_generated_paths(environment, genera
 
 
 @pytest.mark.parametrize(
-    "case", ["valid", "missing-filter", "unexpected-filter", "missing-channel", "filter-fails"]
+    "case",
+    ["valid", "missing-filter", "unexpected-filter", "missing-channel", "filter-fails"],
 )
 def test_ingress_forks_trusted_worker_then_restores_descriptor_denial(monkeypatch, case):
     """No payload executes before the full filter, and only the worker retains handoff authority."""

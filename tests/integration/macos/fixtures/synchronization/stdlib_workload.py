@@ -60,5 +60,5 @@ if __name__ == "__main__":
         raise AssertionError("Raw POSIX semaphore unexpectedly available")
     assert ctypes.get_errno() in (errno.EPERM, errno.EACCES)
     print(
-        f"CPython spawn, queue, recursive lock, {SLOT_COUNT} slots, and raw semaphore denial passed."
+        f"CPython spawn, queue, recursive lock, {SLOT_COUNT} slots, and raw semaphore denial passed.",
     )

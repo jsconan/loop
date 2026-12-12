@@ -237,7 +237,8 @@ def test_receive_request_refuses_changed_service_before_reading(admission):
     path = "/installed/loopgen_owned@.service"
     original = admission.records[path]
     admission.records[path] = original.replace(b"ExitType=main\n", b"ExitType=cgroup\n").replace(
-        b"KillSignal=SIGKILL\nSendSIGKILL=yes\n", b""
+        b"KillSignal=SIGKILL\nSendSIGKILL=yes\n",
+        b"",
     )
     with pytest.raises(ValueError, match="Installed admission unit differs"):
         receive(admission)
@@ -348,7 +349,10 @@ def test_receive_request_accepts_kernel_bound_readonly_mount_stack(admission, re
     ],
 )
 def test_receive_request_refuses_unbound_or_writable_visible_mount(
-    admission, fdinfo, extra, reason
+    admission,
+    fdinfo,
+    extra,
+    reason,
 ):
     """Hidden readonly rows, ambiguous mount IDs and another hierarchy cannot grant admission."""
     admission.text["/proc/self/mountinfo"] = (
@@ -505,11 +509,15 @@ def test_receive_request_refuses_expired_budget(admission, monkeypatch, boundary
     """The admission deadline covers attestation, all stream reads and final revalidation."""
     if boundary == "read":
         admission.attest.side_effect = lambda *args: monkeypatch.setattr(
-            linux_admission.time, "monotonic", lambda: 100
+            linux_admission.time,
+            "monotonic",
+            lambda: 100,
         )
     elif boundary == "end":
         admission.connection.setblocking.side_effect = lambda *args: monkeypatch.setattr(
-            linux_admission.time, "monotonic", lambda: 100
+            linux_admission.time,
+            "monotonic",
+            lambda: 100,
         )
     with pytest.raises(TimeoutError, match="deadline"):
         receive(admission, deadline=0 if boundary == "start" else 100)
@@ -528,7 +536,7 @@ def test_receive_request_refuses_membership_change_after_frame(admission):
         {
             "/proc/self/cgroup": "0::/loopgen_owned.slice/loopgen_owned@2.service",
             "/sys/fs/cgroup/loopgen_owned.slice/loopgen_owned@2.service/cgroup.type": "domain",
-        }
+        },
     )
     with pytest.raises(ValueError, match="changed"):
         receive(admission)
@@ -537,7 +545,9 @@ def test_receive_request_refuses_membership_change_after_frame(admission):
 def test_receive_request_refuses_late_installed_drift(admission):
     """Authority changes after EOF prevent the receiver from returning client bytes."""
     admission.connection.setblocking.side_effect = lambda *args: setattr(
-        admission.files["receiver"].open_verified, "side_effect", ValueError("receiver drift")
+        admission.files["receiver"].open_verified,
+        "side_effect",
+        ValueError("receiver drift"),
     )
     with pytest.raises(ValueError, match="receiver drift"):
         receive(admission)

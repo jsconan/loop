@@ -37,7 +37,9 @@ def command_for(function, *, completion=None) -> Command:
 
 
 def command_completer(
-    *commands: Command, providers=None, schema_providers=None
+    *commands: Command,
+    providers=None,
+    schema_providers=None,
 ) -> CompletionManager:
     """Build a manager containing one command completion adapter."""
 
@@ -68,17 +70,17 @@ def test_command_names_match_fragments_and_replace_the_complete_token(marker, sp
         """Manage permissions."""
 
     completer = CompletionManager(
-        (CommandCompletionAdapter(lambda: (command_for(permissions),), marker=marker),)
+        (CommandCompletionAdapter(lambda: (command_for(permissions),), marker=marker),),
     )
     typed = f"{marker}{spaces}miss"
     results = complete(completer, typed)
 
     assert [(item.text, item.start_position) for item in results] == [
-        (f"{marker}permissions", -len(typed))
+        (f"{marker}permissions", -len(typed)),
     ]
     assert results[0].display_meta_text == "Manage permissions."
     assert [item.text for item in complete(completer, f"{marker}{spaces}")] == [
-        f"{marker}permissions"
+        f"{marker}permissions",
     ]
 
 
@@ -180,7 +182,8 @@ def test_nested_command_completion_switches_to_a_selected_dynamic_schema():
         """Define selected tool arguments."""
 
     grammar = CommandCompletion(
-        provider="tools", next=CommandCompletion(schema_provider="tool_arguments")
+        provider="tools",
+        next=CommandCompletion(schema_provider="tool_arguments"),
     )
     completer = command_completer(
         command_for(invoke, completion=grammar),
@@ -190,7 +193,7 @@ def test_nested_command_completion_switches_to_a_selected_dynamic_schema():
                 get_command_arguments_model(selected, "selected")
                 if tokens == ("selected",)
                 else None
-            )
+            ),
         },
     )
     assert [item.text for item in complete(completer, "/invoke selected ")] == ["count=", "mode="]
@@ -207,8 +210,9 @@ def test_nested_command_completion_switches_to_a_selected_dynamic_schema():
                 provider="tools",
                 next=CommandCompletion(
                     schema_provider=lambda _tokens: get_command_arguments_model(
-                        selected, "selected"
-                    )
+                        selected,
+                        "selected",
+                    ),
                 ),
             ),
         ),
@@ -229,9 +233,10 @@ def test_nested_schema_completion_preserves_arguments_after_multiple_routing_tok
     grammar = CommandCompletion(
         children={
             "call": CommandCompletion(
-                provider="tools", next=CommandCompletion(schema_provider="tool_arguments")
-            )
-        }
+                provider="tools",
+                next=CommandCompletion(schema_provider="tool_arguments"),
+            ),
+        },
     )
     completer = command_completer(
         command_for(invoke, completion=grammar),
@@ -241,7 +246,7 @@ def test_nested_schema_completion_preserves_arguments_after_multiple_routing_tok
                 get_command_arguments_model(selected, "selected")
                 if tokens == ("call", "selected")
                 else None
-            )
+            ),
         },
     )
 

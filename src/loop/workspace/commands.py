@@ -153,7 +153,7 @@ class WorkspaceCommands:
                     shlex.quote(path),
                     f"Workspace path: {workspace.name}",
                     display=path,
-                )
+                ),
             )
         return tuple(values)
 
@@ -177,10 +177,12 @@ class WorkspaceCommands:
             Field(description="Workspace registry operation."),
         ] = "show",
         name: Annotated[
-            str | None, Field(description="Name, path, or workspace identifier for the operation.")
+            str | None,
+            Field(description="Name, path, or workspace identifier for the operation."),
         ] = None,
         workspace_id: Annotated[
-            str | None, Field(description="Existing identity to associate during attach.")
+            str | None,
+            Field(description="Existing identity to associate during attach."),
         ] = None,
     ) -> None:
         """List registered workspaces, show the active workspace, or rename it.
@@ -212,7 +214,7 @@ class WorkspaceCommands:
             value = name.strip()
             if action == "switch":
                 if not self._switch_lock.acquire(  # pylint: disable=consider-using-with
-                    blocking=False
+                    blocking=False,
                 ):
                     raise CommandArgumentError("A workspace switch is already in progress.")
                 try:
@@ -225,7 +227,8 @@ class WorkspaceCommands:
                 if (
                     workspace_id is not None
                     and context.interaction.confirm(
-                        f"Associate {value} with workspace {workspace_id}?", default=False
+                        f"Associate {value} with workspace {workspace_id}?",
+                        default=False,
                     )
                     is not True
                 ):
@@ -236,7 +239,8 @@ class WorkspaceCommands:
                 return
             if (
                 context.interaction.confirm(
-                    f"Confirm workspace {action} for {value}?", default=False
+                    f"Confirm workspace {action} for {value}?",
+                    default=False,
                 )
                 is not True
             ):

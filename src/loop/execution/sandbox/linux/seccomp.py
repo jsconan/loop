@@ -156,7 +156,7 @@ def descriptor_filter(*, ingress_worker: bool = False, deadline: float | None = 
             if number < 0:
                 raise ValueError("Required native seccomp syscall is unavailable.")
             _require_result(
-                library.seccomp_rule_add_exact_array(context, _ERRNO | error, number, 0, None)
+                library.seccomp_rule_add_exact_array(context, _ERRNO | error, number, 0, None),
             )
         # The kernel truncates domain and protocol to int, regardless of high register bits.
         unix = ArgumentComparison(0, _COMPARE_MASKED_EQUAL, _LINUX_INT_MASK, _LINUX_AF_UNIX)
@@ -178,20 +178,29 @@ def descriptor_filter(*, ingress_worker: bool = False, deadline: float | None = 
                     comparison = ArgumentComparison(0, _COMPARE_MASKED_EQUAL, mask, value)
                     _require_result(
                         library.seccomp_rule_add_exact_array(
-                            context, _ERRNO | _LINUX_EPERM, number, 1, ctypes.byref(comparison)
-                        )
+                            context,
+                            _ERRNO | _LINUX_EPERM,
+                            number,
+                            1,
+                            ctypes.byref(comparison),
+                        ),
                     )
                 # Only NETLINK_ROUTE (protocol 0) is needed for interface discovery. Other
                 # protocols can communicate with host processes in the host network namespace.
                 for bit in range(_LINUX_INTEGER_BITS):
                     mask = 1 << bit
                     comparisons = (ArgumentComparison * 2)(
-                        netlink, ArgumentComparison(2, _COMPARE_MASKED_EQUAL, mask, mask)
+                        netlink,
+                        ArgumentComparison(2, _COMPARE_MASKED_EQUAL, mask, mask),
                     )
                     _require_result(
                         library.seccomp_rule_add_exact_array(
-                            context, _ERRNO | _LINUX_EPERM, number, 2, comparisons
-                        )
+                            context,
+                            _ERRNO | _LINUX_EPERM,
+                            number,
+                            2,
+                            comparisons,
+                        ),
                     )
             else:
                 # Only AF_UNIX socket pairs are admitted, independent of kernel support for
@@ -202,20 +211,29 @@ def descriptor_filter(*, ingress_worker: bool = False, deadline: float | None = 
                     comparison = ArgumentComparison(0, _COMPARE_MASKED_EQUAL, mask, unexpected)
                     _require_result(
                         library.seccomp_rule_add_exact_array(
-                            context, _ERRNO | _LINUX_EPERM, number, 1, ctypes.byref(comparison)
-                        )
+                            context,
+                            _ERRNO | _LINUX_EPERM,
+                            number,
+                            1,
+                            ctypes.byref(comparison),
+                        ),
                     )
                 # Allow only STREAM (1) or SEQPACKET (5) in the low type bits; the kernel
                 # separately validates flags and ignores high register bits.
                 for bit in _LINUX_SOCKET_TYPE_BITS:
                     unexpected = 0 if bit == _LINUX_SOCK_STREAM else bit
                     comparisons = (ArgumentComparison * 2)(
-                        unix, ArgumentComparison(1, _COMPARE_MASKED_EQUAL, bit, unexpected)
+                        unix,
+                        ArgumentComparison(1, _COMPARE_MASKED_EQUAL, bit, unexpected),
                     )
                     _require_result(
                         library.seccomp_rule_add_exact_array(
-                            context, _ERRNO | _LINUX_EPERM, number, 2, comparisons
-                        )
+                            context,
+                            _ERRNO | _LINUX_EPERM,
+                            number,
+                            2,
+                            comparisons,
+                        ),
                     )
         with tempfile.TemporaryFile() as output:
             _require_result(library.seccomp_export_bpf(context, output.fileno()))
@@ -272,8 +290,12 @@ def local_network_filter(*, mediated_egress: bool, deadline: float | None = None
                 raise ValueError("Required native local-network syscall is unavailable.")
             _require_result(
                 library.seccomp_rule_add_exact_array(
-                    context, _ERRNO | _LINUX_EPERM, number, 0, None
-                )
+                    context,
+                    _ERRNO | _LINUX_EPERM,
+                    number,
+                    0,
+                    None,
+                ),
             )
         number = library.seccomp_syscall_resolve_name_arch(architecture, b"socket")
         if number < 0:
@@ -284,8 +306,12 @@ def local_network_filter(*, mediated_egress: bool, deadline: float | None = None
             arguments = (ArgumentComparison * len(comparisons))(*comparisons)
             _require_result(
                 library.seccomp_rule_add_exact_array(
-                    context, _ERRNO | _LINUX_EPERM, number, len(arguments), arguments
-                )
+                    context,
+                    _ERRNO | _LINUX_EPERM,
+                    number,
+                    len(arguments),
+                    arguments,
+                ),
             )
 
         if not mediated_egress:
@@ -342,7 +368,8 @@ def install_payload_filter(program: bytes) -> None:
 
     instructions = ctypes.create_string_buffer(program)
     specification = FilterProgram(
-        len(program) // _BPF_INSTRUCTION_BYTES, ctypes.addressof(instructions)
+        len(program) // _BPF_INSTRUCTION_BYTES,
+        ctypes.addressof(instructions),
     )
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl.argtypes = [

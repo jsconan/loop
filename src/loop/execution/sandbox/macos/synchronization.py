@@ -83,7 +83,7 @@ class SynchronizationBroker:
         with ExitStack() as resources:
             self._selector = resources.enter_context(selectors.DefaultSelector())
             self._listener = resources.enter_context(
-                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM),
             )
             self._listener.bind(str(self._endpoint))
             resources.callback(self._endpoint.unlink, missing_ok=True)

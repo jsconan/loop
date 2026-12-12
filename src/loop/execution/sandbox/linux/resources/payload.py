@@ -73,7 +73,7 @@ def _enter_and_execute(request: Any, value: dict[str, Any]) -> None:
             """Apply the raw-workspace policy to the isolated, fixed filesystem worker."""
             if not request.paths_are_current():
                 raise ValueError(
-                    "Workspace authority changed before entering the filesystem worker."
+                    "Workspace authority changed before entering the filesystem worker.",
                 )
             enter_bootstrap(library, value["namespace"], value["uid"])
             activate_payload(

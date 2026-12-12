@@ -57,7 +57,9 @@ def test_async_public_sandbox_command_reaches_native_backend(tmp_path):
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="ok"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="ok",
     )
     registry = ToolRegistry(
         BUILTIN_TOOLS,
@@ -89,7 +91,9 @@ def test_possibly_effective_sandbox_failure_needs_explicit_host_request(tmp_path
     interaction.prompt.return_value = "approve"
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        outcome, detail="sandbox stopped", possible_effects=True
+        outcome,
+        detail="sandbox stopped",
+        possible_effects=True,
     )
     registry = ToolRegistry(
         BUILTIN_TOOLS,
@@ -102,7 +106,7 @@ def test_possibly_effective_sandbox_failure_needs_explicit_host_request(tmp_path
             "run_command",
             json.dumps({"command": "printf host > host-marker", "cwd": str(tmp_path)}),
             interaction=interaction,
-        )
+        ),
     )
 
     assert result["problem"]["code"] == f"sandbox.{outcome.value}"
@@ -121,10 +125,10 @@ def test_possibly_effective_sandbox_failure_needs_explicit_host_request(tmp_path
                     "command": "printf host > host-marker",
                     "cwd": str(tmp_path),
                     "reason": "Test a separate host request",
-                }
+                },
             ),
             interaction=interaction,
-        )
+        ),
     )
     assert explicit["result"]["boundary"] == "host"
     assert marker.read_text(encoding="utf-8") == "host"
@@ -150,7 +154,7 @@ def test_explicit_host_tool_prompts_before_real_host_command(tmp_path, answer):
     service = CommandExecutionService(Mock(), LocalHostCommandExecutor())
     registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=manager, execution_service=service)
     payload = json.dumps(
-        {"command": "printf approved > marker", "cwd": str(tmp_path), "reason": "Test host access"}
+        {"command": "printf approved > marker", "cwd": str(tmp_path), "reason": "Test host access"},
     )
 
     result = json.loads(registry.call("request_host_command", payload, interaction=interaction))
@@ -176,7 +180,7 @@ def test_yolo_public_host_tool_runs_exact_request_without_gate_or_prompt(tmp_pat
         execution_service=CommandExecutionService(Mock(), LocalHostCommandExecutor()),
     )
     payload = json.dumps(
-        {"command": "printf run >> marker", "cwd": str(tmp_path), "reason": "Native YOLO check"}
+        {"command": "printf run >> marker", "cwd": str(tmp_path), "reason": "Native YOLO check"},
     )
 
     disabled = json.loads(registry.call("request_host_command", payload, interaction=interaction))
@@ -229,7 +233,7 @@ def test_trusted_host_shell_crosses_file_tool_deny_but_obeys_host_deny(tmp_path)
         execution_service=CommandExecutionService(Mock(), LocalHostCommandExecutor()),
     )
     payload = json.dumps(
-        {"command": "cat private", "cwd": str(tmp_path), "reason": "Native boundary check"}
+        {"command": "cat private", "cwd": str(tmp_path), "reason": "Native boundary check"},
     )
 
     permitted = json.loads(registry.call("request_host_command", payload))
@@ -276,7 +280,7 @@ def test_host_prompt_persists_grant_for_a_later_headless_session(tmp_path):
         execution_service=CommandExecutionService(Mock(), LocalHostCommandExecutor()),
     )
     payload = json.dumps(
-        {"command": "printf persisted-host", "cwd": str(tmp_path), "reason": "Native grant check"}
+        {"command": "printf persisted-host", "cwd": str(tmp_path), "reason": "Native grant check"},
     )
 
     first = json.loads(registry.call("request_host_command", payload, interaction=interaction))
@@ -330,7 +334,8 @@ def test_explicit_host_timeout_reports_effects_without_replay(tmp_path, monkeypa
         permission_manager=manager,
         execution_service=CommandExecutionService(backend, LocalHostCommandExecutor()),
         settings=ToolRuntimeSettings(
-            command_default_initial_wait_seconds=2, command_job_runtime_limit_seconds=2
+            command_default_initial_wait_seconds=2,
+            command_job_runtime_limit_seconds=2,
         ),
     )
     try:
@@ -342,10 +347,10 @@ def test_explicit_host_timeout_reports_effects_without_replay(tmp_path, monkeypa
                         "command": "printf x >> marker; printf ready; printf r > ready; read _ < gate",
                         "cwd": str(tmp_path),
                         "reason": "Verify timeout handling",
-                    }
+                    },
                 ),
                 interaction=interaction,
-            )
+            ),
         )
         assert result["problem"]["code"] == "host_command.timed_out"
         metadata = result["problem"]["metadata"]
@@ -369,7 +374,12 @@ def test_explicit_host_timeout_reports_effects_without_replay(tmp_path, monkeypa
 )
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_explicit_host_output_reports_decoding_loss(
-    tmp_path, command, content, size, loss, exit_code
+    tmp_path,
+    command,
+    content,
+    size,
+    loss,
+    exit_code,
 ):
     """Successful and failed host output preserve newlines and report decoding loss."""
     manager = PermissionManager(tmp_path)
@@ -388,7 +398,7 @@ def test_explicit_host_output_reports_decoding_loss(
             "command": f"{command}; exit {exit_code}",
             "cwd": str(tmp_path),
             "reason": "Inspect synthetic output bytes",
-        }
+        },
     )
 
     result = json.loads(registry.call("request_host_command", payload, interaction=interaction))
@@ -440,7 +450,7 @@ def test_explicit_host_output_preserves_path_like_content(tmp_path, exit_code):
                 "read_text_file",
                 json.dumps({"path": str(tmp_path / "path-content.json")}),
                 interaction=interaction,
-            )
+            ),
         )
         source = f"printf %s {shlex.quote(content)}"
         result = json.loads(
@@ -451,10 +461,10 @@ def test_explicit_host_output_preserves_path_like_content(tmp_path, exit_code):
                         "command": f"{source}; {source} >&2; exit {exit_code}",
                         "cwd": workspace,
                         "reason": "Inspect synthetic output bytes",
-                    }
+                    },
                 ),
                 interaction=interaction,
-            )
+            ),
         )
     finally:
         registry.close()
@@ -480,7 +490,7 @@ def test_explicit_host_tool_uses_async_owner_relay(tmp_path):
     service = CommandExecutionService(Mock(), LocalHostCommandExecutor())
     registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=manager, execution_service=service)
     payload = json.dumps(
-        {"command": "printf async > async-marker", "cwd": str(tmp_path), "reason": "Test relay"}
+        {"command": "printf async > async-marker", "cwd": str(tmp_path), "reason": "Test relay"},
     )
 
     async def run():
@@ -528,7 +538,7 @@ def test_explicit_host_tool_async_cancellation_precedes_approval(tmp_path):
                 payload,
                 interaction=interaction,
                 cancellation_event=cancelled,
-            )
+            ),
         )
         await asyncio.wait_for(entered.wait(), timeout=5)
         cancelled.set()
@@ -574,7 +584,7 @@ def test_local_host_executor_rejects_nonfinite_deadline_before_real_launch(tmp_p
     """Invalid deadlines cannot run a shell; a finite deadline permits the same command."""
     marker = tmp_path / "marker"
     approved = HostCommandRequest.from_sandbox(
-        request(tmp_path, source=f"printf written > '{marker}'")
+        request(tmp_path, source=f"printf written > '{marker}'"),
     )
     with pytest.raises(ValueError, match="Command deadline must be finite"):
         LocalHostCommandExecutor().run_host_command(replace(approved, deadline=deadline))
@@ -602,7 +612,7 @@ def test_local_host_executor_times_out_and_cleans_up(tmp_path, process_boundary)
 def test_local_host_executor_completes_within_its_budget(tmp_path):
     """A real host child returns its output within a generous scheduling budget."""
     approved = HostCommandRequest.from_sandbox(
-        request(tmp_path, source="printf finished", deadline=160.0)
+        request(tmp_path, source="printf finished", deadline=160.0),
     )
     result = LocalHostCommandExecutor().run_host_command(approved)
 
@@ -611,7 +621,9 @@ def test_local_host_executor_completes_within_its_budget(tmp_path):
 
 
 def test_local_host_executor_timeout_closes_retained_pipe_without_thread_error(
-    tmp_path, process_boundary, monkeypatch
+    tmp_path,
+    process_boundary,
+    monkeypatch,
 ):
     """Executor cleanup closes descendant-held pipes without scheduling real readers."""
     boundary = process_boundary
@@ -675,7 +687,10 @@ def test_session_host_approval_does_not_survive_a_replaced_read_root(tmp_path):
 def test_host_retry_uses_owner_relay_without_blocking(tmp_path, monkeypatch):
     """Revision snapshots and remembered host consent work through the async owner relay."""
     interaction = ConsoleInteraction(
-        console=Console(file=io.StringIO()), session=Mock(), choices_session=Mock(), markdown=False
+        console=Console(file=io.StringIO()),
+        session=Mock(),
+        choices_session=Mock(),
+        markdown=False,
     )
     interaction.info = Mock()
     interaction.prompt_async = AsyncMock(side_effect=("approve", "session"))
@@ -702,7 +717,9 @@ def test_host_retry_uses_owner_relay_without_blocking(tmp_path, monkeypatch):
         def execute():
             """Offer and approve one host retry from the tool worker."""
             attempt = service.run_sandboxed(
-                approved, "run_command", sandbox_admission=manager.sandbox_attempt
+                approved,
+                "run_command",
+                sandbox_admission=manager.sandbox_attempt,
             )
             assert attempt.offer is not None
             return service.retry_host_command(attempt.offer, approved)

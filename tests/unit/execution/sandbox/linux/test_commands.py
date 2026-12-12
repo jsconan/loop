@@ -53,7 +53,9 @@ def test_sandbox_status_can_request_diagnostics(commands, monkeypatch):
     monkeypatch.setattr(module, "installation_status", status)
     interaction = management_interaction()
     manager = CommandManager(
-        commands=commands.get_commands(), interaction=interaction, exit_command_names=()
+        commands=commands.get_commands(),
+        interaction=interaction,
+        exit_command_names=(),
     )
 
     manager.call("sandbox", "status details=true")
@@ -77,7 +79,9 @@ def test_sandbox_details_option_is_restricted_to_status(commands, monkeypatch):
 
     with pytest.raises(CommandArgumentError, match="only with /sandbox status"):
         commands.sandbox(
-            CommandContext("sandbox", management_interaction()), "install", details=True
+            CommandContext("sandbox", management_interaction()),
+            "install",
+            details=True,
         )
 
 
@@ -143,7 +147,9 @@ def test_sandbox_uninstall_delegates_intent_and_fresh_human_review(commands, mon
     assert interaction.info.call_args_list[0].args[0] == "exact reviewed action"
     interaction.confirm.assert_called_once_with("Uninstall the Linux sandbox?", default=False)
     audit.assert_any_call(
-        "sandbox.management.decided", action="uninstall", approved=decision is True
+        "sandbox.management.decided",
+        action="uninstall",
+        approved=decision is True,
     )
     if decision is True:
         audit.assert_any_call("sandbox.management.finished", action="uninstall", success=True)
@@ -181,7 +187,7 @@ def test_sandbox_install_reports_distinct_grouped_failures(commands, monkeypatch
                     OSError("closure failed"),
                     ValueError("activation changed"),
                 ],
-            )
+            ),
         ),
     )
     monkeypatch.setattr(module, "installation_status", Mock(return_value="Inventory"))
@@ -376,7 +382,8 @@ def test_reinstall_reports_grouped_install_failure(monkeypatch):
         assert helper_bytes == (b"reviewed replacement" if action == "install" else None)
         if action == "install":
             raise ExceptionGroup(
-                "install", [ValueError("policy changed"), OSError("closure failed")]
+                "install",
+                [ValueError("policy changed"), OSError("closure failed")],
             )
         return review("review uninstall")
 
@@ -395,7 +402,9 @@ def test_reinstall_reports_grouped_install_failure(monkeypatch):
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_management_reserves_the_terminal_until_consent_and_execution_settle(
-    commands, monkeypatch, failure
+    commands,
+    monkeypatch,
+    failure,
 ):
     """Direct management authentication cannot overlap the ordinary asynchronous editor."""
     interaction = management_interaction()

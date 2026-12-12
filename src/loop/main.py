@@ -42,12 +42,12 @@ def run_application() -> None:  # pylint: disable=too-many-branches
     if has_running_event_loop():
         raise RuntimeError(
             "CLI run_application() cannot run inside an event loop; "
-            "await run_application_async() instead."
+            "await run_application_async() instead.",
         )
     if len(sys.argv) > 1 and sys.argv[1] == "--initialize-policy":
         if len(sys.argv) != 4:
             raise SystemExit(
-                f"Usage: {constants.APP_NAME} --initialize-policy <workspace|user> <identity>"
+                f"Usage: {constants.APP_NAME} --initialize-policy <workspace|user> <identity>",
             )
         try:
             _initialize_policy_namespace(sys.argv[2], sys.argv[3])
@@ -112,7 +112,10 @@ async def run_application_async() -> None:  # pylint: disable=too-many-branches
                     workspace = request.workspace
                     try:
                         runtime = await _build_runtime_async(
-                            workspace, paths, repository, interaction
+                            workspace,
+                            paths,
+                            repository,
+                            interaction,
                         )
                     except ShutdownRequested, RuntimeRollbackError:
                         raise
@@ -120,10 +123,13 @@ async def run_application_async() -> None:  # pylint: disable=too-many-branches
                         workspace = previous
                         interaction.warning(
                             f"Workspace switch failed ({type(error).__name__}); restored "
-                            f"workspace {previous.id}."
+                            f"workspace {previous.id}.",
                         )
                         runtime = await _build_runtime_async(
-                            workspace, paths, repository, interaction
+                            workspace,
+                            paths,
+                            repository,
+                            interaction,
                         )
                 finally:
                     request.complete()
@@ -180,7 +186,13 @@ async def _build_runtime_async(
         busy_timeout_ms=settings.telemetry.sqlite_busy_timeout_ms,
     ).run()
     return await ApplicationRuntime.create_interactively_async(
-        workspace, paths, workspace_paths, settings, configuration, repository, interaction
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        configuration,
+        repository,
+        interaction,
     )
 
 

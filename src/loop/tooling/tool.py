@@ -57,7 +57,8 @@ _LOGGER = logging.getLogger(__name__)
 _TOOL_INVOCATION: ContextVar[object | None] = ContextVar("tool_invocation", default=None)
 
 ToolDefinitionTransform = Callable[
-    [ToolDefinition, ToolRuntimeSettings, tuple[str, ...]], ToolDefinition
+    [ToolDefinition, ToolRuntimeSettings, tuple[str, ...]],
+    ToolDefinition,
 ]
 ToolWorkerContextTransform = Callable[[ToolContext, ToolContext], ToolContext]
 
@@ -183,11 +184,13 @@ class OwnedToolTask:
                     if self._final_result and (failure is None or isinstance(failure, Exception)):
                         result = task.result() if failure is None else None
                         raise OwnedToolTaskCancelled(
-                            result, failure, _TOOL_INVOCATION.get()
+                            result,
+                            failure,
+                            _TOOL_INVOCATION.get(),
                         ) from cancellation
                     if failure is not None:
                         cancellation.add_note(
-                            f"The owned operation also stopped with {type(failure).__name__}."
+                            f"The owned operation also stopped with {type(failure).__name__}.",
                         )
                 raise
 
@@ -297,7 +300,7 @@ def _release_unhosted_work(result: Any, interruption: BaseException | None = Non
             if interruption is not None and not isinstance(interruption, Exception):
                 raise interruption from None
             raise ToolExecutionOutcomeUnknown(
-                "Tool work returned a handle owned by another dispatcher."
+                "Tool work returned a handle owned by another dispatcher.",
             ) from error
     task = owned.task if owned is not None else result
     if isinstance(task, asyncio.Task) and not task.done():
@@ -380,7 +383,7 @@ def _settle_runner_future(
                     runner.close()
                 except BaseException as close_error:  # noqa: BLE001
                     interruption.add_note(
-                        f"Tool runner closure also stopped with {type(close_error).__name__}."
+                        f"Tool runner closure also stopped with {type(close_error).__name__}.",
                     )
                 if not loop.is_closed():
                     raise SystemExit("An unsettled tool runner could not be safely closed.") from (
@@ -393,7 +396,7 @@ def _raise_unknown_interruption(interruption: BaseException) -> NoReturn:
     """Preserve an interrupted invocation whose returned work has no final result."""
     if isinstance(interruption, Exception):
         raise ToolExecutionOutcomeUnknown(
-            "Interrupted tool work did not yield an authoritative result."
+            "Interrupted tool work did not yield an authoritative result.",
         ) from interruption
     raise interruption
 
@@ -598,7 +601,7 @@ class Tool:
         if registered.actions and registered.operation_planner is None:
             raise ToolRegistrationError(
                 f"Tool '{resolved_name}' declares authority-bearing actions without an "
-                "operation planner."
+                "operation planner.",
             )
         if registered.execution_authorization and (
             Action.PROCESS_EXECUTE not in registered.actions
@@ -607,11 +610,11 @@ class Tool:
         ):
             raise ToolRegistrationError(
                 f"Tool '{resolved_name}' requires a context-aware process planner "
-                "for execution authorization."
+                "for execution authorization.",
             )
         if registered.requires_execution_service and not takes_tool_context(registered.function):
             raise ToolRegistrationError(
-                f"Tool '{resolved_name}' requires a context-aware execution service."
+                f"Tool '{resolved_name}' requires a context-aware execution service.",
             )
         if registered.requires_fresh_host_approval and (
             Action.PROCESS_EXECUTE not in registered.actions
@@ -619,7 +622,7 @@ class Tool:
             or registered.execution_authorization
         ):
             raise ToolRegistrationError(
-                f"Tool '{resolved_name}' requires a separately authorized host process plan."
+                f"Tool '{resolved_name}' requires a separately authorized host process plan.",
             )
         capabilities = []
         for item in registered.platform_argument_capabilities:
@@ -629,17 +632,17 @@ class Tool:
                 or any(not isinstance(value, str) or not value for value in item)
             ):
                 raise ToolRegistrationError(
-                    f"Tool '{resolved_name}' has an invalid platform argument capability."
+                    f"Tool '{resolved_name}' has an invalid platform argument capability.",
                 )
             capabilities.append(PlatformArgumentCapability(*item))
         registered = replace(registered, platform_argument_capabilities=tuple(capabilities))
         unknown_arguments = {item.argument for item in capabilities} - set(
-            registered.arguments_model.model_fields
+            registered.arguments_model.model_fields,
         )
         if unknown_arguments:
             raise ToolRegistrationError(
                 f"Tool '{resolved_name}' has unknown capability-bound arguments: "
-                f"{', '.join(sorted(unknown_arguments))}."
+                f"{', '.join(sorted(unknown_arguments))}.",
             )
         return registered
 
@@ -709,14 +712,14 @@ class Tool:
             _release_unhosted_work(result, interruption=error)
             if invocation is not None and isinstance(error, Exception) and borrowed:
                 raise ToolExecutionOutcomeUnknown(
-                    "Returned tool work cannot be settled without its owner."
+                    "Returned tool work cannot be settled without its owner.",
                 ) from error
             raise
         future = owned.task if owned is not None else result
         if isinstance(future, asyncio.Future) and future.get_loop() is not loop:
             if invocation is not None:
                 raise ToolExecutionOutcomeUnknown(
-                    "Tool work belongs to another event loop and cannot be settled here."
+                    "Tool work belongs to another event loop and cannot be settled here.",
                 )
             raise ProblemException(
                 Problem(
@@ -727,14 +730,14 @@ class Tool:
                         "different event loop."
                     ),
                     operation=self._name_for_error(),
-                )
+                ),
             )
         if owned is not None:
             try:
                 owned.reserve()
             except RuntimeError as error:
                 raise ToolExecutionOutcomeUnknown(
-                    "Tool work returned a handle owned by another dispatcher."
+                    "Tool work returned a handle owned by another dispatcher.",
                 ) from error
         returned_future = result if isinstance(result, asyncio.Future) else None
 
@@ -751,7 +754,7 @@ class Tool:
             if owned is not None
             else (
                 await_returned_async() if returned_future is not None else await_value_async(result)
-            )
+            ),
         )
         runner_owner = None
         continuation = None
@@ -809,7 +812,8 @@ class Tool:
                     _close_unstarted_coroutine(result)
             tasks = asyncio.all_tasks(loop)
             owner = tracked.owner or next(
-                (task for task in tasks if task.get_coro() is continuation), runner_owner
+                (task for task in tasks if task.get_coro() is continuation),
+                runner_owner,
             )
             if owner is not None:
                 if owned is not None:
@@ -875,7 +879,7 @@ class Tool:
                             outer_result = runner_owner.result()
                         except ToolExecutionAdmissionRejected as error:
                             raise RuntimeError(
-                                "Final tool work failed after it was admitted."
+                                "Final tool work failed after it was admitted.",
                             ) from error
                         return _settle_interrupted_value(outer_result, loop, runner, interruption)
                     if (
@@ -887,11 +891,14 @@ class Tool:
                         if settled_outcome.error is not None:
                             if isinstance(settled_outcome.error, ToolExecutionAdmissionRejected):
                                 raise RuntimeError(
-                                    "Final tool work failed after it was admitted."
+                                    "Final tool work failed after it was admitted.",
                                 ) from settled_outcome.error
                             raise settled_outcome.error
                         return _settle_interrupted_value(
-                            settled_outcome.result, loop, runner, interruption
+                            settled_outcome.result,
+                            loop,
+                            runner,
+                            interruption,
                         )
                     receipt = owned.task if owned is not None else returned_future
                     if receipt is None:
@@ -912,11 +919,14 @@ class Tool:
                             if outcome.error is not None:
                                 if isinstance(outcome.error, ToolExecutionAdmissionRejected):
                                     raise RuntimeError(
-                                        "Final tool work failed after it was admitted."
+                                        "Final tool work failed after it was admitted.",
                                     ) from outcome.error
                                 raise outcome.error
                             return _settle_interrupted_value(
-                                outcome.result, loop, runner, interruption
+                                outcome.result,
+                                loop,
+                                runner,
+                                interruption,
                             )
                         except asyncio.CancelledError:
                             pass
@@ -995,7 +1005,7 @@ class Tool:
                 seen_awaitables.append(result)
                 if _coroutine_is_borrowed(result):
                     raise ToolExecutionOutcomeUnknown(
-                        "Tool coroutine has already been entered or completed by another owner."
+                        "Tool coroutine has already been entered or completed by another owner.",
                     )
                 if runner is None and async_runner_factory is not None:
                     try:
@@ -1005,7 +1015,7 @@ class Tool:
                         _release_unhosted_work(result, interruption=error)
                         if isinstance(error, Exception) and borrowed:
                             raise ToolExecutionOutcomeUnknown(
-                                "Returned tool work cannot be settled without its owner."
+                                "Returned tool work cannot be settled without its owner.",
                             ) from error
                         raise
                 if runner is None or has_running_event_loop():
@@ -1013,12 +1023,13 @@ class Tool:
                     _release_unhosted_work(result)
                     if borrowed:
                         raise ToolExecutionOutcomeUnknown(
-                            "Returned tool work cannot be settled without its owner."
+                            "Returned tool work cannot be settled without its owner.",
                         )
                     return self._async_required_result()
                 result = self.resolve_awaitable(result, runner, invocation=invocation)
             return ToolExecutionResult(
-                serialize_tool_result(result), self._presentation_for(arguments, result)
+                serialize_tool_result(result),
+                self._presentation_for(arguments, result),
             )
         except ToolFinalInterruption as interruption:
             try:
@@ -1068,12 +1079,14 @@ class Tool:
                         "asynchronous tool API."
                     ),
                     operation=self._name_for_error(),
-                )
-            )
+                ),
+            ),
         )
 
     async def call_async(
-        self, arguments: dict[str, Any], context: ToolContext | None = None
+        self,
+        arguments: dict[str, Any],
+        context: ToolContext | None = None,
     ) -> str:
         """Invoke a tool asynchronously with validated arguments.
 
@@ -1138,7 +1151,8 @@ class Tool:
             """Propagate interruption with the receipt when no registry owns it."""
             if direct_cancellation is not None:
                 raise ToolExecutionCancelled(
-                    value.output, perf_counter() - started
+                    value.output,
+                    perf_counter() - started,
                 ) from direct_cancellation
             return value
 
@@ -1174,7 +1188,7 @@ class Tool:
                                 "ToolRegistry owner-thread relay when called asynchronously."
                             ),
                             operation=self._name_for_error(),
-                        )
+                        ),
                     )
             else:
                 result = invoke()
@@ -1193,7 +1207,7 @@ class Tool:
                         if settled_interruption is not None:
                             raise settled_interruption
                         raise ToolExecutionOutcomeUnknown(
-                            "Tool coroutine has already been entered or completed by another owner."
+                            "Tool coroutine has already been entered or completed by another owner.",
                         )
                     result = OwnedToolTask(result)
                 elif not isinstance(result, (OwnedToolTask, asyncio.Future)):
@@ -1218,7 +1232,7 @@ class Tool:
                             if settled_interruption is not None:
                                 raise settled_interruption from None
                             raise ToolExecutionOutcomeUnknown(
-                                "Tool work returned a handle owned by another dispatcher."
+                                "Tool work returned a handle owned by another dispatcher.",
                             ) from None
                         if settled_interruption is not None:
                             owned.cancel()
@@ -1228,7 +1242,7 @@ class Tool:
                     if settled_interruption is not None:
                         raise settled_interruption
                     raise ToolExecutionOutcomeUnknown(
-                        "Tool work belongs to another event loop and cannot be settled here."
+                        "Tool work belongs to another event loop and cannot be settled here.",
                     )
                 try:
                     result = await asyncio.shield(result)
@@ -1274,7 +1288,7 @@ class Tool:
                             if outcome.error is not None:
                                 if isinstance(outcome.error, ToolExecutionAdmissionRejected):
                                     raise RuntimeError(
-                                        "Final tool work failed after it was admitted."
+                                        "Final tool work failed after it was admitted.",
                                     ) from outcome.error
                                 raise outcome.error
                             result = outcome.result
@@ -1290,12 +1304,13 @@ class Tool:
                         result = future.result()
                     except ToolExecutionAdmissionRejected as error:
                         raise RuntimeError(
-                            "Final tool work failed after it was admitted."
+                            "Final tool work failed after it was admitted.",
                         ) from error
             return finish(
                 ToolExecutionResult(
-                    serialize_tool_result(result), self._presentation_for(arguments, result)
-                )
+                    serialize_tool_result(result),
+                    self._presentation_for(arguments, result),
+                ),
             )
         except ToolExecutionAdmissionRejected, ToolExecutionOutcomeUnknown:
             raise
@@ -1365,7 +1380,7 @@ class Tool:
                         "schema. Use JSON null for unset nullable fields."
                     ),
                 },
-            )
+            ),
         )
 
     def plan(self, arguments: dict[str, Any]) -> OperationPlan:
@@ -1406,14 +1421,14 @@ class Tool:
         if undeclared:
             values = ", ".join(sorted(action.value for action in undeclared))
             raise ValueError(
-                f"Tool '{self._name_for_error()}' planned undeclared actions: {values}."
+                f"Tool '{self._name_for_error()}' planned undeclared actions: {values}.",
             )
         return plan.model_copy(
             update={
                 "operations": self._copy_operations(plan.operations),
                 "prerequisite_operations": self._copy_operations(plan.prerequisite_operations),
                 "boundary_operations": self._copy_operations(plan.boundary_operations),
-            }
+            },
         )
 
     def _copy_operations(self, operations: Operations) -> Operations:

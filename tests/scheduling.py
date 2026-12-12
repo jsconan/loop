@@ -17,7 +17,9 @@ def controlled_async_sleeps(monkeypatch, module, *, interval):
         await pending
 
     monkeypatch.setattr(
-        module, "asyncio", SimpleNamespace(**(vars(module.asyncio) | {"sleep": sleep}))
+        module,
+        "asyncio",
+        SimpleNamespace(**(vars(module.asyncio) | {"sleep": sleep})),
     )
     return waits
 

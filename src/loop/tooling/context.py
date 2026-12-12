@@ -26,7 +26,8 @@ if TYPE_CHECKING:
 type ApprovalTimeLeft = Callable[[], float] | None
 AdditionalAuthorizer = Callable[[dict[str, object], ApprovalTimeLeft], "OperationPlan"]
 AdditionalAuthorizerAsync = Callable[
-    [dict[str, object], ApprovalTimeLeft], Awaitable["OperationPlan"]
+    [dict[str, object], ApprovalTimeLeft],
+    Awaitable["OperationPlan"],
 ]
 
 
@@ -95,7 +96,7 @@ def _confirmation_decision(value: object, tool_name: str) -> bool:
             detail="The interaction did not return a boolean confirmation decision.",
             severity="warning",
             operation=tool_name,
-        )
+        ),
     )
 
 
@@ -331,7 +332,7 @@ class ToolContext:
                         "context.confirm_async() instead."
                     ),
                     operation=self.tool_name,
-                )
+                ),
             )
         if self.interaction is None:
             raise ProblemException(
@@ -341,10 +342,11 @@ class ToolContext:
                     detail=f"Tool '{self.tool_name}' requires user interaction.",
                     severity="warning",
                     operation=self.tool_name,
-                )
+                ),
             )
         return _confirmation_decision(
-            self.interaction.confirm(message, default=default), self.tool_name
+            self.interaction.confirm(message, default=default),
+            self.tool_name,
         )
 
     async def confirm_async(self, message: str, *, default: bool = False) -> bool:
@@ -364,7 +366,8 @@ class ToolContext:
         """
         interaction = require_async_interaction(self.interaction, "tool confirmation")
         return _confirmation_decision(
-            await interaction.confirm_async(message, default=default), self.tool_name
+            await interaction.confirm_async(message, default=default),
+            self.tool_name,
         )
 
     def authorize_additional(
@@ -398,7 +401,7 @@ class ToolContext:
                         "context.authorize_additional_async() instead."
                     ),
                     operation=self.tool_name,
-                )
+                ),
             )
         if self.additional_authorizer is None:
             raise ProblemException(
@@ -411,7 +414,7 @@ class ToolContext:
                     ),
                     severity="warning",
                     operation=self.tool_name,
-                )
+                ),
             )
         return self.additional_authorizer(arguments, review_time_left)
 
@@ -449,6 +452,6 @@ class ToolContext:
                     ),
                     severity="warning",
                     operation=self.tool_name,
-                )
+                ),
             )
         return await self.additional_authorizer_async(arguments, review_time_left)

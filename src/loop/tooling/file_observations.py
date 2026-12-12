@@ -181,7 +181,8 @@ class FileObservations:
             return cls._incomplete_recovery(paths)
         prefix = items[:boundary]
         observations = cls(
-            prepare_context(prefix) if prepare_context is not None else prefix, paths
+            prepare_context(prefix) if prepare_context is not None else prefix,
+            paths,
         )
         calls = {}
         for item in items[boundary:]:
@@ -375,7 +376,9 @@ class FileObservations:
         if current["truncated"] or content_digest(current["content"]) != version:
             return None
         return format_content_diff(
-            view.ranges[0][1].decode("utf-8"), current["content"], self._paths.display(path)
+            view.ranges[0][1].decode("utf-8"),
+            current["content"],
+            self._paths.display(path),
         )
 
     def check(
@@ -474,7 +477,9 @@ class FileObservations:
                 for read in authorized_reads
             ):
                 difference = self._changed_diff(
-                    target.path, view, f"sha256:{target.expected_digest}"
+                    target.path,
+                    view,
+                    f"sha256:{target.expected_digest}",
                 )
                 if difference is not None:
                     metadata["diff"] = difference

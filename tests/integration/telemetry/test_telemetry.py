@@ -86,7 +86,7 @@ def test_sqlite_lifecycle_runs_in_writer_thread_and_closes_cleanly(tmp_path, cap
     connection = sqlite3.connect(path)
     try:
         assert connection.execute("SELECT event_name FROM telemetry_records").fetchall() == [
-            ("persisted",)
+            ("persisted",),
         ]
     finally:
         connection.close()

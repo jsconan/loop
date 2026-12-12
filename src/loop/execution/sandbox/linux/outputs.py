@@ -229,7 +229,7 @@ class OutputStage:
                 raise
             raise ValueError(
                 "Generated output was partially published. "
-                f"Committed roots: {', '.join(published)}."
+                f"Committed roots: {', '.join(published)}.",
             ) from error
 
 
@@ -237,7 +237,7 @@ def _projection_has_native_mounts(workspace: Path) -> bool:
     """Keep distinct descendant mounts in the ordinary native view."""
     try:
         rows = read_mountinfo()
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
     return bool(rows) and all(
         len(row) >= MINIMUM_MOUNTINFO_FIELDS
@@ -327,7 +327,7 @@ def prepare_output_view(
                 return
             try:
                 directory = stack.enter_context(
-                    tempfile.TemporaryDirectory(prefix="loop-output-", dir=parent)
+                    tempfile.TemporaryDirectory(prefix="loop-output-", dir=parent),
                 )
             except PermissionError:
                 if parent == scratch.parent:
@@ -646,7 +646,7 @@ def project_workspace(
                     b"fuse",
                     _MS_NOSUID_NODEV,
                     options.encode(),
-                )
+                ),
             )
         finally:
             os.close(device)

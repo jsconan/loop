@@ -462,14 +462,14 @@ def test_format_content_diff_excerpt_never_exceeds_the_budget_beyond_the_header_
 
     for max_chars in range(50, 130):
         preview = format_content_diff(before, after, "notes.txt", max_chars=max_chars).partition(
-            "\n"
+            "\n",
         )[2]
         if len(preview.splitlines()) > 2:
             assert len(preview) <= max_chars
 
     for max_lines in range(1, 8):
         preview = format_content_diff(before, after, "notes.txt", max_lines=max_lines).partition(
-            "\n"
+            "\n",
         )[2]
         if len(preview.splitlines()) > 2:
             assert len(preview.splitlines()) <= max_lines

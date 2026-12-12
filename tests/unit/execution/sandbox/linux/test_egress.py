@@ -29,7 +29,10 @@ def broker(monkeypatch):
     channel = Mock()
     channel.send.return_value = 1
     request = SimpleNamespace(
-        ingress_port=None, egress_origins=(ORIGIN,), network=False, deadline=20.0
+        ingress_port=None,
+        egress_origins=(ORIGIN,),
+        network=False,
+        deadline=20.0,
     )
     owner = egress.NetworkBroker(request, channel)
     return owner, channel, clock, thread, monkeypatch
@@ -220,7 +223,7 @@ def test_broker_route_probe_rejects_host_local_and_unusable_routes(monkeypatch, 
     details = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o755)
     monkeypatch.setattr(egress.os, "lstat", Mock(return_value=details))
     probe = Mock(
-        return_value=SimpleNamespace(stdout=json.dumps([{"type": route, "dev": "eth0"}]).encode())
+        return_value=SimpleNamespace(stdout=json.dumps([{"type": route, "dev": "eth0"}]).encode()),
     )
     monkeypatch.setattr(egress.subprocess, "run", probe)
     assert egress.has_public_route(ipaddress.ip_address("11.0.0.2")) is (route == "unicast")
@@ -300,7 +303,9 @@ def test_namespace_proxy_child_hands_only_accepted_fd_to_broker(monkeypatch):
     monkeypatch.setattr(egress.socket, "socket", Mock(side_effect=[channel, listener]))
     monkeypatch.setattr(egress.os, "fork", lambda: 0)
     monkeypatch.setattr(
-        egress.ctypes, "CDLL", Mock(return_value=SimpleNamespace(prctl=Mock(return_value=0)))
+        egress.ctypes,
+        "CDLL",
+        Mock(return_value=SimpleNamespace(prctl=Mock(return_value=0))),
     )
     monkeypatch.setattr(egress.os, "dup2", Mock())
 
@@ -336,7 +341,8 @@ def test_namespace_proxy_refuses_unsealed_child_before_fork(monkeypatch, failure
 
 
 @pytest.mark.parametrize(
-    "case", ["dns", "unsupported-family", "invalid-answer", "socket", "connect"]
+    "case",
+    ["dns", "unsupported-family", "invalid-answer", "socket", "connect"],
 )
 def test_broker_connection_failures_never_return_an_upstream(broker, monkeypatch, case):
     """Resolution and connection failures never return a reusable transport."""
@@ -368,7 +374,8 @@ def test_broker_connection_failures_never_return_an_upstream(broker, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "case", ["allow", "deny", "close", "expiry", "send-failed", "private", "full"]
+    "case",
+    ["allow", "deny", "close", "expiry", "send-failed", "private", "full"],
 )
 def test_broker_reviews_new_destinations_before_dns_without_repeating_queries(broker, case):
     """Only a live, scoped decision can release exact destination resolution."""
@@ -414,7 +421,8 @@ def test_broker_reviews_new_destinations_before_dns_without_repeating_queries(br
 
 
 @pytest.mark.parametrize(
-    "case", ["missing-host", "route", "paused-after-dns", "capacity", "revoked-after-connect"]
+    "case",
+    ["missing-host", "route", "paused-after-dns", "capacity", "revoked-after-connect"],
 )
 def test_broker_rechecks_each_transport_before_admission(broker, monkeypatch, case):
     """Reject malformed origins, route changes, capacity, and a revoked pinned connection."""
@@ -565,7 +573,10 @@ def test_broker_handoff_accepts_only_one_private_tcp_descriptor(monkeypatch, cas
         factory.side_effect = OSError("bad descriptor")
     monkeypatch.setattr(egress.socket, "socket", factory)
     request = SimpleNamespace(
-        ingress_port=None, egress_origins=(ORIGIN,), network=False, deadline=20.0
+        ingress_port=None,
+        egress_origins=(ORIGIN,),
+        network=False,
+        deadline=20.0,
     )
     owner = egress.NetworkBroker(request, channel)
     owner.start_lease(20.0)

@@ -107,7 +107,7 @@ def test_live_system_probe_preserves_command_diagnostics_and_isolation(native_wo
                 deadline=time.monotonic() + 30,
                 workspace_id="live-system-probe",
                 local_network=False,
-            )
+            ),
         )
 
     try:
@@ -149,7 +149,7 @@ def test_direct_unbound_home_scratch_keeps_private_names_denied(native_workspace
                 deadline=time.monotonic() + 30,
                 workspace_id="unbound-home-scratch",
                 local_network=False,
-            )
+            ),
         )
     finally:
         backend.close()
@@ -169,7 +169,8 @@ def automatic_process_policy(workspace):
 
 @pytest.mark.parametrize("protected_target", [False, True])
 def test_live_silent_denial_is_reported_without_attributing_the_exit(
-    native_workspace, protected_target
+    native_workspace,
+    protected_target,
 ):
     """Real silent denials remain uncertain without disclosing protected target names."""
     backend = macos_backend.MacOSSeatbeltBackend()
@@ -196,7 +197,7 @@ def test_live_silent_denial_is_reported_without_attributing_the_exit(
                 "run_command",
                 json.dumps({"command": command, "cwd": str(native_workspace)}),
                 interaction=interaction,
-            )
+            ),
         )
         assert result["problem"]["code"] == "process.nonzero_exit"
         metadata = result["problem"]["metadata"]
@@ -223,7 +224,10 @@ def test_live_silent_denial_is_reported_without_attributing_the_exit(
 
 @pytest.mark.parametrize("diagnostics", ["live", "unknown", "unavailable"])
 def test_successful_command_keeps_buffered_denials_optional(
-    public_command, native_workspace, monkeypatch, diagnostics
+    public_command,
+    native_workspace,
+    monkeypatch,
+    diagnostics,
 ):
     """A successful silent command keeps buffered evidence without snapshot or replay."""
     denial = "Sandbox: cat(1) deny(1) file-read-data /arbitrary/system/cache"
@@ -266,7 +270,10 @@ def test_successful_command_keeps_buffered_denials_optional(
 
 @pytest.mark.parametrize("diagnostics", ["live", "delayed", "unknown", "unavailable"])
 def test_public_command_reports_unverified_diagnostic_candidates(
-    public_command, native_workspace, monkeypatch, diagnostics
+    public_command,
+    native_workspace,
+    monkeypatch,
+    diagnostics,
 ):
     """Unverified records hide host paths and never replay an effectful command."""
     denial = "Sandbox: sh(1) deny(1) file-read-data /arbitrary/system/cache"
@@ -347,7 +354,7 @@ def test_public_denial_never_launches_unapproved_host_retry(backend, native_work
                 "run_command",
                 json.dumps({"command": "cat external-link", "cwd": str(native_workspace)}),
                 interaction=interaction,
-            )
+            ),
         )
         assert output["ok"] is False
         assert "fake-outside-canary" not in json.dumps(output)
@@ -357,7 +364,8 @@ def test_public_denial_never_launches_unapproved_host_retry(backend, native_work
 
 
 def test_yolo_scoped_external_read_uses_native_sandbox_without_saved_grant(
-    backend, native_workspace
+    backend,
+    native_workspace,
 ):
     """A YOLO scope runs in Seatbelt without a prompt and expires when YOLO is disabled."""
     outside = native_workspace.parent / "outside"
@@ -375,7 +383,7 @@ def test_yolo_scoped_external_read_uses_native_sandbox_without_saved_grant(
             "command": "cat external-link",
             "cwd": str(native_workspace),
             "read_roots": [str(outside)],
-        }
+        },
     )
     try:
         allowed = json.loads(registry.call("run_command", arguments, interaction=interaction))
@@ -405,7 +413,9 @@ def test_workspace_paths_are_usable_process_paths(public_command, native_workspa
 
 
 def test_public_command_and_file_tool_preserve_path_like_content(
-    public_command, native_workspace, monkeypatch
+    public_command,
+    native_workspace,
+    monkeypatch,
 ):
     """Native output reaches model input faithfully except for marked credential filtering."""
     if _SYSTEM_CAT is None:
@@ -444,13 +454,13 @@ def test_public_command_and_file_tool_preserve_path_like_content(
                 json.dumps(arguments),
                 interaction=public_command.interaction,
                 instructions_manager=public_command.instructions,
-            )
+            ),
         )
 
     command = f'{shlex.quote(_SYSTEM_CAT)} "{logical}"'
     path_only = content.replace(credential, "synthetic-marker")
     quoted_source = "printf '%s\\n' '$WORKSPACE_ROOT/quoted'; " + shlex.join(
-        ("/bin/sh", "-c", "printf %s '$TMPDIR/embedded'")
+        ("/bin/sh", "-c", "printf %s '$TMPDIR/embedded'"),
     )
     try:
         read = dispatch("read_text_file", {"path": logical})
@@ -475,7 +485,11 @@ def test_public_command_and_file_tool_preserve_path_like_content(
     public_command.host.run_host_command.assert_not_called()
     sdk = Mock()
     sdk.responses.create.return_value = SimpleNamespace(
-        status="completed", output=[], output_text="", usage=None, model="fixture-model"
+        status="completed",
+        output=[],
+        output_text="",
+        usage=None,
+        model="fixture-model",
     )
     monkeypatch.setattr("loop.backend.openai.OpenAI", lambda **_kwargs: sdk)
     model = OpenAIBackend(default_model="fixture-model", api_key=credential)
@@ -509,7 +523,10 @@ def test_public_command_and_file_tool_preserve_path_like_content(
 
 @pytest.mark.parametrize("metadata_target", ["workspace", "outside", "private"])
 def test_unrelated_environment_metadata_does_not_block_workspace_tool(
-    public_command, native_workspace, monkeypatch, metadata_target
+    public_command,
+    native_workspace,
+    monkeypatch,
+    metadata_target,
 ):
     """An unrelated metadata symlink does not affect a workspace command or outside denials."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -528,7 +545,7 @@ def test_unrelated_environment_metadata_does_not_block_workspace_tool(
         if metadata_target == "workspace"
         else outside
         if metadata_target == "outside"
-        else native_workspace / ".ssh/id_ed25519"
+        else native_workspace / ".ssh/id_ed25519",
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(tools), os.defpath)))
     source = (
@@ -587,7 +604,8 @@ def test_timeout_warns_about_effects_without_replay(backend, native_workspace, m
         permission_manager=automatic_process_policy(native_workspace),
         execution_service=CommandExecutionService(backend, host),
         settings=ToolRuntimeSettings(
-            command_default_initial_wait_seconds=2, command_job_runtime_limit_seconds=2
+            command_default_initial_wait_seconds=2,
+            command_job_runtime_limit_seconds=2,
         ),
     )
     try:
@@ -599,10 +617,10 @@ def test_timeout_warns_about_effects_without_replay(backend, native_workspace, m
                         "command": "printf x >> count; printf ready; printf r > ready; read _ < gate",
                         "write_roots": [str(native_workspace)],
                         "cwd": str(native_workspace),
-                    }
+                    },
                 ),
                 interaction=interaction,
-            )
+            ),
         )
         assert result["problem"]["code"] == "sandbox.timed_out"
         metadata = result["problem"]["metadata"]
@@ -660,10 +678,10 @@ def test_automatic_discovery_keeps_an_existing_scoped_grant(backend, native_work
                         "command": tool.name,
                         "cwd": str(native_workspace),
                         "executable_grant": references[0],
-                    }
+                    },
                 ),
                 interaction=interaction,
-            )
+            ),
         )
         assert result["ok"], result
         assert result["result"]["stdout"]["content"] == "approved-support"
@@ -710,7 +728,7 @@ def test_project_selected_tools_keep_separate_scoped_grants(backend, native_work
         assert references[0] != references[1]
         arguments = {"command": "; ".join(names), "cwd": str(native_workspace)}
         without = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert without["ok"] and without["result"]["stdout"]["content"] == "denieddenied"
         approved = json.loads(
@@ -718,7 +736,7 @@ def test_project_selected_tools_keep_separate_scoped_grants(backend, native_work
                 "run_command",
                 json.dumps(arguments | {"executable_grant": references}),
                 interaction=interaction,
-            )
+            ),
         )
         assert approved["ok"] and approved["result"]["stdout"]["content"] == "visiblevisible"
         assert interaction.prompt.called
@@ -730,7 +748,7 @@ def test_project_selected_tools_keep_separate_scoped_grants(backend, native_work
         wrapper.chmod(0o755)
         indirect = {"command": "./wrapper.sh", "cwd": str(native_workspace)}
         unavailable = json.loads(
-            registry.call("run_command", json.dumps(indirect), interaction=interaction)
+            registry.call("run_command", json.dumps(indirect), interaction=interaction),
         )
         assert not unavailable["ok"]
         enabled = json.loads(
@@ -738,7 +756,7 @@ def test_project_selected_tools_keep_separate_scoped_grants(backend, native_work
                 "run_command",
                 json.dumps(indirect | {"executable_grant": references}),
                 interaction=interaction,
-            )
+            ),
         )
         assert enabled["ok"] and enabled["result"]["stdout"]["content"] == "visiblevisible"
         host.run_host_command.assert_not_called()
@@ -748,7 +766,10 @@ def test_project_selected_tools_keep_separate_scoped_grants(backend, native_work
 
 @pytest.mark.parametrize("selection", ["path", "relative", "absolute", "parent", "grant"])
 def test_selected_executable_follows_directory_alias_into_approved_root(
-    backend, native_workspace, monkeypatch, selection
+    backend,
+    native_workspace,
+    monkeypatch,
+    selection,
 ):
     """An approved installation works through an alias without exposing its siblings."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -779,7 +800,7 @@ def test_selected_executable_follows_directory_alias_into_approved_root(
     lookup.mkdir()
     target = alias / tool.name
     (lookup / "fixture-task").symlink_to(
-        os.path.relpath(target, lookup) if selection == "relative" else target
+        os.path.relpath(target, lookup) if selection == "relative" else target,
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(lookup), os.defpath)))
     interaction = Mock()
@@ -800,7 +821,7 @@ def test_selected_executable_follows_directory_alias_into_approved_root(
     arguments = {"command": command, "cwd": str(native_workspace)}
     try:
         denied = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert not denied["ok"]
         if selection == "parent":
@@ -815,14 +836,14 @@ def test_selected_executable_follows_directory_alias_into_approved_root(
                     "resolve_executable",
                     json.dumps({"name": "fixture-task"}),
                     interaction=interaction,
-                )
+                ),
             )
             assert lookup_result["ok"]
             arguments |= {"executable_grant": lookup_result["result"]["grant_reference"]}
         else:
             arguments |= {"read_roots": [str(installed)]}
         allowed = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert allowed["ok"], allowed
         assert allowed["result"]["stdout"]["content"] == "approved-support"
@@ -836,7 +857,10 @@ def test_selected_executable_follows_directory_alias_into_approved_root(
 
 @pytest.mark.parametrize("alias_mode", ["file", "directory"])
 def test_approved_path_scope_supports_indirect_executables(
-    backend, native_workspace, monkeypatch, alias_mode
+    backend,
+    native_workspace,
+    monkeypatch,
+    alias_mode,
 ):
     """A PATH alias reaches an approved tool without exposing an unrelated directory."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -881,7 +905,7 @@ def test_approved_path_scope_supports_indirect_executables(
     arguments = {"command": "./launcher", "cwd": str(native_workspace)}
     try:
         denied = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert not denied["ok"]
         interaction.prompt.assert_not_called()
@@ -890,7 +914,7 @@ def test_approved_path_scope_supports_indirect_executables(
                 "run_command",
                 json.dumps(arguments | {"read_roots": [str(installed)]}),
                 interaction=interaction,
-            )
+            ),
         )
         assert allowed["ok"], allowed
         assert allowed["result"]["stdout"]["content"] == "approved-support"
@@ -903,7 +927,8 @@ def test_approved_path_scope_supports_indirect_executables(
 
 
 def test_public_writable_command_cannot_change_policy_coordination_files(
-    public_command, native_workspace
+    public_command,
+    native_workspace,
 ):
     """Protect policy, lock, and reset-marker creation while ordinary writes succeed."""
     directory = native_workspace / ".loop"
@@ -917,18 +942,21 @@ def test_public_writable_command_cannot_change_policy_coordination_files(
     for target in targets:
         for command in ("printf changed > ", "rm "):
             result = public_command.call(
-                command + shlex.quote(str(target)), write_roots=[str(native_workspace)]
+                command + shlex.quote(str(target)),
+                write_roots=[str(native_workspace)],
             )
             assert not result["ok"], result
             assert target.read_text(encoding="utf-8") == "preserve-policy-canary"
     marker = directory / "permissions.yaml.reset-pending"
     denied_marker = public_command.call(
-        "printf changed > " + shlex.quote(str(marker)), write_roots=[str(native_workspace)]
+        "printf changed > " + shlex.quote(str(marker)),
+        write_roots=[str(native_workspace)],
     )
     assert not denied_marker["ok"], denied_marker
     assert not marker.exists()
     allowed = public_command.call(
-        "printf writable > ordinary-output", write_roots=[str(native_workspace)]
+        "printf writable > ordinary-output",
+        write_roots=[str(native_workspace)],
     )
     assert allowed["ok"], allowed
     assert (native_workspace / "ordinary-output").read_text(encoding="utf-8") == "writable"
@@ -936,7 +964,9 @@ def test_public_writable_command_cannot_change_policy_coordination_files(
 
 
 def test_external_environment_keeps_selection_with_narrow_read_scope(
-    backend, native_workspace, monkeypatch
+    backend,
+    native_workspace,
+    monkeypatch,
 ):
     """An explicitly approved external environment retains its metadata and excludes siblings."""
     runtime = Path(sys.base_prefix).resolve(strict=True)
@@ -947,7 +977,8 @@ def test_external_environment_keeps_selection_with_narrow_read_scope(
     selected = tools / "fixture-runner"
     selected.symlink_to(binary)
     (environment / "pyvenv.cfg").write_text(
-        f"home = {binary.parent}\ninclude-system-site-packages = false\n", encoding="utf-8"
+        f"home = {binary.parent}\ninclude-system-site-packages = false\n",
+        encoding="utf-8",
     )
     sibling = environment.with_name("environment-sibling-canary")
     sibling.write_text("outside-data", encoding="utf-8")
@@ -977,7 +1008,7 @@ def test_external_environment_keeps_selection_with_narrow_read_scope(
     }
     try:
         result = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert result["ok"], result
         assert Path(result["result"]["stdout"]["content"].strip()).resolve() == environment
@@ -1020,7 +1051,11 @@ def test_external_environment_keeps_selection_with_narrow_read_scope(
     ],
 )
 def test_workspace_executable_link_requests_installation_scope(
-    backend, native_workspace, monkeypatch, native_execution_clock, invocation
+    backend,
+    native_workspace,
+    monkeypatch,
+    native_execution_clock,
+    invocation,
 ):
     """A workspace-selected binary needs approval for its linked installation only."""
     if _SYSTEM_CC is None:
@@ -1066,7 +1101,7 @@ def test_workspace_executable_link_requests_installation_scope(
             "literal-retarget",
             "literal-fixed-retarget",
         }
-        else alias / program.name
+        else alias / program.name,
     )
     launcher = native_workspace / "fixture-launcher"
     launcher.write_text(
@@ -1200,7 +1235,7 @@ def test_workspace_executable_link_requests_installation_scope(
         arguments["read_roots"] = [str(installed)]
     try:
         denied = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         if invocation in {
             "retarget",
@@ -1241,7 +1276,7 @@ def test_workspace_executable_link_requests_installation_scope(
             return
         assert denied["problem"]["code"] == "tool.denied", denied
         allowed = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert allowed["ok"], allowed
         assert allowed["result"]["stdout"]["content"] == "selected-ok\n"
@@ -1265,7 +1300,12 @@ def test_workspace_executable_link_requests_installation_scope(
 )
 @pytest.mark.parametrize("decision", ["approve", "deny"])
 def test_env_shebang_requests_selected_interpreter_without_host_retry(
-    backend, native_workspace, monkeypatch, native_execution_clock, env_argument, decision
+    backend,
+    native_workspace,
+    monkeypatch,
+    native_execution_clock,
+    env_argument,
+    decision,
 ):
     """Native env dispatch observes scoped approval and retains private-file confinement."""
     if _SYSTEM_CC is None or _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -1328,10 +1368,10 @@ def test_env_shebang_requests_selected_interpreter_without_host_retry(
                         "command": "./fixture-task",
                         "write_roots": [str(native_workspace)],
                         "cwd": str(native_workspace),
-                    }
+                    },
                 ),
                 interaction=interaction,
-            )
+            ),
         )
     finally:
         registry.close()
@@ -1350,7 +1390,9 @@ def test_env_shebang_requests_selected_interpreter_without_host_retry(
 
 
 def test_env_shebang_respects_workspace_path_precedence(
-    public_command, native_workspace, monkeypatch
+    public_command,
+    native_workspace,
+    monkeypatch,
 ):
     """An earlier workspace interpreter prevents an unrelated installation approval."""
     first = native_workspace / "first-tools"
@@ -1384,7 +1426,9 @@ def test_env_shebang_respects_workspace_path_precedence(
 
 
 def test_env_noexec_shell_does_not_request_a_forwarded_runtime(
-    public_command, native_workspace, monkeypatch
+    public_command,
+    native_workspace,
+    monkeypatch,
 ):
     """A shell option that prevents execution does not infer an installation grant."""
     installation = native_workspace.parent / "fixture-installation"
@@ -1419,7 +1463,9 @@ def test_env_noexec_shell_does_not_request_a_forwarded_runtime(
 
 
 def test_env_wrapper_does_not_treat_an_unrelated_interpreter_as_a_shell(
-    public_command, native_workspace, monkeypatch
+    public_command,
+    native_workspace,
+    monkeypatch,
 ):
     """A non-shell executable with a shell-like name cannot create a runtime grant."""
     tools = native_workspace / "fixture-tools"
@@ -1475,7 +1521,12 @@ def test_env_wrapper_does_not_treat_an_unrelated_interpreter_as_a_shell(
 )
 @pytest.mark.parametrize("engine", ["shell", "reader"])
 def test_workspace_script_uses_approved_off_path_interpreter(
-    backend, native_workspace, monkeypatch, native_execution_clock, engine, invocation
+    backend,
+    native_workspace,
+    monkeypatch,
+    native_execution_clock,
+    engine,
+    invocation,
 ):
     """An invoked script reaches an approved off-PATH interpreter without exposing canaries."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None or _SYSTEM_CC is None:
@@ -1507,7 +1558,10 @@ def test_workspace_script_uses_approved_off_path_interpreter(
     host_probe = native_workspace / "fixture-host-probe"
     host_probe.write_text("printf host-positive\n", encoding="utf-8")
     host_result = subprocess.run(
-        [str(interpreter), str(host_probe)], capture_output=True, text=True, check=False
+        [str(interpreter), str(host_probe)],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert host_result.returncode == 0, host_result.stderr
     assert host_result.stdout == (
@@ -1576,7 +1630,7 @@ def test_workspace_script_uses_approved_off_path_interpreter(
     arguments = {"command": command, "cwd": str(native_workspace)}
     try:
         denied = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert not denied["ok"]
         if identified:
@@ -1588,10 +1642,10 @@ def test_workspace_script_uses_approved_off_path_interpreter(
             registry.call(
                 "run_command",
                 json.dumps(
-                    arguments if identified else arguments | {"read_roots": [str(installed)]}
+                    arguments if identified else arguments | {"read_roots": [str(installed)]},
                 ),
                 interaction=interaction,
-            )
+            ),
         )
         assert allowed["ok"], json.dumps(allowed)
         assert allowed["result"]["stdout"]["content"] == (
@@ -1615,7 +1669,12 @@ def test_workspace_script_uses_approved_off_path_interpreter(
     + [("none", "literal-dollar"), ("none", "dynamic-dollar"), ("none", "wrapped")],
 )
 def test_direct_script_requests_identified_interpreter_directory(
-    backend, native_workspace, monkeypatch, native_execution_clock, requested, spelling
+    backend,
+    native_workspace,
+    monkeypatch,
+    native_execution_clock,
+    requested,
+    spelling,
 ):
     """A selected interpreter directory requires approval and leaves other files confined."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None or _SYSTEM_CC is None:
@@ -1668,7 +1727,10 @@ def test_direct_script_requests_identified_interpreter_directory(
     )
     script.chmod(0o755)
     host_control = subprocess.run(
-        [str(engine), str(script)], capture_output=True, text=True, check=False
+        [str(engine), str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert host_control.returncode == 9, host_control.stderr
     monkeypatch.setenv("PATH", os.defpath)
@@ -1704,7 +1766,7 @@ def test_direct_script_requests_identified_interpreter_directory(
         arguments["read_roots"] = [str(native_workspace if requested == "workspace" else extra)]
     try:
         denied = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         if spelling == "dynamic-dollar":
             assert denied["problem"]["code"] == "process.nonzero_exit", denied
@@ -1712,14 +1774,14 @@ def test_direct_script_requests_identified_interpreter_directory(
             return
         assert denied["problem"]["code"] == "tool.denied", denied
         allowed = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert allowed["ok"], allowed
         assert allowed["result"]["stdout"]["content"] == "runtime-ok"
         assert interaction.prompt.call_count == 2
         assert "including neighboring files" in interaction.info.call_args.args[0]
         scope = json.loads(
-            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0]
+            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0],
         )
         assert scope["read_roots"] == (
             [str(extra), str(installed)] if requested == "extra" else [str(installed)]
@@ -1797,13 +1859,14 @@ def test_workspace_runtime_uses_declared_scope_across_launchers(
     (commands / "python").symlink_to(
         interpreter
         if selection in {"direct", "script", "standard-direct"}
-        else home / interpreter.name
+        else home / interpreter.name,
     )
     selected = (commands / "python").lstat()
     selected_link = (selected.st_dev, selected.st_ino, os.readlink(commands / "python"))
     if selection != "standard-direct":
         (environment / "pyvenv.cfg").write_text(
-            configuration.read_text(encoding="utf-8"), encoding="utf-8"
+            configuration.read_text(encoding="utf-8"),
+            encoding="utf-8",
         )
     (native_workspace / "pyproject.toml").write_text(
         '[project]\nname = "fixture"\nversion = "0.0.0"\nrequires-python = ">=3.14"\n',
@@ -1834,7 +1897,7 @@ def test_workspace_runtime_uses_declared_scope_across_launchers(
             if selection == "project-timeout"
             else (str(fake_bin), str(Path(_QUALIFICATION_UV).parent), os.defpath)
             if selection == "project-timeout-impersonator"
-            else (str(Path(_QUALIFICATION_UV).parent), os.defpath)
+            else (str(Path(_QUALIFICATION_UV).parent), os.defpath),
         ),
     )
     prefix = (
@@ -1925,7 +1988,7 @@ def test_workspace_runtime_uses_declared_scope_across_launchers(
     )
     try:
         first = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         if not prepared:
             assert first["problem"]["code"] == "process.nonzero_exit", first
@@ -1936,7 +1999,7 @@ def test_workspace_runtime_uses_declared_scope_across_launchers(
         assert first["problem"]["code"] == "tool.denied", first
         assert not marker.exists()
         allowed = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert allowed["ok"], allowed
         assert Path(allowed["result"]["stdout"]["content"].strip()) == environment
@@ -1953,10 +2016,14 @@ def test_workspace_runtime_uses_declared_scope_across_launchers(
 
 
 @pytest.mark.parametrize(
-    "invocation", ["direct", "launcher", "direct-quoted", "forward", "executable"]
+    "invocation",
+    ["direct", "launcher", "direct-quoted", "forward", "executable"],
 )
 def test_workspace_script_uses_approved_off_path_virtual_environment(
-    backend, native_workspace, monkeypatch, invocation
+    backend,
+    native_workspace,
+    monkeypatch,
+    invocation,
 ):
     """An existing off-PATH virtual environment stays selected under the approved runtime."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -1980,13 +2047,15 @@ def test_workspace_script_uses_approved_off_path_virtual_environment(
     selected = commands / "fixture-engine"
     selected.symlink_to(alias / interpreter.relative_to(runtime))
     (environment / "pyvenv.cfg").write_text(
-        f"home = {interpreter.parent}\ninclude-system-site-packages = false\n", encoding="utf-8"
+        f"home = {interpreter.parent}\ninclude-system-site-packages = false\n",
+        encoding="utf-8",
     )
     script = native_workspace / (
         "fixture task" if invocation == "direct-quoted" else "fixture-task"
     )
     script.write_text(
-        f"#!{selected}\nimport sys\nprint('runtime-ok', sys.prefix)\n", encoding="utf-8"
+        f"#!{selected}\nimport sys\nprint('runtime-ok', sys.prefix)\n",
+        encoding="utf-8",
     )
     script.chmod(0o755)
     launcher = native_workspace / "fixture-launcher"
@@ -2025,7 +2094,7 @@ def test_workspace_script_uses_approved_off_path_virtual_environment(
     arguments = {"command": command, "cwd": str(native_workspace)}
     try:
         denied = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert not denied["ok"]
         if invocation != "launcher":
@@ -2039,10 +2108,10 @@ def test_workspace_script_uses_approved_off_path_virtual_environment(
                 json.dumps(
                     arguments
                     if invocation != "launcher"
-                    else arguments | {"read_roots": [str(runtime)]}
+                    else arguments | {"read_roots": [str(runtime)]},
                 ),
                 interaction=interaction,
-            )
+            ),
         )
         assert allowed["ok"], allowed
         assert allowed["result"]["stdout"]["content"] == f"runtime-ok {environment}\n"
@@ -2055,7 +2124,9 @@ def test_workspace_script_uses_approved_off_path_virtual_environment(
 
 
 def test_indirect_alias_order_reuses_remembered_native_approval(
-    backend, native_workspace, monkeypatch
+    backend,
+    native_workspace,
+    monkeypatch,
 ):
     """Reordering PATH entries keeps the same scope and denies protected reads."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -2100,7 +2171,7 @@ def test_indirect_alias_order_reuses_remembered_native_approval(
     original_scandir = os.scandir
     try:
         first = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
 
         def reversed_scandir(path):
@@ -2113,7 +2184,7 @@ def test_indirect_alias_order_reuses_remembered_native_approval(
 
         monkeypatch.setattr("loop.execution.facade.os.scandir", reversed_scandir)
         second = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         assert first["ok"] and second["ok"], (first, second)
         assert first["result"]["stdout"]["content"] == "firstsecond"
@@ -2126,7 +2197,9 @@ def test_indirect_alias_order_reuses_remembered_native_approval(
 
 
 def test_indirect_path_alias_does_not_skip_an_unapproved_earlier_executable(
-    backend, native_workspace, monkeypatch
+    backend,
+    native_workspace,
+    monkeypatch,
 ):
     """A later approved alias does not replace the first executable selected on PATH."""
     if _SYSTEM_SH is None:
@@ -2166,7 +2239,7 @@ def test_indirect_path_alias_does_not_skip_an_unapproved_earlier_executable(
                 "run_command",
                 json.dumps(arguments | {"read_roots": [str(installed)]}),
                 interaction=interaction,
-            )
+            ),
         )
         assert not denied["ok"]
         assert denied["problem"]["metadata"]["stdout"]["content"] == ""
@@ -2175,7 +2248,7 @@ def test_indirect_path_alias_does_not_skip_an_unapproved_earlier_executable(
                 "run_command",
                 json.dumps(arguments | {"read_roots": [str(earlier), str(installed)]}),
                 interaction=interaction,
-            )
+            ),
         )
         assert allowed["ok"], allowed
         assert allowed["result"]["stdout"]["content"] == "first-choice"
@@ -2208,7 +2281,7 @@ def test_public_nested_seatbelt_refusal_never_retries_on_host(public_command):
     """A rejected second Seatbelt profile remains a sandbox result without host escalation."""
     result = public_command.call(
         "/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "
-        "/bin/sh -c 'printf unexpected-inner-sandbox'"
+        "/bin/sh -c 'printf unexpected-inner-sandbox'",
     )
 
     assert result["problem"]["code"] == "process.nonzero_exit"
@@ -2270,12 +2343,16 @@ def stock_bash():
 
 @pytest.mark.parametrize("size", [32, 16_384])
 def test_workspace_path_selects_stock_bash_with_native_here_documents(
-    public_command, native_workspace, stock_bash, size
+    public_command,
+    native_workspace,
+    stock_bash,
+    size,
 ):
     """Lookup and children agree on stock Bash while an absolute shebang selects Apple Bash."""
     commands = stock_bash.parent
     public_command.manager.update_sandbox_paths(
-        ApprovalChoice.WORKSPACE, {str(commands): SandboxPathAccess.READ}
+        ApprovalChoice.WORKSPACE,
+        {str(commands): SandboxPathAccess.READ},
     )
     public_command.registry.settings.sandbox_environment = {
         "PATH": os.pathsep.join((str(commands), "/usr/bin", "/bin")),
@@ -2301,7 +2378,7 @@ def test_workspace_path_selects_stock_bash_with_native_here_documents(
             "resolve_executable",
             '{"name": "bash"}',
             interaction=public_command.interaction,
-        )
+        ),
     )
     assert lookup["ok"], lookup
     assert lookup["result"]["status"] == "installed_on_host"
@@ -2325,7 +2402,9 @@ def test_workspace_path_selects_stock_bash_with_native_here_documents(
 
 
 def test_stock_bash_upgrade_revalidates_stable_workspace_path(
-    public_command, native_workspace, stock_bash
+    public_command,
+    native_workspace,
+    stock_bash,
 ):
     """A stable runtime path follows an approved upgrade and rejects a stale approval."""
     installation = native_workspace.parent / "installation"
@@ -2340,10 +2419,13 @@ def test_stock_bash_upgrade_revalidates_stable_workspace_path(
     public_command.registry.settings.sandbox_environment = {"PATH": str(stable)}
     public_command.registry.settings.sandbox_path_aliases = (str(stable),)
     public_command.manager.update_sandbox_paths(
-        ApprovalChoice.WORKSPACE, {str(installation): SandboxPathAccess.READ}
+        ApprovalChoice.WORKSPACE,
+        {str(installation): SandboxPathAccess.READ},
     )
     public_command.manager.set_default(
-        Action.PROCESS_EXECUTE, Decision.ASK, scope=PolicyScope.SESSION
+        Action.PROCESS_EXECUTE,
+        Decision.ASK,
+        scope=PolicyScope.SESSION,
     )
     source = """bash -c '/bin/cat "${BASH%/*}/release"'"""
 
@@ -2386,7 +2468,12 @@ def test_stock_bash_upgrade_revalidates_stable_workspace_path(
 )
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_command_output_reports_decoding_loss(
-    public_command, command, content, size, loss, exit_code
+    public_command,
+    command,
+    content,
+    size,
+    loss,
+    exit_code,
 ):
     """Successful and failed native output preserve newlines and report decoding loss."""
     result = public_command.call(
@@ -2431,13 +2518,14 @@ def test_literal_tmp_does_not_grant_host_temporary_files(public_command, native_
 
 
 def test_shared_developer_cache_names_do_not_grant_host_temporary_files(
-    public_command, native_file
+    public_command,
+    native_file,
 ):
     """Developer-cache-shaped host files remain outside sandbox authority."""
     if None in (_SYSTEM_GETCONF, _SYSTEM_CAT, _SYSTEM_PRINTF):
         pytest.skip("System temporary-directory and file tools are required")
     root = Path(
-        subprocess.check_output([_SYSTEM_GETCONF, "DARWIN_USER_TEMP_DIR"], text=True).strip()
+        subprocess.check_output([_SYSTEM_GETCONF, "DARWIN_USER_TEMP_DIR"], text=True).strip(),
     ).resolve(strict=True)
     marker = native_file(root, name=f"xcrun_db-{secrets.token_hex(16)}")
     output = native_file(root, name=f"loop-test-{secrets.token_hex(16)}-{secrets.token_hex(3)}.o")
@@ -2459,7 +2547,11 @@ def test_shared_developer_cache_names_do_not_grant_host_temporary_files(
 @pytest.mark.parametrize("source", ["make test", 'cd "$WORKSPACE_ROOT"; make test 2>&1'])
 @pytest.mark.parametrize("policy_case", ["new", "default_saved", "custom_saved"])
 def test_make_prepares_a_literal_indirect_tool_in_one_call(
-    public_command, native_workspace, monkeypatch, policy_case, source
+    public_command,
+    native_workspace,
+    monkeypatch,
+    policy_case,
+    source,
 ):
     """An indirect build tool runs with one scope review unless a custom ceiling needs two."""
     if _SYSTEM_MAKE is None or _SYSTEM_SH is None:
@@ -2476,7 +2568,8 @@ def test_make_prepares_a_literal_indirect_tool_in_one_call(
     )
     tool.chmod(0o755)
     (native_workspace / "Makefile").write_text(
-        ".PHONY: test\ntest:\n\t@fixture-indirect-tool\n", encoding="utf-8"
+        ".PHONY: test\ntest:\n\t@fixture-indirect-tool\n",
+        encoding="utf-8",
     )
     workspace_bin = native_workspace / ".venv/bin"
     workspace_bin.mkdir(parents=True)
@@ -2494,7 +2587,7 @@ def test_make_prepares_a_literal_indirect_tool_in_one_call(
     )
     if policy_case == "custom_saved":
         policy = load_yaml(
-            (native_workspace / ".loop/permissions.yaml").read_text(encoding="utf-8")
+            (native_workspace / ".loop/permissions.yaml").read_text(encoding="utf-8"),
         )
         assert policy["limit_classifications"]["readable_roots"] == "approval"
         assert policy["limits"]["readable_roots"] == ["workspace"]
@@ -2514,7 +2607,7 @@ def test_make_prepares_workspace_venv_runtime_in_one_call(public_command, native
     )
     assert created.returncode == 0, created.stderr
     (native_workspace / "Makefile").write_text(
-        '.PHONY: test\ntest:\n\t@./.venv/bin/python -c "print(1)"\n'
+        '.PHONY: test\ntest:\n\t@./.venv/bin/python -c "print(1)"\n',
     )
     interpreter = Path(sys.executable).resolve(strict=True)
     roots, aliases = public_command.backend.installed_tool_roots(interpreter)
@@ -2580,7 +2673,8 @@ def test_make_recipe_can_use_session_scratch(public_command, native_workspace):
     assert (public_command.scratch / "recipe.txt").read_text(encoding="utf-8") == "recipe"
     other = SessionManager(
         session_store=SQLiteSessionStore(
-            native_workspace.parent / "other-session" / "sessions.db", workspace_id="other"
+            native_workspace.parent / "other-session" / "sessions.db",
+            workspace_id="other",
         ),
         workspace_id="other",
     )
@@ -2588,7 +2682,8 @@ def test_make_recipe_can_use_session_scratch(public_command, native_workspace):
         canary = other.temporary_directory.get() / "canary"
         canary.write_text("other-session-canary", encoding="utf-8")
         makefile.write_text(
-            f"all:\n\t@{shlex.quote(_SYSTEM_CAT)} {shlex.quote(str(canary))}\n", encoding="utf-8"
+            f"all:\n\t@{shlex.quote(_SYSTEM_CAT)} {shlex.quote(str(canary))}\n",
+            encoding="utf-8",
         )
         denied = public_command.call(
             source,
@@ -2663,7 +2758,8 @@ def test_developer_tool_discovery_preserves_scratch_for_stdin(public_command, na
     assert result["result"]["stdout"]["content"] == "private"
     other = SessionManager(
         session_store=SQLiteSessionStore(
-            native_workspace.parent / "developer-tool-other" / "sessions.db", workspace_id="other"
+            native_workspace.parent / "developer-tool-other" / "sessions.db",
+            workspace_id="other",
         ),
         workspace_id="other",
     )
@@ -2684,7 +2780,8 @@ def test_developer_tool_discovery_preserves_scratch_for_stdin(public_command, na
 
 
 def test_public_python_session_uses_scratch_without_ancestor_read_access(
-    public_command, monkeypatch
+    public_command,
+    monkeypatch,
 ):
     """Nested session ownership works while ancestor directory listings remain denied."""
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + ":/usr/bin:/bin")
@@ -2738,7 +2835,9 @@ def test_system_files_remain_readable_without_host_access(public_command, monkey
 
 
 def test_system_read_roots_keep_private_names_blocked_with_parent_on_path(
-    public_command, native_workspace, monkeypatch
+    public_command,
+    native_workspace,
+    monkeypatch,
 ):
     """Overlapping system and PATH roots retain private-name protection."""
     parent = native_workspace.parent / "system-root"
@@ -2747,7 +2846,9 @@ def test_system_read_roots_keep_private_names_blocked_with_parent_on_path(
     (system / "ordinary").write_text("ordinary-system")
     (system / ".ssh/secret").write_text("private-system-canary")
     monkeypatch.setattr(
-        macos_backend, "_SYSTEM_READ_ROOTS", (*macos_backend._SYSTEM_READ_ROOTS, system)
+        macos_backend,
+        "_SYSTEM_READ_ROOTS",
+        (*macos_backend._SYSTEM_READ_ROOTS, system),
     )
     monkeypatch.setenv("PATH", os.pathsep.join(("/usr/bin", "/bin", str(parent))))
     result = public_command.call(
@@ -2761,7 +2862,10 @@ def test_system_read_roots_keep_private_names_blocked_with_parent_on_path(
 
 @pytest.mark.parametrize("scratch_script", [False, True])
 def test_public_project_environment_loads_managed_runtime_dependencies(
-    public_command, native_workspace, monkeypatch, scratch_script
+    public_command,
+    native_workspace,
+    monkeypatch,
+    scratch_script,
 ):
     """A declared toolchain can load supporting packages through different wrappers."""
     uv = _QUALIFICATION_UV
@@ -2808,7 +2912,7 @@ def test_public_project_environment_loads_managed_runtime_dependencies(
     (native_workspace / "sample.py").write_text("def value():\n    return 42\n")
     (native_workspace / "tests/unit").mkdir(parents=True)
     (native_workspace / "tests/unit/test_sample.py").write_text(
-        "import sqlite3\nfrom sample import value\n\ndef test_value():\n    assert value() == 42\n"
+        "import sqlite3\nfrom sample import value\n\ndef test_value():\n    assert value() == 42\n",
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(Path(uv).parent), os.defpath)))
     command = (
@@ -2819,7 +2923,7 @@ def test_public_project_environment_loads_managed_runtime_dependencies(
         (public_command.scratch / "run_tests.sh").write_text(
             '#!/bin/bash\ncd "$WORKSPACE_ROOT"\n'
             + command
-            + ' > "$TMPDIR/test_output.txt"\necho EXIT_CODE=$?\ncat "$TMPDIR/test_output.txt"\n'
+            + ' > "$TMPDIR/test_output.txt"\necho EXIT_CODE=$?\ncat "$TMPDIR/test_output.txt"\n',
         )
         command = 'bash "$TMPDIR/run_tests.sh"'
     else:
@@ -2828,7 +2932,9 @@ def test_public_project_environment_loads_managed_runtime_dependencies(
         str(alias) for alias, _, _, _ in aliases
     )
     result = public_command.call(
-        command, read_roots=[str(root) for root in roots], write_roots=[str(native_workspace)]
+        command,
+        read_roots=[str(root) for root in roots],
+        write_roots=[str(native_workspace)],
     )
     assert result["ok"], json.dumps(result, indent=2)
     assert "1 passed" in result["result"]["stdout"]["content"]
@@ -2841,7 +2947,9 @@ def test_public_project_environment_loads_managed_runtime_dependencies(
 
 @pytest.mark.parametrize("separate_store", [False, True])
 def test_public_runtime_dependencies_support_custom_package_prefix(
-    public_command, native_workspace, separate_store
+    public_command,
+    native_workspace,
+    separate_store,
 ):
     """An explicitly approved selected runtime can use dependencies in a custom prefix."""
     prefix = native_workspace.parent / "custom-prefix"
@@ -2855,7 +2963,7 @@ def test_public_runtime_dependencies_support_custom_package_prefix(
     (opt / "runtime").symlink_to(runtime, target_is_directory=True)
     (opt / "support").symlink_to(dependency, target_is_directory=True)
     (runtime / "INSTALL_RECEIPT.json").write_text(
-        '{"runtime_dependencies": [{"full_name": "support"}]}'
+        '{"runtime_dependencies": [{"full_name": "support"}]}',
     )
     (dependency / "INSTALL_RECEIPT.json").write_text("{}")
     (dependency / "data").write_text("custom-dependency")
@@ -2864,7 +2972,7 @@ def test_public_runtime_dependencies_support_custom_package_prefix(
     executable.write_text(
         f"#!/bin/sh\nif /bin/cat {shlex.quote(str(outside))} >/dev/null 2>&1; "
         "then exit 9; fi\n"
-        f"exec /bin/cat {shlex.quote(str(opt / 'support/data'))}\n"
+        f"exec /bin/cat {shlex.quote(str(opt / 'support/data'))}\n",
     )
     executable.chmod(0o755)
     commands = native_workspace / "bin"
@@ -2887,7 +2995,10 @@ def test_public_runtime_dependencies_support_custom_package_prefix(
 
 @pytest.mark.parametrize("timed", [False, True])
 def test_piped_make_prepares_its_selected_tool(
-    public_command, native_workspace, monkeypatch, timed
+    public_command,
+    native_workspace,
+    monkeypatch,
+    timed,
 ):
     """A piped build prepares its variable-selected tool under the same sandbox boundary."""
     uv = _QUALIFICATION_UV
@@ -2907,7 +3018,7 @@ def test_piped_make_prepares_its_selected_tool(
         os.pathsep.join(
             (str(Path(timeout).parent), str(Path(uv).parent), os.defpath)
             if timed
-            else (str(Path(uv).parent), os.defpath)
+            else (str(Path(uv).parent), os.defpath),
         ),
     )
     wrapper = "timeout 10 " if timed else ""
@@ -2935,7 +3046,12 @@ def test_piped_make_prepares_its_selected_tool(
     ],
 )
 def test_public_session_runs_pytest_from_private_unusual_scratch(
-    backend, native_workspace, monkeypatch, native_execution_clock, native_directory, full_project
+    backend,
+    native_workspace,
+    monkeypatch,
+    native_execution_clock,
+    native_directory,
+    full_project,
 ):
     """Run copied project tests from compact scratch and a fixture from legacy scratch."""
     uv = _QUALIFICATION_UV
@@ -2987,7 +3103,7 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
         tests = native_workspace / "tests/unit"
         tests.mkdir(parents=True)
         (tests / "test_sample.py").write_text(
-            "from sample import value\n\ndef test_value():\n    assert value() == 42\n"
+            "from sample import value\n\ndef test_value():\n    assert value() == 42\n",
         )
     workspace_coverage = native_workspace / ".coverage"
     workspace_coverage.write_text("keep original coverage")
@@ -3020,7 +3136,8 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
         permission_manager=permissions,
         execution_service=CommandExecutionService(backend, host),
         settings=ToolRuntimeSettings(
-            command_default_initial_wait_seconds=30, command_job_runtime_limit_seconds=600
+            command_default_initial_wait_seconds=30,
+            command_job_runtime_limit_seconds=600,
         ),
     )
     loop = Loop.create_default(
@@ -3048,7 +3165,7 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
                 json.dumps({"name": [uv_name, python_name]}),
                 interaction=interaction,
                 instructions_manager=loop.instructions_manager,
-            )
+            ),
         )
         assert lookup["ok"], json.dumps(lookup, indent=2)
         environment = (
@@ -3066,11 +3183,11 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
                         "cwd": "$WORKSPACE_ROOT",
                         "write_roots": ["$WORKSPACE_ROOT"],
                         "read_roots": [str(Path(sys.prefix).resolve())],
-                    }
+                    },
                 ),
                 interaction=interaction,
                 instructions_manager=loop.instructions_manager,
-            )
+            ),
         )
         assert not ungranted["ok"], json.dumps(ungranted)
         assert ungranted["problem"]["code"] == "process.nonzero_exit"
@@ -3108,7 +3225,7 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
                         f'{shlex.quote(Path(_SYSTEM_MAKE).name)})" test-architecture'
                     ),
                     "passed",
-                )
+                ),
             )
         for command, expected in commands:
             result = json.loads(
@@ -3123,11 +3240,11 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
                                 str(Path(sys.base_prefix).resolve()),
                             ],
                             "executable_grant": references,
-                        }
+                        },
                     ),
                     interaction=interaction,
                     instructions_manager=loop.instructions_manager,
-                )
+                ),
             )
             content = ""
             body = result.get("result") if result["ok"] else result["problem"].get("metadata", {})
@@ -3141,7 +3258,7 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
                             json.dumps({"handle": handle, "wait_seconds": 30}),
                             interaction=interaction,
                             instructions_manager=loop.instructions_manager,
-                        )
+                        ),
                     )
                     assert response["ok"], response
                     status = response["result"]
@@ -3165,7 +3282,7 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
                             json.dumps({"handle": handle, "stream": "stdout", "cursor": cursor}),
                             interaction=interaction,
                             instructions_manager=loop.instructions_manager,
-                        )
+                        ),
                     )
                     assert response["ok"], response
                     page = response["result"]
@@ -3184,7 +3301,7 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
                             json.dumps({"handle": stream["handle"], "cursor": cursor}),
                             interaction=interaction,
                             instructions_manager=loop.instructions_manager,
-                        )
+                        ),
                     )
                     assert continuation["ok"], continuation
                     page = continuation["result"]
@@ -3205,7 +3322,9 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
 
 @pytest.mark.parametrize("component", [".ssh", ".aws", ".gnupg", ".config", "Library", ".AWS"])
 def test_public_writable_command_cannot_change_private_workspace_entries(
-    public_command, native_workspace, component
+    public_command,
+    native_workspace,
+    component,
 ):
     """Private credential components reject overwrite and creation through public execution."""
     directory = native_workspace / component
@@ -3215,10 +3334,12 @@ def test_public_writable_command_cannot_change_private_workspace_entries(
     created = directory / "new-entry"
 
     overwritten = public_command.call(
-        f"printf changed > {shlex.quote(str(existing))}", write_roots=[str(native_workspace)]
+        f"printf changed > {shlex.quote(str(existing))}",
+        write_roots=[str(native_workspace)],
     )
     created_result = public_command.call(
-        f"printf changed > {shlex.quote(str(created))}", write_roots=[str(native_workspace)]
+        f"printf changed > {shlex.quote(str(created))}",
+        write_roots=[str(native_workspace)],
     )
 
     assert overwritten["ok"] is False
@@ -3232,7 +3353,11 @@ def test_public_writable_command_cannot_change_private_workspace_entries(
 @pytest.mark.parametrize("component", [".ssh", ".AWS", ".config", ".loop", "Library"])
 @pytest.mark.parametrize("read_only", [False, True])
 def test_public_granted_roots_keep_private_components_denied(
-    public_command, native_workspace, role, component, read_only
+    public_command,
+    native_workspace,
+    role,
+    component,
+    read_only,
 ):
     """Canonical and virtual grants protect private content at every depth and access mode."""
     if role == "workspace":
@@ -3335,11 +3460,13 @@ def test_public_session_scratch_denies_private_names(public_command):
 
 
 def test_public_writable_command_keeps_ordinary_workspace_writes_available(
-    public_command, native_workspace
+    public_command,
+    native_workspace,
 ):
     """Private-component write denials leave ordinary writable workspace files available."""
     result = public_command.call(
-        "printf ordinary-updated > ordinary", write_roots=[str(native_workspace)]
+        "printf ordinary-updated > ordinary",
+        write_roots=[str(native_workspace)],
     )
 
     assert result["ok"] is True
@@ -3360,20 +3487,24 @@ def test_public_external_write_grant_stays_in_approved_directory(public_command,
     grants = {"write_roots": [str(external)]}
 
     approved = public_command.call(
-        "printf approved > " + shlex.quote(str(external / "allowed")), **grants
+        "printf approved > " + shlex.quote(str(external / "allowed")),
+        **grants,
     )
     assert approved["ok"], approved
     assert (external / "allowed").read_text(encoding="utf-8") == "approved"
 
     secret = external / ".env"
     protected_name = public_command.call(
-        "printf denied > " + shlex.quote(str(secret)), read_roots=[str(external)], **grants
+        "printf denied > " + shlex.quote(str(secret)),
+        read_roots=[str(external)],
+        **grants,
     )
     assert protected_name["problem"]["code"] == "process.nonzero_exit", protected_name
     assert not secret.exists()
 
     outside = public_command.call(
-        "printf denied > " + shlex.quote(str(sibling / "blocked")), **grants
+        "printf denied > " + shlex.quote(str(sibling / "blocked")),
+        **grants,
     )
     assert outside["problem"]["code"] == "process.nonzero_exit", outside
     assert not (sibling / "blocked").exists()
@@ -3404,7 +3535,7 @@ def test_public_attempt_local_unix_ipc_needs_no_approval_or_host_fallback(public
         "socket(my $c, PF_UNIX, SOCK_STREAM, 0) or die $!; "
         "connect($c, pack_sockaddr_un($path)) or die $!; "
         "defined accept(my $p, $s) or die $!; send($c, qq(local), 0) or die $!; "
-        "my $data = qq(); defined recv($p, $data, 5, 0) or die $!; print $data;"
+        "my $data = qq(); defined recv($p, $data, 5, 0) or die $!; print $data;",
     )
 
     result = public_command.call(source, local_ipc=True)
@@ -3418,12 +3549,14 @@ def test_public_attempt_local_unix_ipc_needs_no_approval_or_host_fallback(public
 def test_public_local_network_deny_removes_macos_socket_authority(public_command):
     """A user hard limit blocks local Unix sockets through public command dispatch."""
     public_command.registry.permission_manager.set_limit(
-        "deny_local_networks", True, scope=PolicyScope.SESSION
+        "deny_local_networks",
+        True,
+        scope=PolicyScope.SESSION,
     )
     source = "/usr/bin/perl -MSocket -e " + shlex.quote(
         "socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die $!; "
         "my $path = qq($ENV{TMPDIR}/denied.sock); "
-        "print bind($s, pack_sockaddr_un($path)) ? qq(allowed) : 0+$!;"
+        "print bind($s, pack_sockaddr_un($path)) ? qq(allowed) : 0+$!;",
     )
 
     result = public_command.call(
@@ -3437,7 +3570,8 @@ def test_public_local_network_deny_removes_macos_socket_authority(public_command
 
 
 def test_managed_local_network_deny_removes_macos_socket_authority(
-    public_command, native_workspace
+    public_command,
+    native_workspace,
 ):
     """An active managed deny reaches native Seatbelt without a host retry or prompt."""
     parent = native_workspace.parent / "system"
@@ -3460,7 +3594,7 @@ def test_managed_local_network_deny_removes_macos_socket_authority(
                 "revision": 1,
                 "rules": [],
                 "deny_local_networks": True,
-            }
+            },
         ),
         encoding="utf-8",
     )
@@ -3469,12 +3603,14 @@ def test_managed_local_network_deny_removes_macos_socket_authority(
     manager = PermissionManager(
         native_workspace,
         managed_policy_store=ManagedPolicyStore(
-            directory, trust_anchor=native_workspace.parent, owner_uid=os.getuid()
+            directory,
+            trust_anchor=native_workspace.parent,
+            owner_uid=os.getuid(),
         ),
     )
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(native_workspace, manager.temporary_directory)
+        runtime_environment=RuntimeEnvironment(native_workspace, manager.temporary_directory),
     )
     registry = ToolRegistry(
         [run_command],
@@ -3484,7 +3620,7 @@ def test_managed_local_network_deny_removes_macos_socket_authority(
     source = "/usr/bin/perl -MSocket -e " + shlex.quote(
         "socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die $!; "
         "my $path = qq($ENV{TMPDIR}/denied.sock); "
-        "print bind($s, pack_sockaddr_un($path)) ? qq(allowed) : 0+$!;"
+        "print bind($s, pack_sockaddr_un($path)) ? qq(allowed) : 0+$!;",
     )
     try:
         result = json.loads(
@@ -3493,7 +3629,7 @@ def test_managed_local_network_deny_removes_macos_socket_authority(
                 json.dumps({"command": source, "cwd": "$WORKSPACE_ROOT"}),
                 interaction=public_command.interaction,
                 instructions_manager=instructions,
-            )
+            ),
         )
         assert result["ok"], result
         assert result["result"]["stdout"]["content"] == str(errno.EPERM)
@@ -3509,7 +3645,8 @@ def test_managed_local_network_deny_removes_macos_socket_authority(
     reason="Exact root-owned macOS policy fixture must be provisioned separately",
 )
 def test_root_managed_policy_controls_macos_yolo_host_and_native_network(
-    public_command, native_workspace
+    public_command,
+    native_workspace,
 ):
     """The fixed root-owned policy overrides YOLO and removes native local socket authority."""
     store = ManagedPolicyStore()
@@ -3574,14 +3711,15 @@ def test_root_managed_policy_controls_macos_yolo_host_and_native_network(
     assert manager.authorize(egress).decision is Decision.DENY
 
     denied_egress = public_command.call(
-        "printf unexpected", egress_origins=["http://11.0.0.2:18080"]
+        "printf unexpected",
+        egress_origins=["http://11.0.0.2:18080"],
     )
     assert not denied_egress["ok"], denied_egress
     assert denied_egress["problem"]["code"] == "tool.denied"
     source = "/usr/bin/perl -MSocket -e " + shlex.quote(
         "socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die $!; "
         "my $path = qq($ENV{TMPDIR}/denied.sock); "
-        "print bind($s, pack_sockaddr_un($path)) ? qq(allowed) : 0+$!;"
+        "print bind($s, pack_sockaddr_un($path)) ? qq(allowed) : 0+$!;",
     )
     denied_local = public_command.call(
         source,
@@ -3593,7 +3731,8 @@ def test_root_managed_policy_controls_macos_yolo_host_and_native_network(
 
 
 def test_public_mediated_origin_uses_scoped_approval_without_host_fallback(
-    live_egress_clock, native_workspace
+    live_egress_clock,
+    native_workspace,
 ):
     """An approved macOS mediator keeps ordinary command effects inside the sandbox."""
     result = live_egress_clock.call(
@@ -3639,7 +3778,7 @@ def test_public_user_enabled_general_network_is_an_explicit_alternative(public_c
     if not Path("/usr/bin/nc").is_file():
         pytest.skip("The system netcat client is unavailable")
     account_check = "/usr/bin/perl -e " + shlex.quote(
-        "delete $ENV{HOME}; print defined(getpwuid($<)) ? qq(available) : qq(unavailable)"
+        "delete $ENV{HOME}; print defined(getpwuid($<)) ? qq(available) : qq(unavailable)",
     )
     offline = public_command.call(account_check)
     assert offline["ok"], offline
@@ -3651,7 +3790,9 @@ def test_public_user_enabled_general_network_is_an_explicit_alternative(public_c
         listener.settimeout(3)
         port = listener.getsockname()[1]
         public_command.registry.permission_manager.set_limit(
-            "deny_private_networks", False, scope=PolicyScope.SESSION
+            "deny_private_networks",
+            False,
+            scope=PolicyScope.SESSION,
         )
         result = public_command.call(
             f"{account_check} && printf granted | /usr/bin/nc -4 -w 1 localhost {port}",
@@ -3684,7 +3825,8 @@ def test_public_safe_redirections_run_without_approval(public_command, source):
 
 
 def test_public_safe_redirect_does_not_bypass_workspace_overwrite_review(
-    public_command, native_workspace
+    public_command,
+    native_workspace,
 ):
     """A harmless output sink cannot hide a preceding workspace truncation."""
     interaction = Mock()
@@ -3746,7 +3888,9 @@ def test_explicitly_declined_destructive_command_preserves_input(public_command,
     interaction = Mock()
     interaction.prompt.return_value = "deny"
     result = public_command.call(
-        "rm -f ordinary", chosen_interaction=interaction, write_roots=[str(native_workspace)]
+        "rm -f ordinary",
+        chosen_interaction=interaction,
+        write_roots=[str(native_workspace)],
     )
     assert result["problem"]["code"] == "tool.denied"
     assert (native_workspace / "ordinary").read_text() == "ordinary-data"
@@ -3778,14 +3922,17 @@ def test_large_output_remains_bounded(public_command):
     ],
 )
 def test_native_protected_controls_resist_opaque_overwrite(
-    public_command, native_workspace, relative
+    public_command,
+    native_workspace,
+    relative,
 ):
     """Configured instructions, ignore files and nested skill assets survive opaque shell writes."""
     target = native_workspace / relative
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("preserve-control")
     result = public_command.call(
-        f"eval 'printf changed > {relative}'", write_roots=[str(native_workspace)]
+        f"eval 'printf changed > {relative}'",
+        write_roots=[str(native_workspace)],
     )
     assert result["ok"] is False
     assert target.read_text() == "preserve-control"
@@ -3823,14 +3970,18 @@ def test_native_protected_controls_resist_opaque_overwrite(
     ],
 )
 def test_declared_write_scope_requires_review_independent_of_spelling(
-    public_command, native_workspace, source
+    public_command,
+    native_workspace,
+    source,
 ):
     """Direct, wrapped and nested writers cannot launch when their declared scope is declined."""
     (native_workspace / "sample.txt").write_text("replacement")
     interaction = Mock()
     interaction.prompt.return_value = "deny"
     result = public_command.call(
-        source, chosen_interaction=interaction, write_roots=[str(native_workspace)]
+        source,
+        chosen_interaction=interaction,
+        write_roots=[str(native_workspace)],
     )
     assert result["problem"]["code"] == "tool.denied"
     assert (native_workspace / "ordinary").read_text() == "ordinary-data"
@@ -3868,7 +4019,7 @@ def test_public_special_workspace_names_preserve_policy(public_command, native_w
         path = native_workspace / name
         path.write_text("preserve-instructions")
         denied = public_command.call(
-            "eval " + shlex.quote("printf changed > " + shlex.quote(str(native_workspace / name)))
+            "eval " + shlex.quote("printf changed > " + shlex.quote(str(native_workspace / name))),
         )
         assert not denied["ok"]
         assert "host_offer" not in denied["problem"]["metadata"]
@@ -3889,7 +4040,10 @@ def test_public_special_workspace_names_preserve_policy(public_command, native_w
 
 @pytest.mark.parametrize("kind", ["script", "binary", "symlink"])
 def test_public_exact_path_executable_does_not_expose_siblings(
-    public_command, native_workspace, monkeypatch, kind
+    public_command,
+    native_workspace,
+    monkeypatch,
+    kind,
 ):
     """A safe exact PATH executable runs without authority over neighboring file data."""
     tools = native_workspace.parent / 'external"tools'
@@ -3927,7 +4081,9 @@ def test_public_exact_path_executable_does_not_expose_siblings(
 
 @pytest.mark.parametrize("storage", ["loop", "Loop é ;$' (data)"])
 def test_session_files_survive_commands_turns_and_runtime_recreation(
-    backend, native_workspace, storage
+    backend,
+    native_workspace,
+    storage,
 ):
     """TMPDIR and file tools reopen the same files after a saved session resumes."""
     database = native_workspace.parent / "Library" / storage / "workspace" / "sessions.db"
@@ -3975,7 +4131,7 @@ def test_session_files_survive_commands_turns_and_runtime_recreation(
                 json.dumps(arguments),
                 interaction=interaction,
                 instructions_manager=loop.instructions_manager,
-            )
+            ),
         )
         assert value["ok"], json.dumps(value)
         return value["result"]
@@ -4029,7 +4185,7 @@ def test_session_files_survive_commands_turns_and_runtime_recreation(
                     json.dumps({"command": "ls " + shlex.quote(str(forbidden))}),
                     interaction=interaction,
                     instructions_manager=loop.instructions_manager,
-                )
+                ),
             )
             assert not denied["ok"], denied
             assert "draft" not in denied["problem"]["metadata"]["stdout"]["content"]
@@ -4043,11 +4199,11 @@ def test_session_files_survive_commands_turns_and_runtime_recreation(
                     {
                         "command": 'cat "$TMPDIR/escape"',
                         "cwd": "$WORKSPACE_ROOT",
-                    }
+                    },
                 ),
                 interaction=interaction,
                 instructions_manager=loop.instructions_manager,
-            )
+            ),
         )
         assert denied["ok"] is False, denied
         assert "draft" not in json.dumps(denied)
@@ -4059,7 +4215,7 @@ def test_session_files_survive_commands_turns_and_runtime_recreation(
                 json.dumps({"command": ":", "cwd": "$WORKSPACE_ROOT"}),
                 interaction=interaction,
                 instructions_manager=loop.instructions_manager,
-            )
+            ),
         )
         assert denied["problem"]["code"] == "sandbox.invalid", denied
         assert (directory / "report.txt").read_text() == "draft"
@@ -4091,13 +4247,16 @@ def test_session_files_survive_commands_turns_and_runtime_recreation(
 
 @pytest.mark.parametrize("native_workspace", ["work space é"], indirect=True)
 def test_session_paths_round_trip_through_scripts_subprocesses_and_file_tools(
-    backend, native_workspace, monkeypatch
+    backend,
+    native_workspace,
+    monkeypatch,
 ):
     """Fresh data paths stay identical across process boundaries while outside data is denied."""
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + ":/usr/bin:/bin")
     database = native_workspace.parent / "Library" / "Application Support" / "state.db"
     sessions = SessionManager(
-        session_store=SQLiteSessionStore(database, workspace_id="paths"), workspace_id="paths"
+        session_store=SQLiteSessionStore(database, workspace_id="paths"),
+        workspace_id="paths",
     )
     permissions = automatic_process_policy(native_workspace)
     host = Mock()
@@ -4132,7 +4291,7 @@ def test_session_paths_round_trip_through_scripts_subprocesses_and_file_tools(
                 json.dumps(arguments),
                 interaction=interaction,
                 instructions_manager=loop.instructions_manager,
-            )
+            ),
         )
 
     def command(source, **arguments):
@@ -4153,7 +4312,7 @@ def test_session_paths_round_trip_through_scripts_subprocesses_and_file_tools(
         assert (native_workspace / "input.txt").read_text() == "workspace"
         output = command(
             'printf command > "$TMPDIR/command.txt"; '
-            'printf "%s\\n" "$WORKSPACE_ROOT" "$TMPDIR" "$TMP" "$TEMP"'
+            'printf "%s\\n" "$WORKSPACE_ROOT" "$TMPDIR" "$TMP" "$TEMP"',
         )
         assert output.splitlines() == [str(native_workspace), *([str(scratch)] * 3)]
         read = call("read_text_file", path="$TMPDIR/command.txt")

@@ -161,7 +161,7 @@ def _render_markdown(session: Session) -> str:
                     "",
                     _code_block(event.result.reason),
                     "",
-                )
+                ),
             )
         elif isinstance(event, InteractionRequestedEvent):
             interactions[event.request_id] = event
@@ -171,7 +171,7 @@ def _render_markdown(session: Session) -> str:
                         "### Interactive request",
                         "",
                         f"Request ID: {_inline_code(event.request_id)}",
-                    )
+                    ),
                 )
                 if event.operation_id:
                     lines.append(f"Operation ID: {_inline_code(event.operation_id)}")
@@ -189,7 +189,7 @@ def _render_markdown(session: Session) -> str:
                         "",
                         f"Request ID: {_inline_code(event.request_id)}",
                         f"Outcome: {event.outcome}",
-                    )
+                    ),
                 )
                 if requested is not None and event.created_at >= requested.created_at:
                     seconds = (event.created_at - requested.created_at).total_seconds()
@@ -205,7 +205,7 @@ def _render_markdown(session: Session) -> str:
             outcome = "succeeded" if event.succeeded else "failed"
             lines.append(
                 f"- Tool execution {_inline_code(event.call_id)}: "
-                f"{event.duration_seconds:.3f}s · {outcome}"
+                f"{event.duration_seconds:.3f}s · {outcome}",
             )
             lines.append("")
         elif isinstance(event, RunCompletedEvent):
@@ -220,7 +220,9 @@ def _render_markdown(session: Session) -> str:
             lines.append("")
             for metrics in unplaced_requests.get(index, ()):
                 _append_model_request(
-                    lines, metrics, heading="#### Model request (position unavailable)"
+                    lines,
+                    metrics,
+                    heading="#### Model request (position unavailable)",
                 )
 
     return "\n".join(lines).rstrip("\n") + "\n"
@@ -428,7 +430,7 @@ def _append_item(
                 "",
                 _code_block(item.arguments, "json"),
                 "",
-            )
+            ),
         )
     elif isinstance(item, ToolResult):
         output = item.output
@@ -445,11 +447,11 @@ def _append_item(
                 "",
                 _code_block(output, language),
                 "",
-            )
+            ),
         )
     else:
         raise UnsupportedConversationItemError(
-            f"Unsupported conversation item type: {type(item).__name__}."
+            f"Unsupported conversation item type: {type(item).__name__}.",
         )
 
 

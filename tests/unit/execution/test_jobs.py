@@ -362,7 +362,8 @@ def test_job_poll_pages_fit_the_tool_result_budget(complete, stream_bytes):
 
 @pytest.mark.parametrize("with_tail", [False, True])
 def test_job_poll_reduces_page_to_zero_when_the_envelope_budget_is_too_small(
-    monkeypatch, with_tail
+    monkeypatch,
+    with_tail,
 ):
     """A zero-byte poll page keeps its cursor when no content fits the result envelope."""
     job = jobs.CommandJob("session", 3600.0)
@@ -763,7 +764,7 @@ def test_unreferenced_inline_output_is_discarded_but_exposed_output_survives():
     exposed.publish("stdout", "x" * jobs.constants.MAX_TOOL_CONTENT_BYTES)
     result = exposed.stream_result("stdout", 0)
     exposed.release_unreferenced_output(
-        Problem(code="test.failed", title="Failed", detail="Failed", metadata={"stdout": result})
+        Problem(code="test.failed", title="Failed", detail="Failed", metadata={"stdout": result}),
     )
     assert exposed.read_output("stdout", None, 10)["content"] == "x" * 10
 
@@ -859,7 +860,8 @@ def test_command_jobs_cap_active_and_retained_work(workers):
     ]
     assert all(isinstance(job, jobs.CommandJob) for job in active)
     assert isinstance(
-        registry.start("owner", lambda _job: {}, runtime_limit_seconds=3600.0), Problem
+        registry.start("owner", lambda _job: {}, runtime_limit_seconds=3600.0),
+        Problem,
     )
     for index, job in enumerate(active):
         job.complete({"index": index})
@@ -970,7 +972,9 @@ def test_interrupted_worker_start_cannot_execute_after_reservation_is_removed(wo
     monkeypatch.setattr(jobs.threading.Thread, "start", interrupted_start)
     monkeypatch.setattr(jobs, "log_problem", Mock())
     failed = registry.start(
-        "owner", lambda _job: effects.append("effect") or {}, runtime_limit_seconds=3600.0
+        "owner",
+        lambda _job: effects.append("effect") or {},
+        runtime_limit_seconds=3600.0,
     )
     assert isinstance(failed, Problem)
     workers[0].target()
@@ -978,7 +982,9 @@ def test_interrupted_worker_start_cannot_execute_after_reservation_is_removed(wo
 
     monkeypatch.setattr(jobs.threading.Thread, "start", lambda _worker: None)
     retried = registry.start(
-        "owner", lambda _job: effects.append("effect") or {}, runtime_limit_seconds=3600.0
+        "owner",
+        lambda _job: effects.append("effect") or {},
+        runtime_limit_seconds=3600.0,
     )
     assert isinstance(retried, jobs.CommandJob)
     workers[1].target()
@@ -1001,7 +1007,9 @@ def test_native_worker_cannot_enter_after_interrupted_start(monkeypatch):
     monkeypatch.setattr(jobs.threading.Thread, "start", interrupt_after_start)
     monkeypatch.setattr(jobs, "log_problem", Mock())
     failed = registry.start(
-        "owner", lambda _job: effects.append("effect") or {}, runtime_limit_seconds=3600.0
+        "owner",
+        lambda _job: effects.append("effect") or {},
+        runtime_limit_seconds=3600.0,
     )
     assert isinstance(failed, Problem)
     started[0].join(timeout=5)
@@ -1018,11 +1026,14 @@ def test_start_failure_and_close_during_thread_handoff(workers, monkeypatch):
         raise RuntimeError("worker unavailable")
 
     monkeypatch.setattr(
-        type(workers[0]) if workers else jobs.threading.Thread, "start", refused_start
+        type(workers[0]) if workers else jobs.threading.Thread,
+        "start",
+        refused_start,
     )
     monkeypatch.setattr(jobs, "log_problem", Mock())
     assert isinstance(
-        registry.start("owner", lambda _job: {}, runtime_limit_seconds=3600.0), Problem
+        registry.start("owner", lambda _job: {}, runtime_limit_seconds=3600.0),
+        Problem,
     )
     assert registry.inspect("owner") == []
     monkeypatch.setattr(type(workers[0]), "start", lambda _self: None)

@@ -19,7 +19,7 @@ def test_sqlite_adapter_separates_payloads_and_indexes_metadata(tmp_path, teleme
     adapter.write_batch(())
     adapter.write_batch((telemetry_record,))
     adapter.write_batch(
-        (replace(telemetry_record, record_id="tel_second", event_sequence=4, payload=None),)
+        (replace(telemetry_record, record_id="tel_second", event_sequence=4, payload=None),),
     )
     adapter.flush()
     adapter.close()
@@ -27,11 +27,11 @@ def test_sqlite_adapter_separates_payloads_and_indexes_metadata(tmp_path, teleme
 
     with closing(sqlite3.connect(path)) as connection:
         metadata = connection.execute(
-            "SELECT event_name, payload_sha256, workspace_id FROM telemetry_records"
+            "SELECT event_name, payload_sha256, workspace_id FROM telemetry_records",
         ).fetchall()
         payload = connection.execute("SELECT payload FROM telemetry_payloads").fetchone()[0]
         indexes = connection.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'index'"
+            "SELECT name FROM sqlite_master WHERE type = 'index'",
         ).fetchall()
     assert metadata == [
         ("test.event", "digest", telemetry_record.workspace_id),
@@ -48,7 +48,9 @@ def test_sqlite_adapter_rejects_non_positive_busy_timeouts(tmp_path):
     """SQLite configuration rejects timeouts that cannot make progress."""
     with pytest.raises(ValueError, match="busy timeout"):
         SQLiteTelemetryAdapter(
-            tmp_path / "telemetry.db", workspace_id="workspace", busy_timeout_ms=0
+            tmp_path / "telemetry.db",
+            workspace_id="workspace",
+            busy_timeout_ms=0,
         )
 
 
@@ -75,7 +77,7 @@ def test_sqlite_adapter_imports_legacy_records_idempotently(tmp_path):
         connection.execute(
             "CREATE TABLE telemetry_payloads(payload_id INTEGER PRIMARY KEY, "
             "encoding TEXT NOT NULL, "
-            "size_bytes INTEGER NOT NULL, payload BLOB NOT NULL)"
+            "size_bytes INTEGER NOT NULL, payload BLOB NOT NULL)",
         )
         connection.execute("INSERT INTO telemetry_payloads VALUES (1, 'json', 2, '{}')")
         connection.execute(
@@ -87,12 +89,12 @@ def test_sqlite_adapter_imports_legacy_records_idempotently(tmp_path):
             "event_sequence INTEGER NOT NULL,"
             "trace_id TEXT,span_id TEXT,parent_span_id TEXT,attributes TEXT NOT NULL,"
             "payload_id INTEGER,"
-            "payload_sha256 TEXT,schema_version INTEGER NOT NULL)"
+            "payload_sha256 TEXT,schema_version INTEGER NOT NULL)",
         )
         connection.execute(
             "INSERT INTO telemetry_records VALUES "
             "('record',1,1,'trace','legacy',NULL,'legacy-workspace',NULL,NULL,1,NULL,NULL,NULL,"
-            "'{}',1,NULL,1)"
+            "'{}',1,NULL,1)",
         )
     adapter = SQLiteTelemetryAdapter(tmp_path / "central.db", workspace_id="workspace")
 
@@ -104,7 +106,7 @@ def test_sqlite_adapter_imports_legacy_records_idempotently(tmp_path):
     with closing(sqlite3.connect(tmp_path / "central.db")) as connection:
         assert connection.execute(
             "SELECT r.workspace_id, p.payload FROM telemetry_records r "
-            "JOIN telemetry_payloads p ON p.payload_id = r.payload_id"
+            "JOIN telemetry_payloads p ON p.payload_id = r.payload_id",
         ).fetchone() == ("workspace", "{}")
 
 
@@ -122,7 +124,7 @@ def test_sqlite_adapter_rejects_malformed_legacy_sources_atomically(tmp_path):
         connection.execute(
             "CREATE TABLE telemetry_payloads(payload_id INTEGER PRIMARY KEY, "
             "encoding TEXT NOT NULL, "
-            "size_bytes INTEGER NOT NULL, payload BLOB NOT NULL)"
+            "size_bytes INTEGER NOT NULL, payload BLOB NOT NULL)",
         )
         connection.execute(
             "CREATE TABLE telemetry_records(record_id TEXT PRIMARY KEY,"
@@ -133,7 +135,7 @@ def test_sqlite_adapter_rejects_malformed_legacy_sources_atomically(tmp_path):
             "event_sequence INTEGER NOT NULL,"
             "trace_id TEXT,span_id TEXT,parent_span_id TEXT,attributes TEXT NOT NULL,"
             "payload_id INTEGER,"
-            "payload_sha256 TEXT,schema_version INTEGER NOT NULL)"
+            "payload_sha256 TEXT,schema_version INTEGER NOT NULL)",
         )
         connection.executemany(
             "INSERT INTO telemetry_records VALUES "
@@ -164,7 +166,7 @@ def test_sqlite_adapter_rolls_back_an_invalid_existing_telemetry_schema(tmp_path
                 span_id TEXT,
                 parent_span_id TEXT
             )
-            """
+            """,
         )
 
     with pytest.raises(sqlite3.OperationalError, match="no such column: attributes"):
@@ -195,7 +197,7 @@ def test_sqlite_adapter_migrates_existing_records_to_the_registered_workspace(tm
                 payload_sha256 TEXT,
                 schema_version INTEGER NOT NULL DEFAULT 1
             )
-            """
+            """,
         )
         connection.executemany(
             "INSERT INTO telemetry_records(record_id, attributes) VALUES (?, ?)",
@@ -213,7 +215,7 @@ def test_sqlite_adapter_migrates_existing_records_to_the_registered_workspace(tm
 
     with closing(sqlite3.connect(path)) as connection:
         rows = connection.execute(
-            "SELECT record_id, workspace_id, attributes FROM telemetry_records ORDER BY record_id"
+            "SELECT record_id, workspace_id, attributes FROM telemetry_records ORDER BY record_id",
         ).fetchall()
         schema_version = connection.execute("PRAGMA user_version").fetchone()[0]
     assert rows == [
@@ -246,7 +248,7 @@ def test_sqlite_adapter_does_not_repeat_completed_record_migrations(tmp_path):
 
     with closing(sqlite3.connect(path)) as connection:
         row = connection.execute(
-            "SELECT workspace_id, attributes FROM telemetry_records WHERE record_id = 'later'"
+            "SELECT workspace_id, attributes FROM telemetry_records WHERE record_id = 'later'",
         ).fetchone()
     assert row == (None, '{"model":"test"}')
 

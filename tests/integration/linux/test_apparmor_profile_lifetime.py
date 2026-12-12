@@ -89,7 +89,9 @@ def test_foreign_process_can_enter_and_outlive_removed_profile():
             if process.poll() is not None:
                 raise RuntimeError("Foreign profile test process exited before attachment.")
             if current.read_text(encoding="ascii").strip() in _qualified_labels(
-                namespace, profile, enforcing=True
+                namespace,
+                profile,
+                enforcing=True,
             ):
                 break
             time.sleep(0.01)
@@ -104,7 +106,9 @@ def test_foreign_process_can_enter_and_outlive_removed_profile():
             timeout=10,
         )
         assert current.read_text(encoding="ascii").strip() in _qualified_labels(
-            namespace, "unconfined", enforcing=False
+            namespace,
+            "unconfined",
+            enforcing=False,
         )
         assert process.poll() is None
     finally:
@@ -191,7 +195,9 @@ def test_removal_unconfines_process_entering_from_another_enforcing_profile():
             if process.poll() is not None:
                 raise RuntimeError("Confined profile test process exited before attachment.")
             if current.read_text(encoding="ascii").strip() in _qualified_labels(
-                namespace, target, enforcing=True
+                namespace,
+                target,
+                enforcing=True,
             ):
                 break
             time.sleep(0.01)
@@ -206,7 +212,9 @@ def test_removal_unconfines_process_entering_from_another_enforcing_profile():
             timeout=10,
         )
         assert current.read_text(encoding="ascii").strip() in _qualified_labels(
-            namespace, "unconfined", enforcing=False
+            namespace,
+            "unconfined",
+            enforcing=False,
         )
         assert process.poll() is None
     finally:
@@ -226,7 +234,9 @@ def test_removal_unconfines_process_entering_from_another_enforcing_profile():
                     )
             finally:
                 subprocess.run(
-                    ["/usr/bin/sudo", "-n", "rmdir", str(directory)], check=True, timeout=10
+                    ["/usr/bin/sudo", "-n", "rmdir", str(directory)],
+                    check=True,
+                    timeout=10,
                 )
 
 

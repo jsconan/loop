@@ -177,7 +177,8 @@ class ModelSelection:
         """
         context_window = await backend.get_context_window_async(model)
         return ModelAssignment(
-            model=model, context_window=cls._normalize_context_window(context_window)
+            model=model,
+            context_window=cls._normalize_context_window(context_window),
         )
 
     @staticmethod
@@ -263,7 +264,7 @@ class ModelSelection:
         pending = asyncio.ensure_future(
             self._async_blocking_runner(self._on_select, model)
             if self._async_blocking_runner is not None
-            else run_in_worker_async(self._on_select, model)
+            else run_in_worker_async(self._on_select, model),
         )
         try:
             await asyncio.shield(pending)
@@ -283,7 +284,7 @@ class ModelSelection:
                 failure = pending.exception()
             if failure is not None:
                 cancellation.add_note(
-                    f"Model preference writer also stopped with {type(failure).__name__}."
+                    f"Model preference writer also stopped with {type(failure).__name__}.",
                 )
                 raise
             return cancellation
@@ -386,13 +387,14 @@ class ModelSelection:
                 break
             interaction.warning(
                 f"Model '{selection}' was already unavailable; the same "
-                "failure is likely to re-occur unless the backend is updated."
+                "failure is likely to re-occur unless the backend is updated.",
             )
             if getattr(interaction, "yolo", False):
                 interaction.warning("Select a different model to continue recovery.")
                 return False
             confirmed = interaction.confirm(
-                "Continue with this model, or select a different one?", default=True
+                "Continue with this model, or select a different one?",
+                default=True,
             )
             if confirmed is True:
                 break
@@ -448,7 +450,7 @@ class ModelSelection:
                 break
             interaction.warning(
                 f"Model '{selection}' was already unavailable; the same "
-                "failure is likely to re-occur unless the backend is updated."
+                "failure is likely to re-occur unless the backend is updated.",
             )
             if getattr(interaction, "yolo", False):
                 interaction.warning("Select a different model to continue recovery.")

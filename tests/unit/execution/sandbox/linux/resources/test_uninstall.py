@@ -40,7 +40,10 @@ def export(tmp_path, monkeypatch):
         """Isolate root ownership and canonical protected ancestry for disposable real files."""
         info = real(path)
         return SimpleNamespace(
-            st_uid=0, st_mode=info.st_mode & ~0o6022, st_nlink=info.st_nlink, st_size=info.st_size
+            st_uid=0,
+            st_mode=info.st_mode & ~0o6022,
+            st_nlink=info.st_nlink,
+            st_size=info.st_size,
         )
 
     monkeypatch.setattr(Path, "lstat", details)

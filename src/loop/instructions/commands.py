@@ -134,7 +134,7 @@ class SkillCommands:
         if action == "deactivate-all":
             if name is not None:
                 raise CommandArgumentError(
-                    "The deactivate-all action does not accept a skill name."
+                    "The deactivate-all action does not accept a skill name.",
                 )
             self._deactivate_all(context)
             return

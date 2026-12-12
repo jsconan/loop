@@ -44,7 +44,9 @@ def test_compiler_preserves_native_binary_output():
     expected = subprocess.run(arguments, check=True, **options).stdout
     if expected[:1] == b"\x01" and expected[2:12] == b"\0" * 6 + b"\x28\xb5\x2f\xfd":
         expected = subprocess.run(
-            [*arguments, "--zstd-compress-level=0"], check=True, **options
+            [*arguments, "--zstd-compress-level=0"],
+            check=True,
+            **options,
         ).stdout
     assert compile_policy_source(source, time.monotonic() + 5) == expected
 

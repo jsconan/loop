@@ -125,7 +125,9 @@ def agent_runner(
         ("record_run_async", "record_run"),
     ):
         setattr(
-            session_manager, async_name, AsyncMock(side_effect=getattr(session_manager, sync_name))
+            session_manager,
+            async_name,
+            AsyncMock(side_effect=getattr(session_manager, sync_name)),
         )
     session_manager.messages = []
     session_manager.model_context = []
@@ -135,7 +137,7 @@ def agent_runner(
     session_manager.commit_model_window_async = AsyncMock()
     session_manager.session = Session()
     session_manager.add_response.side_effect = lambda response: session_manager.session.add_message(
-        response.model_copy(update={"metrics": response.metrics or ResponseMetrics()})
+        response.model_copy(update={"metrics": response.metrics or ResponseMetrics()}),
     )
     run = SimpleNamespace(run_id="run-id", started_at=utc_now())
 
@@ -148,7 +150,7 @@ def agent_runner(
                     created_at=run.started_at,
                     run_id=run.run_id,
                     started_at=run.started_at,
-                )
+                ),
             )
         return run
 
@@ -156,14 +158,14 @@ def agent_runner(
     session_manager.begin_run_async = AsyncMock(side_effect=begin_run)
     session_manager.retry_pending = False
     session_manager.record_run_failure = Mock(
-        side_effect=session_manager.session.record_run_failure
+        side_effect=session_manager.session.record_run_failure,
     )
     session_manager.record_run_failure_async = AsyncMock(
-        side_effect=session_manager.session.record_run_failure
+        side_effect=session_manager.session.record_run_failure,
     )
     session_manager.begin_run_retry = Mock(side_effect=session_manager.session.begin_run_retry)
     session_manager.begin_run_retry_async = AsyncMock(
-        side_effect=session_manager.session.begin_run_retry
+        side_effect=session_manager.session.begin_run_retry,
     )
     session_manager.model = None
     session_manager.tokens = 0
@@ -297,8 +299,9 @@ def file_runner(tmp_path, backend, *, registry=None, sessions=None, run_control=
     instructions = InstructionsManager()
     instructions.set_runtime_environment(
         RuntimeEnvironment(
-            working_directory=tmp_path, temporary_directory=sessions.temporary_directory
-        )
+            working_directory=tmp_path,
+            temporary_directory=sessions.temporary_directory,
+        ),
     )
     permissions = PermissionManager(tmp_path, interaction=interaction)
     permissions.bind_temporary_directory(sessions.temporary_directory)
@@ -677,7 +680,7 @@ def test_runner_normalizes_optional_capability_null_spellings_in_one_call(tmp_pa
                 "write_roots": spelling,
                 "executable_grant": spelling,
                 "egress_origins": spelling,
-            }
+            },
         ),
     )
     model = Mock()
@@ -723,7 +726,7 @@ def test_runner_executes_reused_provider_id_in_distinct_responses(tmp_path, monk
                 {
                     "command": command,
                     "wait_seconds": 1,
-                }
+                },
             ),
         )
         for command in ("printf first", "printf second")
@@ -739,8 +742,9 @@ def test_runner_executes_reused_provider_id_in_distinct_responses(tmp_path, monk
     runner.permission_manager.bind_temporary_directory(sessions.temporary_directory)
     runner.instructions_manager.set_runtime_environment(
         RuntimeEnvironment(
-            working_directory=tmp_path, temporary_directory=sessions.temporary_directory
-        )
+            working_directory=tmp_path,
+            temporary_directory=sessions.temporary_directory,
+        ),
     )
 
     class Worker:
@@ -773,7 +777,8 @@ def test_runner_executes_reused_provider_id_in_distinct_responses(tmp_path, monk
 
 @pytest.mark.parametrize("exit_code", [126, 127])
 def test_runner_reports_executable_failure_without_replaying_or_extra_tool_calls(
-    tmp_path, exit_code
+    tmp_path,
+    exit_code,
 ):
     """A completed failure returns its uncertainty in the original tool result."""
     native = Mock()
@@ -838,7 +843,9 @@ def test_runner_discovers_managed_executable_without_extra_turns(tmp_path, monke
     native.managed_tool_root.return_value = True
     native.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     call = ToolCall(
-        call_id="command", name="run_command", arguments=json.dumps({"command": command})
+        call_id="command",
+        name="run_command",
+        arguments=json.dumps({"command": command}),
     )
     model = Mock()
     model.get_response.side_effect = [model_calls(call), [ResponseCompleted(answer="done")]]
@@ -896,7 +903,9 @@ def test_runner_discovers_managed_executable_without_extra_turns(tmp_path, monke
     ],
 )
 def test_runner_executes_scoped_executable_in_the_original_call(
-    shebang_root, monkeypatch, selection
+    shebang_root,
+    monkeypatch,
+    selection,
 ):
     """Scoped aliases and off-PATH interpreters need one tool call and no extra model response."""
     tmp_path = shebang_root
@@ -916,7 +925,7 @@ def test_runner_executes_scoped_executable_in_the_original_call(
     alias = links / "alias"
     alias.symlink_to(installation, target_is_directory=True)
     (lookup / "fixture-task").symlink_to(
-        executable if selection == "identified-file" else alias / executable.name
+        executable if selection == "identified-file" else alias / executable.name,
     )
     launcher = workspace / ("launcher with space" if selection == "quoted" else "launcher")
     launcher.write_text(
@@ -1006,7 +1015,7 @@ def test_runner_executes_scoped_executable_in_the_original_call(
                 "literal-chain",
                 "quoted",
             }
-            else lookup
+            else lookup,
         ),
     )
     monkeypatch.setattr(
@@ -1089,7 +1098,7 @@ def test_runner_executes_scoped_executable_in_the_original_call(
                     "literal-chain",
                 }
                 else {"read_roots": [str(extra if selection == "extra" else installation)]}
-            )
+            ),
         ),
     )
     model = Mock()
@@ -1124,7 +1133,9 @@ def test_runner_executes_scoped_executable_in_the_original_call(
 
 @pytest.mark.parametrize("selection", ["project", "direct", "script"])
 def test_runner_prepares_selected_runtime_without_an_extra_turn(
-    shebang_root, monkeypatch, selection
+    shebang_root,
+    monkeypatch,
+    selection,
 ):
     """One tool call combines a selected runtime scope and execution."""
     tmp_path = shebang_root
@@ -1176,7 +1187,7 @@ def test_runner_prepares_selected_runtime_without_an_extra_turn(
                     else "./fixture-task"
                 ),
                 **({"read_roots": [str(runtime)]} if selection == "project" else {}),
-            }
+            },
         ),
     )
     model = Mock()
@@ -1301,7 +1312,8 @@ def test_runner_waits_for_one_configured_command_without_an_extra_turn(tmp_path,
     runner.session_manager.add_user_message("Run the task")
 
     monkeypatch.setattr(
-        "loop.execution.coordinator.time", SimpleNamespace(monotonic=lambda: clock[0])
+        "loop.execution.coordinator.time",
+        SimpleNamespace(monotonic=lambda: clock[0]),
     )
     result = runner.run()
 
@@ -1373,7 +1385,10 @@ def test_runner_ignores_unidentified_runtime_metadata_in_the_original_call(tmp_p
     ],
 )
 def test_runner_rejects_stale_edits_and_delivers_reread_recovery(
-    tmp_path, tool, partial, same_batch
+    tmp_path,
+    tool,
+    partial,
+    same_batch,
 ):
     """User saves during slow inference survive until the model sees and reconciles them."""
     target = tmp_path / "file.txt"
@@ -1385,7 +1400,7 @@ def test_runner_rejects_stale_edits_and_delivers_reread_recovery(
             {
                 "path": "$WORKSPACE_ROOT/file.txt",
                 **({"max_lines": 1} if partial else {}),
-            }
+            },
         ),
     )
     reread = ToolCall(
@@ -1394,7 +1409,7 @@ def test_runner_rejects_stale_edits_and_delivers_reread_recovery(
         arguments=json.dumps(
             {
                 "path": "$WORKSPACE_ROOT/file.txt",
-            }
+            },
         ),
     )
     arguments = {"path": "$WORKSPACE_ROOT/file.txt"}
@@ -1404,7 +1419,7 @@ def test_runner_rejects_stale_edits_and_delivers_reread_recovery(
         else {
             "old_content": "anchor",
             "new_content": "model",
-        }
+        },
     )
     stale = ToolCall(call_id="stale", name=tool, arguments=json.dumps(arguments))
     fresh = ToolCall(
@@ -1414,7 +1429,7 @@ def test_runner_rejects_stale_edits_and_delivers_reread_recovery(
             {
                 **arguments,
                 **({"content": "model\nuser: new\n"} if tool == "write_text_file" else {}),
-            }
+            },
         ),
     )
     backend = Mock()
@@ -1500,7 +1515,10 @@ def test_stale_context_precedes_edit_anchor_validation(tmp_path, current):
 @pytest.mark.parametrize("attached", [False, True])
 @pytest.mark.parametrize("targeted", [False, True])
 def test_snapshot_visibility_uses_the_backend_prepared_reference(
-    tmp_path, monkeypatch, attached, targeted
+    tmp_path,
+    monkeypatch,
+    attached,
+    targeted,
 ):
     """Redacted sources reject whole rewrites while independently visible exact edits remain valid."""
     secret = "abcdefghijklmnop"
@@ -1541,13 +1559,17 @@ def test_snapshot_visibility_uses_the_backend_prepared_reference(
                     arguments=json.dumps(
                         {"path": "file.txt", "old_content": "keep", "new_content": "changed"}
                         if targeted
-                        else {"path": "file.txt", "content": "<redacted:secret>\nchanged\n"}
+                        else {"path": "file.txt", "content": "<redacted:secret>\nchanged\n"},
                     ),
-                )
+                ),
             ],
         ),
         SimpleNamespace(
-            status="completed", model="local-model", usage=None, output_text="done", output=[]
+            status="completed",
+            model="local-model",
+            usage=None,
+            output_text="done",
+            output=[],
         ),
     ]
     if targeted:
@@ -1565,7 +1587,7 @@ def test_snapshot_visibility_uses_the_backend_prepared_reference(
                         type="function_call",
                         status="completed",
                         arguments='{"path":"file.txt","start_line":2,"max_lines":1}',
-                    )
+                    ),
                 ],
             ),
             *sdk.responses.create.side_effect,
@@ -1585,7 +1607,7 @@ def test_snapshot_visibility_uses_the_backend_prepared_reference(
                         type="function_call",
                         status="completed",
                         arguments='{"path":"file.txt"}',
-                    )
+                    ),
                 ],
             ),
             *sdk.responses.create.side_effect,
@@ -1595,7 +1617,7 @@ def test_snapshot_visibility_uses_the_backend_prepared_reference(
     runner = file_runner(tmp_path, backend, sessions=sessions)
     runner.run()
     assert secret not in repr(
-        [call.kwargs["input"] for call in sdk.responses.create.call_args_list]
+        [call.kwargs["input"] for call in sdk.responses.create.call_args_list],
     )
     assert target.read_text(encoding="utf-8") == (
         content.replace("keep", "changed") if targeted else content
@@ -1627,7 +1649,7 @@ def test_shared_registry_does_not_share_file_observations_between_sessions(tmp_p
                 "path": "file.txt",
                 "old_content": "source",
                 "new_content": "changed",
-            }
+            },
         ),
     )
     first_backend = Mock()
@@ -1721,7 +1743,7 @@ def test_registered_file_aliases_preserve_read_and_successor_observations(tmp_pa
                 "path": "file.txt",
                 "old_content": "original",
                 "new_content": "first change",
-            }
+            },
         ),
     )
     second_edit = ToolCall(
@@ -1732,7 +1754,7 @@ def test_registered_file_aliases_preserve_read_and_successor_observations(tmp_pa
                 "path": "file.txt",
                 "old_content": "first change",
                 "new_content": "final change",
-            }
+            },
         ),
     )
     backend = Mock()
@@ -1770,7 +1792,9 @@ def test_resumed_attached_snapshots_retain_their_original_file_version(tmp_path)
     resumed = SessionManager(session=sessions.session.id, session_store=sessions.store)
     backend = Mock()
     edit = ToolCall(
-        call_id="edit", name="write_text_file", arguments='{"path":"file.txt","content":"model"}'
+        call_id="edit",
+        name="write_text_file",
+        arguments='{"path":"file.txt","content":"model"}',
     )
 
     def generate(**request):
@@ -1815,7 +1839,7 @@ def test_recovery_does_not_use_a_same_batch_reread_for_an_unexecuted_edit(tmp_pa
         arguments='{"path":"file.txt","content":"stale model content"}',
     )
     sessions.add_response(
-        Response(answer="", reasoning="", tool_calls=(reread, edit), items=(reread, edit))
+        Response(answer="", reasoning="", tool_calls=(reread, edit), items=(reread, edit)),
     )
     backend = Mock()
     backend.get_response.return_value = [ResponseCompleted(answer="done")]
@@ -1827,7 +1851,10 @@ def test_recovery_does_not_use_a_same_batch_reread_for_an_unexecuted_edit(tmp_pa
         permission_manager=runner.permission_manager,
     )
     sessions.add_tool_call(
-        call_id=reread.call_id, output=output, working_directory=str(tmp_path), active_skills=()
+        call_id=reread.call_id,
+        output=output,
+        working_directory=str(tmp_path),
+        active_skills=(),
     )
     runner.interaction.confirm.return_value = True
 
@@ -1844,7 +1871,8 @@ def test_recovery_does_not_use_a_same_batch_reread_for_an_unexecuted_edit(tmp_pa
 
 @pytest.mark.parametrize("prior_generation", [False, True])
 def test_persisted_recovery_preserves_deletion_receipt_delivery_boundaries(
-    tmp_path, prior_generation
+    tmp_path,
+    prior_generation,
 ):
     """Restarting a batch uses absence only when its warning preceded the recovered generation."""
     sessions = SessionManager()
@@ -1865,7 +1893,8 @@ def test_persisted_recovery_preserves_deletion_receipt_delivery_boundaries(
     backend.get_response.return_value = [ResponseCompleted(answer="done")]
     original = file_runner(tmp_path, backend, sessions=sessions)
     observations = FileObservations(
-        sessions.model_context, original.instructions_manager.virtual_paths
+        sessions.model_context,
+        original.instructions_manager.virtual_paths,
     )
     rejected, pending = (
         ToolCall(
@@ -1886,11 +1915,14 @@ def test_persisted_recovery_preserves_deletion_receipt_delivery_boundaries(
     )
     assert json.loads(output)["read_versions"] == {"$WORKSPACE_ROOT/file.txt": None}
     sessions.add_tool_call(
-        call_id=rejected.call_id, output=output, working_directory=str(tmp_path), active_skills=()
+        call_id=rejected.call_id,
+        output=output,
+        working_directory=str(tmp_path),
+        active_skills=(),
     )
     if prior_generation:
         sessions.add_response(
-            Response(answer="", reasoning="", tool_calls=(pending,), items=(pending,))
+            Response(answer="", reasoning="", tool_calls=(pending,), items=(pending,)),
         )
     resumed = SessionManager(session=sessions.session.id, session_store=sessions.store)
     runner = file_runner(tmp_path, backend, sessions=resumed)
@@ -1928,7 +1960,7 @@ def test_new_file_creation_does_not_require_a_prior_read(tmp_path, recovering):
     final = [ResponseCompleted(answer="done")]
     if recovering:
         sessions.add_response(
-            Response(answer="", reasoning="", tool_calls=(write,), items=(write,))
+            Response(answer="", reasoning="", tool_calls=(write,), items=(write,)),
         )
         backend.get_response.return_value = final
     else:
@@ -1967,7 +1999,9 @@ def test_user_deletion_during_generation_cannot_be_recreated_by_a_stale_write(tm
         ),
     )
     write = ToolCall(
-        call_id="write", name="write_text_file", arguments='{"path":"file.txt","content":"model"}'
+        call_id="write",
+        name="write_text_file",
+        arguments='{"path":"file.txt","content":"model"}',
     )
     backend = Mock()
 
@@ -2125,7 +2159,7 @@ def test_explicit_absence_or_own_deletion_allows_intentional_recreation(tmp_path
                         call_id="stale",
                         name="write_text_file",
                         arguments='{"path":"file.txt","content":"stale"}',
-                    )
+                    ),
                 )
             return (
                 model_calls(read)
@@ -2176,7 +2210,7 @@ def test_runner_rejects_owned_sessions_before_tool_execution():
     """A conflicting execution lease prevents model and side-effecting tool work."""
     call = ToolCall(call_id="call", name="mutate", arguments="{}")
     runner, sessions, _ = agent_runner(
-        responses=[Response(answer="", reasoning="", tool_calls=(call,), items=(call,))]
+        responses=[Response(answer="", reasoning="", tool_calls=(call,), items=(call,))],
     )
     sessions.execution.side_effect = SessionExecutionConflictError("already executing")
 
@@ -2210,7 +2244,10 @@ def test_runner_reconfigures_subsequent_runs():
 def test_runner_retries_one_detected_generation_loop_without_prompting():
     """A stopped looping response is retried once with recovery guidance."""
     error = BackendRepetitionError(
-        "looping", provider="test", operation="stream_response", response_started=True
+        "looping",
+        provider="test",
+        operation="stream_response",
+        response_started=True,
     )
     final = Response(answer="done", reasoning="")
     runner, _, interaction = agent_runner(responses=[error])
@@ -2225,7 +2262,7 @@ def test_runner_retries_one_detected_generation_loop_without_prompting():
     assert runner._query.call_args.args == ("repetition",)
     interaction.confirm.assert_not_called()
     interaction.warning.assert_called_once_with(
-        "The model response was stopped after repetitive output. Retrying once..."
+        "The model response was stopped after repetitive output. Retrying once...",
     )
 
 
@@ -2433,7 +2470,8 @@ def test_runner_preserves_interrupted_metrics_in_an_active_run():
     response = Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
     runner, sessions, _ = agent_runner(responses=[response])
     runner.agent.tools.call_with_timing.side_effect = ToolExecutionInterrupted(
-        '{"ok":true,"result":"confirmed"}', 0.25
+        '{"ok":true,"result":"confirmed"}',
+        0.25,
     )
 
     with pytest.raises(KeyboardInterrupt) as caught:
@@ -2471,7 +2509,7 @@ def test_repeated_interrupt_keeps_receipt_without_replaying_publication():
 
     assert caught.value.output == output
     assert caught.value.__notes__ == [
-        "Tool result publication may be incomplete; inspect recovery before retrying."
+        "Tool result publication may be incomplete; inspect recovery before retrying.",
     ]
     sessions.add_tool_call.assert_called_once()
 
@@ -2516,7 +2554,7 @@ def test_sync_interrupted_final_receipt_is_persisted_without_replay(tmp_path):
         assert effects == ["committed"]
         assert sessions.recovery_state.action == "query_model"
         assert [pending.status for pending in sessions.recovery_state.pending_calls] == [
-            "result_available"
+            "result_available",
         ]
     finally:
         registry.close()
@@ -2525,7 +2563,9 @@ def test_sync_interrupted_final_receipt_is_persisted_without_replay(tmp_path):
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("unknown_count", [1, 2])
 def test_yolo_new_message_continues_without_replaying_unknown_tool(
-    tmp_path, async_mode, unknown_count
+    tmp_path,
+    async_mode,
+    unknown_count,
 ):
     """A new user instruction sees the unknown outcome and can issue a fresh tool call."""
     sessions = SessionManager()
@@ -2549,7 +2589,9 @@ def test_yolo_new_message_continues_without_replaying_unknown_tool(
     fresh = ToolCall(call_id="new", name="inspect", arguments="{}")
     response = Response(answer="", reasoning="", tool_calls=(fresh,), items=(fresh,))
     final = Response(
-        answer="done", reasoning="", items=(Message(role="assistant", content="done"),)
+        answer="done",
+        reasoning="",
+        items=(Message(role="assistant", content="done"),),
     )
     responses = iter((response, final))
 
@@ -2557,7 +2599,7 @@ def test_yolo_new_message_continues_without_replaying_unknown_tool(
         """Require the nonblocking user notice before any new model request."""
         runner.interaction.warning.assert_called_once_with(
             "A previous tool may already have run; its outcome is unknown. "
-            "A new action may repeat its effects. The old call will not be replayed."
+            "A new action may repeat its effects. The old call will not be replayed.",
         )
         return next(responses)
 
@@ -2593,7 +2635,9 @@ def test_recovery_uses_saved_correction_without_replaying_unstarted_tools(tmp_pa
     backend = Mock()
     runner = file_runner(tmp_path, backend, sessions=restored)
     final = Response(
-        answer="listed", reasoning="", items=(Message(role="assistant", content="listed"),)
+        answer="listed",
+        reasoning="",
+        items=(Message(role="assistant", content="listed"),),
     )
     if async_mode:
         runner.query_async = AsyncMock(return_value=final)
@@ -2618,7 +2662,8 @@ def test_steering_after_pause_prevents_an_approved_tool_from_starting(async_mode
     response = Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
     runner, sessions, _interaction = agent_runner(responses=[response], run_control=control)
     sessions.recovery_state = SessionRecoveryState(
-        action="execute_tools", pending_calls=(PendingToolCall(call=call, status="not_started"),)
+        action="execute_tools",
+        pending_calls=(PendingToolCall(call=call, status="not_started"),),
     )
 
     def approve(**kwargs):
@@ -2776,7 +2821,11 @@ def test_runner_retries_an_uncertain_tool_only_after_explicit_approval(name):
 @pytest.mark.parametrize("change_at", ["confirmation", "dispatch", "persistence"])
 @pytest.mark.parametrize("disable_again", [False, True])
 def test_uncertain_retry_rejects_changed_yolo_generation(
-    tmp_path, monkeypatch, async_mode, change_at, disable_again
+    tmp_path,
+    monkeypatch,
+    async_mode,
+    change_at,
+    disable_again,
 ):
     """A changed automatic-decision generation cannot admit an uncertain tool retry."""
     runner, sessions, _ = agent_runner(responses=[])
@@ -2852,7 +2901,9 @@ def test_uncertain_retry_rejects_changed_yolo_generation(
 
 @pytest.mark.parametrize("async_mode", [False, True])
 def test_uncertain_retry_policy_change_keeps_real_tool_unexecuted(
-    tmp_path, monkeypatch, async_mode
+    tmp_path,
+    monkeypatch,
+    async_mode,
 ):
     """A policy change during durable admission leaves a real tool outcome unresolved."""
     effects = []
@@ -3017,7 +3068,10 @@ def test_uncertain_retry_rechecks_policy_in_async_tool_worker(tmp_path, monkeypa
 @pytest.mark.parametrize("failure", ["saturated", "closed"])
 @pytest.mark.parametrize("activate_yolo", [False, True])
 def test_uncertain_retry_without_worker_admission_preserves_unknown(
-    tmp_path, monkeypatch, failure, activate_yolo
+    tmp_path,
+    monkeypatch,
+    failure,
+    activate_yolo,
 ):
     """Worker refusal after durable intent cannot settle an earlier unknown outcome."""
     release = Event()
@@ -3073,8 +3127,10 @@ def test_uncertain_retry_without_worker_admission_preserves_unknown(
                 tasks.extend(
                     asyncio.create_task(
                         registry.call_with_timing_async(
-                            "occupy", "{}", execution_started=blocker_started
-                        )
+                            "occupy",
+                            "{}",
+                            execution_started=blocker_started,
+                        ),
                     )
                     for _ in range(8)
                 )
@@ -3106,7 +3162,10 @@ def test_uncertain_retry_without_worker_admission_preserves_unknown(
 
 @pytest.mark.parametrize("activate_yolo", [False, True])
 def test_uncertain_coroutine_retry_with_closed_runner_preserves_unknown(
-    tmp_path, monkeypatch, caplog, activate_yolo
+    tmp_path,
+    monkeypatch,
+    caplog,
+    activate_yolo,
 ):
     """Coroutine scheduling failure after durable intent leaves the prior outcome unknown."""
     effects = []
@@ -3173,7 +3232,9 @@ def test_admitted_uncertain_retry_publishes_the_new_result(tmp_path, async_mode)
     runner = file_runner(tmp_path, Mock(), registry=registry, sessions=restored)
     runner.interaction.confirm.return_value = True
     final = Response(
-        answer="done", reasoning="", items=(Message(role="assistant", content="done"),)
+        answer="done",
+        reasoning="",
+        items=(Message(role="assistant", content="done"),),
     )
     try:
         if async_mode:
@@ -3238,7 +3299,11 @@ def test_uncertain_retry_preserves_policy_check_failures(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("activate_yolo", [False, True])
 @pytest.mark.parametrize("failure", ["unavailable", "invalid", "planning", "denied"])
 def test_unstarted_retry_leaves_earlier_unknown_outcome_pending(
-    tmp_path, monkeypatch, async_mode, activate_yolo, failure
+    tmp_path,
+    monkeypatch,
+    async_mode,
+    activate_yolo,
+    failure,
 ):
     """A failed retry cannot replace an earlier unknown outcome or trigger a model query."""
     effects = []
@@ -3253,7 +3318,8 @@ def test_unstarted_retry_leaves_earlier_unknown_outcome_pending(
         raise ValueError("synthetic planning failure")
 
     registration = ToolRegistration(
-        effect, operation_planner=fail_plan if failure == "planning" else None
+        effect,
+        operation_planner=fail_plan if failure == "planning" else None,
     )
     registry = ToolRegistry([registration])
     trace = Mock()
@@ -3283,10 +3349,14 @@ def test_unstarted_retry_leaves_earlier_unknown_outcome_pending(
     if failure == "denied":
         denial = SimpleNamespace(reason="synthetic policy denial")
         monkeypatch.setattr(
-            runner.permission_manager, "check_boundaries", Mock(return_value=denial)
+            runner.permission_manager,
+            "check_boundaries",
+            Mock(return_value=denial),
         )
         monkeypatch.setattr(
-            runner.permission_manager, "check_boundaries_async", AsyncMock(return_value=denial)
+            runner.permission_manager,
+            "check_boundaries_async",
+            AsyncMock(return_value=denial),
         )
     try:
         if async_mode:
@@ -3326,7 +3396,9 @@ def test_unstarted_retry_leaves_earlier_unknown_outcome_pending(
 
 @pytest.mark.parametrize("async_mode", [False, True])
 def test_yolo_activation_during_unsuperseded_recovery_stays_pending(
-    tmp_path, monkeypatch, async_mode
+    tmp_path,
+    monkeypatch,
+    async_mode,
 ):
     """A live YOLO change cannot resume an old request after an unknown outcome."""
     sessions = SessionManager()
@@ -3346,7 +3418,9 @@ def test_yolo_activation_during_unsuperseded_recovery_stays_pending(
         return snapshot()
 
     monkeypatch.setattr(
-        runner.permission_manager, "recovery_retry_generation", enable_then_snapshot
+        runner.permission_manager,
+        "recovery_retry_generation",
+        enable_then_snapshot,
     )
     if async_mode:
         interaction = MagicMock(spec=ConsoleInteraction)
@@ -3394,7 +3468,7 @@ def test_runner_cancels_when_response_recovery_is_exhausted():
 def test_runner_reports_and_cancels_on_a_request_preparation_failure():
     """A request that cannot be prepared, such as an oversized instruction chain, is reported."""
     runner, sessions, interaction = agent_runner(
-        instructions_manager=InstructionsManager(project_instructions="required", max_bytes=1)
+        instructions_manager=InstructionsManager(project_instructions="required", max_bytes=1),
     )
 
     result = runner.run()
@@ -3470,7 +3544,7 @@ def test_runner_stops_repeated_tool_calls_at_the_safety_limit():
     assert runner.handle_tool_calls.call_count == 2
     sessions.record_run.assert_called_once()
     interaction.warning.assert_called_once_with(
-        "Agent stopped after reaching the 2-turn safety limit."
+        "Agent stopped after reaching the 2-turn safety limit.",
     )
 
 
@@ -3508,7 +3582,9 @@ def test_runner_does_not_present_partial_usage_as_an_exact_aggregate():
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_run_totals_include_operations_saved_before_a_cold_stop(
-    tmp_path, monkeypatch, asynchronous
+    tmp_path,
+    monkeypatch,
+    asynchronous,
 ):
     """Reopening a stopped run includes each saved request and tool exactly once in final totals."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
@@ -3556,7 +3632,9 @@ def test_run_totals_include_operations_saved_before_a_cold_stop(
     assert stopped.metrics.tool_duration_seconds == 0.25
     started = sessions.session.active_run
     reopened = SessionManager(
-        session=sessions.session.id, session_store=store, workspace_id="workspace"
+        session=sessions.session.id,
+        session_store=store,
+        workspace_id="workspace",
     )
     assert not any(isinstance(event, RunCompletedEvent) for event in reopened.session.events)
     runner = file_runner(tmp_path, backend, sessions=reopened)
@@ -3573,7 +3651,10 @@ def test_run_totals_include_operations_saved_before_a_cold_stop(
     assert [call.usage for call in metrics.model_calls] == [first_usage, second_usage]
     assert [call.model for call in metrics.model_calls] == ["local-model", "local-model"]
     assert metrics.usage == Usage(
-        input_tokens=24, output_tokens=5, total_tokens=29, cached_tokens=5
+        input_tokens=24,
+        output_tokens=5,
+        total_tokens=29,
+        cached_tokens=5,
     )
     assert metrics.context_tokens == 16
     assert metrics.tools == stopped.metrics.tools
@@ -3602,7 +3683,8 @@ def test_runner_continues_after_max_turns_when_user_affirms():
     response_with_tools = Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
     response_without_tools = Response(answer="finished", reasoning="")
     runner, _, interaction = agent_runner(
-        responses=[response_with_tools, response_without_tools], max_turns=1
+        responses=[response_with_tools, response_without_tools],
+        max_turns=1,
     )
     interaction.confirm.return_value = True
     execution = ToolExecutionMetrics(name="echo", duration_seconds=0.5, succeeded=True)
@@ -3656,7 +3738,8 @@ def test_runner_declines_after_a_confirmed_safety_window():
     call = ToolCall(call_id="call", name="echo", arguments="{}")
     response = Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
     runner, sessions, interaction = agent_runner(
-        responses=[response, response, response, response], max_turns=2
+        responses=[response, response, response, response],
+        max_turns=2,
     )
     interaction.confirm.side_effect = [True, False]
     execution = ToolExecutionMetrics(name="echo", duration_seconds=0.1, succeeded=True)
@@ -3725,7 +3808,12 @@ def test_runner_queries_backend_asynchronously(tmp_path, streaming):
     [("text", True, 1.5), ("text", False, None), ("empty", True, None), ("tool", True, 4.0)],
 )
 def test_model_request_timing_uses_first_output_and_terminal_receipt(
-    tmp_path, monkeypatch, asynchronous, output, stream, first_output_seconds
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+    output,
+    stream,
+    first_output_seconds,
 ):
     """Empty stream events and work after terminal receipt do not inflate request timing."""
     backend = Mock()
@@ -3758,7 +3846,8 @@ def test_model_request_timing_uses_first_output_and_terminal_receipt(
 
     assert clock.now == 90.0
     assert response.metrics == ResponseMetrics(
-        duration_seconds=4.0, time_to_first_chunk_seconds=first_output_seconds
+        duration_seconds=4.0,
+        time_to_first_chunk_seconds=first_output_seconds,
     )
 
 
@@ -3781,7 +3870,7 @@ def test_runner_async_recovery_waits_with_async_confirmation_and_control(tmp_pat
                 response_started=True,
             ),
             completed,
-        ]
+        ],
     )
 
     result = asyncio.run(runner._query_with_recovery_async())
@@ -3837,7 +3926,7 @@ def test_runner_async_recovery_waits_without_a_run_control(tmp_path, monkeypatch
                 retry_after=3,
             ),
             completed,
-        ]
+        ],
     )
     sleep = AsyncMock()
     monkeypatch.setattr("loop.agent.runner.asyncio.sleep", sleep)
@@ -3846,7 +3935,8 @@ def test_runner_async_recovery_waits_without_a_run_control(tmp_path, monkeypatch
 
     assert result is completed
     interaction.confirm_async.assert_awaited_once_with(
-        "Retry the complete response after at least 3 seconds?", default=False
+        "Retry the complete response after at least 3 seconds?",
+        default=False,
     )
     interaction.confirm.assert_not_called()
     sleep.assert_awaited_once_with(3)
@@ -3863,7 +3953,9 @@ def test_runner_async_recovery_waits_without_a_run_control(tmp_path, monkeypatch
     ],
 )
 def test_runner_async_recovery_does_not_prompt_when_retry_is_unavailable(
-    tmp_path, error, prompt_enabled
+    tmp_path,
+    error,
+    prompt_enabled,
 ):
     """Non-recoverable errors and disabled prompting stop without retrying."""
     runner = file_runner(tmp_path, Mock())
@@ -3884,7 +3976,9 @@ def test_runner_async_recovery_does_not_prompt_when_retry_is_unavailable(
     [(None, False), (0, False)],
 )
 def test_runner_async_recovery_skips_zero_or_missing_retry_delays(
-    tmp_path, retry_after, response_started
+    tmp_path,
+    retry_after,
+    response_started,
 ):
     """A retry without a positive provider delay does not sleep or alter its prompt."""
     runner = file_runner(tmp_path, Mock())
@@ -3903,12 +3997,13 @@ def test_runner_async_recovery_skips_zero_or_missing_retry_delays(
                 response_started=response_started,
             ),
             completed,
-        ]
+        ],
     )
 
     assert asyncio.run(runner._query_with_recovery_async()) is completed
     interaction.confirm_async.assert_awaited_once_with(
-        "Retry the complete response?", default=False
+        "Retry the complete response?",
+        default=False,
     )
     interaction.confirm.assert_not_called()
 
@@ -3921,7 +4016,7 @@ def test_runner_async_recovery_retries_repetitive_output_once(tmp_path):
         side_effect=[
             BackendRepetitionError("repetition", provider="test", operation="query"),
             completed,
-        ]
+        ],
     )
 
     result = asyncio.run(runner._query_with_recovery_async())
@@ -3943,12 +4038,13 @@ def test_runner_async_recovery_preserves_a_recoverable_repetition_failure(tmp_pa
         side_effect=[
             BackendRepetitionError("repetition", provider="test", operation="query"),
             BackendRepetitionError("repetition again", provider="test", operation="query"),
-        ]
+        ],
     )
     with pytest.raises(AgentRunRecoveryRequired):
         asyncio.run(runner._query_with_recovery_async())
     interaction.confirm_async.assert_awaited_once_with(
-        "Retry the complete response?", default=False
+        "Retry the complete response?",
+        default=False,
     )
     interaction.confirm.assert_not_called()
 
@@ -4088,8 +4184,8 @@ def test_tool_interactions_include_the_model_call_operation_id(async_mode):
     if async_mode:
         asyncio.run(
             runner.handle_tool_calls_async(
-                Response(answer="", reasoning="", tool_calls=(tool_call,))
-            )
+                Response(answer="", reasoning="", tool_calls=(tool_call,)),
+            ),
         )
     else:
         runner.handle_tool_calls(Response(answer="", reasoning="", tool_calls=(tool_call,)))
@@ -4152,7 +4248,9 @@ def test_uncertain_tool_retry_prompt_carries_the_original_operation_id(async_mod
     [(False, "max_turns", 1), (True, "completed", 2), (object(), "max_turns", 1)],
 )
 def test_runner_run_async_applies_turn_limit_confirmation(
-    continue_run, expected_reason, expected_turns
+    continue_run,
+    expected_reason,
+    expected_turns,
 ):
     """Async runs preserve the turn safety prompt and its continuation decision."""
     call = ToolCall(call_id="call", name="echo", arguments="{}")
@@ -4173,7 +4271,7 @@ def test_runner_run_async_applies_turn_limit_confirmation(
         interaction.warning.assert_not_called()
     else:
         interaction.warning.assert_called_once_with(
-            "Agent stopped after reaching the 1-turn safety limit."
+            "Agent stopped after reaching the 1-turn safety limit.",
         )
 
 
@@ -4263,7 +4361,8 @@ def test_async_steering_finishes_current_work_and_resolves_unstarted_calls(durin
         action="resolve_uncertain_tools",
         pending_calls=(
             PendingToolCall(
-                call=first, status="result_available" if during_tool else "not_started"
+                call=first,
+                status="result_available" if during_tool else "not_started",
             ),
             PendingToolCall(call=second, status="not_started"),
         ),
@@ -4329,7 +4428,8 @@ def test_sync_steering_finishes_current_work_and_resolves_unstarted_calls(during
         action="resolve_uncertain_tools",
         pending_calls=(
             PendingToolCall(
-                call=first, status="result_available" if during_tool else "not_started"
+                call=first,
+                status="result_available" if during_tool else "not_started",
             ),
             PendingToolCall(call=second, status="not_started"),
         ),
@@ -4438,7 +4538,8 @@ def test_withdrawal_after_steering_checkpoint_keeps_its_stop_reason(async_mode):
     response = Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
     runner, sessions, _ = agent_runner(run_control=control)
     sessions.recovery_state = SessionRecoveryState(
-        action="execute_tools", pending_calls=(PendingToolCall(call=call, status="not_started"),)
+        action="execute_tools",
+        pending_calls=(PendingToolCall(call=call, status="not_started"),),
     )
     commit = control.commit_steering
 
@@ -4503,7 +4604,13 @@ def test_runner_run_async_resolves_recovery_before_querying():
 )
 @pytest.mark.parametrize("name", ["effect", "run_command"])
 def test_async_recovery_preserves_unknown_outcome_and_pending_boundaries(
-    monkeypatch, status, approval, expected_execution, expected_present, expected_skip, name
+    monkeypatch,
+    status,
+    approval,
+    expected_execution,
+    expected_present,
+    expected_skip,
+    name,
 ):
     """Async recovery retries only after approval and preserves already available results."""
     runner, _sessions, _interaction = agent_runner()
@@ -4542,7 +4649,7 @@ def test_async_recovery_resolves_observation_paths_in_a_worker(tmp_path, monkeyp
         version=content_digest("snapshot"),
     )
     runner._session_manager.model_context_async = AsyncMock(
-        return_value=[Message(role="user", content="Review", context=(reference,))]
+        return_value=[Message(role="user", content="Review", context=(reference,))],
     )
 
     async def run_blocking(function):
@@ -4561,7 +4668,7 @@ def test_async_recovery_resolves_observation_paths_in_a_worker(tmp_path, monkeyp
     monkeypatch.setattr(Path, "resolve", track_resolve)
 
     asyncio.run(
-        runner._recover_tools_async(SessionRecoveryState(action="resolve_uncertain_tools"), [])
+        runner._recover_tools_async(SessionRecoveryState(action="resolve_uncertain_tools"), []),
     )
 
     assert resolution_threads
@@ -4578,7 +4685,7 @@ def test_async_tool_results_update_file_observations_in_a_worker(tmp_path, monke
             "ok": True,
             "result": "done",
             "file_versions": {"$WORKSPACE_ROOT/source.txt": content_digest("snapshot")},
-        }
+        },
     )
     runner.agent.tools.call_with_timing_async = AsyncMock(return_value=(output, 0.1))
     owner_thread = get_ident()
@@ -4596,7 +4703,7 @@ def test_async_tool_results_update_file_observations_in_a_worker(tmp_path, monke
             call,
             instructions=runner._instructions_manager,
             present=False,
-        )
+        ),
     )
 
     assert result.succeeded
@@ -4635,7 +4742,7 @@ def test_async_tool_result_survives_observation_worker_capacity_errors(error, pe
                 call,
                 instructions=runner.instructions_manager,
                 present=False,
-            )
+            ),
         )
         assert result.succeeded
         sessions.add_tool_call_async.assert_awaited_once()
@@ -4646,7 +4753,7 @@ def test_async_tool_result_survives_observation_worker_capacity_errors(error, pe
                     call,
                     instructions=runner.instructions_manager,
                     present=False,
-                )
+                ),
             )
         sessions.add_tool_call_async.assert_not_awaited()
 
@@ -4660,7 +4767,10 @@ def test_async_tool_result_survives_observation_worker_capacity_errors(error, pe
     ],
 )
 def test_async_tool_execution_preserves_boundary_records_and_outcomes(
-    present, observe, output, succeeded
+    present,
+    observe,
+    output,
+    succeeded,
 ):
     """Async tool execution keeps start records, observations, and result metrics intact."""
     runner, sessions, interaction = agent_runner()
@@ -4675,7 +4785,7 @@ def test_async_tool_execution_preserves_boundary_records_and_outcomes(
             call,
             instructions=runner.instructions_manager,
             present=present,
-        )
+        ),
     )
 
     kwargs = runner.agent.tools.call_with_timing_async.await_args.kwargs
@@ -4756,8 +4866,8 @@ def test_handle_tool_calls_async_skips_empty_responses_and_owns_nonempty_executi
     assert (
         asyncio.run(
             runner.handle_tool_calls_async(
-                Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
-            )
+                Response(answer="", reasoning="", tool_calls=(call,), items=(call,)),
+            ),
         )
         == ()
     )
@@ -4880,7 +4990,7 @@ def test_recoverable_async_backend_failure_leaves_an_uncompleted_run():
     """Declining a recoverable backend retry leaves the run available to ``/retry``."""
     runner, sessions, interaction = agent_runner()
     runner.query_async = AsyncMock(
-        side_effect=BackendConnectionError("private failure", provider="test", operation="query")
+        side_effect=BackendConnectionError("private failure", provider="test", operation="query"),
     )
     runner._confirm_async = AsyncMock(return_value=False)
 
@@ -4935,7 +5045,9 @@ def test_recover_async_finalizes_or_reenters_query_boundary():
 
 @pytest.mark.parametrize("storage_failure", [False, True])
 def test_runner_async_query_closes_backend_stream_when_cancelled(
-    tmp_path, monkeypatch, storage_failure
+    tmp_path,
+    monkeypatch,
+    storage_failure,
 ):
     """Close cancelled streams and propagate setup errors without waiting for stream startup."""
     backend = Mock()
@@ -5045,7 +5157,7 @@ def test_controlled_async_run_cancels_stream_without_persisting_partial_response
         assert sessions.recovery_state.action == "query_model"
         if mode == "interrupt":
             runner.interaction.info.assert_called_once_with(
-                "Run interrupted; the conversation remains open."
+                "Run interrupted; the conversation remains open.",
             )
 
 
@@ -5117,7 +5229,10 @@ def test_wait_for_worker_event_observes_early_settlement(outcome):
 )
 @pytest.mark.parametrize("successful", [False, True])
 def test_async_cancellation_persists_a_settled_sync_tool_receipt(
-    tmp_path, mode, successful, previous_batch
+    tmp_path,
+    mode,
+    successful,
+    previous_batch,
 ):
     """Interrupted effects retain exact receipts and ordered metrics across completed batches."""
     control = RunControl()
@@ -5160,7 +5275,11 @@ def test_async_cancellation_persists_a_settled_sync_tool_receipt(
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
     sessions = SessionManager(session_store=store, workspace_id="workspace")
     runner = file_runner(
-        tmp_path, backend, registry=registry, sessions=sessions, run_control=control
+        tmp_path,
+        backend,
+        registry=registry,
+        sessions=sessions,
+        run_control=control,
     )
     runner.compaction.compact_if_needed_async = AsyncMock(return_value=False)
     sessions.add_user_message("perform effects")
@@ -5284,7 +5403,11 @@ def test_async_cancellation_persists_a_settled_sync_tool_receipt(
     ],
 )
 def test_cancellation_settles_returned_owner_loop_work_before_the_run_ends(
-    tmp_path, monkeypatch, mode, kind, after_return
+    tmp_path,
+    monkeypatch,
+    mode,
+    kind,
+    after_return,
 ):
     """Returned tasks and futures settle under repeated cancellation and retain known receipts."""
     control = RunControl()
@@ -5354,7 +5477,11 @@ def test_cancellation_settles_returned_owner_loop_work_before_the_run_ends(
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
     sessions = SessionManager(session_store=store, workspace_id="workspace")
     runner = file_runner(
-        tmp_path, backend, registry=registry, sessions=sessions, run_control=control
+        tmp_path,
+        backend,
+        registry=registry,
+        sessions=sessions,
+        run_control=control,
     )
     runner.compaction.compact_if_needed_async = AsyncMock(return_value=False)
     sessions.add_user_message("perform effects")
@@ -5624,8 +5751,11 @@ def test_controlled_retry_wait_is_cancellable(caplog):
     runner, _sessions, interaction = agent_runner(
         responses=[
             BackendConnectionError(
-                "private failure", provider="test", operation="query", retry_after=2.5
-            )
+                "private failure",
+                provider="test",
+                operation="query",
+                retry_after=2.5,
+            ),
         ],
         run_control=control,
     )
@@ -5636,7 +5766,7 @@ def test_controlled_retry_wait_is_cancellable(caplog):
 
     control.wait.assert_called_once_with(2.5)
     assert [getattr(record, "error.type", None) for record in caplog.records] == [
-        "backend.request_failed"
+        "backend.request_failed",
     ]
     assert "private failure" not in caplog.text
 
@@ -5808,7 +5938,8 @@ def test_async_cold_stop_preserves_the_durable_run_and_does_not_cancel_stream(tm
 
 
 def test_interruption_preserves_settled_tool_results_and_cancels_remaining_calls(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """A completed effect is saved once; later calls receive cancellation results and never run."""
     control = RunControl()
@@ -5816,7 +5947,9 @@ def test_interruption_preserves_settled_tool_results_and_cancels_remaining_calls
     target.write_text("original", encoding="utf-8")
     calls = tuple(
         ToolCall(
-            call_id=name, name="read_text_file", arguments='{"path":"$WORKSPACE_ROOT/file.txt"}'
+            call_id=name,
+            name="read_text_file",
+            arguments='{"path":"$WORKSPACE_ROOT/file.txt"}',
         )
         for name in ("first", "second")
     )

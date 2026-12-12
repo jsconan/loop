@@ -134,7 +134,7 @@ def main() -> None:
             filename = _field(stanza, "Filename")
             package = _fetch(filename)
             if len(package) != int(_field(stanza, "Size")) or hashlib.sha512(
-                package
+                package,
             ).hexdigest() != _field(stanza, "SHA512"):
                 raise ValueError("Ubuntu Bubblewrap package changed.")
             archive_path = root / f"bubblewrap-{arch}.deb"
@@ -156,7 +156,8 @@ def main() -> None:
             }
         DESTINATION.mkdir(parents=True, exist_ok=True)
         (DESTINATION / "provenance.json").write_text(
-            json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+            json.dumps(manifest, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
         )
 
 

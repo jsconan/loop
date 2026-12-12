@@ -38,7 +38,7 @@ def test_opening_is_deduplicated_when_it_also_belongs_to_recent_tail():
             Message(role="user", content="First addition"),
             Message(role="assistant", content="Settled"),
             Message(role="user", content="Active"),
-        ]
+        ],
     )
     retained = RetainedContext.candidates(session, 1000)[0]
     assert retained.coverage.opening == ()
@@ -71,7 +71,7 @@ def test_opening_excess_remains_in_the_middle_when_recent_content_needs_room():
             Message(role="user", content="x" * 5000),
             Message(role="assistant", content="settled"),
             Message(role="user", content="active"),
-        ]
+        ],
     )
     retained = RetainedContext.candidates(session, 100)[0]
     assert retained.coverage.opening == ()
@@ -91,7 +91,7 @@ def test_long_first_turn_pins_consecutive_user_additions_before_remaining_rounds
             ToolResult(call_id="same", output="paired output"),
             ToolCall(call_id="next", name="next", arguments="{}"),
             ToolResult(call_id="next", output="later output"),
-        ]
+        ],
     )
     retained = RetainedContext.candidates(session, 500)[0]
     assert retained.coverage.opening == ()
@@ -118,7 +118,7 @@ def test_recent_turn_boundary_cannot_drop_the_call_for_a_later_result():
             ToolResult(call_id="first", output="done"),
             Message(role="assistant", content="finished"),
             Message(role="user", content="active"),
-        ]
+        ],
     )
     retained = RetainedContext.candidates(session, 600)[0]
     assert retained.coverage.tail == tuple(range(len(session.messages)))

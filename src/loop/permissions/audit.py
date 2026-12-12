@@ -100,7 +100,7 @@ class SQLitePermissionAudit:
                             record = json.loads(line)
                         except json.JSONDecodeError as error:
                             raise ValueError(
-                                f"Malformed legacy audit record at line {line_number}."
+                                f"Malformed legacy audit record at line {line_number}.",
                             ) from error
                         identity = record.get("record_id") or sha256_digest(line)
                         cursor = connection.execute(
@@ -224,10 +224,10 @@ class SQLitePermissionAudit:
                         payload_json TEXT NOT NULL,
                         schema_version INTEGER NOT NULL
                     )
-                    """
+                    """,
                 )
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS permission_audit_workspace_time "
-                    "ON permission_audit_records(workspace_id, timestamp_ns)"
+                    "ON permission_audit_records(workspace_id, timestamp_ns)",
                 )
         self.path.chmod(constants.PRIVATE_FILE_MODE)

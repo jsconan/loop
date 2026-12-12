@@ -121,7 +121,7 @@ def pytest_sessionstart(session):
         os.path.lexists(store.directory) or os.path.lexists(store.expectation_path)
     ):
         raise pytest.UsageError(
-            "An administrator policy is present. Use a disposable test host with owned policy data."
+            "An administrator policy is present. Use a disposable test host with owned policy data.",
         )
 
 
@@ -138,7 +138,7 @@ def pytest_collection_finish():
         except (module.CoverageException, OSError) as error:
             raise pytest.UsageError(
                 "Coverage output is unavailable. Set COVERAGE_FILE to a file in a writable "
-                f"directory before starting the tests. {error}"
+                f"directory before starting the tests. {error}",
             ) from error
 
 
@@ -197,7 +197,7 @@ def _validate_scratch_root(root):
     except (OSError, ValueError) as error:
         pytest.fail(
             "Test scratch root must be an existing directory owned by the user with mode 0700 "
-            f"and no extended access list: {error}"
+            f"and no extended access list: {error}",
         )
 
 

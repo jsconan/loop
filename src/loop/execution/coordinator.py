@@ -80,14 +80,18 @@ def command_deadline(timeout: float, preparation_seconds: float = 0) -> float:
     if not is_finite_deadline(deadline):
         raise ValueError("Renewed command deadline must be finite.")
     if preparation_seconds and abs((deadline - timeout) - preparation_deadline) > max(
-        math.ulp(preparation_deadline), get_clock_info("monotonic").resolution
+        math.ulp(preparation_deadline),
+        get_clock_info("monotonic").resolution,
     ):
         raise ValueError("Renewed command deadline cannot represent the preparation budget.")
     return deadline
 
 
 def _renew_command_deadline(
-    request: SandboxRequest, timeout: float | None, *, preparation_seconds: float = 0
+    request: SandboxRequest,
+    timeout: float | None,
+    *,
+    preparation_seconds: float = 0,
 ) -> SandboxRequest:
     """Renew an approved request's budget without admitting an overflowed deadline."""
     if timeout is None:
@@ -409,7 +413,8 @@ class CommandExecutionCoordinator:
             return CommandAttempt(None, None)
         elif time.monotonic() >= request.deadline:
             result = CommandProcessResult(
-                SandboxOutcome.TIMED_OUT, detail="Command deadline expired before launch."
+                SandboxOutcome.TIMED_OUT,
+                detail="Command deadline expired before launch.",
             )
         elif (
             cancellation_event is not None
@@ -422,11 +427,13 @@ class CommandExecutionCoordinator:
             result = prelaunch_failure
         elif len(approved_revision) != 1:
             result = CommandProcessResult(
-                SandboxOutcome.INVALID, detail="Approved policy revision is unavailable."
+                SandboxOutcome.INVALID,
+                detail="Approved policy revision is unavailable.",
             )
         elif not self._permissions.sandbox_policy_revision_current(approved_revision[0]):
             result = CommandProcessResult(
-                SandboxOutcome.STALE, detail="Permission policy changed before launch."
+                SandboxOutcome.STALE,
+                detail="Permission policy changed before launch.",
             )
         else:
             admission = on_admitted() if on_admitted is not None else None
@@ -448,7 +455,8 @@ class CommandExecutionCoordinator:
                 with admit(request, approved_revision[0], cancellation) as bound:
                     if bound is None:
                         result = CommandProcessResult(
-                            SandboxOutcome.STALE, detail="Permission policy changed before launch."
+                            SandboxOutcome.STALE,
+                            detail="Permission policy changed before launch.",
                         )
                     else:
                         try:
@@ -658,7 +666,9 @@ class CommandExecutionCoordinator:
                 source="yolo_requires_separate_explicit_request",
             )
             self._record_host_boundary(
-                "host_command.denied", offer, source="yolo_requires_separate_explicit_request"
+                "host_command.denied",
+                offer,
+                source="yolo_requires_separate_explicit_request",
             )
             return None
         if host_policy.decision is Decision.DENY:
@@ -722,7 +732,9 @@ class CommandExecutionCoordinator:
                 source="fresh_input_unavailable",
             )
             self._record_host_boundary(
-                "host_command.denied", offer, source="fresh_input_unavailable"
+                "host_command.denied",
+                offer,
+                source="fresh_input_unavailable",
             )
             return None
         else:
@@ -735,7 +747,7 @@ class CommandExecutionCoordinator:
                 self._interaction.info(
                     warning + f"\nWorking directory: {json.dumps(str(current_request.cwd))}"
                     if full
-                    else warning
+                    else warning,
                 )
                 answer = self._interaction.prompt(
                     "Run this exact command without the OS sandbox?",
@@ -819,7 +831,8 @@ class CommandExecutionCoordinator:
             return None
         if answer == "session":
             rule = self._permissions.remember_host_command_rule_if_current(
-                current_request, policy_revision
+                current_request,
+                policy_revision,
             )
             if rule is None:
                 telemetry_audit(
@@ -833,7 +846,9 @@ class CommandExecutionCoordinator:
         elif answer.startswith("trust_"):
             scope = ApprovalChoice(answer.removeprefix("trust_"))
             installation = self._permissions.remember_trusted_host_command_rule_if_current(
-                current_request, scope, policy_revision
+                current_request,
+                scope,
+                policy_revision,
             )
             if installation is None:
                 self._record_host_boundary("host_command.stale", offer)
@@ -886,7 +901,7 @@ class CommandExecutionCoordinator:
                 self._record_host_boundary("host_command.cancelled", offer)
                 return None
             admission_policy, admission_revision = self._permissions.evaluate_with_revision(
-                host_operations
+                host_operations,
             )
             if (
                 admission_policy.decision is Decision.DENY

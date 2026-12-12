@@ -31,7 +31,9 @@ def test_fast_command_returns_final_result_without_polling(tmp_path):
     """A command that finishes during the initial wait returns its captured result."""
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="finished"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="finished",
     )
     sessions = SessionManager()
     permissions = PermissionManager(tmp_path)
@@ -43,7 +45,9 @@ def test_fast_command_returns_final_result_without_polling(tmp_path):
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -90,7 +94,9 @@ def test_command_snapshots_hard_limit_before_approval(tmp_path, monkeypatch):
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -144,7 +150,9 @@ def test_async_command_survives_owner_loop_closure(tmp_path, monkeypatch, mode):
                 authority.unbind_egress(lease)
         kwargs["output_observer"]("stdout", "continued output")
         return CommandProcessResult(
-            SandboxOutcome.COMPLETED, exit_code=0, stdout="continued output"
+            SandboxOutcome.COMPLETED,
+            exit_code=0,
+            stdout="continued output",
         )
 
     backend.run.side_effect = run_after_handoff
@@ -160,7 +168,7 @@ def test_async_command_survives_owner_loop_closure(tmp_path, monkeypatch, mode):
     if mode == "host_offer":
         permissions.set_direct_host_execution(True)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, sessions.temporary_directory)
+        runtime_environment=RuntimeEnvironment(tmp_path, sessions.temporary_directory),
     )
     invalidate = Mock(wraps=instructions.invalidate)
     monkeypatch.setattr(instructions, "invalidate", invalidate)
@@ -194,7 +202,7 @@ def test_async_command_survives_owner_loop_closure(tmp_path, monkeypatch, mode):
                     "poll_command_job",
                     json.dumps({"handle": handle, "wait_seconds": 5, **cursors}),
                     instructions_manager=instructions,
-                )
+                ),
             )
             assert result["ok"], result
             status = result["result"]
@@ -259,7 +267,9 @@ def test_command_yields_once_and_can_be_cancelled_without_replay(tmp_path):
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -321,7 +331,9 @@ def test_host_approval_is_not_requested_after_handoff(tmp_path):
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -379,7 +391,9 @@ def test_cancelled_async_poll_preserves_the_command(tmp_path, monkeypatch):
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -413,7 +427,7 @@ def test_cancelled_async_poll_preserves_the_command(tmp_path, monkeypatch):
             await registry.call_async(
                 "poll_command_job",
                 json.dumps({"handle": handle, "wait_seconds": 0}),
-            )
+            ),
         )["result"]
         assert immediate["stdout"]["content"] == "ready"
         assert immediate["status"] == "running"

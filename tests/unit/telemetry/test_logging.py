@@ -59,7 +59,8 @@ def test_configure_operational_logging_writes_rotating_local_file(tmp_path, monk
     """Operational records keep their code logger namespace across app renames."""
     monkeypatch.setattr(logging_module.constants, "APP_NAME", "renamed-app")
     handler = configure_operational_logging(
-        tmp_path / ".loop" / "app.log", workspace_id="workspace"
+        tmp_path / ".loop" / "app.log",
+        workspace_id="workspace",
     )
     logger = logging.getLogger("loop.operational.test")
     logger.error("Safe failure", extra={"error.type": "test.failed"})
@@ -127,7 +128,9 @@ def test_configure_operational_logging_closes_partially_installed_handler(tmp_pa
 
 
 def test_configure_operational_logging_contains_partial_cleanup_failure(
-    tmp_path, monkeypatch, caplog
+    tmp_path,
+    monkeypatch,
+    caplog,
 ):
     """A partial handler close failure is reported without escaping logging setup."""
     handler = Mock()
@@ -197,6 +200,6 @@ def test_handler_failure_fallback_never_raises(tmp_path, monkeypatch):
     )
 
     handler.handleError(
-        logging.LogRecord("loop.test", logging.ERROR, __file__, 1, "failure", (), None)
+        logging.LogRecord("loop.test", logging.ERROR, __file__, 1, "failure", (), None),
     )
     handler.close()

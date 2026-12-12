@@ -24,14 +24,14 @@ def test_read_capabilities_uses_mounted_or_canonical_operations_and_local_refere
                             "items": {
                                 "properties": {
                                     "content": {
-                                        "items": {"properties": {"type": {"const": "input_image"}}}
-                                    }
-                                }
-                            }
+                                        "items": {"properties": {"type": {"const": "input_image"}}},
+                                    },
+                                },
+                            },
                         },
                         "text": {"properties": {"format": {"properties": {"schema": {}}}}},
-                    }
-                }
+                    },
+                },
             ),
             "/apply-template": operation({"properties": {"messages": {}}}),
             "/gateway/tokenize": operation(
@@ -42,8 +42,8 @@ def test_read_capabilities_uses_mounted_or_canonical_operations_and_local_refere
                             "properties": {"messages": {}, "tools": {}},
                             "additionalProperties": False,
                         },
-                    ]
-                }
+                    ],
+                },
             ),
         },
         "components": {
@@ -54,18 +54,18 @@ def test_read_capabilities_uses_mounted_or_canonical_operations_and_local_refere
                             "properties": {
                                 "messages": {"items": {"$ref": "#/components/schemas/Message"}},
                                 "store": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
-                            }
+                            },
                         },
                         {
                             "properties": {
                                 "response_format": {
                                     "properties": {
-                                        "type": {"enum": [None, "json_object", "json_schema"]}
-                                    }
-                                }
-                            }
+                                        "type": {"enum": [None, "json_object", "json_schema"]},
+                                    },
+                                },
+                            },
                         },
-                    ]
+                    ],
                 },
                 "Message": {
                     "properties": {
@@ -76,12 +76,12 @@ def test_read_capabilities_uses_mounted_or_canonical_operations_and_local_refere
                                     {"properties": {"type": {"const": "video_url"}}},
                                     {"properties": {"input_audio": {}, "file": {}, "ignored": {}}},
                                     {"$ref": "#/components/schemas/Message"},
-                                ]
-                            }
+                                ],
+                            },
                         },
-                    }
+                    },
                 },
-            }
+            },
         },
     }
 
@@ -117,11 +117,11 @@ def test_external_references_and_nonboolean_storage_supply_no_retention_evidence
                         "messages": {"items": {"$ref": "https://foreign.test/contract#Message"}},
                         "store": {"type": "string"},
                         "response_format": {"properties": {"json_schema": {}}},
-                    }
-                }
+                    },
+                },
             ),
             "/tokenize": operation({"properties": {"messages": {}, "tools": {}}}),
-        }
+        },
     }
 
     capabilities = read_capabilities(document, "/v1", "")
@@ -182,7 +182,7 @@ def test_storage_control_must_accept_false(store):
             "allOf": [
                 {"properties": {"store": {"type": "boolean"}}},
                 {"additionalProperties": False},
-            ]
+            ],
         },
         {"allOf": [{"properties": {"store": {"type": "boolean"}}}, False]},
         {
@@ -197,7 +197,7 @@ def test_storage_control_must_accept_false(store):
             "allOf": [
                 {"properties": {"store": {"type": "boolean"}}},
                 {"additionalProperties": {"const": True}},
-            ]
+            ],
         },
     ],
 )
@@ -232,9 +232,9 @@ def test_tokenizer_can_advertise_tool_aware_template_controls_without_strict_val
             "/tokenize": operation(
                 {
                     "properties": {"messages": {}, "tools": {}, "response_format": {}},
-                }
-            )
-        }
+                },
+            ),
+        },
     }
 
     assert read_capabilities(document, "/v1", "").tokenizer_tools is True

@@ -47,7 +47,9 @@ def _read_ignore(path: Path) -> str | None:
     with open_selected_parent(path) as parent:
         try:
             descriptor = os.open(
-                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent
+                path.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=parent,
             )
         except FileNotFoundError:
             return None
@@ -172,7 +174,9 @@ class OutputCleanup:
         """Require a top-level output excluded by the repository's own discovery rules."""
         workspace = self._request.workspace
         return find_project_root(path) == workspace and is_path_ignored(
-            path, root=workspace, read_ignore=_read_ignore
+            path,
+            root=workspace,
+            read_ignore=_read_ignore,
         )
 
     def _permitted(self, path: Path, *, directory: bool = False) -> bool:

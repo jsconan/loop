@@ -65,7 +65,9 @@ def test_run_application_async_closes_runtime(monkeypatch):
     runtime.close_async = AsyncMock()
     monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=interaction))
     monkeypatch.setattr(
-        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+        application,
+        "ApplicationRuntime",
+        runtime_factory(Mock(return_value=runtime)),
     )
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
 
@@ -90,7 +92,9 @@ def test_startup_configuration_recovery_requires_explicit_selection(monkeypatch,
     configuration.use_defaults.return_value = settings
     monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=interaction))
     monkeypatch.setattr(
-        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+        application,
+        "ApplicationRuntime",
+        runtime_factory(Mock(return_value=runtime)),
     )
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
     monkeypatch.setattr(application, "_LOGGER", Mock())
@@ -117,7 +121,9 @@ def test_run_application_gracefully_handles_shutdown(monkeypatch, interruption):
     runtime.close_async = AsyncMock()
     monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=interaction))
     monkeypatch.setattr(
-        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+        application,
+        "ApplicationRuntime",
+        runtime_factory(Mock(return_value=runtime)),
     )
     signals = Mock()
     monkeypatch.setattr(application, "register_shutdown_signals", signals)
@@ -143,7 +149,9 @@ def test_run_application_reports_runtime_failure_and_closes(monkeypatch):
     logger = Mock()
     monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=interaction))
     monkeypatch.setattr(
-        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+        application,
+        "ApplicationRuntime",
+        runtime_factory(Mock(return_value=runtime)),
     )
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
     monkeypatch.setattr(application, "_LOGGER", logger)
@@ -212,7 +220,9 @@ def test_policy_recovery_before_console_setup_still_closes_cleanly(monkeypatch):
 def test_run_application_clears_telemetry_when_failure_prevents_runtime(monkeypatch):
     """Failure before runtime ownership clears any process telemetry facade."""
     monkeypatch.setattr(
-        application, "ConsoleInteraction", Mock(side_effect=RuntimeError("terminal"))
+        application,
+        "ConsoleInteraction",
+        Mock(side_effect=RuntimeError("terminal")),
     )
     monkeypatch.setattr(application, "_LOGGER", Mock())
 
@@ -245,7 +255,8 @@ def test_headless_policy_initialization_uses_explicit_host_cli(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "arguments", [["loop", "--initialize-policy"], ["loop", "--initialize-policy", "user"]]
+    "arguments",
+    [["loop", "--initialize-policy"], ["loop", "--initialize-policy", "user"]],
 )
 def test_headless_policy_initialization_requires_scope_and_identity(monkeypatch, arguments):
     """Incomplete provisioning fails with a non-success CLI result."""
@@ -258,7 +269,8 @@ def test_headless_policy_initialization_rejects_namespace_errors(monkeypatch):
     """A registry or identity failure remains a non-success, actionable CLI outcome."""
     manager = Mock()
     manager.initialize_policy_namespace.side_effect = PermissionNamespaceError(
-        Path("/policy"), "Identity mismatch."
+        Path("/policy"),
+        "Identity mismatch.",
     )
     monkeypatch.setattr(application, "PermissionManager", Mock(return_value=manager))
     monkeypatch.setattr(application.sys, "argv", ["loop", "--initialize-policy", "user", "wrong"])
@@ -283,7 +295,9 @@ def test_run_application_handles_shutdown_before_runtime_ownership(monkeypatch, 
         interaction = Mock(spec=ConsoleInteraction)
         monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=interaction))
         monkeypatch.setattr(
-            application, "register_shutdown_signals", Mock(side_effect=ShutdownRequested)
+            application,
+            "register_shutdown_signals",
+            Mock(side_effect=ShutdownRequested),
         )
     else:
         monkeypatch.setattr(application, "ConsoleInteraction", Mock(side_effect=ShutdownRequested))
@@ -417,7 +431,8 @@ def test_startup_reports_a_namespace_failure_before_runtime(monkeypatch, caplog)
     interaction = Mock(spec=ConsoleInteraction)
     monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=interaction))
     application.WorkspaceRepository.return_value.initialize.side_effect = PermissionNamespaceError(
-        "/policy", "invalid registry"
+        "/policy",
+        "invalid registry",
     )
     asyncio.run(application.run_application_async())
     interaction.report.assert_not_called()
@@ -432,7 +447,9 @@ def test_namespace_failure_during_runtime_is_reported_and_closed(monkeypatch):
     runtime.close_async = AsyncMock()
     monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=interaction))
     monkeypatch.setattr(
-        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+        application,
+        "ApplicationRuntime",
+        runtime_factory(Mock(return_value=runtime)),
     )
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
     asyncio.run(application.run_application_async())

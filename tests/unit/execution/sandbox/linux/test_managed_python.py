@@ -29,7 +29,7 @@ def test_setup_selects_system_python_before_downloading(tmp_path, monkeypatch, c
         side_effect=FileNotFoundError("unavailable") if case == "missing" else None,
     )
     run = Mock(
-        side_effect=subprocess.CalledProcessError(1, ["python"]) if case == "probe" else None
+        side_effect=subprocess.CalledProcessError(1, ["python"]) if case == "probe" else None,
     )
     managed = Mock(return_value={"qualified": b"managed"})
     monkeypatch.setattr(module, "SYSTEM_PYTHON_CANDIDATES", (candidate,))
@@ -69,7 +69,9 @@ def test_setup_reuses_authenticated_managed_bytes(tmp_path, monkeypatch, case):
                 yield stream.fileno()
 
         artifacts[name] = SimpleNamespace(
-            path=artifact, digest=hashlib.sha256(data).hexdigest(), open_verified=opened
+            path=artifact,
+            digest=hashlib.sha256(data).hexdigest(),
+            open_verified=opened,
         )
     if case == "partial":
         artifacts.pop(module.MANAGED_PYTHON_LIBRARY)
@@ -77,7 +79,9 @@ def test_setup_reuses_authenticated_managed_bytes(tmp_path, monkeypatch, case):
         artifacts[module.MANAGED_PYTHON_LIBRARY].path.write_bytes(b"changed")
     monkeypatch.setattr(module, "_system_python", Mock(return_value=None))
     monkeypatch.setattr(
-        module, "read_generation", Mock(return_value=(SimpleNamespace(artifacts=artifacts), None))
+        module,
+        "read_generation",
+        Mock(return_value=(SimpleNamespace(artifacts=artifacts), None)),
     )
     download = Mock(return_value=bundle)
     monkeypatch.setattr(module, "prepare_receiver_python", download)
@@ -119,7 +123,9 @@ def archive(monkeypatch):
     )
     monkeypatch.setattr(module.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(
-        module, "_ARCHIVES", {"x86_64": (len(data), hashlib.sha256(data).hexdigest())}
+        module,
+        "_ARCHIVES",
+        {"x86_64": (len(data), hashlib.sha256(data).hexdigest())},
     )
     monkeypatch.setattr(module.urllib.request, "urlopen", opened)
     monkeypatch.setattr(module, "_prepare_library", compiler)
@@ -139,7 +145,7 @@ def test_prepare_receiver_python_relocates_verified_files(archive, recovery):
         assert library.read("encodings/__init__.py") == b"source"
     assert "/20261201/" in opened.call_args.args[0]
     assert opened.call_args.args[0].endswith(
-        "x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+        "x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
     )
     compiler.assert_called_once_with(prepared, recovery=recovery)
 
@@ -174,7 +180,8 @@ def test_prepare_receiver_python_refuses_before_fetch(archive, monkeypatch, chan
 
 
 @pytest.mark.parametrize(
-    "failure", [None, "recover", "exit", "limit", OSError, subprocess.TimeoutExpired]
+    "failure",
+    [None, "recover", "exit", "limit", OSError, subprocess.TimeoutExpired],
 )
 def test_prepare_library_uses_the_staged_interpreter(monkeypatch, failure):
     """Prepare bytecode with the exact staged runtime and verify its scoped import paths."""

@@ -26,7 +26,8 @@ class InteractionCorrelation:
 
 
 _CURRENT_INTERACTION: ContextVar[InteractionCorrelation | None] = ContextVar(
-    "loop_interaction_correlation", default=None
+    "loop_interaction_correlation",
+    default=None,
 )
 
 
@@ -74,7 +75,7 @@ def interaction_operation(operation_id: str) -> Generator[None]:
     """
     parent = current_interaction_correlation()
     token = _CURRENT_INTERACTION.set(
-        InteractionCorrelation(parent.session_id, parent.run_id, operation_id)
+        InteractionCorrelation(parent.session_id, parent.run_id, operation_id),
     )
     try:
         yield

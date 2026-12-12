@@ -133,7 +133,9 @@ def test_privileged_linux_sources_parse_on_python314():
     from loop.execution.sandbox.linux.catalog import runtime_catalog
 
     catalog, _, _, _ = runtime_catalog(
-        Path("/var/lib/loop-fixture"), "native_test", management_only=True
+        Path("/var/lib/loop-fixture"),
+        "native_test",
+        management_only=True,
     )
     for name, data in catalog.items():
         if name.endswith(".py"):

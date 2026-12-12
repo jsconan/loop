@@ -71,7 +71,11 @@ def automatic_process_policy(root, *, allow_direct_host_execution=False):
     ],
 )
 def test_pipeline_reports_shell_status_without_changing_execution(
-    source, model, exit_code, pipeline, tmp_path
+    source,
+    model,
+    exit_code,
+    pipeline,
+    tmp_path,
 ):
     """A pipe runs unchanged, and its shell status carries the limits of stage evidence."""
     backend = Mock()
@@ -164,7 +168,8 @@ def test_completed_pipeline_poll_retains_shell_status_evidence(tmp_path, command
 
 
 @pytest.mark.parametrize(
-    "variable", ["MODE", "REPORT_FILE", "HOME", "IFS", "LOOP_SYNC_SOCKET", "bad-name", "nul"]
+    "variable",
+    ["MODE", "REPORT_FILE", "HOME", "IFS", "LOOP_SYNC_SOCKET", "bad-name", "nul"],
 )
 def test_configured_sandbox_environment_is_applied_inside_the_boundary(tmp_path, variable):
     """Use the declared search order and assign only valid variables inside confinement."""
@@ -312,7 +317,9 @@ def test_configured_directory_alias_requires_a_separate_read_grant(shebang_polic
         else [str(workspace if case == "workspace" else runtime)]
     )
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, command, read_roots=reads
+        context,
+        command,
+        read_roots=reads,
     )
 
     if case in {"named", "absolute"}:
@@ -371,7 +378,9 @@ def command_operation(tmp_path):
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
 
@@ -385,7 +394,8 @@ def _host_request_context(tmp_path):
     interaction.prompt.return_value = "approve"
     instructions = Mock()
     instructions.virtual_paths = VirtualPath(
-        workspace=tmp_path, temporary_directory=manager.temporary_directory
+        workspace=tmp_path,
+        temporary_directory=manager.temporary_directory,
     )
     command = "printf host"
     operation = Operation(
@@ -427,7 +437,9 @@ def test_executable_lookup_resolves_project_selected_tools_independently(tmp_pat
     backend.managed_tool_root.return_value = False
 
     result = CommandExecutionService(backend, Mock()).resolve_executable(
-        ToolContext(None, "resolve_executable"), ["builder", "formatter", "missing"], str(tmp_path)
+        ToolContext(None, "resolve_executable"),
+        ["builder", "formatter", "missing"],
+        str(tmp_path),
     )
 
     builder, formatter, missing = result["executables"]
@@ -466,7 +478,9 @@ def test_executable_lookup_reuses_distinct_system_runtime_roots(tmp_path, monkey
     backend.managed_tool_root.return_value = False
 
     result = CommandExecutionService(backend, Mock()).resolve_executable(
-        ToolContext(None, "resolve_executable"), "tool", str(tmp_path)
+        ToolContext(None, "resolve_executable"),
+        "tool",
+        str(tmp_path),
     )
 
     assert result["sandbox_access"] == (
@@ -497,7 +511,9 @@ def test_executable_lookup_binds_only_required_system_aliases(tmp_path, monkeypa
     monkeypatch.setattr(type(backend), "system_executable_requires_alias", checker, raising=False)
 
     result = CommandExecutionService(backend, Mock()).resolve_executable(
-        ToolContext(None, "resolve_executable"), "alias", str(tmp_path)
+        ToolContext(None, "resolve_executable"),
+        "alias",
+        str(tmp_path),
     )
 
     checker.assert_called_once_with(spelling, target, tmp_path, ())
@@ -516,7 +532,9 @@ def test_executable_lookup_binds_only_required_system_aliases(tmp_path, monkeypa
 
 @pytest.mark.parametrize("case", ["unavailable", "protected"])
 def test_executable_lookup_rejects_unavailable_or_protected_package_roots(
-    tmp_path, monkeypatch, case
+    tmp_path,
+    monkeypatch,
+    case,
 ):
     """Invalid metadata and protected support roots cannot create an executable grant."""
     tools = tmp_path / "tools"
@@ -531,7 +549,9 @@ def test_executable_lookup_rejects_unavailable_or_protected_package_roots(
     backend.system_read_roots = ()
     backend.installed_tool_roots.return_value = None if case == "unavailable" else ((private,), ())
     result = CommandExecutionService(backend, Mock()).resolve_executable(
-        ToolContext(None, "resolve_executable"), "builder", str(tmp_path)
+        ToolContext(None, "resolve_executable"),
+        "builder",
+        str(tmp_path),
     )
     assert result["sandbox_access"] == (
         "external_grant_unavailable" if case == "unavailable" else "protected_external_path"
@@ -541,7 +561,9 @@ def test_executable_lookup_rejects_unavailable_or_protected_package_roots(
 
 @pytest.mark.parametrize("names", [[], ["tool"] * 129, ["tool", 1], ["tool", "../unsafe"]])
 def test_executable_lookup_rejects_invalid_batches_before_issuing_grants(
-    tmp_path, monkeypatch, names
+    tmp_path,
+    monkeypatch,
+    names,
 ):
     """Malformed or oversized batches cannot partially create executable grants."""
     executable = tmp_path / "tool"
@@ -553,7 +575,9 @@ def test_executable_lookup_rejects_invalid_batches_before_issuing_grants(
 
     with pytest.raises(ValueError, match="Executable lookup"):
         CommandExecutionService(backend, Mock()).resolve_executable(
-            ToolContext(None, "resolve_executable"), names, str(tmp_path)
+            ToolContext(None, "resolve_executable"),
+            names,
+            str(tmp_path),
         )
 
     backend.installed_tool_roots.assert_not_called()
@@ -581,7 +605,9 @@ def test_executable_lookup_requires_a_directory_inside_the_workspace(tmp_path, o
 
 @pytest.mark.parametrize("managed", [False, True])
 def test_automatic_discovery_preserves_existing_executable_references(
-    tmp_path, monkeypatch, managed
+    tmp_path,
+    monkeypatch,
+    managed,
 ):
     """Automatic preparation cannot evict a reference needed by a later command."""
     workspace = tmp_path / "project"
@@ -652,7 +678,9 @@ def test_backend_refresh_during_discovery_preserves_current_execution(tmp_path, 
     monkeypatch.setattr(execution_facade, "select_sandbox_backend", lambda: replacement)
     service = CommandExecutionService(backend, Mock())
     reference = service.resolve_executable(
-        ToolContext(None, "resolve_executable"), "builder", str(workspace)
+        ToolContext(None, "resolve_executable"),
+        "builder",
+        str(workspace),
     )["grant_reference"]
 
     def refresh(_path):
@@ -705,14 +733,18 @@ def test_concurrent_executable_lookup_cannot_reuse_evicted_reference(tmp_path, m
     backend.managed_tool_root.return_value = True
     service = CommandExecutionService(backend, Mock())
     reference = service.resolve_executable(
-        ToolContext(None, "resolve_executable"), "builder", str(workspace)
+        ToolContext(None, "resolve_executable"),
+        "builder",
+        str(workspace),
     )["grant_reference"]
 
     def discover(path):
         """Issue a second public reference while the first command binds its candidate."""
         if path.name == "builder":
             service.resolve_executable(
-                ToolContext(None, "resolve_executable"), "other", str(workspace)
+                ToolContext(None, "resolve_executable"),
+                "other",
+                str(workspace),
             )
         return ((tools,), ())
 
@@ -786,7 +818,9 @@ def test_qualified_mediator_reports_unenforceable_stronger_origin_rule(tmp_path,
     )
     context = ToolContext(None, "run_command", operations=(operation,), permission_manager=manager)
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, "pwd", egress_origins=["https://example.com"]
+        context,
+        "pwd",
+        egress_origins=["https://example.com"],
     )
     assert result.code == "sandbox.unavailable"
     assert result.detail == "HTTPS request rules require unavailable inspection."
@@ -795,7 +829,8 @@ def test_qualified_mediator_reports_unenforceable_stronger_origin_rule(tmp_path,
 
 
 @pytest.mark.parametrize(
-    "mismatch", ["manager", "operation", "action", "tool", "boundary", "source", "cwd", "reason"]
+    "mismatch",
+    ["manager", "operation", "action", "tool", "boundary", "source", "cwd", "reason"],
 )
 def test_explicit_host_request_rejects_unbound_context(tmp_path, mismatch):
     """The service accepts only the exact host operation authorized by the registry."""
@@ -818,7 +853,10 @@ def test_explicit_host_request_rejects_unbound_context(tmp_path, mismatch):
     )
     host = Mock()
     result = CommandExecutionService(Mock(), host).request_host_command(
-        context, "printf host", str(tmp_path), "  " if mismatch == "reason" else "Needed"
+        context,
+        "printf host",
+        str(tmp_path),
+        "  " if mismatch == "reason" else "Needed",
     )
     assert result.code == "host_command.invalid_request"
     host.run_host_command.assert_not_called()
@@ -834,11 +872,17 @@ def test_explicit_host_request_rejects_missing_working_directory(tmp_path):
         target=ProcessTarget(argv=("/bin/sh", "-c", "pwd"), cwd=cwd, boundary=ProcessBoundary.HOST),
     )
     context = ToolContext(
-        None, "request_host_command", operations=(operation,), permission_manager=manager
+        None,
+        "request_host_command",
+        operations=(operation,),
+        permission_manager=manager,
     )
     host = Mock()
     result = CommandExecutionService(Mock(), host).request_host_command(
-        context, "pwd", cwd, "Needed"
+        context,
+        "pwd",
+        cwd,
+        "Needed",
     )
     assert result.code == "host_command.invalid_request"
     host.run_host_command.assert_not_called()
@@ -854,7 +898,12 @@ def test_explicit_host_request_rejects_missing_working_directory(tmp_path):
     ],
 )
 def test_explicit_host_request_reports_results_and_invalidates_effects(
-    tmp_path, monkeypatch, outcome, exit_code, possible_effects, expected
+    tmp_path,
+    monkeypatch,
+    outcome,
+    exit_code,
+    possible_effects,
+    expected,
 ):
     """Host outcomes stay separate and possible effects invalidate instruction state."""
     manager = PermissionManager(tmp_path)
@@ -864,13 +913,16 @@ def test_explicit_host_request_reports_results_and_invalidates_effects(
     interaction.prompt.return_value = "approve"
     instructions = Mock()
     instructions.virtual_paths = VirtualPath(
-        workspace=tmp_path, temporary_directory=manager.temporary_directory
+        workspace=tmp_path,
+        temporary_directory=manager.temporary_directory,
     )
     operation = Operation(
         tool_id="request_host_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", "pwd"), cwd=str(tmp_path), boundary=ProcessBoundary.HOST
+            argv=("/bin/sh", "-c", "pwd"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.HOST,
         ),
     )
     context = ToolContext(
@@ -901,7 +953,10 @@ def test_explicit_host_request_reports_results_and_invalidates_effects(
     monkeypatch.setattr(execution_facade, "_ContentSpool", tracked_spool)
 
     result = CommandExecutionService(Mock(), host).request_host_command(
-        context, "pwd", str(tmp_path), "Needed"
+        context,
+        "pwd",
+        str(tmp_path),
+        "Needed",
     )
 
     assert result.code == expected
@@ -936,7 +991,10 @@ def test_explicit_host_request_spools_each_observed_stream_once(tmp_path):
 
     host.run_host_command.side_effect = run_host_command
     result = CommandExecutionService(Mock(), host).request_host_command(
-        context, "printf host", str(tmp_path), "Needed"
+        context,
+        "printf host",
+        str(tmp_path),
+        "Needed",
     )
     assert result["stdout"]["content"] == "firstsecond"
     assert result["stdout"]["captured_bytes"] == len("firstsecond")
@@ -948,7 +1006,9 @@ def test_explicit_host_request_reports_spool_failure(tmp_path, monkeypatch):
     _, context, _ = _host_request_context(tmp_path)
     host = Mock()
     host.run_host_command.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="output"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="output",
     )
 
     def fail_append(self, content):
@@ -956,7 +1016,10 @@ def test_explicit_host_request_reports_spool_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(execution_facade._ContentSpool, "append", fail_append)
     result = CommandExecutionService(Mock(), host).request_host_command(
-        context, "printf host", str(tmp_path), "Needed"
+        context,
+        "printf host",
+        str(tmp_path),
+        "Needed",
     )
     assert result.code == "command_output.capture_failed"
     assert result.metadata["capture_failed"] is True
@@ -969,10 +1032,15 @@ def test_explicit_host_request_preserves_large_output_handle(tmp_path):
     content = "x" * (execution_facade.constants.MAX_TOOL_CONTENT_BYTES // 2 + 1)
     host = Mock()
     host.run_host_command.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout=content
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout=content,
     )
     result = CommandExecutionService(Mock(), host).request_host_command(
-        context, "printf host", str(tmp_path), "Needed"
+        context,
+        "printf host",
+        str(tmp_path),
+        "Needed",
     )
     assert result["stdout"]["captured_bytes"] == len(content)
     assert result["stdout"]["handle"]
@@ -996,7 +1064,10 @@ def test_explicit_host_request_observer_surfaces_spool_failure(tmp_path, monkeyp
     monkeypatch.setattr(execution_facade._ContentSpool, "append", fail_append)
     with pytest.raises(OSError, match="disk full"):
         CommandExecutionService(Mock(), host).request_host_command(
-            context, "printf host", str(tmp_path), "Needed"
+            context,
+            "printf host",
+            str(tmp_path),
+            "Needed",
         )
     instructions.invalidate.assert_called_once_with(None)
 
@@ -1011,7 +1082,8 @@ def test_explicit_host_exception_invalidates_instructions(tmp_path, invalidation
     interaction.prompt.return_value = "approve"
     instructions = Mock()
     instructions.virtual_paths = VirtualPath(
-        workspace=tmp_path, temporary_directory=manager.temporary_directory
+        workspace=tmp_path,
+        temporary_directory=manager.temporary_directory,
     )
     if invalidation_fails:
         instructions.invalidate.side_effect = ValueError("invalidation failed")
@@ -1019,7 +1091,9 @@ def test_explicit_host_exception_invalidates_instructions(tmp_path, invalidation
         tool_id="request_host_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", "pwd"), cwd=str(tmp_path), boundary=ProcessBoundary.HOST
+            argv=("/bin/sh", "-c", "pwd"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.HOST,
         ),
     )
     context = ToolContext(
@@ -1034,7 +1108,10 @@ def test_explicit_host_exception_invalidates_instructions(tmp_path, invalidation
 
     with pytest.raises(RuntimeError, match="host failed") as raised:
         CommandExecutionService(Mock(), host).request_host_command(
-            context, "pwd", str(tmp_path), "Needed"
+            context,
+            "pwd",
+            str(tmp_path),
+            "Needed",
         )
     instructions.invalidate.assert_called_once_with(None)
     if invalidation_fails:
@@ -1056,7 +1133,8 @@ def test_execution_requires_a_permission_authority(tmp_path):
     )
 
     result = service.run_command(
-        ToolContext(None, "renamed_command", operations=(operation,)), "pwd"
+        ToolContext(None, "renamed_command", operations=(operation,)),
+        "pwd",
     )
 
     assert result.code == "sandbox.unavailable"
@@ -1101,7 +1179,8 @@ def test_unsupported_native_backend_offers_host_retry_without_launching_it(tmp_p
 
 
 @pytest.mark.parametrize(
-    "scenario", ["sandbox_effects", "host_capture", "host_cancelled", "host_error"]
+    "scenario",
+    ["sandbox_effects", "host_capture", "host_cancelled", "host_error"],
 )
 def test_execution_invalidates_instructions_after_possible_effects(tmp_path, scenario):
     """Possible effects invalidate instructions even when an attempt is interrupted."""
@@ -1114,7 +1193,8 @@ def test_execution_invalidates_instructions_after_possible_effects(tmp_path, sce
             possible_effects=scenario == "sandbox_effects",
         )
         host.run_host_command.return_value = CommandProcessResult(
-            SandboxOutcome.CANCELLED, possible_effects=True
+            SandboxOutcome.CANCELLED,
+            possible_effects=True,
         )
     else:
         backend = UnavailableSandboxBackend("Unqualified host.")
@@ -1143,7 +1223,8 @@ def test_execution_invalidates_instructions_after_possible_effects(tmp_path, sce
     permissions = PermissionManager(tmp_path)
     permissions.set_direct_host_execution(True)
     instructions.virtual_paths = VirtualPath(
-        workspace=tmp_path, temporary_directory=permissions.temporary_directory
+        workspace=tmp_path,
+        temporary_directory=permissions.temporary_directory,
     )
     tool_name = "run_command" if scenario == "sandbox_effects" else "request_host_command"
     context = ToolContext(
@@ -1171,7 +1252,10 @@ def test_execution_invalidates_instructions_after_possible_effects(tmp_path, sce
     if scenario == "host_error":
         with pytest.raises(RuntimeError, match="host execution failed"):
             CommandExecutionService(backend, host).request_host_command(
-                context, "pwd", str(tmp_path), "Native incompatible"
+                context,
+                "pwd",
+                str(tmp_path),
+                "Native incompatible",
             )
     elif scenario == "sandbox_effects":
         result = CommandExecutionService(backend, host).run_command(context, "pwd")
@@ -1181,7 +1265,10 @@ def test_execution_invalidates_instructions_after_possible_effects(tmp_path, sce
         host.run_host_command.assert_not_called()
     else:
         result = CommandExecutionService(backend, host).request_host_command(
-            context, "pwd", str(tmp_path), "Native incompatible"
+            context,
+            "pwd",
+            str(tmp_path),
+            "Native incompatible",
         )
         assert result.code == (
             "host_command.unavailable" if scenario == "host_capture" else "host_command.cancelled"
@@ -1195,7 +1282,9 @@ def test_execution_invalidates_instructions_after_possible_effects(tmp_path, sce
 
 @pytest.mark.parametrize("invalidation_fails", [False, True])
 def test_execution_invalidates_instructions_before_rendering_output(
-    tmp_path, monkeypatch, invalidation_fails
+    tmp_path,
+    monkeypatch,
+    invalidation_fails,
 ):
     """A completed command invalidates once before rendering or propagates that failure."""
     backend = Mock()
@@ -1213,7 +1302,8 @@ def test_execution_invalidates_instructions_before_rendering_output(
         instructions.invalidate.side_effect = invalidation_error
     permissions = PermissionManager(tmp_path)
     instructions.virtual_paths = VirtualPath(
-        workspace=tmp_path, temporary_directory=permissions.temporary_directory
+        workspace=tmp_path,
+        temporary_directory=permissions.temporary_directory,
     )
     context = ToolContext(
         interaction,
@@ -1250,7 +1340,9 @@ def test_execution_invalidates_instructions_before_rendering_output(
 @pytest.mark.parametrize("boundary", ["sandbox", "host"])
 @pytest.mark.parametrize("invalidation_fails", [False, True])
 def test_execution_exception_invalidates_instructions_and_preserves_error(
-    tmp_path, boundary, invalidation_fails
+    tmp_path,
+    boundary,
+    invalidation_fails,
 ):
     """Unexpected execution errors retain their identity after conservative invalidation."""
     backend = Mock()
@@ -1270,7 +1362,8 @@ def test_execution_exception_invalidates_instructions_and_preserves_error(
     if boundary == "host":
         permissions.set_direct_host_execution(True)
     instructions.virtual_paths = VirtualPath(
-        workspace=tmp_path, temporary_directory=permissions.temporary_directory
+        workspace=tmp_path,
+        temporary_directory=permissions.temporary_directory,
     )
     tool_name = "request_host_command" if boundary == "host" else "run_command"
     context = ToolContext(
@@ -1363,7 +1456,7 @@ def test_command_result_reports_sandbox_diagnostics_without_asserting_cause(tmp_
                     "classification": "unclassified",
                     "attribution": "unknown",
                     "truncated": False,
-                }
+                },
             ]
             if observed
             else []
@@ -1385,7 +1478,8 @@ def test_command_result_reports_sandbox_diagnostics_without_asserting_cause(tmp_
 
 @pytest.mark.parametrize("continue_job", [False, True])
 def test_successful_command_keeps_unattributed_records_available_for_inspection(
-    tmp_path, continue_job
+    tmp_path,
+    continue_job,
 ):
     """Routine results leave unattributed records for explicit job inspection."""
     backend = Mock()
@@ -1474,7 +1568,10 @@ def test_successful_command_keeps_unattributed_records_available_for_inspection(
     ],
 )
 def test_network_denial_recovery_matches_current_boundary(
-    enrolled_command_permissions, monkeypatch, mode, expected
+    enrolled_command_permissions,
+    monkeypatch,
+    mode,
+    expected,
 ):
     """Network evidence suggests only a compatible, independently approved recovery path."""
     workspace, manager = enrolled_command_permissions
@@ -1604,7 +1701,9 @@ def test_network_denial_recovery_matches_current_boundary(
     ],
 )
 def test_named_service_denial_reports_reviewable_service_even_after_fallback(
-    enrolled_command_permissions, monkeypatch, mode
+    enrolled_command_permissions,
+    monkeypatch,
+    mode,
 ):
     """A handled denial can explain a missing service without granting or retrying it."""
     workspace, manager = enrolled_command_permissions
@@ -1772,7 +1871,7 @@ def test_completed_command_keeps_unattributed_denial_in_trace(tmp_path, output_m
             "classification": "unclassified",
             "attribution": "unknown",
             "truncated": False,
-        }
+        },
     ]
     assert "sandbox_diagnostic" not in result.metadata
     records = [
@@ -1859,7 +1958,7 @@ def test_write_denial_guides_same_command_retry(tmp_path, monkeypatch, case):
     backend = Mock(
         capabilities=frozenset()
         if case == "no_support"
-        else frozenset({SandboxCapability.WRITE_FILES})
+        else frozenset({SandboxCapability.WRITE_FILES}),
     )
     denial = (
         ""
@@ -1984,11 +2083,15 @@ def enrolled_command_permissions(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "enrolled", [(), ("account_lookup",), ("process_pools",), ("account_lookup", "process_pools")]
+    "enrolled",
+    [(), ("account_lookup",), ("process_pools",), ("account_lookup", "process_pools")],
 )
 @pytest.mark.parametrize("linked", [False, True])
 def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
-    enrolled_command_permissions, enrolled, linked, monkeypatch
+    enrolled_command_permissions,
+    enrolled,
+    linked,
+    monkeypatch,
 ):
     """Prepare owner-enabled services within the selected command's filesystem scope."""
     workspace, permissions = enrolled_command_permissions
@@ -2018,7 +2121,8 @@ def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
     interaction = Mock()
     interaction.prompt.side_effect = approve
     backend = Mock(
-        backend_options=("account_lookup", "process_pools"), system_read_roots=system_read_roots
+        backend_options=("account_lookup", "process_pools"),
+        system_read_roots=system_read_roots,
     )
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     context = ToolContext(
@@ -2026,7 +2130,7 @@ def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
         "run_command",
         permission_manager=permissions,
         instructions_manager=InstructionsManager(
-            runtime_environment=RuntimeEnvironment(workspace, permissions.temporary_directory)
+            runtime_environment=RuntimeEnvironment(workspace, permissions.temporary_directory),
         ),
         operations=(
             Operation(
@@ -2124,7 +2228,7 @@ def test_command_candidates_keep_startup_matches_and_unclassified_denials(tmp_pa
     ]
     assert diagnostics["candidate_note"].endswith(
         "A baseline match compares records from separate runs. Use independent evidence to "
-        "attribute its timing or impact."
+        "attribute its timing or impact.",
     )
     backend.run.assert_called_once()
     host.run_host_command.assert_not_called()
@@ -2194,7 +2298,10 @@ def test_linux_journal_candidates_are_redacted_unclassified_and_bounded(tmp_path
 @pytest.mark.parametrize("component", [".ssh", ".SSH", "Library"])
 @pytest.mark.parametrize("ambiguous", [False, True])
 def test_denial_candidates_hide_protected_resources_from_results_and_traces(
-    tmp_path, monkeypatch, component, ambiguous
+    tmp_path,
+    monkeypatch,
+    component,
+    ambiguous,
 ):
     """A kernel-resolved protected target cannot leak through diagnostic metadata."""
     resource = tmp_path.parent / component / "private-target"
@@ -2255,7 +2362,9 @@ def test_denial_candidates_hide_protected_resources_from_results_and_traces(
 )
 @pytest.mark.parametrize("possible_effects", [False, True])
 def test_interrupted_sandbox_result_warns_only_when_effects_are_possible(
-    tmp_path, outcome, possible_effects
+    tmp_path,
+    outcome,
+    possible_effects,
 ):
     """Interrupted outcomes do not imply replay safety or recommend an unrelated host run."""
     backend = Mock()
@@ -2265,7 +2374,9 @@ def test_interrupted_sandbox_result_warns_only_when_effects_are_possible(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -2319,11 +2430,16 @@ def test_sandbox_reader_failure_preserves_partial_output_without_host_retry(tmp_
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
-        interaction, "run_command", operations=(operation,), permission_manager=permissions
+        interaction,
+        "run_command",
+        operations=(operation,),
+        permission_manager=permissions,
     )
 
     result = CommandExecutionService(backend, host).run_command(context, ":")
@@ -2344,7 +2460,8 @@ def test_unsupported_capability_never_offers_host_retry(tmp_path):
     """An incompatible installed feature cannot turn into an unrestricted host execution."""
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.UNSUPPORTED, detail="Request schema is unavailable."
+        SandboxOutcome.UNSUPPORTED,
+        detail="Request schema is unavailable.",
     )
     host = Mock()
     interaction = Mock()
@@ -2474,7 +2591,9 @@ def test_sandbox_diagnostic_metadata_redacts_external_paths(tmp_path, monkeypatc
         permission_manager=PermissionManager(workspace),
     )
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, "pwd", read_roots=[str(external)]
+        context,
+        "pwd",
+        read_roots=[str(external)],
     )
 
     assert result.code == "process.nonzero_exit"
@@ -2520,7 +2639,8 @@ def test_model_diagnostic_hides_ungranted_external_denial_path(tmp_path, monkeyp
     instructions = Mock()
     instructions.agents_filenames = ()
     instructions.virtual_paths = VirtualPath(
-        workspace=workspace, temporary_directory=permissions.temporary_directory
+        workspace=workspace,
+        temporary_directory=permissions.temporary_directory,
     )
     context = ToolContext(
         None,
@@ -2592,10 +2712,11 @@ def test_selected_executable_alias_uses_only_approved_scope(tmp_path, monkeypatc
     alias.symlink_to(installation, target_is_directory=True)
     target = alias / executable.name
     (lookup / "fixture-tool").symlink_to(
-        os.path.relpath(target, lookup) if scope == "relative" else target
+        os.path.relpath(target, lookup) if scope == "relative" else target,
     )
     monkeypatch.setenv(
-        "PATH", str(installation if scope == "direct" else other if scope == "long" else lookup)
+        "PATH",
+        str(installation if scope == "direct" else other if scope == "long" else lookup),
     )
     if scope == "limited":
         monkeypatch.setattr(execution_facade, "_MAX_EXECUTABLE_SYMLINKS", 1)
@@ -2629,7 +2750,9 @@ def test_selected_executable_alias_uses_only_approved_scope(tmp_path, monkeypatc
 
     requested = workspace if scope == "inside" else other if scope == "other" else installation
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, command, read_roots=[str(requested)]
+        context,
+        command,
+        read_roots=[str(requested)],
     )
 
     assert result["boundary"] == "sandbox"
@@ -2660,7 +2783,9 @@ def test_selected_executable_alias_uses_only_approved_scope(tmp_path, monkeypatc
     ],
 )
 def test_indirect_executable_alias_respects_approved_scope_and_path_order(
-    tmp_path, monkeypatch, case
+    tmp_path,
+    monkeypatch,
+    case,
 ):
     """Prepare only aliases for the first executable that points into the approved root."""
     workspace = tmp_path / "workspace"
@@ -2731,13 +2856,18 @@ def test_indirect_executable_alias_respects_approved_scope_and_path_order(
     service = CommandExecutionService(backend, Mock())
     grant = (
         service.resolve_executable(
-            ToolContext(None, "resolve_executable"), "fixture-tool", str(workspace)
+            ToolContext(None, "resolve_executable"),
+            "fixture-tool",
+            str(workspace),
         )["grant_reference"]
         if case == "bounded-grant"
         else None
     )
     result = service.run_command(
-        context, "./launcher", read_roots=[str(installation)], executable_grant=grant
+        context,
+        "./launcher",
+        read_roots=[str(installation)],
+        executable_grant=grant,
     )
 
     assert result["boundary"] == "sandbox"
@@ -2793,7 +2923,9 @@ def test_indirect_executable_alias_respects_approved_scope_and_path_order(
     ],
 )
 def test_workspace_script_interpreter_discovery_respects_existing_scope(
-    shebang_policy_root, monkeypatch, case
+    shebang_policy_root,
+    monkeypatch,
+    case,
 ):
     """Selected scripts request any missing runtime scope before exposing its alias."""
     tmp_path, private_name = shebang_policy_root
@@ -2876,7 +3008,7 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
         script.chmod(
             0o644
             if case in {"nonexecutable", "launcher-nonexec", "launcher-name-nonexec"}
-            else 0o755
+            else 0o755,
         )
     if case in {"hardlink", "launcher-hardlink", "launcher-name-hardlink"}:
         os.link(script, workspace / "other-link")
@@ -2906,7 +3038,9 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
         monkeypatch.setattr(execution_facade, "open_selected_file", checked_open)
     if case == "open-error":
         monkeypatch.setattr(
-            execution_facade, "open_selected_file", Mock(side_effect=OSError("changed"))
+            execution_facade,
+            "open_selected_file",
+            Mock(side_effect=OSError("changed")),
         )
     if case in {"changed-type", "changed-links"}:
         original_open = execution_facade.open_selected_file
@@ -2942,7 +3076,9 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", command), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", command),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -2965,7 +3101,9 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
     )
     no_root = case in {"launcher-no-root", "launcher-name-no-root"}
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, command, read_roots=None if no_root else [str(requested)]
+        context,
+        command,
+        read_roots=None if no_root else [str(requested)],
     )
 
     if case == "nested-extra-denied":
@@ -2973,7 +3111,7 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
         interaction.prompt.assert_called_once()
         backend.run.assert_not_called()
         scope = json.loads(
-            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0]
+            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0],
         )
         assert scope["read_roots"] == [str(requested), str(installation)]
         return
@@ -3005,7 +3143,7 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
     assert interaction.prompt.call_count == (0 if no_root else 1)
     if case == "nested-extra-approved":
         scope = json.loads(
-            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0]
+            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0],
         )
         assert scope["read_roots"] == [str(requested), str(installation)]
 
@@ -3022,7 +3160,12 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
     ],
 )
 def test_nested_forwarders_discover_only_literal_selected_targets(
-    shebang_policy_root, monkeypatch, outer, inner, target, expected
+    shebang_policy_root,
+    monkeypatch,
+    outer,
+    inner,
+    target,
+    expected,
 ):
     """Forwarding chains expose only a deterministically selected installation."""
     root, _ = shebang_policy_root
@@ -3053,7 +3196,9 @@ def test_nested_forwarders_discover_only_literal_selected_targets(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", command), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", command),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -3145,7 +3290,11 @@ def test_nested_forwarders_discover_only_literal_selected_targets(
     ],
 )
 def test_forwarded_workspace_script_requests_identified_runtime_scope(
-    shebang_policy_root, monkeypatch, body, argument, expected
+    shebang_policy_root,
+    monkeypatch,
+    body,
+    argument,
+    expected,
 ):
     """Only a deterministic literal forwarded script can suggest a runtime read scope."""
     tmp_path, _ = shebang_policy_root
@@ -3310,7 +3459,9 @@ def test_forwarded_workspace_script_requests_identified_runtime_scope(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", command), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", command),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -3321,7 +3472,8 @@ def test_forwarded_workspace_script_requests_identified_runtime_scope(
     )
     if body == "legacy":
         analysis = replace(
-            context.permission_manager.analyze_command(command), first_executable_arguments=()
+            context.permission_manager.analyze_command(command),
+            first_executable_arguments=(),
         )
         monkeypatch.setattr(PermissionManager, "analyze_command", lambda _self, _source: analysis)
 
@@ -3378,7 +3530,7 @@ def test_workspace_executable_link_requests_identified_scope(tmp_path, monkeypat
     selected.symlink_to(
         program
         if case in {"direct-file", "retarget", "covered-retarget", "removed-during-approval"}
-        else alias / program.name
+        else alias / program.name,
     )
     if case in {"forwarded-binary", "forwarded-many"}:
         launcher = workspace / "launcher"
@@ -3448,7 +3600,9 @@ def test_workspace_executable_link_requests_identified_scope(tmp_path, monkeypat
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", command), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", command),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -3520,7 +3674,9 @@ def test_identified_runtime_rechecks_selected_executable(tmp_path, monkeypatch, 
     monkeypatch.setattr(execution_facade, "_executable_directory_links", candidates)
     monkeypatch.setattr(execution_facade, "is_protected_external_read", lambda _path: False)
     monkeypatch.setattr(
-        execution_facade.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(tmp_path))
+        execution_facade.pwd,
+        "getpwuid",
+        lambda _uid: SimpleNamespace(pw_dir=str(tmp_path)),
     )
 
     assert (
@@ -3578,7 +3734,9 @@ def test_makefile_candidate_already_in_system_scope_needs_no_extra_grant(tmp_pat
     make = Path("/usr/bin/make")
     discovery = MakefileDiscovery(str(make), (make, make.resolve()), ("fixture-tool",))
     monkeypatch.setattr(
-        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: discovery
+        execution_facade,
+        "discover_makefile_commands",
+        lambda *_args, **_kwargs: discovery,
     )
     original_selection = execution_facade._selected_executable
 
@@ -3592,7 +3750,10 @@ def test_makefile_candidate_already_in_system_scope_needs_no_extra_grant(tmp_pat
     backend = Mock()
     backend.system_read_roots = (tools,)
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kw: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kw: True,
+        raising=False,
     )
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     command = f"{make} test"
@@ -3629,7 +3790,11 @@ def test_makefile_candidate_already_in_system_scope_needs_no_extra_grant(tmp_pat
     ],
 )
 def test_makefile_candidate_requests_scoped_authority_in_original_call(
-    tmp_path, monkeypatch, decision, policy_case, command
+    tmp_path,
+    monkeypatch,
+    decision,
+    policy_case,
+    command,
 ):
     """One tool lookup prepares the required approval even when a command names the tool twice."""
     workspace = tmp_path / "workspace"
@@ -3644,7 +3809,8 @@ def test_makefile_candidate_requests_scoped_authority_in_original_call(
         )
         policy.write_text(payload, encoding="utf-8")
     (workspace / "Makefile").write_text(
-        "TOOL := fixture-tool\n.PHONY: test\ntest:\n\t$(TOOL) $@\n", encoding="utf-8"
+        "TOOL := fixture-tool\n.PHONY: test\ntest:\n\t$(TOOL) $@\n",
+        encoding="utf-8",
     )
     installation = tmp_path / "installation"
     installation.mkdir()
@@ -3655,7 +3821,10 @@ def test_makefile_candidate_requests_scoped_authority_in_original_call(
     backend = Mock()
     backend.system_read_roots = ()
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kw: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kw: True,
+        raising=False,
     )
     backend.installed_tool_roots.return_value = ((installation,), ())
     backend.managed_tool_root.return_value = True
@@ -3713,7 +3882,9 @@ def test_makefile_candidate_requests_scoped_authority_in_original_call(
 
 @pytest.mark.parametrize("decision", ["approve", "deny", "retarget", "retarget-wrapper"])
 def test_timeout_child_requires_scoped_approval_and_stable_identity(
-    tmp_path, monkeypatch, decision
+    tmp_path,
+    monkeypatch,
+    decision,
 ):
     """A timeout child gains only explicitly approved, identity-bound tool authority."""
     workspace = tmp_path / "workspace"
@@ -3764,7 +3935,7 @@ def test_timeout_child_requires_scoped_approval_and_stable_identity(
             ),
         ),
         instructions_manager=InstructionsManager(
-            runtime_environment=RuntimeEnvironment(workspace, None)
+            runtime_environment=RuntimeEnvironment(workspace, None),
         ),
         permission_manager=PermissionManager(workspace),
     )
@@ -3831,7 +4002,7 @@ def test_timeout_ambiguous_arguments_do_not_request_child_authority(tmp_path, mo
             ),
         ),
         instructions_manager=InstructionsManager(
-            runtime_environment=RuntimeEnvironment(workspace, None)
+            runtime_environment=RuntimeEnvironment(workspace, None),
         ),
         permission_manager=automatic_process_policy(workspace),
     )
@@ -3865,7 +4036,10 @@ def test_repeated_make_recipes_share_bounded_workspace_script_discovery(tmp_path
     backend.system_read_roots = (Path("/usr/bin"), Path("/bin"))
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kwargs: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kwargs: True,
+        raising=False,
     )
     command = "/usr/bin/make test"
     context = ToolContext(
@@ -3905,10 +4079,14 @@ def test_unavailable_backend_does_not_request_makefile_candidates(tmp_path, monk
     backend = Mock()
     backend.system_read_roots = ()
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kwargs: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kwargs: True,
+        raising=False,
     )
     backend.capability_failure.return_value = CommandProcessResult(
-        SandboxOutcome.INVALID, detail="fixture unavailable"
+        SandboxOutcome.INVALID,
+        detail="fixture unavailable",
     )
     interaction = Mock()
     command = "/usr/bin/make test"
@@ -3937,7 +4115,8 @@ def test_unavailable_backend_does_not_request_makefile_candidates(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    "case", ["safe", "workspace", "missing-workspace", "new-earlier", "retarget"]
+    "case",
+    ["safe", "workspace", "missing-workspace", "new-earlier", "retarget"],
 )
 def test_makefile_discovery_binds_bare_make_path_precedence(tmp_path, monkeypatch, case):
     """Mutable or retargeted earlier PATH entries cannot select a different build tool."""
@@ -3962,7 +4141,10 @@ def test_makefile_discovery_binds_bare_make_path_precedence(tmp_path, monkeypatc
     backend = Mock()
     backend.system_read_roots = (Path("/usr/bin"),)
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kw: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kw: True,
+        raising=False,
     )
     backend.installed_tool_roots.return_value = ((tools,), ())
     backend.managed_tool_root.return_value = False
@@ -3974,7 +4156,8 @@ def test_makefile_discovery_binds_bare_make_path_precedence(tmp_path, monkeypatc
         if case == "retarget":
             monkeypatch.setattr(execution_facade, "resolve_host_executable", lambda *_: None)
             monkeypatch.setattr(
-                "loop.execution.sandbox.contracts.resolve_host_executable", lambda *_: None
+                "loop.execution.sandbox.contracts.resolve_host_executable",
+                lambda *_: None,
             )
         elif case == "new-earlier":
             replacement = earlier / "make"
@@ -4072,7 +4255,9 @@ def test_makefile_discovery_falls_back_without_unrelated_authority(tmp_path, mon
     spelling = Path("/bin/make") if case == "unlisted-path" else Path("/usr/bin/make")
     discovery = MakefileDiscovery("make", (spelling, make), recipes)
     monkeypatch.setattr(
-        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: discovery
+        execution_facade,
+        "discover_makefile_commands",
+        lambda *_args, **_kwargs: discovery,
     )
     backend = Mock()
     backend.system_read_roots = (Path("/usr/bin"),)
@@ -4114,11 +4299,14 @@ def test_makefile_discovery_falls_back_without_unrelated_authority(tmp_path, mon
         alternative.symlink_to(
             workspace / "resolved"
             if case == "absolute-within-runtime-unmatched"
-            else "/etc/alternatives/awk"
+            else "/etc/alternatives/awk",
         )
     if case == "absolute-within-runtime-unmatched":
         monkeypatch.setattr(
-            type(backend), "system_executable_requires_alias", lambda *_args: False, raising=False
+            type(backend),
+            "system_executable_requires_alias",
+            lambda *_args: False,
+            raising=False,
         )
     if case in {
         "absolute-alternative-unmatched",
@@ -4127,7 +4315,10 @@ def test_makefile_discovery_falls_back_without_unrelated_authority(tmp_path, mon
         "absolute-parent-unmatched",
     }:
         monkeypatch.setattr(
-            type(backend), "system_executable_requires_alias", lambda *_args: True, raising=False
+            type(backend),
+            "system_executable_requires_alias",
+            lambda *_args: True,
+            raising=False,
         )
     if case == "absolute-checker-error":
 
@@ -4136,7 +4327,10 @@ def test_makefile_discovery_falls_back_without_unrelated_authority(tmp_path, mon
             raise OSError("alias authority changed")
 
         monkeypatch.setattr(
-            type(backend), "system_executable_requires_alias", fail_alias_check, raising=False
+            type(backend),
+            "system_executable_requires_alias",
+            fail_alias_check,
+            raising=False,
         )
     if case == "absolute-parent-unmatched":
         parent = workspace / "parent-link"
@@ -4250,20 +4444,26 @@ def test_system_alias_preflight_uses_the_same_requested_roots(tmp_path, monkeypa
     instructions = Mock()
     instructions.agents_filenames = ()
     instructions.virtual_paths = VirtualPath(
-        workspace=workspace, temporary_directory=permission.temporary_directory
+        workspace=workspace,
+        temporary_directory=permission.temporary_directory,
     )
     backend = Mock()
     backend.system_read_roots = (Path("/usr/bin"),)
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kwargs: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kwargs: True,
+        raising=False,
     )
     checker = Mock(return_value=False)
     monkeypatch.setattr(type(backend), "system_executable_requires_alias", checker, raising=False)
     make = Path("/usr/bin/make").resolve()
     discovery = MakefileDiscovery("make", (Path("/usr/bin/make"), make), ("/usr/bin/awk",))
     monkeypatch.setattr(
-        execution_facade, "discover_makefile_commands", lambda *_args, **_kwargs: discovery
+        execution_facade,
+        "discover_makefile_commands",
+        lambda *_args, **_kwargs: discovery,
     )
 
     def select(name, *_args):
@@ -4296,7 +4496,9 @@ def test_system_alias_preflight_uses_the_same_requested_roots(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     root = "$WORKSPACE_ROOT/requested" if virtual_root else "requested"
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, "make test", read_roots=[root]
+        context,
+        "make test",
+        read_roots=[root],
     )
     assert result["boundary"] == "sandbox"
     assert checker.call_args.args[-1] == (requested,)
@@ -4329,7 +4531,9 @@ def test_managed_executable_lookup_after_directory_change(tmp_path, monkeypatch,
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", command), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", command),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -4368,7 +4572,13 @@ def test_managed_executable_lookup_after_directory_change(tmp_path, monkeypatch,
     ],
 )
 def test_workspace_env_shebang_uses_only_unambiguous_inherited_selection(
-    shebang_policy_root, monkeypatch, argument, path_override, shadowed, decision, expected
+    shebang_policy_root,
+    monkeypatch,
+    argument,
+    path_override,
+    shadowed,
+    decision,
+    expected,
 ):
     """A literal env interpreter requests only its selected installation before launch."""
     root, _ = shebang_policy_root
@@ -4408,7 +4618,9 @@ def test_workspace_env_shebang_uses_only_unambiguous_inherited_selection(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", command), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", command),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -4490,7 +4702,9 @@ def test_workspace_env_shebang_uses_only_unambiguous_inherited_selection(
     ],
 )
 def test_direct_workspace_script_requests_identified_runtime_scope(
-    shebang_policy_root, monkeypatch, case
+    shebang_policy_root,
+    monkeypatch,
+    case,
 ):
     """A selected script may request its interpreter's directory, never an argument's."""
     tmp_path, private_name = shebang_policy_root
@@ -4523,7 +4737,7 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         if case == "file-link"
         else alias / "current" / executable.name
         if case == "multiple-links"
-        else alias / executable.relative_to(installation)
+        else alias / executable.relative_to(installation),
     )
     if case == "interpreter-hardlink":
         os.link(executable, tmp_path / "hardlink")
@@ -4679,7 +4893,10 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         runtime = installation / "other-runtime"
         runtime.mkdir()
         monkeypatch.setattr(
-            type(backend), "automatic_tool_read_roots", lambda *_args: (runtime,), raising=False
+            type(backend),
+            "automatic_tool_read_roots",
+            lambda *_args: (runtime,),
+            raising=False,
         )
     interaction = Mock()
 
@@ -4697,7 +4914,9 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", command), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", command),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -4716,12 +4935,16 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         unavailable = tmp_path / "looping-home"
         unavailable.symlink_to(unavailable, target_is_directory=True)
         monkeypatch.setattr(
-            execution_facade.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(unavailable))
+            execution_facade.pwd,
+            "getpwuid",
+            lambda _uid: SimpleNamespace(pw_dir=str(unavailable)),
         )
     if case in {"home", "home-file", "home-foreign"}:
         home = executable if case == "home-file" else installation
         monkeypatch.setattr(
-            execution_facade.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home))
+            execution_facade.pwd,
+            "getpwuid",
+            lambda _uid: SimpleNamespace(pw_dir=str(home)),
         )
     if case == "home-foreign":
         original_stat = Path.stat
@@ -4745,7 +4968,9 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         else None
     )
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, command, read_roots=requested
+        context,
+        command,
+        read_roots=requested,
     )
 
     if case in {"deny", "extra-denied", "changed"}:
@@ -4802,7 +5027,7 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         assert request.read_aliases == (() if case in {"workspace-link", "file-link"} else (alias,))
         interaction.prompt.assert_called_once()
         scope = json.loads(
-            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0]
+            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0],
         )
         assert scope["read_roots"] == (
             [str(extra), str(installation)]
@@ -4857,7 +5082,10 @@ def test_indirect_alias_order_preserves_a_remembered_scope(tmp_path, monkeypatch
         ),
     )
     context = ToolContext(
-        interaction, "run_command", operations=(operation,), permission_manager=manager
+        interaction,
+        "run_command",
+        operations=(operation,),
+        permission_manager=manager,
     )
     service = CommandExecutionService(backend, Mock())
 
@@ -4916,7 +5144,9 @@ def test_selected_executable_alias_uses_an_existing_grant(tmp_path, monkeypatch,
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     service = CommandExecutionService(backend, Mock())
     grant = service.resolve_executable(
-        ToolContext(None, "resolve_executable"), "fixture-tool", str(workspace)
+        ToolContext(None, "resolve_executable"),
+        "fixture-tool",
+        str(workspace),
     )
     interaction = Mock()
     interaction.prompt.return_value = "approve"
@@ -5019,7 +5249,10 @@ def test_facade_forwards_capability_explanation_to_user(tmp_path):
     )
 
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, "printf safe", network=True, reason="Fetch the package index"
+        context,
+        "printf safe",
+        network=True,
+        reason="Fetch the package index",
     )
 
     assert result["boundary"] == "sandbox"
@@ -5048,7 +5281,9 @@ def test_facade_reports_unenforceable_network_limit_without_prompt(tmp_path):
     )
 
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, "printf safe", network=True
+        context,
+        "printf safe",
+        network=True,
     )
 
     assert result.code == "sandbox.unavailable"
@@ -5095,7 +5330,9 @@ def test_facade_binds_scoped_external_write_and_rejects_broad_control_root(tmp_p
 
 
 def test_facade_rejects_read_scope_revoked_during_command_preparation(
-    tmp_path, monkeypatch, command_operation
+    tmp_path,
+    monkeypatch,
+    command_operation,
 ):
     """A scratch-only command cannot launch with a policy read removed after scope selection."""
     runtime = tmp_path.parent / "permitted-runtime"
@@ -5164,7 +5401,9 @@ def test_facade_selects_ordinary_workspace_write_or_explicit_scope(tmp_path, sco
     }[scope]
 
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, "printf ready", **arguments
+        context,
+        "printf ready",
+        **arguments,
     )
 
     assert result["boundary"] == "sandbox"
@@ -5204,7 +5443,10 @@ def test_saved_command_keeps_declared_scratch_scope(tmp_path, command_operation)
 
 @pytest.mark.parametrize("ancestor", [False, True])
 def test_facade_refuses_saved_output_scope_with_workspace_directory_identity(
-    tmp_path, monkeypatch, command_operation, ancestor
+    tmp_path,
+    monkeypatch,
+    command_operation,
+    ancestor,
 ):
     """Saved output scopes cannot cover the checkout through a different spelling."""
     alias = tmp_path.parent / "alternate-spelling"
@@ -5230,7 +5472,9 @@ def test_facade_refuses_saved_output_scope_with_workspace_directory_identity(
     )
 
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, ":", write_roots=[str(alias)]
+        context,
+        ":",
+        write_roots=[str(alias)],
     )
 
     backend.run.assert_not_called()
@@ -5267,7 +5511,9 @@ def test_facade_reports_hard_saved_root_before_asking_for_scope(tmp_path, intera
     )
 
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, "printf safe", read_roots=[str(external)]
+        context,
+        "printf safe",
+        read_roots=[str(external)],
     )
 
     assert result.code == "sandbox.unavailable"
@@ -5350,8 +5596,8 @@ def test_refresh_waits_before_admitting_a_new_terminal_command(monkeypatch):
     assert selecting.wait(5)
     command = Thread(
         target=lambda: results.append(
-            service.run_command(ToolContext(None, "run_command"), ":", interactive=True)
-        )
+            service.run_command(ToolContext(None, "run_command"), ":", interactive=True),
+        ),
     )
     command.start()
     release.set()
@@ -5478,7 +5724,9 @@ def test_automatic_executable_identities_bind_one_live_path_file(tmp_path):
     details = executable.stat()
 
     identities = _automatic_executable_identities(
-        ("uv", "missing", "uv", "tools/uv"), str(tools), workspace
+        ("uv", "missing", "uv", "tools/uv"),
+        str(tools),
+        workspace,
     )
 
     assert identities == (("uv", executable, executable, details.st_dev, details.st_ino),)
@@ -5591,7 +5839,8 @@ def test_run_command_ignores_unidentified_environment_metadata(tmp_path, monkeyp
 
 @pytest.mark.parametrize("unsafe_mode", ["root", "file"])
 def test_automatic_executable_identities_reject_group_or_world_writable_paths(
-    tmp_path, unsafe_mode
+    tmp_path,
+    unsafe_mode,
 ):
     """A writable PATH directory or executable cannot receive automatic launch authority."""
     workspace = tmp_path / "workspace"
@@ -5608,7 +5857,8 @@ def test_automatic_executable_identities_reject_group_or_world_writable_paths(
 
 
 def test_automatic_executable_identities_accept_primary_group_writable_path_root(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """A group-writable PATH directory owned through the primary group can pin an exact file."""
     workspace = tmp_path / "workspace"
@@ -5628,7 +5878,8 @@ def test_automatic_executable_identities_accept_primary_group_writable_path_root
 
 
 def test_automatic_executable_identities_rejects_foreign_group_writable_path_root(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """A group-writable PATH directory is unsafe when its group is not the primary group."""
     workspace = tmp_path / "workspace"
@@ -5668,7 +5919,7 @@ def test_automatic_executable_identities_reject_foreign_owners(tmp_path, monkeyp
                     details.st_nlink,
                     details.st_uid + 1,
                     *details[5:],
-                )
+                ),
             )
         return details
 
@@ -5728,12 +5979,14 @@ def test_automatic_executable_identities_ignore_lookup_and_metadata_errors(tmp_p
     executable.chmod(0o755)
 
     monkeypatch.setattr(
-        "loop.execution.facade.resolve_host_executable", Mock(side_effect=OSError("changed"))
+        "loop.execution.facade.resolve_host_executable",
+        Mock(side_effect=OSError("changed")),
     )
     assert _automatic_executable_identities(("tool",), str(tools), workspace) == ()
 
     monkeypatch.setattr(
-        "loop.execution.facade.resolve_host_executable", lambda *_args: (executable, executable)
+        "loop.execution.facade.resolve_host_executable",
+        lambda *_args: (executable, executable),
     )
     assert execution_facade.path_search_roots({"PATH": str(tools)}, workspace) == ((tools, tools),)
     monkeypatch.setattr("loop.execution.facade.path_search_roots", lambda *_args: ((tools, tools),))
@@ -5844,7 +6097,9 @@ def test_command_preparation_failure_before_path_binding_has_no_native_exception
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(missing), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(missing),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     result = service.run_command(
@@ -5863,7 +6118,9 @@ def test_command_preparation_failure_before_path_binding_has_no_native_exception
 
 @pytest.mark.parametrize("native_output", [False, True])
 def test_command_output_is_preserved_in_preview_and_continuation_storage(
-    tmp_path, monkeypatch, native_output
+    tmp_path,
+    monkeypatch,
+    native_output,
 ):
     """Command streams preserve path-like text in previews and cached continuations."""
     workspace = tmp_path / "work"
@@ -5904,7 +6161,9 @@ def test_command_output_is_preserved_in_preview_and_continuation_storage(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", command), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", command),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     service = CommandExecutionService(backend, Mock())
@@ -5924,7 +6183,10 @@ def test_command_output_is_preserved_in_preview_and_continuation_storage(
         cached = cached_path(stream["handle"])[0].read_bytes().decode("utf-8")
         assert cached == raw
         misplaced = service.read_command_output(
-            context, stream["handle"], name, stream["next_cursor"]
+            context,
+            stream["handle"],
+            name,
+            stream["next_cursor"],
         )
         assert misplaced.metadata["next_tool_call"] == stream["next_tool_call"]
         wrong_cursor = service.read_command_output(context, stream["handle"], name, "invalid")
@@ -5943,7 +6205,9 @@ def test_unmanaged_scratch_is_refused_before_command_launch(tmp_path):
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     backend = Mock()
@@ -5983,7 +6247,9 @@ def test_large_command_output_includes_a_truthful_final_excerpt(tmp_path, discar
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     result = CommandExecutionService(backend, Mock()).run_command(
@@ -6103,7 +6369,9 @@ def test_command_output_reports_conservative_decoding_loss(tmp_path, content, di
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     result = CommandExecutionService(backend, Mock()).run_command(
@@ -6157,7 +6425,8 @@ def test_command_result_reports_only_verified_descendant_cleanup(tmp_path, clean
 
 @pytest.mark.parametrize("same_root", [False, True])
 def test_scratch_data_classification_cannot_transfer_to_a_different_runtime_root(
-    tmp_path, same_root
+    tmp_path,
+    same_root,
 ):
     """A command rejects a permission scratch root that differs from its session."""
     workspace = tmp_path / "work"
@@ -6174,7 +6443,9 @@ def test_scratch_data_classification_cannot_transfer_to_a_different_runtime_root
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     backend = Mock()
@@ -6214,7 +6485,9 @@ def test_workspace_environment_keeps_its_mounted_path_beneath_restricted_scratch
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     backend = Mock()
@@ -6235,7 +6508,7 @@ def test_workspace_environment_keeps_its_mounted_path_beneath_restricted_scratch
     assert approved.shell_environment()["WORKSPACE_ROOT"] == str(workspace)
     assert "WORKSPACE_ROOT" not in approved.generated_environment
     assert {"TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME", "HOME"} <= set(
-        approved.generated_environment
+        approved.generated_environment,
     )
     assert "UV_CACHE_DIR" not in approved.shell_environment()
 
@@ -6260,12 +6533,16 @@ def test_only_referenced_active_skill_roots_enter_command_authority(tmp_path, re
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", source), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", source),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout=str(skill_root) if referenced else ""
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout=str(skill_root) if referenced else "",
     )
     interaction = Mock()
     interaction.prompt.return_value = "approve"
@@ -6308,12 +6585,15 @@ def test_host_fallback_rechecks_used_skill_at_authorization(tmp_path, monkeypatc
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", source), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", source),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     backend, host = Mock(), Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.UNAVAILABLE, detail="unavailable"
+        SandboxOutcome.UNAVAILABLE,
+        detail="unavailable",
     )
     host.run_host_command.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     interaction = Mock(supports_fresh_host_approval=True)
@@ -6382,7 +6662,9 @@ def test_deactivated_skill_cannot_be_granted_from_captured_command_paths(tmp_pat
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", source), cwd=str(workspace), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", source),
+            cwd=str(workspace),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     backend = Mock()
@@ -6421,10 +6703,14 @@ def test_command_job_service_binds_reads_and_cancellation_to_session(tmp_path):
     second.mkdir()
     service = CommandExecutionService(Mock(), Mock())
     first_context = ToolContext(
-        None, "read_command_output", permission_manager=PermissionManager(first)
+        None,
+        "read_command_output",
+        permission_manager=PermissionManager(first),
     )
     second_context = ToolContext(
-        None, "read_command_output", permission_manager=PermissionManager(second)
+        None,
+        "read_command_output",
+        permission_manager=PermissionManager(second),
     )
     owner = service._job_owner(first_context)
     job = CommandJob(owner, 3600)
@@ -6482,7 +6768,11 @@ def test_command_job_poll_wait_is_independent_of_initial_wait_and_uses_shared_ca
     )
     service.poll_command_job(context, "handle", wait_seconds=0)
     job.poll.assert_called_with(
-        0, max_wait_seconds=60, stdout_cursor=None, stderr_cursor=None, cancellation_event=None
+        0,
+        max_wait_seconds=60,
+        stdout_cursor=None,
+        stderr_cursor=None,
+        cancellation_event=None,
     )
     maximum = context.settings.command_max_wait_seconds
     service.poll_command_job(context, "handle", wait_seconds=maximum)
@@ -6552,7 +6842,10 @@ def test_command_job_invalid_cursor_keeps_the_same_job_status(tmp_path, position
     stderr_cursor = encode_content_cursor(handles["stderr"], len("previous "))
 
     result = service.poll_command_job(
-        context, job.handle, stdout_cursor=cursor, stderr_cursor=stderr_cursor
+        context,
+        job.handle,
+        stdout_cursor=cursor,
+        stderr_cursor=stderr_cursor,
     )
 
     assert result["handle"] == job.handle
@@ -6605,7 +6898,10 @@ def test_command_job_service_rejects_missing_session_scratch_identity(tmp_path, 
     permissions = PermissionManager(tmp_path)
     permissions.close()
     context = ToolContext(
-        None, "run_command", operations=(command_operation,), permission_manager=permissions
+        None,
+        "run_command",
+        operations=(command_operation,),
+        permission_manager=permissions,
     )
     assert service.inspect_command_jobs(context).code == "command_job.unavailable"
     assert service.poll_command_job(context, "unknown").code == "command_job.unavailable"
@@ -6623,10 +6919,14 @@ def test_terminal_controls_require_the_original_session_and_live_terminal(tmp_pa
     second.mkdir()
     service = CommandExecutionService(Mock(), Mock())
     owner_context = ToolContext(
-        None, "control_command_terminal", permission_manager=PermissionManager(first)
+        None,
+        "control_command_terminal",
+        permission_manager=PermissionManager(first),
     )
     foreign_context = ToolContext(
-        None, "control_command_terminal", permission_manager=PermissionManager(second)
+        None,
+        "control_command_terminal",
+        permission_manager=PermissionManager(second),
     )
     owner = service._job_owner(owner_context)
     ordinary = CommandJob(owner, 3600)
@@ -6636,7 +6936,9 @@ def test_terminal_controls_require_the_original_session_and_live_terminal(tmp_pa
 
     assert (
         service.control_command_terminal(
-            ToolContext(None, "control_command_terminal"), terminal.handle, "eof"
+            ToolContext(None, "control_command_terminal"),
+            terminal.handle,
+            "eof",
         ).code
         == "command_terminal.unavailable"
     )
@@ -6653,7 +6955,11 @@ def test_terminal_controls_require_the_original_session_and_live_terminal(tmp_pa
     ]
     assert terminal.next_terminal_frame() == b"I\x00\x03abc"
     assert service.control_command_terminal(
-        owner_context, terminal.handle, "resize", rows=4, columns=9
+        owner_context,
+        terminal.handle,
+        "resize",
+        rows=4,
+        columns=9,
     )["terminal"]
     assert terminal.next_terminal_frame() == b"Z\x00\x04\x00\x09"
     assert service.control_command_terminal(owner_context, terminal.handle, "eof")["terminal"]
@@ -6669,7 +6975,12 @@ def test_terminal_controls_require_the_original_session_and_live_terminal(tmp_pa
     ):
         assert (
             service.control_command_terminal(
-                owner_context, terminal.handle, action, content, rows, columns
+                owner_context,
+                terminal.handle,
+                action,
+                content,
+                rows,
+                columns,
             ).code
             == "command_terminal.invalid_control"
         )
@@ -6704,7 +7015,10 @@ def test_interactive_command_refuses_unsupported_backend_and_egress(tmp_path):
     backend.capabilities = frozenset({SandboxCapability.TERMINAL})
     assert (
         service.run_command(
-            context, ":", interactive=True, egress_origins=["https://example.com"]
+            context,
+            ":",
+            interactive=True,
+            egress_origins=["https://example.com"],
         ).code
         == "command_terminal.unavailable"
     )
@@ -6716,7 +7030,8 @@ def test_interactive_command_refuses_unsupported_backend_and_egress(tmp_path):
 
 
 def test_command_refuses_a_stopped_origin_before_reserving_a_worker(
-    command_session, command_operation
+    command_session,
+    command_operation,
 ):
     """A stopped model run cannot create a late detached attempt or consume capacity."""
     sessions, permissions = command_session
@@ -6754,7 +7069,10 @@ def test_command_refuses_a_stopped_origin_before_reserving_a_worker(
     ],
 )
 def test_command_handles_live_origin_requests_without_replaying_the_process(
-    command_session, command_operation, monkeypatch, mode
+    command_session,
+    command_operation,
+    monkeypatch,
+    mode,
 ):
     """One foreground command uses policy-bound origin approval on its original call."""
     sessions, permissions = command_session
@@ -6782,7 +7100,9 @@ def test_command_handles_live_origin_requests_without_replaying_the_process(
                 stopping.set()
             else:
                 permissions.set_default(
-                    Action.NETWORK_REQUEST, Decision.DENY, scope=PolicyScope.SESSION
+                    Action.NETWORK_REQUEST,
+                    Decision.DENY,
+                    scope=PolicyScope.SESSION,
                 )
             return evaluate(*args)
 
@@ -6805,7 +7125,9 @@ def test_command_handles_live_origin_requests_without_replaying_the_process(
                 return "details"
         if mode == "changed":
             permissions.set_default(
-                Action.NETWORK_REQUEST, Decision.DENY, scope=PolicyScope.SESSION
+                Action.NETWORK_REQUEST,
+                Decision.DENY,
+                scope=PolicyScope.SESSION,
             )
         if mode == "expired-after":
             assert not kwargs["expired"]()
@@ -6870,7 +7192,9 @@ def test_command_handles_live_origin_requests_without_replaying_the_process(
         if mode == "known":
             native_options = backend.run.call_args.kwargs
             assert not native_options["review_origin"](
-                origin, native_options["approved_revision"], stopping
+                origin,
+                native_options["approved_revision"],
+                stopping,
             )
         if mode in {"known", "policy-deny"}:
             origin_audit.assert_called_once()
@@ -6887,7 +7211,7 @@ def test_command_handles_live_origin_requests_without_replaying_the_process(
             )
         if mode == "approval-warning":
             interaction.warning.assert_called_once_with(
-                "Origin approval saved. The connection could not continue."
+                "Origin approval saved. The connection could not continue.",
             )
     finally:
         service.close()
@@ -6905,7 +7229,9 @@ def test_command_handles_live_origin_requests_without_replaying_the_process(
     ],
 )
 def test_command_rejects_invalid_initial_wait_before_launch(
-    command_session, command_operation, wait
+    command_session,
+    command_operation,
+    wait,
 ):
     """Malformed or excessive initial waits cannot reserve or execute a command."""
     sessions, permissions = command_session
@@ -6931,7 +7257,8 @@ def test_command_rejects_invalid_initial_wait_before_launch(
 
 
 def test_command_rejects_a_configured_wait_cap_above_the_supported_maximum(
-    command_session, command_operation
+    command_session,
+    command_operation,
 ):
     """An unsupported configured cap cannot admit a command or extend its initial wait."""
     sessions, permissions = command_session
@@ -6967,7 +7294,11 @@ def test_command_rejects_a_configured_wait_cap_above_the_supported_maximum(
     ],
 )
 def test_origin_stop_during_initial_wait_cancels_the_owned_command(
-    monkeypatch, command_session, command_operation, configured_wait, maximum_wait
+    monkeypatch,
+    command_session,
+    command_operation,
+    configured_wait,
+    maximum_wait,
 ):
     """A stop seen before handoff is carried to the admitted job."""
     sessions, permissions = command_session
@@ -7004,7 +7335,9 @@ def test_origin_stop_during_initial_wait_cancels_the_owned_command(
 
 
 def test_sandbox_failure_after_handoff_does_not_request_host_approval(
-    monkeypatch, command_session, command_operation
+    monkeypatch,
+    command_session,
+    command_operation,
 ):
     """An eligible failure after handoff remains a separate host offer, without a prompt."""
     sessions, permissions = command_session
@@ -7059,7 +7392,9 @@ def test_sandbox_failure_after_handoff_does_not_request_host_approval(
 
 
 def test_origin_stop_at_host_admission_prevents_the_host_launch(
-    monkeypatch, command_session, command_operation
+    monkeypatch,
+    command_session,
+    command_operation,
 ):
     """A stop at the final approved host boundary settles as cancelled without effects."""
     sessions, permissions = command_session
@@ -7100,7 +7435,9 @@ def test_origin_stop_at_host_admission_prevents_the_host_launch(
             """A synchronous worker has already settled."""
 
     monkeypatch.setattr(
-        execution_facade.CommandExecutionCoordinator, "_record_host_boundary", stop_at_approval
+        execution_facade.CommandExecutionCoordinator,
+        "_record_host_boundary",
+        stop_at_approval,
     )
     monkeypatch.setattr(command_jobs.threading, "Thread", Worker)
     result = service.run_command(context, ":")
@@ -7132,7 +7469,9 @@ def test_command_refuses_a_scratch_owner_mismatch(tmp_path, command_session, com
 
 
 def test_command_propagates_interrupted_lease_entry(
-    monkeypatch, command_session, command_operation
+    monkeypatch,
+    command_session,
+    command_operation,
 ):
     """An interrupted parent lease before reservation creates no detached attempt."""
     sessions, permissions = command_session
@@ -7152,12 +7491,16 @@ def test_command_propagates_interrupted_lease_entry(
 
 
 def test_each_command_call_launches_a_new_authorized_attempt(
-    tmp_path, monkeypatch, command_session
+    tmp_path,
+    monkeypatch,
+    command_session,
 ):
     """Distinct command calls run independently even when their provider IDs are reused."""
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="done"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="done",
     )
     service = CommandExecutionService(backend, Mock())
     sessions, permissions = command_session
@@ -7165,7 +7508,9 @@ def test_each_command_call_launches_a_new_authorized_attempt(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -7203,12 +7548,16 @@ def test_each_command_call_launches_a_new_authorized_attempt(
 
 
 def test_interactive_command_uses_one_owned_job_and_escapes_terminal_output(
-    tmp_path, monkeypatch, command_session
+    tmp_path,
+    monkeypatch,
+    command_session,
 ):
     """The original approved run yields a terminal handle with inert control text."""
     backend = Mock(capabilities=frozenset({SandboxCapability.TERMINAL}))
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="\x1b]52;c;bad\x07done"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="\x1b]52;c;bad\x07done",
     )
     service = CommandExecutionService(backend, Mock())
     sessions, permissions = command_session
@@ -7216,7 +7565,9 @@ def test_interactive_command_uses_one_owned_job_and_escapes_terminal_output(
         tool_id="run_command",
         action=Action.PROCESS_EXECUTE,
         target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
         ),
     )
     context = ToolContext(
@@ -7283,7 +7634,10 @@ def test_command_reports_capacity_refusal(monkeypatch, command_session, command_
 
 @pytest.mark.parametrize("settled", [False, True])
 def test_command_returns_handle_or_settled_result_without_an_extra_turn(
-    monkeypatch, settled, command_session, command_operation
+    monkeypatch,
+    settled,
+    command_session,
+    command_operation,
 ):
     """A live job returns its handle, while an already-settled job returns its result."""
     service = CommandExecutionService(Mock(), Mock())
@@ -7313,7 +7667,9 @@ def test_command_returns_handle_or_settled_result_without_an_extra_turn(
 
 
 def test_initial_status_snapshot_keeps_live_output_recoverable(
-    monkeypatch, command_session, command_operation
+    monkeypatch,
+    command_session,
+    command_operation,
 ):
     """Output arriving after the initial snapshot remains available through its stream cursor."""
     service = CommandExecutionService(Mock(), Mock())
@@ -7373,7 +7729,10 @@ def test_initial_status_snapshot_keeps_live_output_recoverable(
 
 @pytest.mark.parametrize("failure", [KeyboardInterrupt, ValueError])
 def test_interrupted_command_handoff_cancels_its_unreturned_job(
-    monkeypatch, command_session, command_operation, failure
+    monkeypatch,
+    command_session,
+    command_operation,
+    failure,
 ):
     """An interrupted wait cannot leave an active command without a usable handle."""
     sessions, permissions = command_session
@@ -7404,7 +7763,7 @@ def test_ingress_refuses_unqualified_or_shared_network_requests(mode):
     backend = Mock(
         capabilities=frozenset()
         if mode == "unsupported"
-        else frozenset({SandboxCapability.INGRESS, SandboxCapability.TERMINAL})
+        else frozenset({SandboxCapability.INGRESS, SandboxCapability.TERMINAL}),
     )
     service = CommandExecutionService(backend, Mock())
     context = ToolContext(None, "run_command")
@@ -7446,7 +7805,10 @@ def test_backend_capability_guidance_is_owned_and_copied(guidance):
     ],
 )
 def test_project_launcher_prepares_only_active_eligible_installations(
-    tmp_path, command_operation, selection, monkeypatch
+    tmp_path,
+    command_operation,
+    selection,
+    monkeypatch,
 ):
     """Prepare active project tools before approval and preserve strict or denied paths."""
     installation = tmp_path.parent / f"{tmp_path.name}-installation"
@@ -7473,7 +7835,7 @@ def test_project_launcher_prepares_only_active_eligible_installations(
             {
                 str(installation): Decision.ALLOW
                 if selection == "already-reviewed"
-                else Decision.DENY
+                else Decision.DENY,
             },
         )
     if selection == "changed":
@@ -7495,7 +7857,9 @@ def test_project_launcher_prepares_only_active_eligible_installations(
             return result
 
         monkeypatch.setattr(
-            execution_facade, "linked_project_installations", remove_after_discovery
+            execution_facade,
+            "linked_project_installations",
+            remove_after_discovery,
         )
     interaction = Mock()
     interaction.prompt.return_value = "approve"
@@ -7503,7 +7867,7 @@ def test_project_launcher_prepares_only_active_eligible_installations(
     backend.system_read_roots = ()
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory)
+        runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory),
     )
     context = ToolContext(
         interaction,
@@ -7513,14 +7877,16 @@ def test_project_launcher_prepares_only_active_eligible_installations(
         instructions_manager=instructions,
         sandbox_output_only=selection.startswith("saved-"),
         settings=ToolRuntimeSettings(
-            sandbox_environment={"PATH": "/bin" if selection == "inactive" else f"{tools}:/bin"}
+            sandbox_environment={"PATH": "/bin" if selection == "inactive" else f"{tools}:/bin"},
         ),
     )
     explicit_scope = {"write_roots": [], "write_files": []} if selection == "scratch" else {}
     if selection == "saved-explicit":
         explicit_scope["read_roots"] = [str(installation)]
     result = CommandExecutionService(backend, Mock()).run_command(
-        context, "./check", **explicit_scope
+        context,
+        "./check",
+        **explicit_scope,
     )
     assert result["exit_code"] == 0
     approved = backend.run.call_args.args[0]
@@ -7557,7 +7923,9 @@ def test_project_launcher_prepares_only_active_eligible_installations(
     ],
 )
 def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
-    tmp_path, command_operation, selection
+    tmp_path,
+    command_operation,
+    selection,
 ):
     """A literal installed entry point can identify its external runtime for command review."""
     runtime = tmp_path.parent / f"{tmp_path.name}-runtime"
@@ -7618,7 +7986,7 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
         operations=(command_operation,),
         permission_manager=manager,
         instructions_manager=InstructionsManager(
-            runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory)
+            runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory),
         ),
         settings=ToolRuntimeSettings(sandbox_environment={"PATH": str(external)}),
         sandbox_output_only=selection == "saved",
@@ -7664,7 +8032,10 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
 
 @pytest.mark.parametrize("directory, narrow", [("bin", False), ("personal", False), ("bin", True)])
 def test_project_launcher_program_gets_a_reviewed_installed_directory(
-    tmp_path, command_operation, directory, narrow
+    tmp_path,
+    command_operation,
+    directory,
+    narrow,
 ):
     """A script's user-installed child is offered through ordinary scope review and identity binding."""
     bin_dir = tmp_path.parent / "installation" / directory
@@ -7694,7 +8065,7 @@ def test_project_launcher_program_gets_a_reviewed_installed_directory(
         permission_manager=manager,
         settings=ToolRuntimeSettings(sandbox_environment={"PATH": str(bin_dir)}),
         instructions_manager=InstructionsManager(
-            runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory)
+            runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory),
         ),
     )
     result = CommandExecutionService(backend, Mock()).run_command(context, "./verify", **extra)

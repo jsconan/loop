@@ -127,7 +127,7 @@ def get_command_arguments_model(
         parameters = parameters[1:]
     if any(hints.get(parameter.name) is CommandContext for parameter in parameters):
         raise CommandRegistrationError(
-            f"Command '{command_name}' must declare CommandContext as its first parameter."
+            f"Command '{command_name}' must declare CommandContext as its first parameter.",
         )
 
     fields = {}
@@ -138,11 +138,11 @@ def get_command_arguments_model(
             inspect.Parameter.VAR_KEYWORD,
         }:
             raise CommandRegistrationError(
-                f"Command '{command_name}' has unsupported parameter '{parameter.name}'."
+                f"Command '{command_name}' has unsupported parameter '{parameter.name}'.",
             )
         if parameter.name not in hints:
             raise CommandRegistrationError(
-                f"Command '{command_name}' parameter '{parameter.name}' needs a type annotation."
+                f"Command '{command_name}' parameter '{parameter.name}' needs a type annotation.",
             )
         default = ... if parameter.default is inspect.Parameter.empty else parameter.default
         fields[parameter.name] = (hints[parameter.name], default)
@@ -160,7 +160,7 @@ def get_command_arguments_model(
         or model.model_fields[remainder_fields[0]].annotation != tuple[str, ...]
     ):
         raise CommandRegistrationError(
-            f"Command '{command_name}' remainder must be its final tuple[str, ...] parameter."
+            f"Command '{command_name}' remainder must be its final tuple[str, ...] parameter.",
         )
     return model
 

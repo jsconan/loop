@@ -22,10 +22,10 @@ def installed_policy(tmp_path: Path) -> tuple[ManagedPolicyStore, Path]:
     directory.chmod(0o755)
     store = ManagedPolicyStore(directory, trust_anchor=tmp_path, owner_uid=os.getuid())
     (directory.parent / "loop.managed.expect.json").write_text(
-        json.dumps({"version": 1, "identity": _IDENTITY, "minimum_revision": 1})
+        json.dumps({"version": 1, "identity": _IDENTITY, "minimum_revision": 1}),
     )
     (directory / "managed-policy.json").write_text(
-        json.dumps({"version": 1, "identity": _IDENTITY, "revision": 1})
+        json.dumps({"version": 1, "identity": _IDENTITY, "revision": 1}),
     )
     (directory.parent / "loop.managed.expect.json").chmod(0o644)
     (directory / "managed-policy.json").chmod(0o644)
@@ -37,7 +37,7 @@ def test_managed_hard_paths_reject_patterns_at_the_trusted_load_boundary(tmp_pat
     store, directory = installed_policy(tmp_path)
     (directory / "managed-policy.json").write_text(
         json.dumps(
-            {"version": 1, "identity": _IDENTITY, "revision": 1, "hard_denied_paths": ["/tmp/*"]}
+            {"version": 1, "identity": _IDENTITY, "revision": 1, "hard_denied_paths": ["/tmp/*"]},
         ),
         encoding="utf-8",
     )
@@ -258,7 +258,8 @@ def test_parent_change_during_absence_proof_is_not_optional(tmp_path, monkeypatc
 
 
 def test_default_source_rejects_unsafe_ancestor_even_when_both_entries_are_absent(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """A symlinked installation parent cannot hide an expected source as unmanaged."""
     real = tmp_path / "real"
@@ -284,7 +285,8 @@ def test_default_source_rejects_untrusted_absent_parent(tmp_path, monkeypatch, u
     if unsafe == "mode":
         parent.chmod(0o777)
     store = ManagedPolicyStore(
-        trust_anchor=tmp_path, owner_uid=-1 if unsafe == "owner" else os.getuid()
+        trust_anchor=tmp_path,
+        owner_uid=-1 if unsafe == "owner" else os.getuid(),
     )
     assert store.may_be_installed() is True
     with pytest.raises(ManagedPolicyError):
@@ -307,8 +309,8 @@ def test_valid_policy_binds_revision_rules_and_exact_source_bytes(tmp_path):
                     {"id": "deny-network", "decision": "deny", "action": "network.request"},
                     {"id": "human-write", "decision": "ask", "action": "filesystem.create"},
                 ],
-            }
-        )
+            },
+        ),
     )
     first = store.load()
     assert first.policy.revision == 2
@@ -434,7 +436,9 @@ def test_invalid_location_is_rejected(tmp_path, path):
 def test_missing_intermediate_directory_is_invalid(tmp_path):
     """A partial installation path cannot be mistaken for an unmanaged source."""
     store = ManagedPolicyStore(
-        tmp_path / "etc" / "loop", trust_anchor=tmp_path, owner_uid=os.getuid()
+        tmp_path / "etc" / "loop",
+        trust_anchor=tmp_path,
+        owner_uid=os.getuid(),
     )
     assert store.may_be_installed() is True
     with pytest.raises(ManagedPolicyError, match="expectation parent is unavailable"):
@@ -520,7 +524,9 @@ def test_expectation_replacement_during_final_walk_is_rejected(tmp_path, monkeyp
 
 @pytest.mark.parametrize("replacement", [False, True])
 def test_directory_disappearance_or_replacement_during_read_is_rejected(
-    tmp_path, monkeypatch, replacement
+    tmp_path,
+    monkeypatch,
+    replacement,
 ):
     """A name switch after opening files cannot authenticate another directory."""
     store, directory = installed_policy(tmp_path)

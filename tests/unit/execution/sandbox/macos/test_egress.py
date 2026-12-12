@@ -68,7 +68,10 @@ def test_broker_bounds_stalled_resolutions_across_closed_instances(broker, monke
     monkeypatch.setattr(egress, "_RESOLUTION_SLOTS", threading.BoundedSemaphore(1))
     monkeypatch.setattr(egress.socket, "socket", Mock(return_value=Mock()))
     second = egress.MacOSNetworkBroker(
-        first.request, first.path.with_name("other.sock"), authority, first.revision
+        first.request,
+        first.path.with_name("other.sock"),
+        authority,
+        first.revision,
     )
 
     def resolve(*_args, **_kwargs):
@@ -195,7 +198,10 @@ def test_broker_cannot_activate_after_concurrent_policy_revocation(tmp_path, mon
     authority = Mock()
     authority.bind_egress.side_effect = lambda _revision, lease: lease.revoke_revision(8)
     request = SimpleNamespace(
-        ingress_port=None, egress_origins=(HTTP_ORIGIN,), network=False, deadline=30.0
+        ingress_port=None,
+        egress_origins=(HTTP_ORIGIN,),
+        network=False,
+        deadline=30.0,
     )
     owner = egress.MacOSNetworkBroker(request, tmp_path / "proxy.sock", authority, 7)
     with pytest.raises(OSError, match="authority ended during activation"):
@@ -226,7 +232,10 @@ def test_broker_refuses_unsafe_or_failed_setup(tmp_path, monkeypatch, case):
     """An untrusted endpoint or failed setup closes its listener without a grant."""
     tmp_path.chmod(0o700)
     request = SimpleNamespace(
-        ingress_port=None, egress_origins=(HTTP_ORIGIN,), network=False, deadline=30.0
+        ingress_port=None,
+        egress_origins=(HTTP_ORIGIN,),
+        network=False,
+        deadline=30.0,
     )
     authority = Mock()
     listener = Mock()
@@ -286,7 +295,10 @@ def test_broker_waits_for_concurrent_close(broker, monkeypatch):
 def test_broker_without_a_listener_closes_before_binding(tmp_path):
     """An unstarted broker has no descriptor or policy grant to retain."""
     request = SimpleNamespace(
-        ingress_port=None, egress_origins=(HTTP_ORIGIN,), network=False, deadline=30.0
+        ingress_port=None,
+        egress_origins=(HTTP_ORIGIN,),
+        network=False,
+        deadline=30.0,
     )
     owner = egress.MacOSNetworkBroker(request, tmp_path / "proxy.sock", Mock(), 7)
     assert owner.close()
@@ -466,7 +478,11 @@ def test_broker_refuses_ambiguous_and_invalid_socks_names(broker):
     ],
 )
 def test_live_origin_review_precedes_dns_and_binds_the_exact_origin(
-    broker, monkeypatch, origin, mode, asked
+    broker,
+    monkeypatch,
+    origin,
+    mode,
+    asked,
 ):
     """Only approved public candidates reach the resolver under the current lease."""
     owner, *_ = broker
@@ -577,7 +593,9 @@ def test_bounded_socks_reads_refuse_eof():
 def test_route_check_requires_one_external_kernel_route(monkeypatch, route, allowed):
     """Only an unambiguous, live nonlocal IPv4 route can support a connection."""
     monkeypatch.setattr(
-        egress.os, "lstat", lambda _path: SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o555)
+        egress.os,
+        "lstat",
+        lambda _path: SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o555),
     )
     monkeypatch.setattr(
         egress.subprocess,
@@ -598,7 +616,7 @@ def test_route_check_ignores_non_field_lines(monkeypatch):
         egress.subprocess,
         "run",
         lambda *_args, **_kwargs: SimpleNamespace(
-            stdout=b"route to: 11.0.0.2\ninterface: en0\nflags: <UP>\nno colon here\n"
+            stdout=b"route to: 11.0.0.2\ninterface: en0\nflags: <UP>\nno colon here\n",
         ),
     )
     assert egress.has_public_route(ipaddress.IPv4Address("11.0.0.2"))
@@ -614,7 +632,7 @@ def test_route_check_queries_the_numeric_ipv6_destination(monkeypatch):
     probe = Mock(
         return_value=SimpleNamespace(
             stdout=b"route to: 2001:4860:0:0:0:0:0:1\ninterface: en0\nflags: <UP,GATEWAY>\n",
-        )
+        ),
     )
     monkeypatch.setattr(egress.subprocess, "run", probe)
     assert egress.has_public_route(ipaddress.IPv6Address("2001:4860::1"))
@@ -636,7 +654,8 @@ def test_route_check_fails_closed_on_untrusted_or_unreadable_routes(monkeypatch,
 
 
 @pytest.mark.parametrize(
-    "case", ["dns", "private", "ipv6", "route", "socket", "connect", "revoked"]
+    "case",
+    ["dns", "private", "ipv6", "route", "socket", "connect", "revoked"],
 )
 def test_broker_connects_only_to_checked_numeric_public_routes(broker, monkeypatch, case):
     """DNS, route, socket and policy failures cannot return a reusable upstream."""
@@ -1064,7 +1083,9 @@ def test_tls_relay_checks_frame_bounds_and_the_attempt_lease(broker, monkeypatch
     monkeypatch.setattr(owner, "active", lambda: mode != "revoked")
     if mode == "expired":
         monkeypatch.setattr(
-            egress.time, "monotonic", Mock(side_effect=[0, *([egress.AUTHORITY_SECONDS] * 2)])
+            egress.time,
+            "monotonic",
+            Mock(side_effect=[0, *([egress.AUTHORITY_SECONDS] * 2)]),
         )
     if mode == "managed_deny":
         owner.request.forbidden_backend_options = ("http_proxy",)
@@ -1321,7 +1342,7 @@ def test_ingress_connector_relays_only_bound_foreground_bytes(ingress, monkeypat
                     else [b"reply", b""]
                 )
                 read = Mock(
-                    side_effect=OSError("read failed") if mode == "read-fails" else pipe_data
+                    side_effect=OSError("read failed") if mode == "read-fails" else pipe_data,
                 )
             io_patch.setattr(egress.os, "read", read)
             target(*thread.call_args.kwargs["args"])

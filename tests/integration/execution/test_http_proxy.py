@@ -24,7 +24,8 @@ def test_connect_closes_client_after_upstream_eof(minimum_fd):
         downstream, client = socket.socketpair()
         upstream, server = socket.socketpair()
         downstream, client, upstream, server = map(
-            owner.enter_context, (downstream, client, upstream, server)
+            owner.enter_context,
+            (downstream, client, upstream, server),
         )
         if minimum_fd:
             high_fd = fcntl.fcntl(upstream, fcntl.F_DUPFD_CLOEXEC, minimum_fd)

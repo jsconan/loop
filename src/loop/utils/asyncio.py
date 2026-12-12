@@ -279,7 +279,7 @@ async def run_in_worker_async(
         if not _WORKER_SLOTS.acquire(token):
             if _WORKER_SLOTS.quarantined:
                 raise RuntimeError(
-                    "Worker pool unavailable after submission failure; restart Loop."
+                    "Worker pool unavailable after submission failure; restart Loop.",
                 )
             raise RuntimeError("The bounded worker queue is full.")
         gate = WorkerEntry(_WORKER_SLOTS, token)
@@ -305,7 +305,7 @@ async def run_in_worker_async(
             failure = pending.exception()
         if failure is not None:
             cancellation.add_note(
-                f"The blocking operation also stopped with {type(failure).__name__}."
+                f"The blocking operation also stopped with {type(failure).__name__}.",
             )
         raise
     except BaseException as interruption:
@@ -320,7 +320,7 @@ async def run_in_worker_async(
                 failure = pending.exception()
                 if failure is not None and failure is not interruption:
                     interruption.add_note(
-                        f"The blocking operation also stopped with {type(failure).__name__}."
+                        f"The blocking operation also stopped with {type(failure).__name__}.",
                     )
         raise
     finally:

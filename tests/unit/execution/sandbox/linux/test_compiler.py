@@ -58,7 +58,8 @@ def test_compile_payload_serializes_and_revalidates(compiler):
         "ignore_guards": None,
     }
     compiler.flock.assert_called_once_with(
-        99, linux_compiler.fcntl.LOCK_EX | linux_compiler.fcntl.LOCK_NB
+        99,
+        linux_compiler.fcntl.LOCK_EX | linux_compiler.fcntl.LOCK_NB,
     )
     assert compiler.lock.open_verified.call_args_list == [
         call(deadline=compiler.request.deadline),
@@ -108,7 +109,8 @@ def test_compile_payload_observes_cancellation_while_waiting(compiler, cancelled
 
 
 @pytest.mark.parametrize(
-    "cause", ["source", "lock", "expired", "drift", "request", "compile", "cancel"]
+    "cause",
+    ["source", "lock", "expired", "drift", "request", "compile", "cancel"],
 )
 def test_compile_payload_refuses_unsafe_preparation(compiler, cause):
     """Unsafe or stale authority and failed preparation never return usable compiled policy."""

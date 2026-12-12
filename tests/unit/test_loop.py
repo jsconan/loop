@@ -132,7 +132,10 @@ def test_rejected_session_rebind_preserves_active_command_authority(tmp_path, sa
     service = Mock()
     service.has_active_jobs.return_value = True
     registry = ToolRegistry(
-        [], permission_manager=permissions, execution_service=service, session_manager=first
+        [],
+        permission_manager=permissions,
+        execution_service=service,
+        session_manager=first,
     )
 
     with pytest.raises(RuntimeError, match="active"):
@@ -192,7 +195,10 @@ def test_default_loop_routes_async_runner_confirmations_through_yolo(tmp_path):
     [("/", "%", "%"), ("@", "@", "$"), ("$", "@", "$")],
 )
 def test_default_loop_rejects_duplicate_input_markers(
-    tmp_path, command_marker, path_marker, skill_marker
+    tmp_path,
+    command_marker,
+    path_marker,
+    skill_marker,
 ):
     """A command and a mention cannot claim the same input marker."""
     with pytest.raises(ValueError, match="Command and mention markers must be distinct"):
@@ -211,9 +217,11 @@ def test_default_loop_rejects_conflicts_with_injected_mention_markers(tmp_path):
     mentions = MentionManager(
         (
             ProjectPathMentionHandler(
-                PathHolder(tmp_path), marker="%", permission_manager=PermissionManager(tmp_path)
+                PathHolder(tmp_path),
+                marker="%",
+                permission_manager=PermissionManager(tmp_path),
             ),
-        )
+        ),
     )
 
     with pytest.raises(ValueError, match="Command and mention markers must be distinct"):
@@ -273,7 +281,7 @@ def test_loop_exposes_its_configured_state(tmp_path):
     assert loop.instructions is not None
     assert (
         loop.instructions_manager.virtual_paths.display(
-            str(loop.permission_manager.temporary_directory)
+            str(loop.permission_manager.temporary_directory),
         )
         in loop.instructions
     )
@@ -308,7 +316,8 @@ def test_sync_loop_rejects_another_session_owner_before_accepting_input(tmp_path
     session = Session(id="shared-session", workspace_id="shared-workspace")
     owner = SessionManager(session=session)
     sessions = SessionManager(
-        session=Session(id=session.id, workspace_id=session.workspace_id), session_store=owner.store
+        session=Session(id=session.id, workspace_id=session.workspace_id),
+        session_store=owner.store,
     )
     loop = Loop.create_default(
         backend=loop_backend(),
@@ -399,7 +408,7 @@ def test_runtime_command_providers_keep_contextual_completion_in_the_active_loop
             paths.for_workspace("workspace-id", tmp_path),
             "workspace-id",
             "Project",
-        )
+        ),
     )
     workspace = Workspace(tmp_path, tmp_path, "workspace-id", "Project", "directory", 1, 1)
     repository = Mock()
@@ -459,8 +468,8 @@ def test_loop_replaces_the_default_session_name_backend(tmp_path):
             side_effect=[
                 [ResponseCompleted(items=(Message(role="assistant", content="answer"),))],
                 [ResponseCompleted(structured_output=GeneratedSessionName(title="New backend"))],
-            ]
-        )
+            ],
+        ),
     )
     loop = Loop.create_default(
         backend=old_backend,
@@ -484,8 +493,8 @@ def test_loop_preserves_an_injected_name_generator_during_backend_replacement(tm
     generator.generate.return_value = "Custom title"
     replacement = loop_backend(
         get_response=Mock(
-            return_value=[ResponseCompleted(items=(Message(role="assistant", content="answer"),))]
-        )
+            return_value=[ResponseCompleted(items=(Message(role="assistant", content="answer"),))],
+        ),
     )
     loop = Loop.create_default(
         backend=loop_backend(),
@@ -559,7 +568,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
                 "command_default_poll_wait_seconds": 0.1,
                 "command_max_wait_seconds": 50,
             },
-        }
+        },
     )
 
     for path in (
@@ -736,7 +745,9 @@ def test_loop_can_exit_when_permission_recovery_is_declined(tmp_path, choice):
 
     with pytest.raises(ShutdownRequested):
         Loop.create_default(
-            backend=loop_backend(), interaction=interaction, working_directory=tmp_path
+            backend=loop_backend(),
+            interaction=interaction,
+            working_directory=tmp_path,
         )
 
     assert path.read_text("utf-8") == "version: 999\n"
@@ -747,7 +758,9 @@ def test_loop_reports_presets_excluded_by_permission_manager(tmp_path, monkeypat
     from loop.permissions import PermissionPresetError
 
     failure = PermissionLoadFailure(
-        source="preset", path="presets/broken.yaml", message="invalid schema"
+        source="preset",
+        path="presets/broken.yaml",
+        message="invalid schema",
     )
     monkeypatch.setattr(
         PermissionPreset,
@@ -758,7 +771,9 @@ def test_loop_reports_presets_excluded_by_permission_manager(tmp_path, monkeypat
 
     with pytest.raises(PermissionPresetError):
         Loop.create_default(
-            backend=loop_backend(), interaction=interaction, working_directory=tmp_path
+            backend=loop_backend(),
+            interaction=interaction,
+            working_directory=tmp_path,
         )
 
 
@@ -806,7 +821,9 @@ def test_model_command_selects_models_and_reports_backend_catalog_failures(tmp_p
 
 @pytest.mark.parametrize("main_app", [False, True])
 def test_default_loop_registers_single_sandbox_provider_with_main_app_authority(
-    tmp_path, monkeypatch, main_app
+    tmp_path,
+    monkeypatch,
+    main_app,
 ):
     """Linux registration supplies management dispatch with explicit main-app context."""
     from loop.execution.sandbox.linux import commands as linux_commands
@@ -843,7 +860,9 @@ def test_default_loop_omits_linux_management_on_macos(tmp_path, monkeypatch):
     """A macOS app registers no Linux installation command."""
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     loop = Loop.create_default(
-        loop_backend(), working_directory=tmp_path, interaction=output_interaction()
+        loop_backend(),
+        working_directory=tmp_path,
+        interaction=output_interaction(),
     )
 
     assert "sandbox" not in [command.name for command in loop.command_manager.commands]
@@ -939,7 +958,7 @@ def test_resume_command_restores_its_linked_model_over_the_application_default(t
             id="internal-id",
             model="old",
             messages=[Message(role="user", content="Saved question")],
-        )
+        ),
     )
     selection_writer = Mock()
     sessions = SessionManager(interaction=interaction, session_store=store)
@@ -964,7 +983,11 @@ def test_resume_command_restores_its_linked_model_over_the_application_default(t
 )
 @pytest.mark.parametrize("resume_command", [False, True], ids=["open-session", "resume-command"])
 def test_resume_preserves_explicit_models_and_follows_changed_backend_defaults(
-    tmp_path, preference, selected, expected, resume_command
+    tmp_path,
+    preference,
+    selected,
+    expected,
+    resume_command,
 ):
     """Resume keeps the admitted choice, and starting over uses the application preference."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
@@ -985,7 +1008,8 @@ def test_resume_preserves_explicit_models_and_follows_changed_backend_defaults(
     interaction = output_interaction()
     interaction.prompt.side_effect = [f"/resume {saved_id}", False] if resume_command else [False]
     backend = loop_backend(
-        default_model="new-default", get_response=Mock(return_value=[completion])
+        default_model="new-default",
+        get_response=Mock(return_value=[completion]),
     )
     resumed = Loop.create_default(
         backend=backend,
@@ -1036,7 +1060,8 @@ def test_run_restores_initial_prompt_history_before_opening_the_editor(tmp_path)
     def read_message(**_kwargs):
         """Observe history at the first ordinary prompt and leave the loop."""
         interaction.replace_input_history.assert_called_once_with(
-            ("Saved question",), is_user_command=loop.command_manager.is_user_command
+            ("Saved question",),
+            is_user_command=loop.command_manager.is_user_command,
         )
         return False
 
@@ -1069,7 +1094,8 @@ def test_run_restores_initial_prompt_history_before_reading_from_a_callable(tmp_
     def read(_completer):
         """Check the editor's history at the first callback and stop reading."""
         interaction.replace_input_history.assert_called_once_with(
-            ("Saved question",), is_user_command=loop.command_manager.is_user_command
+            ("Saved question",),
+            is_user_command=loop.command_manager.is_user_command,
         )
         return False
 
@@ -1085,7 +1111,9 @@ def test_run_restores_initial_prompt_history_before_reading_from_a_callable(tmp_
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("bind_sessions", [False, True])
 def test_controller_restores_history_once_with_wrapped_interaction(
-    tmp_path, asynchronous, bind_sessions
+    tmp_path,
+    asynchronous,
+    bind_sessions,
 ):
     """Wrapped input and editor calls restore history once with the controller's recognizer."""
 
@@ -1101,7 +1129,8 @@ def test_controller_restores_history_once_with_wrapped_interaction(
     interaction.confirm_async.return_value = False
     controller = SessionController(WrappedInteraction(interaction))
     sessions = SessionManager(
-        interaction=controller.interaction, session_store=MemorySessionStore()
+        interaction=controller.interaction,
+        session_store=MemorySessionStore(),
     )
     loop = Loop.create_default(
         backend=loop_backend(),
@@ -1118,7 +1147,8 @@ def test_controller_restores_history_once_with_wrapped_interaction(
     async def prompt(*_args, **_kwargs):
         """Check the installed history before the first ordinary prompt reads input."""
         interaction.replace_input_history.assert_called_once_with(
-            ("Saved question",), is_user_command=commands.is_user_command
+            ("Saved question",),
+            is_user_command=commands.is_user_command,
         )
         return False
 
@@ -1152,8 +1182,8 @@ def test_resume_command_offers_and_completes_an_interrupted_agent_run(tmp_path):
     sessions = SessionManager(interaction=interaction, session_store=store)
     backend = loop_backend(
         get_response=Mock(
-            return_value=[ResponseCompleted(items=(Message(role="assistant", content="answer"),))]
-        )
+            return_value=[ResponseCompleted(items=(Message(role="assistant", content="answer"),))],
+        ),
     )
 
     loop = Loop.create_default(
@@ -1191,7 +1221,10 @@ def test_message_resumes_declined_recovery_with_new_input(tmp_path, synchronous,
             "new question",
         ]
         return [
-            ResponseCompleted(answer="answer", items=(Message(role="assistant", content="answer"),))
+            ResponseCompleted(
+                answer="answer",
+                items=(Message(role="assistant", content="answer"),),
+            ),
         ]
 
     async def response_async(**kwargs):
@@ -1293,7 +1326,7 @@ def test_sync_startup_recovery_result_keeps_the_loop_available(tmp_path):
                     item_count=1,
                 ),
             ),
-        )
+        ),
     )
 
     loop.run()
@@ -1316,9 +1349,9 @@ def test_run_completes_approved_startup_recovery_before_prompting(tmp_path):
     backend = loop_backend(
         get_response=Mock(
             return_value=[
-                ResponseCompleted(items=(Message(role="assistant", content="recovered"),))
-            ]
-        )
+                ResponseCompleted(items=(Message(role="assistant", content="recovered"),)),
+            ],
+        ),
     )
     loop = Loop.create_default(
         backend=backend,
@@ -1348,7 +1381,7 @@ def test_resumed_missing_model_uses_existing_query_fallback(tmp_path):
                 Message(role="user", content="Saved question"),
                 Message(role="assistant", content="Saved answer"),
             ],
-        )
+        ),
     )
     sessions = SessionManager(interaction=interaction, session_store=store)
     backend = model_backend(default_model="default-model", prepare_context=Mock(side_effect=list))
@@ -1356,7 +1389,10 @@ def test_resumed_missing_model_uses_existing_query_fallback(tmp_path):
     backend.get_models.return_value = [ModelInfo(id="replacement")]
     backend.get_response.side_effect = [
         BackendNotFoundError(
-            "model missing", provider="openai", operation="create_response", status_code=404
+            "model missing",
+            provider="openai",
+            operation="create_response",
+            status_code=404,
         ),
         [ResponseCompleted(model="replacement")],
     ]
@@ -1396,7 +1432,10 @@ def test_resume_command_reports_an_unknown_session_id(tmp_path):
 @pytest.mark.parametrize(("path_marker", "skill_marker"), [("@", "$"), ("%", "~")])
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_run_attaches_files_but_treats_skill_mentions_as_non_mutating_hints(
-    tmp_path, path_marker, skill_marker, asynchronous
+    tmp_path,
+    path_marker,
+    skill_marker,
+    asynchronous,
 ):
     """The configured mentions attach files and prioritize skill metadata without activation."""
     source = tmp_path / "my app.py"
@@ -1413,7 +1452,7 @@ def test_run_attaches_files_but_treats_skill_mentions_as_non_mutating_hints(
             [
                 Skill("lint", "Lint code.", tmp_path / "skills" / "lint" / "SKILL.md"),
                 Skill("review", "Review code.", location),
-            ]
+            ],
         ),
         working_directory=tmp_path,
     )
@@ -1470,7 +1509,7 @@ def test_run_attaches_files_but_treats_skill_mentions_as_non_mutating_hints(
     assert "Follow review instructions." not in request_instructions
     effective_catalog = request_instructions.rsplit("<available_skills>", 1)[-1]
     assert effective_catalog.index("<name>review</name>") < effective_catalog.index(
-        "<name>lint</name>"
+        "<name>lint</name>",
     )
     assert "Activate matching skills before beginning work." in request_instructions
     assert instructions.request_suffix() is None
@@ -1503,7 +1542,8 @@ def test_run_warns_when_a_skill_hint_cannot_fit_the_instruction_budget(tmp_path)
         + 128
     )
     instructions = InstructionsManager(
-        skill_manager=SkillManager(skills), max_bytes=instruction_limit
+        skill_manager=SkillManager(skills),
+        max_bytes=instruction_limit,
     )
     backend = model_backend(default_model="model", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
@@ -1520,7 +1560,7 @@ def test_run_warns_when_a_skill_hint_cannot_fit_the_instruction_budget(tmp_path)
 
     interaction.warning.assert_called_once_with(
         "Referenced skill metadata could not fit in the instruction budget; "
-        "use activate_skill to load a skill."
+        "use activate_skill to load a skill.",
     )
     request_instructions = backend.get_response.call_args.kwargs["instructions"]
     assert "<name>ascii</name>" in request_instructions
@@ -1533,7 +1573,8 @@ def test_run_reports_a_skill_hint_instruction_refresh_failure(tmp_path):
     agents.write_text("Initial project instructions.", encoding="utf-8")
     skill = Skill("review", "Review code.", tmp_path / "skills" / "review" / "SKILL.md")
     instructions = InstructionsManager(
-        skill_manager=SkillManager([skill]), working_directory=tmp_path
+        skill_manager=SkillManager([skill]),
+        working_directory=tmp_path,
     )
     backend = model_backend(default_model="model", prepare_context=Mock(side_effect=list))
     interaction = output_interaction()
@@ -1715,7 +1756,9 @@ def test_run_retries_an_exhausted_recoverable_failure(tmp_path):
 
     with patch("loop.agent.runner.sleep") as sleep:
         Loop.create_default(
-            backend=backend, interaction=interaction, working_directory=tmp_path
+            backend=backend,
+            interaction=interaction,
+            working_directory=tmp_path,
         ).run()
 
     assert backend.get_response.call_count == 2
@@ -1723,7 +1766,8 @@ def test_run_retries_an_exhausted_recoverable_failure(tmp_path):
     assert problem.detail == "temporarily unavailable"
     assert problem.metadata == {"status_code": 503, "request_id": "request-1"}
     interaction.confirm.assert_called_once_with(
-        "Retry the complete response after at least 2.5 seconds?", default=False
+        "Retry the complete response after at least 2.5 seconds?",
+        default=False,
     )
     interaction.info.assert_any_call("Retrying in 2.5 seconds...")
     sleep.assert_called_once_with(2.5)
@@ -1749,7 +1793,8 @@ def test_run_describes_partial_output_before_retrying(tmp_path):
     Loop.create_default(backend=backend, interaction=interaction, working_directory=tmp_path).run()
 
     interaction.confirm.assert_called_once_with(
-        "Partial output was discarded. Retry the complete response?", default=False
+        "Partial output was discarded. Retry the complete response?",
+        default=False,
     )
 
 
@@ -1788,7 +1833,7 @@ def test_run_rejects_a_runner_result_without_metrics(tmp_path):
         working_directory=tmp_path,
     )
     loop.agent_runner.run = Mock(
-        return_value=AgentRunResult(final_response=None, turns=0, stop_reason="cancelled")
+        return_value=AgentRunResult(final_response=None, turns=0, stop_reason="cancelled"),
     )
 
     with pytest.raises(TypeError, match="completion metrics"):
@@ -1807,7 +1852,7 @@ def test_run_async_uses_async_input_and_agent_orchestration(tmp_path):
         mention_manager=MentionManager(),
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     loop.agent_runner.run = Mock(side_effect=AssertionError("sync runner used"))
     loop.agent_runner.run_async = AsyncMock(
@@ -1822,7 +1867,7 @@ def test_run_async_uses_async_input_and_agent_orchestration(tmp_path):
                 message_count=1,
                 item_count=1,
             ),
-        )
+        ),
     )
 
     asyncio.run(loop.run_async())
@@ -1864,7 +1909,7 @@ def test_async_run_completion_uses_async_session_naming(tmp_path):
         metrics=metrics,
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
 
     async def run_agent():
@@ -1910,7 +1955,7 @@ def test_async_run_resumes_while_automatic_title_generation_is_pending(tmp_path)
         mention_manager=MentionManager(),
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     responses = (
         Response(
@@ -2024,7 +2069,7 @@ def test_async_loop_cancels_title_task_and_preserves_conversation_error(tmp_path
         mention_manager=MentionManager(),
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
 
     async def run_agent():
@@ -2034,7 +2079,7 @@ def test_async_loop_cancels_title_task_and_preserves_conversation_error(tmp_path
                 answer="Answer",
                 reasoning="",
                 items=(Message(role="assistant", content="Answer"),),
-            )
+            ),
         )
         await started.wait()
         raise ValueError("agent run failed")
@@ -2061,7 +2106,7 @@ def test_async_cold_stop_keeps_recovery_pending_in_session_history(tmp_path):
         mention_manager=MentionManager(),
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
 
     async def stop_run():
@@ -2101,7 +2146,8 @@ def test_message_resumes_controlled_run_before_old_tools_execute(tmp_path, synch
     source.response_context.side_effect = nullcontext
     controller = SessionController(source, input_mode="queue")
     sessions = SessionManager(
-        interaction=controller.interaction, session_store=MemorySessionStore()
+        interaction=controller.interaction,
+        session_store=MemorySessionStore(),
     )
     controller.bind_session_manager(sessions)
     requests = []
@@ -2128,7 +2174,8 @@ def test_message_resumes_controlled_run_before_old_tools_execute(tmp_path, synch
                 if isinstance(item, Message) and item.role == "user"
             ] == ["delete files", "only list files"]
             yield ResponseCompleted(
-                answer="listed", items=(Message(role="assistant", content="listed"),)
+                answer="listed",
+                items=(Message(role="assistant", content="listed"),),
             )
 
     async def events_async(**kwargs):
@@ -2183,7 +2230,7 @@ def test_message_resumes_controlled_run_before_old_tools_execute(tmp_path, synch
         owner_loop = asyncio.get_running_loop()
         if synchronous:
             await controller._run_sync_callback_async(
-                lambda receive: loop.run(input_source=receive)
+                lambda receive: loop.run(input_source=receive),
             )
         else:
             await controller.run_async(lambda receive: loop.run_async(input_source=receive))
@@ -2207,7 +2254,9 @@ def test_message_resumes_controlled_run_before_old_tools_execute(tmp_path, synch
 @pytest.mark.parametrize("synchronous", [False, True])
 @pytest.mark.parametrize("retry_uncertain", [False, True])
 def test_new_message_cancels_unstarted_recovery_tools_and_confirms_uncertain_retry(
-    tmp_path, synchronous, retry_uncertain
+    tmp_path,
+    synchronous,
+    retry_uncertain,
 ):
     """Recovery applies new input first, preserves results, and never silently repeats effects."""
     source = MagicMock(spec=ConsoleInteraction)
@@ -2244,7 +2293,10 @@ def test_new_message_cancels_unstarted_recovery_tools_and_confirms_uncertain_ret
         ] == ["delete files", "only list files"]
         assert len([item for item in kwargs["input"] if isinstance(item, ToolResult)]) == 3
         return [
-            ResponseCompleted(answer="listed", items=(Message(role="assistant", content="listed"),))
+            ResponseCompleted(
+                answer="listed",
+                items=(Message(role="assistant", content="listed"),),
+            ),
         ]
 
     async def response_async(**kwargs):
@@ -2293,14 +2345,16 @@ def test_new_message_cancels_unstarted_recovery_tools_and_confirms_uncertain_ret
     if synchronous:
         loop.run(input_source=lambda _completer: next(values))
         source.confirm.assert_called_with(
-            "Tool 'uncertain' may already have run. Retry it?", default=False
+            "Tool 'uncertain' may already have run. Retry it?",
+            default=False,
         )
         assert source.confirm.call_count == 2
         assert loop.agent.tools.call_with_timing.call_count == int(retry_uncertain)
     else:
         asyncio.run(loop.run_async(input_source=read_async))
         source.confirm_async.assert_awaited_with(
-            "Tool 'uncertain' may already have run. Retry it?", default=False
+            "Tool 'uncertain' may already have run. Retry it?",
+            default=False,
         )
         assert source.confirm_async.await_count == 2
         assert loop.agent.tools.call_with_timing_async.await_count == int(retry_uncertain)
@@ -2319,7 +2373,11 @@ def test_new_message_cancels_unstarted_recovery_tools_and_confirms_uncertain_ret
 @pytest.mark.parametrize("synchronous", [False, True])
 @pytest.mark.parametrize("boundary", ["stopped", "max_turns", "recovery_required"])
 def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
-    tmp_path, monkeypatch, synchronous, boundary, edit_pending
+    tmp_path,
+    monkeypatch,
+    synchronous,
+    boundary,
+    edit_pending,
 ):
     """Recovery commands bypass parked input without losing or duplicating accepted messages."""
     capacity = 3
@@ -2329,7 +2387,9 @@ def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
     controller = SessionController(source)
     store = MemorySessionStore()
     sessions = SessionManager(
-        interaction=controller.interaction, session_store=store, workspace_id="workspace"
+        interaction=controller.interaction,
+        session_store=store,
+        workspace_id="workspace",
     )
     controller.bind_session_manager(sessions)
     started, recovery_wait, complete = (asyncio.Event() for _ in range(3))
@@ -2343,7 +2403,10 @@ def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
         if not recovery_inputs:
             recovery_inputs.extend(item.content for item in sessions.messages)
         return [
-            ResponseCompleted(answer="answer", items=(Message(role="assistant", content="answer"),))
+            ResponseCompleted(
+                answer="answer",
+                items=(Message(role="assistant", content="answer"),),
+            ),
         ]
 
     async def response_async(**kwargs):
@@ -2504,7 +2567,7 @@ def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
     assert saved.pending_inputs == ()
     assert sum(event.type == "input_consumed" for event in saved.events) == capacity + 1
     assert sum(event.type == "run_retry_started" for event in saved.events) == int(
-        boundary == "recovery_required"
+        boundary == "recovery_required",
     )
     source.warning.assert_not_called()
 
@@ -2670,7 +2733,9 @@ def test_async_recoverable_run_failure_keeps_the_input_owner_for_retry(tmp_path)
 def test_sync_recovery_rejects_event_loops_and_ignores_unavailable_boundaries(tmp_path):
     """Native synchronous recovery rejects async callers and leaves idle state unchanged."""
     loop = Loop.create_default(
-        loop_backend(), interaction=output_interaction(), working_directory=tmp_path
+        loop_backend(),
+        interaction=output_interaction(),
+        working_directory=tmp_path,
     )
     assert loop.recover_pending() is False
     assert loop.recover_pending(retry=True) is False
@@ -2701,7 +2766,9 @@ def test_sync_recovery_releases_a_live_pause_without_replaying_history(tmp_path)
 
 @pytest.mark.parametrize("marker", ["/", ":"])
 def test_sync_recovery_commands_report_repeated_failures_without_losing_retry(
-    tmp_path, caplog, marker
+    tmp_path,
+    caplog,
+    marker,
 ):
     """Failed recovery remains retryable and displays the configured retry command."""
     interaction = output_interaction()
@@ -2711,8 +2778,8 @@ def test_sync_recovery_commands_report_repeated_failures_without_losing_retry(
     sessions.begin_run()
     backend = loop_backend(
         get_response=Mock(
-            side_effect=BackendConnectionError("offline", provider="fixture", operation="query")
-        )
+            side_effect=BackendConnectionError("offline", provider="fixture", operation="query"),
+        ),
     )
     loop = Loop.create_default(
         backend,
@@ -2736,7 +2803,7 @@ def test_sync_recovery_commands_report_repeated_failures_without_losing_retry(
     )
     assert (
         interaction.warning.call_args_list.count(
-            call(f"Recovery remains pending. Use {marker}retry to try again.")
+            call(f"Recovery remains pending. Use {marker}retry to try again."),
         )
         == 2
     )
@@ -2863,7 +2930,7 @@ def test_async_recovery_retains_pending_state_after_recoverable_failure(tmp_path
                     item_count=1,
                 ),
             ),
-        )
+        ),
     )
 
     assert asyncio.run(loop._recover_session_async(explicit=explicit)) is True
@@ -2889,7 +2956,7 @@ def test_async_run_completion_preserves_user_named_sessions(tmp_path):
     )
     loop.session.rename("Chosen title", source="user")
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     loop.agent_runner.run_async = AsyncMock(
         return_value=AgentRunResult(
@@ -2903,7 +2970,7 @@ def test_async_run_completion_preserves_user_named_sessions(tmp_path):
                 message_count=1,
                 item_count=1,
             ),
-        )
+        ),
     )
 
     messages = iter(("Question", False))
@@ -2927,7 +2994,7 @@ def test_async_run_completion_rejects_missing_metrics(tmp_path):
     )
     result = AgentRunResult(final_response=None, turns=0, stop_reason="cancelled")
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     loop.agent_runner.run_async = AsyncMock(return_value=result)
 
@@ -2948,7 +3015,7 @@ def test_run_async_accepts_an_awaitable_input_source_and_preserves_steering(tmp_
         working_directory=tmp_path,
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     loop.agent_runner.run_async = AsyncMock(
         return_value=AgentRunResult(
@@ -2962,7 +3029,7 @@ def test_run_async_accepts_an_awaitable_input_source_and_preserves_steering(tmp_
                 message_count=1,
                 item_count=1,
             ),
-        )
+        ),
     )
     values = iter((SteeringMessage("/exit"), False))
 
@@ -2996,7 +3063,7 @@ def test_loop_skips_admitted_input_from_a_different_session(tmp_path, asynchrono
 
     if asynchronous:
         loop.agent_runner.recover_session_async = AsyncMock(
-            return_value=SimpleNamespace(pending=False, result=None)
+            return_value=SimpleNamespace(pending=False, result=None),
         )
         values = iter((admitted, False))
 
@@ -3007,13 +3074,13 @@ def test_loop_skips_admitted_input_from_a_different_session(tmp_path, asynchrono
         asyncio.run(loop.run_async(input_source=read_input))
     else:
         loop.agent_runner.recover_session = Mock(
-            return_value=SimpleNamespace(pending=False, result=None)
+            return_value=SimpleNamespace(pending=False, result=None),
         )
         values = iter((admitted, False))
         loop.run(input_source=lambda _completer: next(values))
 
     interaction.warning.assert_called_once_with(
-        "Queued input belongs to a different session and was skipped."
+        "Queued input belongs to a different session and was skipped.",
     )
     loop.agent_runner.run.assert_not_called()
     loop.agent_runner.run_async.assert_not_awaited()
@@ -3050,7 +3117,7 @@ def test_loop_consumes_current_session_envelopes_as_user_messages(tmp_path, asyn
 
     if asynchronous:
         loop.agent_runner.recover_session_async = AsyncMock(
-            return_value=SimpleNamespace(pending=False, result=None)
+            return_value=SimpleNamespace(pending=False, result=None),
         )
         loop.agent_runner.run_async = AsyncMock(return_value=result)
         values = iter((admitted, False))
@@ -3063,7 +3130,7 @@ def test_loop_consumes_current_session_envelopes_as_user_messages(tmp_path, asyn
         loop.agent_runner.run_async.assert_awaited_once_with()
     else:
         loop.agent_runner.recover_session = Mock(
-            return_value=SimpleNamespace(pending=False, result=None)
+            return_value=SimpleNamespace(pending=False, result=None),
         )
         loop.agent_runner.run = Mock(return_value=result)
         values = iter((admitted, False))
@@ -3084,7 +3151,7 @@ def test_run_async_requires_native_input_for_legacy_interactions(tmp_path):
         working_directory=tmp_path,
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
 
     with pytest.raises(ProblemException) as captured:
@@ -3105,7 +3172,7 @@ def test_run_async_keeps_handled_commands_in_the_current_session(tmp_path):
         mention_manager=MentionManager(),
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
 
     def probe():
@@ -3132,7 +3199,7 @@ def test_run_async_skips_input_after_exit_was_requested(tmp_path):
         working_directory=tmp_path,
     )
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     loop.command_manager.request_exit()
 
@@ -3227,7 +3294,7 @@ def test_run_async_handles_skill_priorities_and_attached_reference_sizes(tmp_pat
     ]
     loop._mention_manager.resolve_async = AsyncMock(return_value=references)
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     loop.agent_runner.run_async = AsyncMock(
         return_value=AgentRunResult(
@@ -3241,7 +3308,7 @@ def test_run_async_handles_skill_priorities_and_attached_reference_sizes(tmp_pat
                 message_count=1,
                 item_count=1,
             ),
-        )
+        ),
     )
     values = iter(("$guide", False))
 
@@ -3252,7 +3319,7 @@ def test_run_async_handles_skill_priorities_and_attached_reference_sizes(tmp_pat
     asyncio.run(loop.run_async(input_source=read_input))
 
     instructions.set_skill_catalog_priorities_async.assert_has_awaits(
-        [call(("guide",), loop.agent), call(())]
+        [call(("guide",), loop.agent), call(())],
     )
     assert interaction.info.call_args_list[:2] == [
         call("Attached small.txt: 4 bytes."),
@@ -3275,7 +3342,7 @@ def test_run_async_warns_when_skill_metadata_does_not_fit(tmp_path):
     loop._mention_manager.resolve_async = AsyncMock(return_value=[])
     loop._session_manager.add_user_message = Mock()
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     loop.agent_runner.run_async = AsyncMock(
         return_value=AgentRunResult(
@@ -3289,7 +3356,7 @@ def test_run_async_warns_when_skill_metadata_does_not_fit(tmp_path):
                 message_count=1,
                 item_count=1,
             ),
-        )
+        ),
     )
     values = iter(("$guide", False))
 
@@ -3301,7 +3368,7 @@ def test_run_async_warns_when_skill_metadata_does_not_fit(tmp_path):
 
     interaction.warning.assert_called_once_with(
         "Referenced skill metadata could not fit in the instruction budget; "
-        "use activate_skill to load a skill."
+        "use activate_skill to load a skill.",
     )
     loop.agent_runner.run_async.assert_awaited_once_with()
 
@@ -3309,13 +3376,19 @@ def test_run_async_warns_when_skill_metadata_does_not_fit(tmp_path):
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("failure", ["hint", "mention"])
 def test_delivered_input_preparation_failure_has_a_durable_terminal_outcome(
-    tmp_path, monkeypatch, caplog, asynchronous, failure
+    tmp_path,
+    monkeypatch,
+    caplog,
+    asynchronous,
+    failure,
 ):
     """An unusable accepted input is visibly rejected and cannot reappear on restart."""
     interaction = output_interaction()
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
     sessions = SessionManager(
-        interaction=interaction, session_store=store, workspace_id="workspace"
+        interaction=interaction,
+        session_store=store,
+        workspace_id="workspace",
     )
     event = sessions.queue_input("invalid input", priority=1, bypass_commands=True)
     sessions.mark_input_delivered(event.input_id)
@@ -3334,7 +3407,7 @@ def test_delivered_input_preparation_failure_has_a_durable_terminal_outcome(
         AsyncMock(side_effect=error) if asynchronous else Mock(side_effect=error),
     )
     inputs = iter(
-        (AdmittedConversationInput(event.input_id, event.session_id, event.content, True), False)
+        (AdmittedConversationInput(event.input_id, event.session_id, event.content, True), False),
     )
 
     async def receive_async(completer):
@@ -3379,7 +3452,7 @@ def test_run_async_reports_skill_hint_cleanup_failure_after_completion(tmp_path)
     loop._instructions_manager = instructions
     loop._mention_manager.resolve_async = AsyncMock(return_value=[])
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     loop.agent_runner.run_async = AsyncMock(
         return_value=AgentRunResult(
@@ -3393,7 +3466,7 @@ def test_run_async_reports_skill_hint_cleanup_failure_after_completion(tmp_path)
                 message_count=1,
                 item_count=1,
             ),
-        )
+        ),
     )
     values = iter(("$guide", False))
 
@@ -3423,14 +3496,14 @@ def test_run_async_reports_message_preparation_failures(tmp_path, failure, skill
     instructions = Mock()
     instructions.skill_manager.names = ("guide",)
     instructions.set_skill_catalog_priorities_async = AsyncMock(
-        side_effect=(ValueError("priority") if failure == "priority" else None)
+        side_effect=(ValueError("priority") if failure == "priority" else None),
     )
     loop._instructions_manager = instructions
     if failure == "mention":
         loop._mention_manager.resolve_async = AsyncMock(side_effect=OSError("mention"))
     loop.agent_runner.run_async = AsyncMock()
     loop.agent_runner.recover_session_async = AsyncMock(
-        return_value=SimpleNamespace(pending=False, result=None)
+        return_value=SimpleNamespace(pending=False, result=None),
     )
     values = iter(("$guide", False))
 
@@ -3444,7 +3517,7 @@ def test_run_async_reports_message_preparation_failures(tmp_path, failure, skill
     assert loop.agent_runner.run_async.await_count == 0
     if failure == "mention" and skill_hints_enabled:
         instructions.set_skill_catalog_priorities_async.assert_has_awaits(
-            [call(("guide",), loop.agent), call(())]
+            [call(("guide",), loop.agent), call(())],
         )
     elif failure == "mention":
         instructions.set_skill_catalog_priorities_async.assert_not_awaited()
@@ -3453,7 +3526,10 @@ def test_run_async_reports_message_preparation_failures(tmp_path, failure, skill
 def test_run_does_not_offer_to_retry_permanent_failures(tmp_path):
     """Permanent backend failures are reported once and leave the application running."""
     error = BackendAuthenticationError(
-        "invalid key", provider="openai", operation="create_response", status_code=401
+        "invalid key",
+        provider="openai",
+        operation="create_response",
+        status_code=401,
     )
     backend = model_backend(default_model="model", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
@@ -3472,7 +3548,10 @@ def test_run_does_not_offer_to_retry_permanent_failures(tmp_path):
 def test_run_selects_an_available_model_after_not_found(tmp_path):
     """A missing model delegates replacement selection to the interaction."""
     error = BackendNotFoundError(
-        "model missing", provider="openai", operation="create_response", status_code=404
+        "model missing",
+        provider="openai",
+        operation="create_response",
+        status_code=404,
     )
     models = [ModelInfo(id="first"), ModelInfo(id="second")]
     backend = model_backend(default_model="missing", prepare_context=Mock(side_effect=list))
@@ -3508,14 +3587,17 @@ def test_run_re_prompts_when_user_selects_same_failed_model(tmp_path):
     interaction.confirm.side_effect = [False, True]
 
     loop = Loop.create_default(
-        backend=backend, interaction=interaction, model="missing", working_directory=tmp_path
+        backend=backend,
+        interaction=interaction,
+        model="missing",
+        working_directory=tmp_path,
     )
     loop.run()
 
     assert loop.model == "second"
     interaction.warning.assert_any_call(
         "Model 'missing' was already unavailable; the same failure is "
-        "likely to re-occur unless the backend is updated."
+        "likely to re-occur unless the backend is updated.",
     )
     interaction.confirm.assert_called()
 
@@ -3533,7 +3615,10 @@ def test_run_accepts_same_failed_model_on_confirm(tmp_path):
     interaction.confirm.return_value = True
 
     loop = Loop.create_default(
-        backend=backend, interaction=interaction, model="missing", working_directory=tmp_path
+        backend=backend,
+        interaction=interaction,
+        model="missing",
+        working_directory=tmp_path,
     )
     loop.run()
 
@@ -3541,12 +3626,13 @@ def test_run_accepts_same_failed_model_on_confirm(tmp_path):
     assert loop.session.model == "missing"
     interaction.warning.assert_any_call(
         "Model 'missing' was already unavailable; the same failure is "
-        "likely to re-occur unless the backend is updated."
+        "likely to re-occur unless the backend is updated.",
     )
 
 
 @pytest.mark.parametrize(
-    "models", [[], BackendConnectionError("offline", provider="openai", operation="list_models")]
+    "models",
+    [[], BackendConnectionError("offline", provider="openai", operation="list_models")],
 )
 def test_run_stops_model_fallback_when_discovery_fails(tmp_path, models):
     """Unavailable or empty model discovery returns safely to the conversation prompt."""
@@ -3587,7 +3673,7 @@ def test_run_can_stop_model_selection(tmp_path):
     assert backend.get_response.call_count == 1
     assert interaction.prompt.call_args_list[1].args == ("Select a replacement model:",)
     assert interaction.prompt.call_args_list[1].kwargs == {
-        "choices": {"replacement": "replacement"}
+        "choices": {"replacement": "replacement"},
     }
 
 
@@ -3692,7 +3778,7 @@ def test_loop_passes_custom_instruction_fallbacks_to_discovery(tmp_path):
 
     assert loop.instructions is not None
     assert loop.instructions.index("</agent_instructions>") < loop.instructions.index(
-        "custom instructions"
+        "custom instructions",
     )
 
 
@@ -3712,11 +3798,14 @@ def test_loop_uses_an_injected_permission_manager(tmp_path):
 def test_loops_share_local_conversation_context(tmp_path):
     """Injected context keeps history while each loop applies its backend metadata."""
     session = Session(
-        messages=[Message(role="user", content="hello")], tokens=12, model="served-model"
+        messages=[Message(role="user", content="hello")],
+        tokens=12,
+        model="served-model",
     )
     first = Loop.create_default(backend=loop_backend(), session=session, working_directory=tmp_path)
     second_backend = model_backend(
-        default_model="other-model", prepare_context=Mock(side_effect=list)
+        default_model="other-model",
+        prepare_context=Mock(side_effect=list),
     )
     second_backend.get_response.return_value = [ResponseCompleted()]
     second = Loop.create_default(
@@ -3754,9 +3843,9 @@ def test_new_session_is_not_persisted_until_its_first_completed_query(tmp_path):
                     items=(Message(role="assistant", content="answer"),),
                     usage=Usage(total_tokens=9),
                     model="served-model",
-                )
-            ]
-        )
+                ),
+            ],
+        ),
     )
     interaction = output_interaction()
     interaction.prompt.side_effect = ["hello", False]
@@ -3794,7 +3883,9 @@ def test_loop_correlates_first_message_and_run_with_its_session_identifier(tmp_p
     set_telemetry(telemetry)
     try:
         loop = Loop.create_default(
-            backend=backend, interaction=interaction, working_directory=tmp_path
+            backend=backend,
+            interaction=interaction,
+            working_directory=tmp_path,
         )
         loop.run()
         assert telemetry.close(1)
@@ -3867,9 +3958,9 @@ def test_run_reports_a_problem_when_automatic_session_naming_fails(tmp_path):
         backend=loop_backend(
             get_response=Mock(
                 return_value=[
-                    ResponseCompleted(items=(Message(role="assistant", content="answer"),))
-                ]
-            )
+                    ResponseCompleted(items=(Message(role="assistant", content="answer"),)),
+                ],
+            ),
         ),
         working_directory=tmp_path,
         interaction=interaction,
@@ -3928,7 +4019,9 @@ def test_loop_loads_a_persisted_session_identifier(tmp_path):
     """The constructor resumes persisted state under the attached backend model."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
     stored = Session(
-        messages=[Message(role="user", content="saved")], tokens=4, model="saved-model"
+        messages=[Message(role="user", content="saved")],
+        tokens=4,
+        model="saved-model",
     )
     session_id = store.save(stored)
 
@@ -3951,7 +4044,9 @@ def test_loop_uses_an_injected_manager_session_without_reloading_it(tmp_path):
     manager = SessionManager(session=session)
 
     loop = Loop.create_default(
-        backend=loop_backend(), session_manager=manager, working_directory=tmp_path
+        backend=loop_backend(),
+        session_manager=manager,
+        working_directory=tmp_path,
     )
 
     assert loop.session is session
@@ -3980,7 +4075,7 @@ def test_loop_loads_project_instructions_for_its_normalized_working_directory(tm
 
     assert loop.instructions is not None
     assert loop.instructions.index("</agent_instructions>") < loop.instructions.index(
-        "project rules"
+        "project rules",
     )
 
 
@@ -4061,10 +4156,14 @@ def test_shared_backend_receives_each_loops_agent_scoped_tools(tmp_path):
     first_registry = ToolRegistry([first_tool])
     second_registry = ToolRegistry([second_tool])
     first = Loop.create_default(
-        backend=backend, tool_registry=first_registry, working_directory=tmp_path
+        backend=backend,
+        tool_registry=first_registry,
+        working_directory=tmp_path,
     )
     second = Loop.create_default(
-        backend=backend, tool_registry=second_registry, working_directory=tmp_path
+        backend=backend,
+        tool_registry=second_registry,
+        working_directory=tmp_path,
     )
 
     first.agent_runner.query()
@@ -4159,7 +4258,7 @@ def test_query_compacts_above_threshold_and_retains_the_active_request(tmp_path)
             return_value=CompactionResult(
                 items=(compacted,),
                 usage=Usage(input_tokens=85, output_tokens=20, total_tokens=105),
-            )
+            ),
         ),
         get_response=Mock(return_value=[ResponseCompleted()]),
     )
@@ -4302,14 +4401,15 @@ def test_skill_activation_is_persisted_with_its_tool_result(tmp_path):
     location = tmp_path / "review" / "SKILL.md"
     location.parent.mkdir()
     location.write_text(
-        "---\nname: review\ndescription: Review code.\n---\n\nReview.", encoding="utf-8"
+        "---\nname: review\ndescription: Review code.\n---\n\nReview.",
+        encoding="utf-8",
     )
     registry = ToolRegistry([activate_skill])
     backend = model_backend(default_model="model", prepare_context=Mock(side_effect=list))
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
     sessions = SessionManager(session_store=store)
     manager = InstructionsManager(
-        skill_manager=SkillManager([Skill("review", "Review code.", location)])
+        skill_manager=SkillManager([Skill("review", "Review code.", location)]),
     )
     interaction = output_interaction()
     loop = Loop.create_default(
@@ -4539,10 +4639,15 @@ def test_query_selects_only_the_event_production_mode(tmp_path):
     session = Session(messages=[Message(role="user", content="hello")])
 
     Loop.create_default(
-        backend=backend, session=session, working_directory=tmp_path
+        backend=backend,
+        session=session,
+        working_directory=tmp_path,
     ).agent_runner.query()
     Loop.create_default(
-        backend=backend, session=session, stream=True, working_directory=tmp_path
+        backend=backend,
+        session=session,
+        stream=True,
+        working_directory=tmp_path,
     ).agent_runner.query()
 
     assert backend.get_response.call_args_list[0].kwargs["stream"] is False
@@ -4564,7 +4669,9 @@ def test_query_delegates_instruction_state_to_the_session_manager(tmp_path):
     session_manager.hydrate_context.side_effect = list
     session_manager.context_window = None
     loop = Loop.create_default(
-        backend=backend, session_manager=session_manager, working_directory=tmp_path
+        backend=backend,
+        session_manager=session_manager,
+        working_directory=tmp_path,
     )
 
     loop.agent_runner.query()
@@ -4607,7 +4714,8 @@ def test_query_rejects_missing_model_selection(tmp_path):
 def test_mailbox_rejects_session_change_and_preserves_conversation_order(tmp_path, monkeypatch):
     """A session replacement is rejected during a run while queued input stays ordered."""
     monkeypatch.setattr(
-        "loop.conversation.controller.patch_stdout", lambda **_kwargs: nullcontext()
+        "loop.conversation.controller.patch_stdout",
+        lambda **_kwargs: nullcontext(),
     )
     source = MagicMock(spec=ConsoleInteraction)
     source.response_context.side_effect = nullcontext
@@ -4619,7 +4727,9 @@ def test_mailbox_rejects_session_change_and_preserves_conversation_order(tmp_pat
     set_telemetry(telemetry)
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
     sessions = SessionManager(
-        interaction=controller.interaction, session_store=store, workspace_id="workspace"
+        interaction=controller.interaction,
+        session_store=store,
+        workspace_id="workspace",
     )
 
     async def scenario():
@@ -4681,7 +4791,7 @@ def test_mailbox_rejects_session_change_and_preserves_conversation_order(tmp_pat
         loop.register_command_provider(ConversationCommands(controller))
         controller.bind_command_manager(loop.command_manager)
         task = asyncio.create_task(
-            controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive))
+            controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive)),
         )
         try:
             inputs.put_nowait("first private request")
@@ -4729,11 +4839,14 @@ def test_mailbox_rejects_session_change_and_preserves_conversation_order(tmp_pat
 
 @pytest.mark.parametrize("correction", [None, "/new", "use @context.txt"])
 def test_mailbox_steers_or_interrupts_active_generation_without_losing_queued_messages(
-    tmp_path, monkeypatch, correction
+    tmp_path,
+    monkeypatch,
+    correction,
 ):
     """Controls discard unfinished generation, validate corrections, and preserve queued history."""
     monkeypatch.setattr(
-        "loop.conversation.controller.patch_stdout", lambda **_kwargs: nullcontext()
+        "loop.conversation.controller.patch_stdout",
+        lambda **_kwargs: nullcontext(),
     )
     (tmp_path / "context.txt").write_text("verified attachment", encoding="utf-8")
     source = MagicMock(spec=ConsoleInteraction)
@@ -4746,7 +4859,9 @@ def test_mailbox_steers_or_interrupts_active_generation_without_losing_queued_me
     set_telemetry(telemetry)
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
     sessions = SessionManager(
-        interaction=controller.interaction, session_store=store, workspace_id="workspace"
+        interaction=controller.interaction,
+        session_store=store,
+        workspace_id="workspace",
     )
     session_id = sessions.session.id
 
@@ -4792,7 +4907,10 @@ def test_mailbox_steers_or_interrupts_active_generation_without_losing_queued_me
                 return stream()
             answer = f"answer {len(requests)}"
             return [
-                ResponseCompleted(answer=answer, items=(Message(role="assistant", content=answer),))
+                ResponseCompleted(
+                    answer=answer,
+                    items=(Message(role="assistant", content=answer),),
+                ),
             ]
 
         source.prompt_async.side_effect = read
@@ -4807,7 +4925,7 @@ def test_mailbox_steers_or_interrupts_active_generation_without_losing_queued_me
             session_name_generator=LocalSessionNameGenerator(),
         )
         task = asyncio.create_task(
-            controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive))
+            controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive)),
         )
         try:
             inputs.put_nowait("first private request")
@@ -4868,28 +4986,30 @@ def test_loop_binds_file_paths_and_permissions_to_the_selected_session(tmp_path)
     """New and resumed conversations switch the shared temporary root without deleting files."""
     sessions = SessionManager()
     loop = Loop.create_default(
-        backend=loop_backend(), working_directory=tmp_path, session_manager=sessions
+        backend=loop_backend(),
+        working_directory=tmp_path,
+        session_manager=sessions,
     )
     first = loop.permission_manager.temporary_directory
     (first / "report").write_text("draft")
     sessions.add_user_message("save")
     identifier = sessions.session.id
     assert loop.instructions_manager.virtual_paths.resolve("$TMPDIR/report") == str(
-        first / "report"
+        first / "report",
     )
 
     loop.command_manager.call("sessions", "new")
     second = loop.permission_manager.temporary_directory
     assert second != first
     assert loop.instructions_manager.virtual_paths.resolve("$TMPDIR/report") == str(
-        second / "report"
+        second / "report",
     )
     assert (first / "report").read_text() == "draft"
 
     loop.command_manager.call("sessions", f"resume {identifier}")
     assert loop.permission_manager.temporary_directory == first
     assert loop.instructions_manager.virtual_paths.resolve("$TMPDIR/report") == str(
-        first / "report"
+        first / "report",
     )
     loop.permission_manager.close()
     assert (first / "report").read_text() == "draft"

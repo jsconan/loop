@@ -83,7 +83,7 @@ def get_tool_arguments_model(function: Callable[..., Any], tool_name: str) -> ty
     for parameter in parameters:
         if hints.get(parameter.name) in _CONTEXT_ANNOTATIONS:
             raise ToolRegistrationError(
-                f"Tool '{tool_name}' must declare ToolContext as its first parameter."
+                f"Tool '{tool_name}' must declare ToolContext as its first parameter.",
             )
         if parameter.kind in {
             inspect.Parameter.POSITIONAL_ONLY,
@@ -91,11 +91,11 @@ def get_tool_arguments_model(function: Callable[..., Any], tool_name: str) -> ty
             inspect.Parameter.VAR_KEYWORD,
         }:
             raise ToolRegistrationError(
-                f"Tool '{tool_name}' has unsupported parameter '{parameter.name}'."
+                f"Tool '{tool_name}' has unsupported parameter '{parameter.name}'.",
             )
         if parameter.name not in hints:
             raise ToolRegistrationError(
-                f"Tool '{tool_name}' parameter '{parameter.name}' needs a type annotation."
+                f"Tool '{tool_name}' parameter '{parameter.name}' needs a type annotation.",
             )
 
         default = ... if parameter.default is inspect.Parameter.empty else parameter.default

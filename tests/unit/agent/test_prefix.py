@@ -33,7 +33,9 @@ def _backend(layout="suffix", route="test-route", model="model"):
     """Record the agent's provider-facing arguments and return a settled response."""
     result = ResponseCompleted(items=(Message(role="assistant", content="Recorded."),), model=model)
     backend = model_backend(
-        default_model=model, route=route, instruction_layout=lambda model: layout
+        default_model=model,
+        route=route,
+        instruction_layout=lambda model: layout,
     )
     backend.get_response.side_effect = lambda **kwargs: iter((result,))
 
@@ -82,8 +84,8 @@ def test_inline_layout_keeps_environment_out_of_input_replay(tmp_path):
 
     loop.configure_context(
         ApplicationSettings(
-            context=ContextSettings(timezone="Asia/Tokyo", show_country=True, country="LU")
-        )
+            context=ContextSettings(timezone="Asia/Tokyo", show_country=True, country="LU"),
+        ),
     )
     _turn(loop, "Use the new time zone")
     second = backend.get_response.call_args.kwargs
@@ -145,7 +147,8 @@ def test_published_tool_instructions_follow_the_request_and_its_budget(tmp_path,
     loop = Loop.create_default(backend, working_directory=tmp_path, tool_registry=registry)
     if too_large:
         instructions = InstructionsManager.discover(
-            tmp_path, max_bytes=len(loop.instructions.encode())
+            tmp_path,
+            max_bytes=len(loop.instructions.encode()),
         )
         loop = Loop.create_default(
             backend,
@@ -164,7 +167,7 @@ def test_published_tool_instructions_follow_the_request_and_its_budget(tmp_path,
         [
             request["instructions"] or "",
             *(item.content for item in request["input"] if isinstance(item, DeveloperInput)),
-        ]
+        ],
     )
     assert '<tool name="published">\nUsage guidance for published.' in text
     assert text.count("Usage guidance for published.") == 1
@@ -214,7 +217,9 @@ def test_uncertain_dispatch_reuses_committed_positions_after_reopen(tmp_path):
     source.write_text("Committed revision.", encoding="utf-8")
     loop.agent_runner.session_manager.add_user_message("Ambiguous delivery")
     backend.get_response.side_effect = BackendConnectionError(
-        "connection lost", provider="test", operation="generation"
+        "connection lost",
+        provider="test",
+        operation="generation",
     )
     with pytest.raises(BackendConnectionError, match="connection lost"):
         loop.agent_runner.query()
@@ -260,7 +265,9 @@ def test_live_effort_change_preserves_the_admitted_retry(tmp_path, monkeypatch, 
     runner.session_manager.add_user_message("Interrupted request")
     respond = backend.get_response.side_effect
     backend.get_response.side_effect = BackendConnectionError(
-        "connection lost", provider="test", operation="generation"
+        "connection lost",
+        provider="test",
+        operation="generation",
     )
     with pytest.raises(BackendConnectionError, match="connection lost"):
         runner.query()
@@ -276,8 +283,8 @@ def test_live_effort_change_preserves_the_admitted_retry(tmp_path, monkeypatch, 
             "app": {
                 "reasoning_effort": "high",
                 "compaction_threshold": 0.2 if lower_threshold else 0.8,
-            }
-        }
+            },
+        },
     )
     loop.apply_runtime_settings("app.reasoning_effort", settings)
     loop.apply_runtime_settings("app.compaction_threshold", settings)
@@ -400,7 +407,9 @@ def test_completed_response_is_saved_when_capacity_lookup_fails(tmp_path, caplog
     loop = Loop.create_default(backend, working_directory=tmp_path)
     metadata = backend.get_context_window_async if asynchronous else backend.get_context_window
     metadata.side_effect = BackendConnectionError(
-        "catalog unavailable", provider="test", operation="get_context_window"
+        "catalog unavailable",
+        provider="test",
+        operation="get_context_window",
     )
     runner = loop.agent_runner
     runner.session_manager.add_user_message("Finish the task")
@@ -427,7 +436,7 @@ def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
         {
             "app": {"agent_name": "First identity"},
             "backend": {"file_input_mode": "text"},
-        }
+        },
     )
     loop.configure_context(settings)
     _turn(loop, "First")
@@ -444,7 +453,7 @@ def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
                 "command_default_poll_wait_seconds": 3,
                 "command_max_wait_seconds": 4,
             },
-        }
+        },
     )
     loop.apply_runtime_settings("app.temperature", updated)
     loop.configure_context(updated)
@@ -515,7 +524,7 @@ def test_live_reasoning_replays_updates_and_restores_effort_after_rebuild(tmp_pa
     assert loop.agent_runner.compaction.compact()
     measured = backend.count_generation.call_args.args[0]
     assert [item for item in measured if isinstance(item, ReasoningConfiguration)] == [
-        ReasoningConfiguration(None)
+        ReasoningConfiguration(None),
     ]
     _turn(loop, "After compaction")
     request = backend.get_response.call_args.kwargs
@@ -684,7 +693,9 @@ def test_shorter_leading_instructions_release_context_before_automatic_compactio
     result = ResponseCompleted(items=(Message(role="assistant", content="Recorded."),), usage=usage)
     backend.get_response.side_effect = lambda **kwargs: iter((result,))
     loop = Loop.create_default(
-        backend, working_directory=tmp_path, tool_registry=ToolRegistry(BUILTIN_TOOLS)
+        backend,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry(BUILTIN_TOOLS),
     )
     for index in range(7):
         _turn(loop, f"Turn {index}")
@@ -746,7 +757,9 @@ def test_shorter_leading_instructions_keep_retained_context_in_budget(tmp_path, 
 @pytest.mark.parametrize("grows", [False, True])
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_provider_count_decides_threshold_after_leading_instruction_rewrite(
-    tmp_path, grows, asynchronous
+    tmp_path,
+    grows,
+    asynchronous,
 ):
     """Use the rendered count even when instruction bytes move in the opposite direction."""
     policy = tmp_path / "AGENTS.md"
@@ -857,7 +870,7 @@ def test_compaction_uses_the_same_route_and_replay_checks_as_generation(tmp_path
     bound = origin.get_response.call_args.kwargs["input"]
     assert checkpoint in bound
     loop.agent_runner.session_manager.add_message(
-        Reasoning(content="Private", encrypted_content="opaque")
+        Reasoning(content="Private", encrypted_content="opaque"),
     )
 
     replacement = _backend(route="other")
@@ -929,7 +942,7 @@ def test_retries_reuse_the_same_ephemeral_environment_sample(tmp_path, monkeypat
         side_effect=[
             datetime(2026, 11, 22, 23, 59, tzinfo=UTC),
             datetime(2026, 11, 23, 0, 1, tzinfo=UTC),
-        ]
+        ],
     )
     monkeypatch.setattr("loop.agent.context.utc_now", moments)
     backend = _backend()
@@ -940,7 +953,9 @@ def test_retries_reuse_the_same_ephemeral_environment_sample(tmp_path, monkeypat
         iter((response,)),
     ]
     loop = Loop.create_default(
-        backend, working_directory=tmp_path, context_settings=ContextSettings(timezone="UTC")
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(timezone="UTC"),
     )
     runner = loop.agent_runner
     runner.session_manager.add_user_message("Current task")
@@ -1026,10 +1041,14 @@ def test_async_dispatch_rechecks_disclosure_after_persisting(tmp_path, monkeypat
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    "outcome", ["fits", "unfit", "capacity_changes_again", "capacity_changes_at_dispatch"]
+    "outcome",
+    ["fits", "unfit", "capacity_changes_again", "capacity_changes_at_dispatch"],
 )
 def test_first_rebuilt_dispatch_rechecks_live_generation_budget(
-    tmp_path, monkeypatch, asynchronous, outcome
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+    outcome,
 ):
     """Recount the first rebuilt request after a live edit during checkpoint publication."""
     backend = _backend()
@@ -1140,7 +1159,9 @@ def test_unfit_rebuilt_dispatch_preserves_the_admitted_request(tmp_path, asynchr
     checkpoint = loop.session.checkpoint()
     transport = backend.get_response_async if asynchronous else backend.get_response
     transport.side_effect = BackendConnectionError(
-        "transport lost", provider="test", operation="generation"
+        "transport lost",
+        provider="test",
+        operation="generation",
     )
 
     def query():
@@ -1162,7 +1183,9 @@ def test_unfit_rebuilt_dispatch_preserves_the_admitted_request(tmp_path, asynchr
 
 @pytest.mark.parametrize("compaction", [False, True], ids=["generation", "compaction"])
 def test_async_instruction_discovery_rejects_a_superseded_model_target(
-    tmp_path, monkeypatch, compaction
+    tmp_path,
+    monkeypatch,
+    compaction,
 ):
     """An asynchronous discovery result for a previous model cannot seed a window."""
 
@@ -1176,7 +1199,8 @@ def test_async_instruction_discovery_rejects_a_superseded_model_target(
             """Apply the new selection at the suspension point."""
             snapshot = await prepare(*args, **kwargs)
             await loop.apply_runtime_settings_async(
-                "app.model", ApplicationSettings.model_validate({"app": {"model": "next-model"}})
+                "app.model",
+                ApplicationSettings.model_validate({"app": {"model": "next-model"}}),
             )
             return snapshot
 
@@ -1229,7 +1253,9 @@ def test_async_uncertain_request_replays_without_second_commit(tmp_path):
         backend = _backend()
         respond = backend.get_response_async.side_effect
         backend.get_response_async.side_effect = BackendConnectionError(
-            "transport lost", provider="test", operation="generation"
+            "transport lost",
+            provider="test",
+            operation="generation",
         )
         loop = Loop.create_default(backend, working_directory=tmp_path)
         runner = loop.agent_runner
@@ -1318,11 +1344,15 @@ def test_skill_activation_budget_includes_the_pinned_agent_instructions(tmp_path
     backend = _backend()
     probe = Loop.create_default(backend, working_directory=tmp_path)
     manager = InstructionsManager.discover(
-        tmp_path, max_bytes=len(probe.instructions.encode()) + 40
+        tmp_path,
+        max_bytes=len(probe.instructions.encode()) + 40,
     )
     registry = ToolRegistry([activate_skill])
     loop = Loop.create_default(
-        backend, working_directory=tmp_path, tool_registry=registry, instructions_manager=manager
+        backend,
+        working_directory=tmp_path,
+        tool_registry=registry,
+        instructions_manager=manager,
     )
     _turn(loop, "Before activation")
     result = manager.activate_skill("too-large")

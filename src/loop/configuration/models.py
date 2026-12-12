@@ -36,26 +36,33 @@ class BackendSettings(BaseModel):
     context_window: int | None = Field(default=None, gt=0)
     max_retries: int = Field(default=constants.DEFAULT_MAX_RETRIES, ge=0)
     request_timeout_seconds: float = Field(
-        default=constants.DEFAULT_REQUEST_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False
+        default=constants.DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        gt=0,
+        allow_inf_nan=False,
     )
     max_generation_seconds: float | None = Field(
-        default=constants.DEFAULT_MAX_GENERATION_SECONDS, gt=0, allow_inf_nan=False
+        default=constants.DEFAULT_MAX_GENERATION_SECONDS,
+        gt=0,
+        allow_inf_nan=False,
     )
     max_response_chars: int | None = Field(default=constants.DEFAULT_MAX_RESPONSE_CHARS, gt=0)
     max_output_tokens: int | None = Field(default=None, gt=0)
     repetition_detection: RepetitionDetection = constants.DEFAULT_REPETITION_DETECTION
     repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     repetition_min_pattern_size: int = Field(
-        default=constants.DEFAULT_REPETITION_MIN_PATTERN_SIZE, ge=0
+        default=constants.DEFAULT_REPETITION_MIN_PATTERN_SIZE,
+        ge=0,
     )
     repetition_max_pattern_size: int = Field(
-        default=constants.DEFAULT_REPETITION_MAX_PATTERN_SIZE, ge=0
+        default=constants.DEFAULT_REPETITION_MAX_PATTERN_SIZE,
+        ge=0,
     )
     repetition_min_count: int = Field(default=constants.DEFAULT_REPETITION_MIN_COUNT, ge=0)
     file_input_mode: FileInputMode | None = None
     structured_output_mode: StructuredOutputMode = constants.DEFAULT_STRUCTURED_OUTPUT_MODE
     structured_output_max_retries: int = Field(
-        default=constants.DEFAULT_STRUCTURED_OUTPUT_MAX_RETRIES, ge=0
+        default=constants.DEFAULT_STRUCTURED_OUTPUT_MAX_RETRIES,
+        ge=0,
     )
     hyperparameter_policy: HyperparameterPolicy = constants.DEFAULT_HYPERPARAMETER_POLICY
     retention_policy: RetentionPolicy | None = constants.DEFAULT_RETENTION_POLICY
@@ -228,13 +235,13 @@ class ToolSettings(BaseModel):
             raise ValueError(
                 f"tools.command_default_initial_wait_seconds="
                 f"{self.command_default_initial_wait_seconds:g} cannot exceed "
-                f"tools.command_max_wait_seconds={self.command_max_wait_seconds:g}."
+                f"tools.command_max_wait_seconds={self.command_max_wait_seconds:g}.",
             )
         if self.command_default_poll_wait_seconds > self.command_max_wait_seconds:
             raise ValueError(
                 f"tools.command_default_poll_wait_seconds="
                 f"{self.command_default_poll_wait_seconds:g} cannot exceed "
-                f"tools.command_max_wait_seconds={self.command_max_wait_seconds:g}."
+                f"tools.command_max_wait_seconds={self.command_max_wait_seconds:g}.",
             )
         return self
 
@@ -261,7 +268,8 @@ class TelemetrySettings(BaseModel):
     flush_seconds: float = Field(default=constants.DEFAULT_TELEMETRY_FLUSH_SECONDS, gt=0)
     shutdown_timeout: float = Field(default=constants.DEFAULT_TELEMETRY_SHUTDOWN_TIMEOUT, gt=0)
     sqlite_busy_timeout_ms: int = Field(
-        default=constants.DEFAULT_TELEMETRY_SQLITE_BUSY_TIMEOUT_MS, gt=0
+        default=constants.DEFAULT_TELEMETRY_SQLITE_BUSY_TIMEOUT_MS,
+        gt=0,
     )
 
 
@@ -310,5 +318,5 @@ class ConfigurationEntry:
     choices: tuple[object, ...]
     secret: bool
     required_capabilities: frozenset[CommandCapability] = frozenset(
-        {CommandCapability.SESSION_IDLE}
+        {CommandCapability.SESSION_IDLE},
     )

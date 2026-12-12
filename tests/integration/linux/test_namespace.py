@@ -170,8 +170,10 @@ def test_system_data_matches_host_with_read_only_mounts(helper, tmp_path, networ
     """Real namespace resolution and default CA bundles match host data without writable mounts."""
     host = json.loads(
         subprocess.check_output(
-            ["/usr/bin/python3", "-I", "-c", _SYSTEM_DATA], text=True, timeout=5
-        )
+            ["/usr/bin/python3", "-I", "-c", _SYSTEM_DATA],
+            text=True,
+            timeout=5,
+        ),
     )
     before = {str(path): authority.digest for path, authority in runtime_read_files()}
     workspace = (tmp_path / "workspace").resolve()

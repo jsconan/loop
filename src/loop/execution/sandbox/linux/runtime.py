@@ -108,7 +108,7 @@ if TYPE_CHECKING:
 # The retained constants module is Python source, so individual assignment shapes cannot prove
 # its runtime values. Qualify only the exact reviewed source loaded with this client.
 _REVIEWED_CONSTANTS_DIGEST = hashlib.sha256(
-    files(PACKAGE_NAMESPACE).joinpath("execution/sandbox/linux/constants.py").read_bytes()
+    files(PACKAGE_NAMESPACE).joinpath("execution/sandbox/linux/constants.py").read_bytes(),
 ).digest()
 _SECCOMP_ARTIFACT = linux_constants.LINUX_ARTIFACT_DIRECTORY + "seccomp.py"
 _UNIX_ISOLATION_FEATURE = "NATIVE_UNIX_HOST_SOCKET_ISOLATION_V1"
@@ -126,7 +126,7 @@ _WIRE_DECLARATIONS = frozenset(
         "NATIVE_REQUEST_SCHEMA2_ABSENT_FIELDS",
         "NATIVE_POLICY_CAPABILITIES",
         "NATIVE_RESULT_SCHEMAS",
-    }
+    },
 )
 
 
@@ -251,15 +251,15 @@ def _parse_wire_capabilities(source: bytes) -> Mapping[str, tuple]:
             if kind is int and any(value < 1 or value > 65535 for value in values):
                 raise ValueError("Invalid wire schema version.")
         if not set(result["NATIVE_RESULT_SCHEMAS"]) <= set(
-            shared_contracts.NATIVE_ACCEPTED_RESULT_SCHEMAS
+            shared_contracts.NATIVE_ACCEPTED_RESULT_SCHEMAS,
         ):
             raise NativeFeatureUnavailable("Installed Linux sandbox result format is unsupported.")
         if 1 not in result["NATIVE_REQUEST_SCHEMAS"]:
             raise NativeFeatureUnavailable(
-                "Installed Linux sandbox lacks the baseline request schema."
+                "Installed Linux sandbox lacks the baseline request schema.",
             )
         if not {"linux-native-v1", "unix-host-isolation-v1"} <= set(
-            result["NATIVE_POLICY_CAPABILITIES"]
+            result["NATIVE_POLICY_CAPABILITIES"],
         ):
             raise NativeFeatureUnavailable("Installed Linux sandbox enforcement is unsupported.")
         supported = set(result["NATIVE_REQUEST_FIELDS"])
@@ -273,7 +273,7 @@ def _parse_wire_capabilities(source: bytes) -> Mapping[str, tuple]:
         raise
     except (SyntaxError, ValueError, TypeError, RecursionError) as error:
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox wire capabilities are unavailable."
+            "Installed Linux sandbox wire capabilities are unavailable.",
         ) from error
 
 
@@ -293,11 +293,11 @@ def _require_wire_capabilities(installed, payload: bytes, deadline: float | None
             raise TypeError("Invalid request schema.")
     except (UnicodeError, ValueError, TypeError, RecursionError) as error:
         raise NativeFeatureUnavailable(
-            "Linux sandbox request wire format is unavailable."
+            "Linux sandbox request wire format is unavailable.",
         ) from error
     if schema not in (1, 2) or schema not in capabilities["NATIVE_REQUEST_SCHEMAS"]:
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox cannot support this request schema."
+            "Installed Linux sandbox cannot support this request schema.",
         )
     fields = set(envelope["request"])
     supported_fields = set(capabilities["NATIVE_REQUEST_FIELDS"])
@@ -308,24 +308,24 @@ def _require_wire_capabilities(installed, payload: bytes, deadline: float | None
         or not supported_fields - optional - absent <= fields
     ):
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox request fields differ; use /sandbox refresh."
+            "Installed Linux sandbox request fields differ; use /sandbox refresh.",
         )
     if envelope["request"].get("policy_version") != NATIVE_POLICY_VERSION:
         raise NativeFeatureUnavailable("Installed Linux sandbox policy revision is unsupported.")
     features = set(capabilities["NATIVE_REQUEST_FEATURES"])
     if envelope["request"].get("hardlink_source_identities") and not _supports_hardlink_sources(
-        capabilities
+        capabilities,
     ):
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox cannot verify shared dependencies; use /sandbox refresh."
+            "Installed Linux sandbox cannot verify shared dependencies; use /sandbox refresh.",
         )
     if envelope["request"].get("write_files") and not _supports_write_files(capabilities):
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox cannot enforce exact file writes; use /sandbox refresh."
+            "Installed Linux sandbox cannot enforce exact file writes; use /sandbox refresh.",
         )
     if "native-hard-policy-v1" not in features:
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox cannot enforce hard resource policy; use /sandbox refresh."
+            "Installed Linux sandbox cannot enforce hard resource policy; use /sandbox refresh.",
         )
     if (
         envelope["request"].get("protected_host_roots")
@@ -333,14 +333,14 @@ def _require_wire_capabilities(installed, payload: bytes, deadline: float | None
     ):
         raise NativeFeatureUnavailable(
             "Installed Linux sandbox cannot separate agent data from control state; "
-            "use /sandbox refresh."
+            "use /sandbox refresh.",
         )
     if (
         envelope["request"].get("local_network") is False
         and "sandbox-local-network-v1" not in features
     ):
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox cannot enforce local-network denial."
+            "Installed Linux sandbox cannot enforce local-network denial.",
         )
     if (
         "workspace_executable_identities" in fields
@@ -364,7 +364,7 @@ def _require_wire_capabilities(installed, payload: bytes, deadline: float | None
         raise NativeFeatureUnavailable("Installed Linux sandbox cannot mediate external egress.")
     if envelope["request"].get("review_egress") and "live-origin-review-v1" not in features:
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox needs refresh for live origin review."
+            "Installed Linux sandbox needs refresh for live origin review.",
         )
     if envelope["request"].get("ingress_port") and "attempt-ingress-v1" not in features:
         raise NativeFeatureUnavailable("Installed Linux sandbox lacks attempt-bound ingress.")
@@ -372,14 +372,14 @@ def _require_wire_capabilities(installed, payload: bytes, deadline: float | None
         raise NativeFeatureUnavailable("Installed Linux sandbox lacks owned terminal support.")
     if envelope["request"].get("stream_output") and "live-output-beyond-capture-v1" not in features:
         raise NativeFeatureUnavailable(
-            "Installed Linux sandbox cannot continue live output; use /sandbox refresh."
+            "Installed Linux sandbox cannot continue live output; use /sandbox refresh.",
         )
 
 
 def _supports_write_files(capabilities: Mapping[str, tuple]) -> bool:
     """Check the retained optional wire field and its enforcing policy revision."""
     return {"write_files", "_write_file_identities"}.issubset(
-        capabilities["NATIVE_REQUEST_OPTIONAL_FIELDS"]
+        capabilities["NATIVE_REQUEST_OPTIONAL_FIELDS"],
     ) and _EXACT_WRITE_FILES_FEATURE in capabilities["NATIVE_REQUEST_FEATURES"]
 
 
@@ -409,7 +409,7 @@ def installed_optional_support(record: Path) -> tuple[bool, bool, bool, bool]:
             _supports_hardlink_sources(capabilities),
             "review_egress" in capabilities["NATIVE_REQUEST_OPTIONAL_FIELDS"]
             and {"live-origin-review-v1", "mediated-egress-v1"}.issubset(
-                capabilities["NATIVE_REQUEST_FEATURES"]
+                capabilities["NATIVE_REQUEST_FEATURES"],
             ),
             _supports_hardlink_sources(capabilities)
             and _TEMPORARY_HARDLINK_SOURCES_FEATURE in capabilities["NATIVE_REQUEST_FEATURES"],
@@ -432,12 +432,12 @@ def _require_runtime_revision(installed, *, deadline: float | None = None) -> No
         except (OSError, TimeoutError, ValueError) as error:
             raise NativeRepairRequired(
                 "Installed Bubblewrap lacks the fixed setup-symlink boundary; install version "
-                "0.12.0 or newer and use /sandbox refresh."
+                "0.12.0 or newer and use /sandbox refresh.",
             ) from error
     if not _has_unix_isolation(installed, deadline):
         raise NativeRepairRequired(
             "Installed Linux sandbox lacks required Unix socket isolation or scoped socket-family "
-            "isolation; use /sandbox refresh."
+            "isolation; use /sandbox refresh.",
         )
     constants = installed.artifacts.get(linux_constants.LINUX_ARTIFACT_DIRECTORY + "constants.py")
     if constants is None or constants.identity[4] > MAX_NATIVE_SETUP_BYTES:
@@ -489,7 +489,9 @@ class AdmittedGeneration(NamedTuple):
 
 @contextmanager
 def receive_installed_request(
-    installed: GenerationLifecycle, authority: HostFile, deadline: float
+    installed: GenerationLifecycle,
+    authority: HostFile,
+    deadline: float,
 ) -> Iterator[tuple[bytes, socket.socket, AdmittedGeneration]]:
     """Validate admission against the authenticated generation and accept one ordinary frame.
 
@@ -659,7 +661,7 @@ def execute_installed_request(
     entry = installed.artifacts.get(PAYLOAD_FILENAME)
     if scratch is None or cache is None or mask is None or entry is None or mask.identity[4] != 0:
         raise ValueError(
-            "Execution requires original trusted setup, empty mask and private scratch."
+            "Execution requires original trusted setup, empty mask and private scratch.",
         )
     receipt = installation_files(record.parent / RECEIPT_FILENAME, deadline=request.deadline)
     if any(receipt[role] != bound for role, bound in installed.files.items()):
@@ -912,7 +914,7 @@ def execute_installed_request(
                         if request.hardlink_sources
                         else None,
                         request.deadline,
-                    )
+                    ),
                 )
                 arguments, inherited, mounted_request, read_only_groups = (
                     prepared_paths.enter_context(
@@ -929,7 +931,7 @@ def execute_installed_request(
                             observe_ignore_guards=record_ignore_guards,
                             projected_workspace=guarded,
                             closing_links=closing_links,
-                        )
+                        ),
                     )
                 )
                 if mounted_request.hardlink_source_identities:
@@ -955,7 +957,10 @@ def execute_installed_request(
                         mounted_profile = policy_name(request, mounted_guards, role)
                         if mounted_profile != prepared_profile:
                             policies[role] = compile_policy(
-                                request, mounted_guards, mounted_profile, role
+                                request,
+                                mounted_guards,
+                                mounted_profile,
+                                role,
                             )
             except CompilationCancelled:
                 return CommandProcessResult(SandboxOutcome.CANCELLED)
@@ -983,7 +988,7 @@ def execute_installed_request(
                             "profile": worker_profile,
                             "compiled": base64.b64encode(worker_compiled).decode("ascii"),
                             "deadline": request.deadline,
-                        }
+                        },
                     }
                     if guarded
                     else {}
@@ -992,8 +997,8 @@ def execute_installed_request(
                 **(
                     {
                         "payload_descriptor_filter": base64.b64encode(
-                            descriptor_filter(deadline=request.deadline)
-                        ).decode("ascii")
+                            descriptor_filter(deadline=request.deadline),
+                        ).decode("ascii"),
                     }
                     if request.ingress_port is not None
                     else {}
@@ -1016,7 +1021,7 @@ def execute_installed_request(
             data = json.dumps(value, separators=(",", ":")).encode("ascii")
             if len(data) > MAX_NATIVE_SETUP_BYTES or stream.write(data) != len(data):
                 raise ValueError(
-                    "Trusted setup input exceeds its bound or was not written completely."
+                    "Trusted setup input exceeds its bound or was not written completely.",
                 )
             stream.seek(0)
             with (
@@ -1051,7 +1056,7 @@ def execute_installed_request(
             if request.terminal:
                 master, slave = os.openpty()
                 terminal_master = pins.enter_context(
-                    os.fdopen(master, "r", encoding="utf-8", errors="replace")
+                    os.fdopen(master, "r", encoding="utf-8", errors="replace"),
                 )
                 terminal_slave = pins.enter_context(os.fdopen(slave, "rb+", buffering=0))
                 attributes = termios.tcgetattr(slave)
@@ -1099,7 +1104,7 @@ def execute_installed_request(
                 os.close(write_end)
                 process.stdout = terminal_master
                 process.stderr = pins.enter_context(
-                    os.fdopen(read_end, "r", encoding="utf-8", errors="replace")
+                    os.fdopen(read_end, "r", encoding="utf-8", errors="replace"),
                 )
             spawn_returned.set()
             if request.runtime_timeout is not None:

@@ -130,10 +130,10 @@ def test_store_persists_content_addressed_references_across_instances(tmp_path):
 
     with closing(sqlite3.connect(path)) as connection:
         artifact_row = connection.execute(
-            "SELECT digest, handle, size_bytes FROM reference_artifacts"
+            "SELECT digest, handle, size_bytes FROM reference_artifacts",
         ).fetchone()
         link_row = connection.execute(
-            "SELECT session_id, digest FROM session_reference_artifacts"
+            "SELECT session_id, digest FROM session_reference_artifacts",
         ).fetchone()
     assert artifact_row == (digest, handle, len(b"content"))
     assert link_row == (session.id, digest)
@@ -233,7 +233,7 @@ def test_store_rejects_invalid_and_unavailable_reference_artifacts(tmp_path):
             Session(
                 workspace_id="workspace",
                 messages=[Message(role="user", content="review", context=(invalid,))],
-            )
+            ),
         )
 
     store.save(Session(messages=[Message(role="user", content="Saved prompt")]))
@@ -257,7 +257,7 @@ def test_store_rejects_invalid_and_unavailable_reference_artifacts(tmp_path):
             Session(
                 workspace_id="workspace",
                 messages=[Message(role="user", content="review", context=(valid,))],
-            )
+            ),
         )
     corrupt_reference = ContextReference(
         kind="file",
@@ -308,7 +308,7 @@ def test_store_rejects_invalid_and_unavailable_reference_artifacts(tmp_path):
                         truncated=True,
                     ),
                 ),
-            )
+            ),
         ],
     )
     with pytest.raises(ValueError, match="artifact identity"):
@@ -397,7 +397,8 @@ def test_store_advances_snapshot_and_revision_in_one_transaction(tmp_path):
 
     with closing(sqlite3.connect(store.path)) as connection:
         row = connection.execute(
-            "SELECT revision, message_count, session FROM sessions WHERE id = ?", (session.id,)
+            "SELECT revision, message_count, session FROM sessions WHERE id = ?",
+            (session.id,),
         ).fetchone()
     assert row[:2] == (2, 2)
     assert len(Session.deserialize(row[2]).messages) == 2
@@ -434,7 +435,7 @@ def test_store_preserves_session_ownership_after_the_workspace_moves(tmp_path):
     original.rename(moved)
 
     restored = SQLiteSessionStore(moved / ".loop" / "sessions.db", workspace_id="workspace").load(
-        session_id
+        session_id,
     )
 
     assert restored.workspace_id == "workspace"
@@ -496,7 +497,7 @@ def test_store_migrates_and_names_existing_sessions(tmp_path):
             """CREATE TABLE sessions (
                     id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                     message_count INTEGER NOT NULL, session TEXT NOT NULL
-                )"""
+                )""",
         )
         connection.execute(
             "INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
@@ -514,7 +515,7 @@ def test_store_migrates_and_names_existing_sessions(tmp_path):
     with closing(sqlite3.connect(path)) as connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)").fetchall()}
         revision = connection.execute(
-            "SELECT revision FROM sessions WHERE id = 'legacy'"
+            "SELECT revision FROM sessions WHERE id = 'legacy'",
         ).fetchone()[0]
     assert "revision" in columns
     assert revision == 3
@@ -534,7 +535,7 @@ def test_store_upgrades_path_owned_snapshots_once_on_load(tmp_path):
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, name_source TEXT NOT NULL,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                 message_count INTEGER NOT NULL, session TEXT NOT NULL
-            )"""
+            )""",
         )
         connection.execute(
             "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -554,7 +555,7 @@ def test_store_upgrades_path_owned_snapshots_once_on_load(tmp_path):
     assert restored.workspace_id == "workspace"
     with closing(sqlite3.connect(path)) as connection:
         stored = json.loads(
-            connection.execute("SELECT session FROM sessions WHERE id = 'legacy'").fetchone()[0]
+            connection.execute("SELECT session FROM sessions WHERE id = 'legacy'").fetchone()[0],
         )
     assert stored["version"] == 20
     assert stored["workspace_id"] == "workspace"
@@ -636,14 +637,15 @@ def test_store_migrates_legacy_references_atomically_on_load(tmp_path, legacy_ve
     with closing(sqlite3.connect(path)) as connection:
         stored = json.loads(
             connection.execute(
-                "SELECT session FROM sessions WHERE id = ?", (session.id,)
-            ).fetchone()[0]
+                "SELECT session FROM sessions WHERE id = ?",
+                (session.id,),
+            ).fetchone()[0],
         )
         artifact_count = connection.execute("SELECT COUNT(*) FROM reference_artifacts").fetchone()[
             0
         ]
         link_count = connection.execute(
-            "SELECT COUNT(*) FROM session_reference_artifacts"
+            "SELECT COUNT(*) FROM session_reference_artifacts",
         ).fetchone()[0]
     assert stored["version"] == 20
     assert "content" not in stored["messages"][0]["data"]["context"][0]
@@ -672,7 +674,7 @@ def test_store_rejects_incomplete_shipped_v11_snapshots_without_partial_migratio
             "handle": "legacy-handle",
             "next_cursor": "legacy-cursor",
             "snapshot_content": None,
-        }
+        },
     ]
     serialized = json.dumps(payload)
     with closing(sqlite3.connect(path)) as connection, connection:
@@ -683,13 +685,14 @@ def test_store_rejects_incomplete_shipped_v11_snapshots_without_partial_migratio
 
     with closing(sqlite3.connect(path)) as connection:
         stored, revision = connection.execute(
-            "SELECT session, revision FROM sessions WHERE id = ?", (session.id,)
+            "SELECT session, revision FROM sessions WHERE id = ?",
+            (session.id,),
         ).fetchone()
         artifact_count = connection.execute("SELECT COUNT(*) FROM reference_artifacts").fetchone()[
             0
         ]
         link_count = connection.execute(
-            "SELECT COUNT(*) FROM session_reference_artifacts"
+            "SELECT COUNT(*) FROM session_reference_artifacts",
         ).fetchone()[0]
     assert stored == serialized
     assert revision == 1
@@ -730,7 +733,7 @@ def test_store_rejects_invalid_current_reference_metadata_without_mutation(tmp_p
                         version=digest,
                     ),
                 ),
-            )
+            ),
         ],
     )
     store.save(session)
@@ -746,7 +749,8 @@ def test_store_rejects_invalid_current_reference_metadata_without_mutation(tmp_p
     with closing(sqlite3.connect(path)) as connection:
         assert (
             connection.execute(
-                "SELECT session FROM sessions WHERE id = ?", (session.id,)
+                "SELECT session FROM sessions WHERE id = ?",
+                (session.id,),
             ).fetchone()[0]
             == serialized
         )
@@ -797,14 +801,16 @@ def test_store_rejects_invalid_shipped_v11_reference_shapes(tmp_path):
         serialized = json.dumps(payload)
         with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute(
-                "UPDATE sessions SET session = ? WHERE id = ?", (serialized, session.id)
+                "UPDATE sessions SET session = ? WHERE id = ?",
+                (serialized, session.id),
             )
         with pytest.raises(ValueError):
             store.load(session.id)
         with closing(sqlite3.connect(path)) as connection:
             assert (
                 connection.execute(
-                    "SELECT session FROM sessions WHERE id = ?", (session.id,)
+                    "SELECT session FROM sessions WHERE id = ?",
+                    (session.id,),
                 ).fetchone()[0]
                 == serialized
             )
@@ -821,7 +827,8 @@ def test_store_rejects_foreign_shipped_v11_sessions(tmp_path):
     payload["workspace_id"] = "another"
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(
-            "UPDATE sessions SET session = ? WHERE id = ?", (json.dumps(payload), session.id)
+            "UPDATE sessions SET session = ? WHERE id = ?",
+            (json.dumps(payload), session.id),
         )
     with pytest.raises(SessionWorkspaceMismatchError, match="another"):
         store.load(session.id)
@@ -849,7 +856,8 @@ def test_store_rejects_a_concurrent_write_during_workspace_upgrade(tmp_path, mon
             if "UPDATE sessions SET" in sql and "revision = :revision" in sql:
                 with closing(connect(path)) as competing, competing:
                     competing.execute(
-                        "UPDATE sessions SET revision = revision + 1 WHERE id = ?", (session.id,)
+                        "UPDATE sessions SET revision = revision + 1 WHERE id = ?",
+                        (session.id,),
                     )
             return super().execute(sql, parameters)
 
@@ -888,7 +896,7 @@ def test_store_upgrades_version_four_compactions_on_load(tmp_path):
             },
             "input_tokens_before": 10,
             "input_tokens_after": 5,
-        }
+        },
     ]
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(
@@ -896,7 +904,7 @@ def test_store_upgrades_version_four_compactions_on_load(tmp_path):
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, name_source TEXT NOT NULL,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                 message_count INTEGER NOT NULL, session TEXT NOT NULL
-            )"""
+            )""",
         )
         connection.execute(
             "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -931,7 +939,7 @@ def test_store_upgrades_version_eight_sessions_on_load(tmp_path):
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, name_source TEXT NOT NULL,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                 message_count INTEGER NOT NULL, session TEXT NOT NULL
-            )"""
+            )""",
         )
         connection.execute(
             "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -968,7 +976,7 @@ def test_store_preserves_version_eight_completion_events_on_load(tmp_path):
                 message_count=1,
                 item_count=1,
             ),
-        )
+        ),
     )
     payload = json.loads(session.serialize())
     payload["version"] = 8
@@ -980,7 +988,7 @@ def test_store_preserves_version_eight_completion_events_on_load(tmp_path):
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, name_source TEXT NOT NULL,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                 message_count INTEGER NOT NULL, session TEXT NOT NULL
-            )"""
+            )""",
         )
         connection.execute(
             "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1113,10 +1121,10 @@ def test_working_binding_migration_preserves_restricted_legacy_generations(tmp_p
     with closing(sqlite3.connect(path)) as connection:
         connection.execute(
             "CREATE TABLE working_directories (workspace_id TEXT, id TEXT, generation TEXT, "
-            "device INTEGER, inode INTEGER, retired INTEGER, PRIMARY KEY(workspace_id, id))"
+            "device INTEGER, inode INTEGER, retired INTEGER, PRIMARY KEY(workspace_id, id))",
         )
         connection.execute(
-            "INSERT INTO working_directories VALUES ('workspace','old','files',1,2,0)"
+            "INSERT INTO working_directories VALUES ('workspace','old','files',1,2,0)",
         )
         connection.commit()
     store = SQLiteSessionStore(path, workspace_id="workspace")

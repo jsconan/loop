@@ -21,7 +21,7 @@ def main() -> None:
         OSError: Installed authority or native boot recovery is unavailable.
     """
     if os.getuid() != 0 or tuple(
-        Path("/proc/self/uid_map").read_text(encoding="ascii").split()
+        Path("/proc/self/uid_map").read_text(encoding="ascii").split(),
     ) != (_INITIAL_USER_NAMESPACE_UID_MAP):
         raise PermissionError("Boot recovery requires initial-host administrator authority.")
     entry = Path(__file__).absolute()
@@ -39,7 +39,8 @@ def main() -> None:
     from loop.execution.sandbox.linux.management import recover_boot_generation
 
     recover_boot_generation(
-        entry.parent / "management.json", time.monotonic() + _BOOT_RECOVERY_SECONDS
+        entry.parent / "management.json",
+        time.monotonic() + _BOOT_RECOVERY_SECONDS,
     )
 
 

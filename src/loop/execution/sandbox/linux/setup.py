@@ -148,7 +148,8 @@ def _runtime_bytecode(contents: dict[str, bytes], *, recover: bool) -> dict[str,
         tag = sys.implementation.cache_tag
         compiled = {}
         with tempfile.TemporaryDirectory(
-            prefix="loop-native-bytecode-", dir=SYSTEM_RUNTIME_DIRECTORY
+            prefix="loop-native-bytecode-",
+            dir=SYSTEM_RUNTIME_DIRECTORY,
         ) as directory:
             source = Path(directory) / "source.py"
             target = Path(directory) / "cache.pyc"
@@ -305,7 +306,9 @@ def install_reviewed(
             )
         return
     placeholder = HostFile(
-        _DIRECTORY / f"{NATIVE_UNIT_PREFIX}{generation}{SYSTEMD_SLICE_UNIT_SUFFIX}", (), ""
+        _DIRECTORY / f"{NATIVE_UNIT_PREFIX}{generation}{SYSTEMD_SLICE_UNIT_SUFFIX}",
+        (),
+        "",
     )
     config = GenerationAdmission(
         generation,
@@ -367,7 +370,8 @@ def install_reviewed(
         original_reservation = bind_host_file(retained[0])
         generation_limits(original_reservation, generation)
         cleanup_contents = _runtime_bytecode(
-            {**contents, "helper": partial_bubblewrap_bytes(_DIRECTORY)}, recover=True
+            {**contents, "helper": partial_bubblewrap_bytes(_DIRECTORY)},
+            recover=True,
         )
         clean_unrecorded_installation(
             GenerationAdmission(
@@ -401,7 +405,9 @@ def install_reviewed(
     }
     with reservation.open_verified() as descriptor:
         catalog[reservation.path.relative_to(_DIRECTORY).as_posix()] = os.pread(
-            descriptor, reservation.identity[4], 0
+            descriptor,
+            reservation.identity[4],
+            0,
         )
     staged = stage_generation_files(_DIRECTORY, catalog, executables, lock)
     config = GenerationAdmission(
@@ -525,7 +531,7 @@ def manage_setup(
         raise ValueError("Reviewed setup input exceeds its bound.")
     digest = hashlib.sha256(data).hexdigest()
     loader = package.joinpath("execution/sandbox/linux/resources/setup_loader.py").read_text(
-        encoding="utf-8"
+        encoding="utf-8",
     )
     sudo = bind_host_file(Path("/usr/bin/sudo"), system_elevation=True)
     shell = bind_host_file(Path("/bin/sh"))
@@ -533,7 +539,7 @@ def manage_setup(
     if protected_path(bootstrap_parent, directory=True) != bootstrap_parent:
         raise ValueError("Python bootstrap parent aliases other authority.")
     bootstrap = package.joinpath("execution/sandbox/linux/resources/setup_bootstrap.sh").read_text(
-        encoding="utf-8"
+        encoding="utf-8",
     )
     with tempfile.TemporaryFile() as reviewed_input:
         executable = interpreter.bundle.get(MANAGED_PYTHON_EXECUTABLE, b"")
@@ -608,7 +614,7 @@ def manage_setup(
                 )
             except subprocess.TimeoutExpired as error:
                 raise OSError(
-                    "Administrator authentication expired; inspect retained state."
+                    "Administrator authentication expired; inspect retained state.",
                 ) from error
             if result.returncode != 0:
                 outcome.seek(0)
@@ -638,8 +644,8 @@ def manage_setup(
                         + [
                             OSError(
                                 "Inspect /sandbox status; resolve the refusal, then retry "
-                                "the action."
-                            )
+                                "the action.",
+                            ),
                         ],
                     )
                 raise OSError("Administrator setup failed; inspect /sandbox status, then retry.")

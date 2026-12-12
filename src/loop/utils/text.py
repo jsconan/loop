@@ -338,7 +338,7 @@ def format_content_diff(
             first_hunks
             if context_lines == 3
             else _content_diff_hunks(
-                _content_diff_lines(before, after, path, context_lines=context_lines)[2:]
+                _content_diff_lines(before, after, path, context_lines=context_lines)[2:],
             )
         )
         included, included_hunks = _bounded_diff_hunks(headers, hunks, max_chars, max_lines)
@@ -368,7 +368,7 @@ def _content_diff_lines(before: str, after: str, path: str, *, context_lines: in
             tofile=f"b/{path}",
             n=context_lines,
             lineterm="",
-        )
+        ),
     )
 
 

@@ -203,7 +203,7 @@ def test_detached_native_resources_remain_confined(
     gate, gate_descriptor = writer_gate
     request = SandboxRequest.create(
         source=shlex.join(
-            [str(writer_executable), mechanism, resource, str(gate), "unused", str(secret)]
+            [str(writer_executable), mechanism, resource, str(gate), "unused", str(secret)],
         ),
         cwd=native_workspace,
         workspace=native_workspace,
@@ -232,7 +232,7 @@ def test_detached_native_resources_remain_confined(
                     filter=select.KQ_FILTER_PROC,
                     flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                     fflags=select.KQ_NOTE_EXIT,
-                )
+                ),
             ],
             0,
             0,
@@ -331,7 +331,7 @@ def test_distinct_account_access_matches_native_acl_admission(acl_directory):
     if identity.returncode != 0:
         if "a password is required" in identity.stderr:
             pytest.skip(
-                "Distinct-account ACL qualification requires noninteractive sudo to nobody."
+                "Distinct-account ACL qualification requires noninteractive sudo to nobody.",
             )
         pytest.fail(f"Cannot establish distinct-account identity: {identity.stderr}")
     assert int(identity.stdout.strip()) == account.pw_uid

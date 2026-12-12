@@ -57,7 +57,7 @@ def _public_result(action: str, result: SkillOperationResult) -> PublicSkillOper
             "skills": [
                 _filter_fields(skill, ("name", "description", "activated"))
                 for skill in result.get("skills", [])
-            ]
+            ],
         }
     public = _filter_fields(result, _FIELDS_BY_NAME[action])
     if action == "activate":
@@ -133,7 +133,7 @@ def activate_skill(
             description=(
                 "Exact name from available_skills. Load it before working when the user's task "
                 "matches its description."
-            )
+            ),
         ),
     ],
 ) -> PublicSkillOperationResult:
@@ -176,14 +176,14 @@ def manage_skills(
         ],
         Field(
             description="Skill action: list, activate, deactivate, deactivate_all, "
-            "list_resources, or read_resource. Use list for the full skill catalog."
+            "list_resources, or read_resource. Use list for the full skill catalog.",
         ),
     ],
     name: Annotated[
         str | None,
         Field(
             description="Exact skill name for activation, deactivation, or resource access. "
-            "Use JSON null (unquoted) for list and deactivate_all."
+            "Use JSON null (unquoted) for list and deactivate_all.",
         ),
     ] = None,
     path: Annotated[
@@ -191,7 +191,7 @@ def manage_skills(
         Field(
             description="Relative path under references/, scripts/, or assets/ for read_resource. "
             "Include the #heading fragment from a Markdown link and reuse it for continuation. "
-            "Use JSON null (unquoted) for other actions."
+            "Use JSON null (unquoted) for other actions.",
         ),
     ] = None,
     start_byte: Annotated[

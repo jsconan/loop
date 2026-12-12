@@ -91,7 +91,7 @@ def test_session_exposes_exact_nonblank_user_text_in_conversation_order():
             Message(role="user", content=" \n "),
             Message(role="user", content="Thanks."),
             Message(role="user", content="Thanks."),
-        ]
+        ],
     )
 
     assert session.user_message_texts == (first, "Thanks.", "Thanks.")
@@ -207,7 +207,7 @@ def test_measured_response_keeps_stats_even_without_a_conversation_item_or_activ
             assignment=ModelAssignment(model="requested-model"),
             metrics=ResponseMetrics(duration_seconds=0.25),
             usage=Usage(input_tokens=0, output_tokens=0, total_tokens=0),
-        )
+        ),
     )
 
     restored = Session.deserialize(session.serialize())
@@ -253,7 +253,7 @@ def test_session_places_response_tool_calls_when_they_are_executed():
     second = ToolCall(call_id="second", name="two", arguments="{}")
     session = Session()
     session.add_message(
-        Response(answer="", reasoning="", tool_calls=(first, second), items=(first, second))
+        Response(answer="", reasoning="", tool_calls=(first, second), items=(first, second)),
     )
 
     assert session.events == []
@@ -308,8 +308,10 @@ def test_terminal_input_is_not_persisted_in_session_response() -> None:
             ],
             [
                 ToolExecutionStartedEvent(
-                    id="started", created_at=datetime(2026, 8, 26, tzinfo=UTC), call_id="call"
-                )
+                    id="started",
+                    created_at=datetime(2026, 8, 26, tzinfo=UTC),
+                    call_id="call",
+                ),
             ],
             "resolve_uncertain_tools",
             ["outcome_unknown"],
@@ -370,7 +372,7 @@ def test_recovery_preserves_superseding_input_across_serialization(has_call):
             reasoning="",
             items=(call,) if has_call else (Message(role="assistant", content="old answer"),),
             tool_calls=(call,) if has_call else (),
-        )
+        ),
     )
     session.add_message(Message(role="user", content="corrected request"))
     restored = Session.deserialize(session.serialize())
@@ -405,7 +407,7 @@ def test_session_treats_cancelled_legacy_calls_as_uncertain():
                 message_count=1,
                 item_count=2,
             ),
-        )
+        ),
     )
 
     assert session.recovery_state().action == "resolve_uncertain_tools"
@@ -422,7 +424,7 @@ def test_max_turn_completion_remains_continuable_from_its_last_checkpoint():
             created_at=created_at,
             run_id="max-turn-run",
             started_at=created_at,
-        )
+        ),
     )
     session.events.append(
         RunCompletedEvent(
@@ -438,7 +440,7 @@ def test_max_turn_completion_remains_continuable_from_its_last_checkpoint():
                 message_count=1,
                 item_count=1,
             ),
-        )
+        ),
     )
 
     assert session.active_run_id is None
@@ -470,14 +472,17 @@ def test_incomplete_run_remains_recoverable_after_serialization(stop_reason):
                 stop_reason=stop_reason,
                 metrics=metrics,
             ),
-        ]
+        ],
     )
     restored = Session.deserialize(session.serialize())
     assert restored.recovery_state().action == "query_model"
     restored.events.extend(
         [
             RunStartedEvent(
-                id="start-2", created_at=created_at, run_id="run-2", started_at=created_at
+                id="start-2",
+                created_at=created_at,
+                run_id="run-2",
+                started_at=created_at,
             ),
             RunCompletedEvent(
                 id="complete",
@@ -487,7 +492,7 @@ def test_incomplete_run_remains_recoverable_after_serialization(stop_reason):
                 stop_reason="completed",
                 metrics=metrics,
             ),
-        ]
+        ],
     )
     assert Session.deserialize(restored.serialize()).recovery_state() is None
 
@@ -502,7 +507,7 @@ def test_session_retry_state_follows_failure_and_retry_events():
             created_at=created_at,
             run_id="run-1",
             started_at=created_at,
-        )
+        ),
     )
 
     session.record_run_failure()
@@ -550,9 +555,11 @@ def test_session_recovery_uses_complete_history_after_a_compaction():
             model="model",
             context=(CompactionContextItem(data={}),),
             instructions=InstructionSnapshot(
-                working_directory="/project", content=None, digest="digest"
+                working_directory="/project",
+                content=None,
+                digest="digest",
             ),
-        )
+        ),
     )
     session.add_message(Response(answer="", reasoning="", tool_calls=(call,), items=(call,)))
 
@@ -568,7 +575,7 @@ def test_recovery_does_not_reuse_an_earlier_result_for_a_repeated_call_id():
     previous = ToolCall(call_id="reused", name="edit_text_file", arguments='{"content":"old"}')
     pending = ToolCall(call_id="reused", name="edit_text_file", arguments='{"content":"new"}')
     session.add_message(
-        Response(answer="", reasoning="", items=(previous,), tool_calls=(previous,))
+        Response(answer="", reasoning="", items=(previous,), tool_calls=(previous,)),
     )
     session.add_message(ToolResult(call_id="reused", output="done"))
     session.add_message(Response(answer="", reasoning="", items=(pending,), tool_calls=(pending,)))
@@ -585,7 +592,7 @@ def test_recovery_does_not_reuse_resolved_execution_markers(completion):
     session.add_message(Response(answer="", reasoning="", items=(call,), tool_calls=(call,)))
     stamp = datetime(2026, 8, 26, tzinfo=UTC)
     session.events.append(
-        ToolExecutionStartedEvent(id="started", created_at=stamp, call_id="reused")
+        ToolExecutionStartedEvent(id="started", created_at=stamp, call_id="reused"),
     )
     session.add_message(ToolResult(call_id="reused", output="done"))
     if completion == "tool":
@@ -596,7 +603,7 @@ def test_recovery_does_not_reuse_resolved_execution_markers(completion):
                 call_id="reused",
                 succeeded=True,
                 duration_seconds=0,
-            )
+            ),
         )
     else:
         session.events.append(
@@ -612,7 +619,7 @@ def test_recovery_does_not_reuse_resolved_execution_markers(completion):
                     item_count=len(session.messages),
                     message_count=0,
                 ),
-            )
+            ),
         )
     session.add_message(Response(answer="", reasoning="", items=(call,), tool_calls=(call,)))
     state = session.recovery_state()
@@ -627,7 +634,9 @@ def test_session_round_trips_and_validates_tool_execution_lifecycle_events():
     session.events.extend(
         [
             ToolExecutionStartedEvent(
-                id="start", created_at=datetime(2026, 8, 26, tzinfo=UTC), call_id="call"
+                id="start",
+                created_at=datetime(2026, 8, 26, tzinfo=UTC),
+                call_id="call",
             ),
             ToolExecutionCompletedEvent(
                 id="end",
@@ -636,7 +645,7 @@ def test_session_round_trips_and_validates_tool_execution_lifecycle_events():
                 succeeded=True,
                 duration_seconds=0.5,
             ),
-        ]
+        ],
     )
 
     assert Session.deserialize(session.serialize()) == session
@@ -735,7 +744,7 @@ def test_session_externalizes_shipped_v11_inline_references():
             "handle": "legacy-random-handle",
             "next_cursor": "legacy-cursor",
             "snapshot_content": "preview",
-        }
+        },
     ]
 
     restored = Session.deserialize(json.dumps(payload))
@@ -754,14 +763,14 @@ def test_session_externalizes_shipped_v11_inline_references():
 def test_session_migrates_v13_snapshots_without_changing_existing_history():
     """Version 13 migration preserves recorded command output without reconstructing it."""
     recorded = json.dumps(
-        {"ok": True, "result": {"stdout": {"content": "<external>/old path", "truncated": False}}}
+        {"ok": True, "result": {"stdout": {"content": "<external>/old path", "truncated": False}}},
     )
     original = Session(
         messages=[
             Message(role="user", content="question"),
             ToolCall(call_id="old-command", name="run_command", arguments='{"command":"pwd"}'),
             ToolResult(call_id="old-command", output=recorded),
-        ]
+        ],
     )
     payload = json.loads(original.serialize())
     payload["version"] = 13
@@ -791,7 +800,7 @@ def test_session_persistence_snapshot_deduplicates_transient_reference_content()
         messages=[
             Message(role="user", content="first", context=(reference,)),
             Message(role="user", content="second", context=(reference,)),
-        ]
+        ],
     )
 
     snapshot = session.persistence_snapshot()
@@ -826,7 +835,7 @@ def test_session_persistence_snapshot_rejects_a_handle_bound_to_different_artifa
             "size_bytes": 6,
             "included_bytes": 6,
             "version": second_version,
-        }
+        },
     )
     session = Session(messages=[Message(role="user", content="review", context=(first, second))])
 
@@ -848,7 +857,7 @@ def test_session_persistence_snapshot_retains_empty_reference_artifacts():
     )
 
     snapshot = Session(
-        messages=[Message(role="user", content="review", context=(reference,))]
+        messages=[Message(role="user", content="review", context=(reference,))],
     ).persistence_snapshot()
 
     assert snapshot.reference_artifacts[0].content == b""
@@ -999,7 +1008,7 @@ def test_session_tracks_input_interaction_and_run_lifecycles():
                 message_count=0,
                 item_count=1,
             ),
-        )
+        ),
     )
     assert session.active_run is None
     assert "secret answer" not in session.serialize()
@@ -1105,7 +1114,7 @@ def test_session_edits_a_waiting_input_at_its_existing_priority_and_sequence():
     restored = Session.deserialize(session.serialize())
     assert restored.pending_inputs == (
         queued.model_copy(
-            update={"content": "/help as literal text", "priority": 0, "bypass_commands": True}
+            update={"content": "/help as literal text", "priority": 0, "bypass_commands": True},
         ),
     )
     restored.mark_input_delivered(queued.input_id)
@@ -1179,14 +1188,14 @@ def test_session_rewinds_a_committed_turn_and_its_model_state(route):
     session.consume_input(accepted.input_id, len(earlier))
     session.add_messages([function_call(), Message(role="assistant", content="discarded answer")])
     session.events.append(
-        ToolExecutionStartedEvent(id="tool-marker", created_at=now, call_id="call_123")
+        ToolExecutionStartedEvent(id="tool-marker", created_at=now, call_id="call_123"),
     )
     discarded = checkpoint.model_copy(
         update={
             "id": "new-checkpoint",
             "boundary": len(session.messages),
             "context": (Message(role="assistant", content="discarded summary"),),
-        }
+        },
     )
     session.add_compaction(discarded)
     latest_window = window.model_copy(
@@ -1196,19 +1205,21 @@ def test_session_rewinds_a_committed_turn_and_its_model_state(route):
             "checkpoint_id": discarded.id,
             "provider_state_start": len(session.messages),
             "follows_default": True,
-        }
+        },
     )
     session.windows.append(latest_window)
     session.dispatches.append(
         ModelDispatch(
-            id="discarded-request", window_id=latest_window.id, position=len(session.messages)
-        )
+            id="discarded-request",
+            window_id=latest_window.id,
+            position=len(session.messages),
+        ),
     )
     session.pending_dispatch = "discarded-request"
     session.tokens = 400
     session.usage_boundary = len(session.messages)
     pending = accepted.model_copy(
-        update={"id": "waiting", "input_id": "waiting", "content": "queued next", "sequence": 1}
+        update={"id": "waiting", "input_id": "waiting", "content": "queued next", "sequence": 1},
     )
     session.events.append(pending)
 
@@ -1245,7 +1256,9 @@ def test_session_rewind_preserves_outcomes_of_earlier_calls(settled):
     session.add_message(Message(role="user", content="correction"))
     session.add_tool_call_event(tool.call_id)
     earlier_start = ToolExecutionStartedEvent(
-        id="earlier-start", created_at=now, call_id=tool.call_id
+        id="earlier-start",
+        created_at=now,
+        call_id=tool.call_id,
     )
     session.events.append(earlier_start)
     result = ToolResult(call_id=tool.call_id, output="earlier result")
@@ -1258,12 +1271,12 @@ def test_session_rewind_preserves_outcomes_of_earlier_calls(settled):
                 call_id=tool.call_id,
                 duration_seconds=1,
                 succeeded=True,
-            )
+            ),
         )
     session.add_message(tool)
     session.add_message(ToolResult(call_id=tool.call_id, output="discarded result"))
     session.events.append(
-        ToolExecutionStartedEvent(id="discarded-start", created_at=now, call_id=tool.call_id)
+        ToolExecutionStartedEvent(id="discarded-start", created_at=now, call_id=tool.call_id),
     )
 
     event_id, _ = session.latest_user_message
@@ -1272,10 +1285,10 @@ def test_session_rewind_preserves_outcomes_of_earlier_calls(settled):
     restored = Session.deserialize(session.serialize())
     assert restored.messages == ([original, tool, result] if settled else [original, tool])
     assert [event for event in restored.events if isinstance(event, ToolExecutionStartedEvent)] == [
-        earlier_start
+        earlier_start,
     ]
     assert [item.status for item in restored.recovery_state().pending_calls] == [
-        "result_available" if settled else "outcome_unknown"
+        "result_available" if settled else "outcome_unknown",
     ]
 
 
@@ -1360,7 +1373,8 @@ def test_session_rewind_removes_subsequent_consumptions_and_preserves_waiting_in
 
 
 @pytest.mark.parametrize(
-    "outcome, selection", [("answered", "Yes"), ("answered", "No"), ("revoked", None)]
+    "outcome, selection",
+    [("answered", "Yes"), ("answered", "No"), ("revoked", None)],
 )
 def test_session_rewind_keeps_settlements_for_retained_requests(outcome, selection):
     """Rewinding a later message preserves the exact outcome of an earlier approval."""
@@ -1477,7 +1491,7 @@ def test_session_rejects_invalid_lifecycle_transitions():
                 request_id="request",
                 session_id="different-session",
                 kind="prompt",
-            )
+            ),
         )
     with pytest.raises(ValueError, match="Invalid interaction outcome"):
         session.settle_interaction("missing", "unknown")
@@ -1596,7 +1610,7 @@ def test_session_deserialization_rejects_invalid_lifecycle_event_timelines():
         "input_session": [queued.model_copy(update={"session_id": "different-session"})],
         "duplicate_input": [queued, queued.model_copy(update={"id": "duplicate-event"})],
         "delivery_unknown": [
-            InputDeliveredEvent(id="delivery-event", created_at=created_at, input_id="unknown")
+            InputDeliveredEvent(id="delivery-event", created_at=created_at, input_id="unknown"),
         ],
         "delivery_after_rejection": [
             queued,
@@ -1605,26 +1619,35 @@ def test_session_deserialization_rejects_invalid_lifecycle_event_timelines():
         ],
         "consume_unknown": [
             InputConsumedEvent(
-                id="consume-event", created_at=created_at, input_id="unknown", item_index=0
-            )
+                id="consume-event",
+                created_at=created_at,
+                input_id="unknown",
+                item_index=0,
+            ),
         ],
         "consume_out_of_range": [
             queued,
             InputConsumedEvent(
-                id="consume-event", created_at=created_at, input_id="input-1", item_index=2
+                id="consume-event",
+                created_at=created_at,
+                input_id="input-1",
+                item_index=2,
             ),
         ],
         "consume_mismatch": [
             queued.model_copy(update={"content": "different"}),
             InputConsumedEvent(
-                id="consume-event", created_at=created_at, input_id="input-1", item_index=0
+                id="consume-event",
+                created_at=created_at,
+                input_id="input-1",
+                item_index=0,
             ),
         ],
         "reject_unknown": [
-            InputRejectedEvent(id="reject-event", created_at=created_at, input_id="unknown")
+            InputRejectedEvent(id="reject-event", created_at=created_at, input_id="unknown"),
         ],
         "recall_unknown": [
-            InputRecalledEvent(id="recall-event", created_at=created_at, input_id="unknown")
+            InputRecalledEvent(id="recall-event", created_at=created_at, input_id="unknown"),
         ],
         "recall_after_delivery": [
             queued,
@@ -1740,7 +1763,7 @@ def test_session_upcasts_version_five_run_metrics_without_rewriting_history():
             started_at=now,
             stop_reason="completed",
             metrics=metrics,
-        )
+        ),
     )
     payload = json.loads(session.serialize())
     payload["version"] = 5
@@ -1774,7 +1797,7 @@ def test_session_serialization_normalizes_durable_event_timestamps_to_utc():
                 message_count=0,
                 item_count=0,
             ),
-        )
+        ),
     )
 
     event = json.loads(session.serialize())["events"][1]
@@ -1799,7 +1822,7 @@ def test_session_rejects_malformed_version_five_run_metrics():
             "tool_duration_seconds": 0,
             "message_count": 0,
             "item_count": 0,
-        }
+        },
     ]
 
     with pytest.raises(ValueError, match="Invalid serialized session"):
@@ -1829,7 +1852,7 @@ def test_session_retains_full_history_while_latest_compaction_bounds_model_conte
             "id": "second",
             "boundary": 3,
             "context": (CompactionContextItem(data={"type": "compaction", "id": "2"}),),
-        }
+        },
     )
 
     session.add_compaction(first)
@@ -1852,7 +1875,9 @@ def test_session_retains_full_history_while_latest_compaction_bounds_model_conte
                 model="model",
                 context=(),
                 instructions=InstructionSnapshot(
-                    working_directory="/project", content=None, digest="digest"
+                    working_directory="/project",
+                    content=None,
+                    digest="digest",
                 ),
             ),
             "cannot be empty",
@@ -1865,7 +1890,9 @@ def test_session_retains_full_history_while_latest_compaction_bounds_model_conte
                 model="model",
                 context=(CompactionContextItem(data={}),),
                 instructions=InstructionSnapshot(
-                    working_directory="/project", content=None, digest="digest"
+                    working_directory="/project",
+                    content=None,
+                    digest="digest",
                 ),
             ),
             "exceeds",
@@ -2111,7 +2138,7 @@ def test_committed_checkpoint_formats_preserve_routes_and_wire_items(version, ro
                 settings=WindowSettings(agent_name="Loop"),
                 baseline=InstructionsManager().prepare(Agent("Loop")),
                 tools=(),
-            )
+            ),
         )
     payload = json.loads(session.serialize())
     payload["version"] = version
@@ -2170,7 +2197,9 @@ def test_compatible_native_checkpoint_retains_reasoning_and_matching_call_ids():
     call = ToolCall(call_id="original-call", name="search", arguments="{}", id="original-id")
     output = ToolResult(call_id=call.call_id, output="complete")
     item = CompactionContextItem(
-        route="route", model="model", data={"type": "compaction", "encrypted_content": "opaque"}
+        route="route",
+        model="model",
+        data={"type": "compaction", "encrypted_content": "opaque"},
     )
     checkpoint = Compaction(
         id="native",

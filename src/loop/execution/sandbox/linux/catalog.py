@@ -148,7 +148,7 @@ def runtime_catalog(
     catalog.update({PACKAGE_ARTIFACT_PREFIX + prefix + "__init__.py": b"" for prefix in _BARRELS})
     resources = package.joinpath("execution/sandbox/linux/resources")
     catalog.update(
-        {name: resources.joinpath(resource).read_bytes() for name, resource in _RESOURCES.items()}
+        {name: resources.joinpath(resource).read_bytes() for name, resource in _RESOURCES.items()},
     )
     if not management_only:
         catalog["helper"] = (
@@ -157,10 +157,12 @@ def runtime_catalog(
         machine = platform.machine().lower()
         architecture = "arm64" if machine in {"arm64", "aarch64"} else "amd64"
         catalog[OUTPUT_VIEW_FILENAME] = resources.joinpath(
-            "workspace_view", f"view-{architecture}"
+            "workspace_view",
+            f"view-{architecture}",
         ).read_bytes()
         catalog[LINK_CHECK_FILENAME] = resources.joinpath(
-            "link_check", f"link-check-{architecture}.so"
+            "link_check",
+            f"link-check-{architecture}.so",
         ).read_bytes()
         catalog[OUTPUT_LOCK_FILENAME] = b""
 

@@ -211,7 +211,7 @@ class MemorySessionStore:
                         message_count=len(session.messages),
                         session=snapshot.payload,
                         revision=new_revision,
-                    )
+                    ),
                 )
             self._session_references[session.id] = digests
         session.revision = new_revision
@@ -255,7 +255,8 @@ class MemorySessionStore:
         """
         with self._lock:
             sessions = sorted(
-                self._sessions, key=lambda session: (session["updated_at"], session["id"])
+                self._sessions,
+                key=lambda session: (session["updated_at"], session["id"]),
             )
         return [
             SessionInfo(

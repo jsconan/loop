@@ -326,7 +326,7 @@ class SessionController:
                     CommandCapability.SESSION_IDLE,
                     CommandCapability.CONTEXT_READ,
                     CommandCapability.CONTEXT_UPDATE,
-                }
+                },
             )
         if self._interaction.conversation_end_reported or self._stopping or self._control.stopped:
             return frozenset({CommandCapability.CONTEXT_READ})
@@ -559,7 +559,7 @@ class SessionController:
             if not self._enqueue_steering(message, admission=admission, report_full=False):
                 self._reject_admission(admission)
                 interaction.warning(
-                    "Input queue is full; this input was not accepted. Try again later."
+                    "Input queue is full; this input was not accepted. Try again later.",
                 )
                 return SteeringOutcome.QUEUE_FULL
             if not self.request_interrupt():
@@ -604,7 +604,7 @@ class SessionController:
             ):
                 await self._reject_admission_async(admission)
                 interaction.warning(
-                    "Input queue is full; this input was not accepted. Try again later."
+                    "Input queue is full; this input was not accepted. Try again later.",
                 )
                 return SteeringOutcome.QUEUE_FULL
             if self.request_interrupt():
@@ -617,7 +617,7 @@ class SessionController:
         if not await self._enqueue_async(message, admission=admission, report_full=False):
             await self._reject_admission_async(admission)
             interaction.warning(
-                "Input queue is full; this input was not accepted. Try again later."
+                "Input queue is full; this input was not accepted. Try again later.",
             )
             return SteeringOutcome.QUEUE_FULL
         return SteeringOutcome.QUEUED
@@ -650,7 +650,7 @@ class SessionController:
                 return True
             self._reject_admission(admission)
             interaction.warning(
-                "Input queue is full; this input was not accepted. Try again later."
+                "Input queue is full; this input was not accepted. Try again later.",
             )
             return False
         return self._enqueue(SteeringMessage(message), interaction=interaction)
@@ -850,7 +850,7 @@ class SessionController:
                         title="The newest message is awaiting redelivery",
                         detail="Wait until the message starts processing again before changing it.",
                         severity="warning",
-                    )
+                    ),
                 )
         return target
 
@@ -926,7 +926,7 @@ class SessionController:
             if not applied:
                 self._draft = value
                 self._source.warning(
-                    "That message can no longer be edited. You can send the draft as a follow-up."
+                    "That message can no longer be edited. You can send the draft as a follow-up.",
                 )
 
     async def _apply_edit_async(self, edit: _MessageTarget, value: str) -> bool:
@@ -953,7 +953,8 @@ class SessionController:
                     await self._edit_waiting_input_async(target, str(value))
                     return True
             if session is None or not session.can_rewind_user_message(
-                input_id, edit.message_event_id
+                input_id,
+                edit.message_event_id,
             ):
                 return False
             if self._ready and self._idle and self._owner_input is None:
@@ -1051,7 +1052,8 @@ class SessionController:
             self._draft = SteeringMessage(message)
         else:
             admission = replace(
-                self._admission_from_event(accepted), kind=InputAdmissionKind.RESUME
+                self._admission_from_event(accepted),
+                kind=InputAdmissionKind.RESUME,
             )
             if self._put_mailbox_item_locked(admission):
                 self._report_enqueued(self._source)
@@ -1166,14 +1168,14 @@ class SessionController:
         else:
             raise RuntimeError(
                 "Synchronous SessionController.run() cannot run inside an event loop; "
-                "await SessionController.run_async() instead."
+                "await SessionController.run_async() instead.",
             )
         with asyncio.Runner() as runner:
             runner.run(
                 self._run_sync_callback_async(
                     conversation,
                     route_idle_commands=route_idle_commands,
-                )
+                ),
             )
 
     def _prepare_run(self) -> None:
@@ -1233,7 +1235,7 @@ class SessionController:
                     command_failure = cleanup.result()
                     if command_failure is not None and command_failure is not error:
                         error.add_note(
-                            f"Command also stopped with {type(command_failure).__name__}."
+                            f"Command also stopped with {type(command_failure).__name__}.",
                         )
                     failure = worker.exception()
                     if failure is not None and failure is not error:
@@ -1248,13 +1250,13 @@ class SessionController:
             if self._discarded:
                 try:
                     self._source.warning(
-                        f"Stopped; {self._discarded} queued inputs were not executed."
+                        f"Stopped; {self._discarded} queued inputs were not executed.",
                     )
                 except Exception as error:
                     if primary is None:
                         raise
                     primary.add_note(
-                        f"Queue cancellation reporting also failed with {type(error).__name__}."
+                        f"Queue cancellation reporting also failed with {type(error).__name__}.",
                     )
         if self._control.stopped and not self._interaction.conversation_end_reported:
             self._interaction.conversation_ended()
@@ -1307,7 +1309,7 @@ class SessionController:
                     command_failure = cleanup.result()
                     if command_failure is not None and command_failure is not error:
                         error.add_note(
-                            f"Command also stopped with {type(command_failure).__name__}."
+                            f"Command also stopped with {type(command_failure).__name__}.",
                         )
                     failure = worker.exception()
                     if failure is not None and failure is not error:
@@ -1323,13 +1325,13 @@ class SessionController:
             if self._discarded:
                 try:
                     self._source.warning(
-                        f"Stopped; {self._discarded} queued inputs were not executed."
+                        f"Stopped; {self._discarded} queued inputs were not executed.",
                     )
                 except Exception as error:
                     if primary is None:
                         raise
                     primary.add_note(
-                        f"Queue cancellation reporting also failed with {type(error).__name__}."
+                        f"Queue cancellation reporting also failed with {type(error).__name__}.",
                     )
         if self._control.stopped and not self._interaction.conversation_end_reported:
             self._interaction.conversation_ended()
@@ -1494,7 +1496,7 @@ class SessionController:
                                 if self._edit is not None
                                 else self._draft
                             ),
-                        )
+                        ),
                     )
                     self._draft = None
                     self._message_input = typing
@@ -1554,7 +1556,7 @@ class SessionController:
                         )
                 if worker in done:
                     completion = ConversationCompletion(
-                        asyncio.CancelledError() if worker.cancelled() else worker.exception()
+                        asyncio.CancelledError() if worker.cancelled() else worker.exception(),
                     )
                     if completion.error is not None:
                         raise completion.error
@@ -1620,7 +1622,7 @@ class SessionController:
                 if self._session_manager is not None:
                     try:
                         resources.enter_context(
-                            self._session_manager.interaction_execution(event.session_id)
+                            self._session_manager.interaction_execution(event.session_id),
                         )
                         await self._session_manager.record_interaction_requested_async(
                             event.request_id,
@@ -1731,7 +1733,7 @@ class SessionController:
                 self._idle_command_pending = await self._enqueue_async(value, command=True)
             else:
                 self._command_task = asyncio.create_task(
-                    self._run_command_async(command_manager, value)
+                    self._run_command_async(command_manager, value),
                 )
             return
         if value == "":
@@ -1756,7 +1758,9 @@ class SessionController:
                 admission = replace(admission, kind=InputAdmissionKind.RESUME)
             admitted = (
                 await self._enqueue_steering_async(
-                    str(value), admission=admission, report_full=False
+                    str(value),
+                    admission=admission,
+                    report_full=False,
                 )
                 if steer
                 else await self._enqueue_async(
@@ -1770,7 +1774,7 @@ class SessionController:
             if not admitted:
                 await self._reject_admission_async(admission)
                 self._source.warning(
-                    "Input queue is full; this input was not accepted. Try again later."
+                    "Input queue is full; this input was not accepted. Try again later.",
                 )
         elif self._control.active and (self._control.paused or self._input_mode == "steer"):
             if await self._enqueue_steering_async(value):
@@ -1850,7 +1854,7 @@ class SessionController:
                             self._session_manager is not None
                             and self._session_manager.recovery_pending
                             and not self._session_manager.queued_input_can_resume
-                        )
+                        ),
                     )
                 except Empty:
                     pass
@@ -1906,7 +1910,7 @@ class SessionController:
             telemetry_activity("conversation.queue.full", component=_STATUS_COMPONENT)
             if report_full:
                 active_interaction.warning(
-                    "Input queue is full; this input was not accepted. Try again later."
+                    "Input queue is full; this input was not accepted. Try again later.",
                 )
             return False
         self._report_enqueued(active_interaction)
@@ -1939,7 +1943,7 @@ class SessionController:
                 telemetry_activity("conversation.queue.full", component=_STATUS_COMPONENT)
                 if report_full:
                     active_interaction.warning(
-                        "Input queue is full; this input was not accepted. Try again later."
+                        "Input queue is full; this input was not accepted. Try again later.",
                     )
                 return False
         finally:
@@ -1972,7 +1976,10 @@ class SessionController:
         return self._admission_from_event(event)
 
     def _admission_from_event(
-        self, event: InputQueuedEvent, *, track: bool = True
+        self,
+        event: InputQueuedEvent,
+        *,
+        track: bool = True,
     ) -> InputAdmission:
         """Convert a persisted accepted input into its ordered mailbox record."""
         admission = InputAdmission(
@@ -2068,7 +2075,7 @@ class SessionController:
                 telemetry_activity("conversation.queue.full", component=_STATUS_COMPONENT)
                 if report_full:
                     self._source.warning(
-                        "Input queue is full; this input was not accepted. Try again later."
+                        "Input queue is full; this input was not accepted. Try again later.",
                     )
                 return False
             return self._enqueue(
@@ -2125,7 +2132,7 @@ class SessionController:
             telemetry_activity("conversation.queue.full", component=_STATUS_COMPONENT)
             if report_full:
                 self._source.warning(
-                    "Input queue is full; this input was not accepted. Try again later."
+                    "Input queue is full; this input was not accepted. Try again later.",
                 )
             return False
         return await self._enqueue_async(
@@ -2220,7 +2227,8 @@ class SessionController:
                 if request.result.done() and not request.result.cancelled():
                     request_error = request.result.exception()
                 if request.result.cancelled() or isinstance(
-                    request_error, (KeyboardInterrupt, RunInterrupted)
+                    request_error,
+                    (KeyboardInterrupt, RunInterrupted),
                 ):
                     outcome = "revoked"
                 elif request_error is not None:
@@ -2259,7 +2267,7 @@ class SessionController:
                     if primary is None:
                         raise
                     primary.add_note(
-                        f"Interaction settlement also failed with {type(error).__name__}."
+                        f"Interaction settlement also failed with {type(error).__name__}.",
                     )
         if primary is not None:
             raise primary
@@ -2284,7 +2292,7 @@ class SessionController:
             if self._pending is request:
                 self._pending = None
         discarded = self._inbox.stop_and_replace(
-            InputAdmission(_INPUT_PRIORITY, next(self._sequence), InputAdmissionKind.STOP)
+            InputAdmission(_INPUT_PRIORITY, next(self._sequence), InputAdmissionKind.STOP),
         )
         loop = self._loop
         if loop is not None:

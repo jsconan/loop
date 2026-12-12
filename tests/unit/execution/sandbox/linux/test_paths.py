@@ -34,7 +34,8 @@ def bound(monkeypatch, tmp_path):
     workspace.mkdir()
     scratch.mkdir(mode=0o700)
     monkeypatch.setattr(
-        "loop.execution.sandbox.contracts.tempfile.gettempdir", lambda: str(tmp_path)
+        "loop.execution.sandbox.contracts.tempfile.gettempdir",
+        lambda: str(tmp_path),
     )
     monkeypatch.setattr("loop.execution.sandbox.linux.paths.time.monotonic", lambda: 0)
     monkeypatch.setattr(linux_paths, "NATIVE_SCRATCH_PATH", _TEST_NATIVE_SCRATCH)
@@ -190,7 +191,9 @@ def test_prepare_paths_records_read_only_hardlinks_for_granted_roots(bound, tmp_
 
 
 def test_prepare_paths_reclassifies_renamed_subtree_at_protected_destination(
-    bound, tmp_path, monkeypatch
+    bound,
+    tmp_path,
+    monkeypatch,
 ):
     """Apply the native control policy when a renamed directory becomes its ancestor."""
     create, workspace, scratch = bound
@@ -264,7 +267,11 @@ def test_prepare_paths_reclassifies_renamed_subtree_at_protected_destination(
     ],
 )
 def test_account_peers_check_native_policy_without_becoming_a_mount(
-    bound, tmp_path, monkeypatch, case, refusal
+    bound,
+    tmp_path,
+    monkeypatch,
+    case,
+    refusal,
 ):
     """Verify ordinary account peer names and refuse protected or uncertain peer evidence."""
     create, workspace, scratch = bound
@@ -333,7 +340,7 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
         "other-group-directory",
     }:
         account_group = source.stat().st_gid + int(
-            case in {"other-group-peer", "other-group-directory"}
+            case in {"other-group-peer", "other-group-directory"},
         )
         monkeypatch.setattr(linux_paths.os, "getgid", lambda: account_group)
     if case == "public-write-peer":
@@ -402,7 +409,11 @@ def test_account_peers_check_native_policy_without_becoming_a_mount(
     ],
 )
 def test_temporary_peers_require_an_approved_private_branch(
-    bound, tmp_path, monkeypatch, case, refusal
+    bound,
+    tmp_path,
+    monkeypatch,
+    case,
+    refusal,
 ):
     """Accept only authorized metadata peers under a real private temporary branch."""
     create, workspace, scratch = bound
@@ -433,7 +444,8 @@ def test_temporary_peers_require_an_approved_private_branch(
         values = list(details)
         values[4] = uid
         return os.stat_result(
-            values, {"st_mtime_ns": details.st_mtime_ns, "st_ctime_ns": details.st_ctime_ns}
+            values,
+            {"st_mtime_ns": details.st_mtime_ns, "st_ctime_ns": details.st_ctime_ns},
         )
 
     def getxattr(descriptor, _name):
@@ -502,7 +514,10 @@ def test_temporary_peers_require_an_approved_private_branch(
 
 @pytest.mark.parametrize("concealed", [False, True])
 def test_cache_is_unused_when_all_visible_links_are_accounted_for(
-    bound, tmp_path, monkeypatch, concealed
+    bound,
+    tmp_path,
+    monkeypatch,
+    concealed,
 ):
     """Ordinary and masked files work without inspecting an unrelated unsafe cache."""
     create, workspace, scratch = bound
@@ -530,7 +545,10 @@ def test_cache_is_unused_when_all_visible_links_are_accounted_for(
 
 @pytest.mark.parametrize("case", ["current", "moved", "partial", "denied", "changed-ancestry"])
 def test_linux_peer_directory_hints_still_require_a_complete_current_view(
-    bound, tmp_path, monkeypatch, case
+    bound,
+    tmp_path,
+    monkeypatch,
+    case,
 ):
     """Broaden an incomplete hint search within the same verified data view."""
     create, workspace, scratch = bound
@@ -552,7 +570,8 @@ def test_linux_peer_directory_hints_still_require_a_complete_current_view(
         (new / peer.name).hardlink_to(peer)
     denial = (old,) if case == "denied" else ()
     request = create(hard_denied_paths=denial, permission_revision=1).with_backend_options(
-        (), (account,)
+        (),
+        (account,),
     )
     monkeypatch.setattr(linux_paths, "hardlink_source_paths", lambda *_, **_options: (account,))
     mounts = Mock(return_value=[["1", "0", "1:0", "/", "/", "rw", "-", "ext4", "disk", "rw"]])
@@ -576,7 +595,8 @@ def test_linux_peer_directory_hints_still_require_a_complete_current_view(
             with scandir(descriptor) as entries:
                 yield entries
             if isinstance(descriptor, int) and os.path.samestat(
-                os.fstat(descriptor), hinted_directory
+                os.fstat(descriptor),
+                hinted_directory,
             ):
                 parent.chmod(0o777)
 
@@ -602,7 +622,9 @@ def test_linux_peer_directory_hints_still_require_a_complete_current_view(
 
 
 def test_native_inventory_clears_review_hint_after_a_peer_directory_moves(
-    bound, tmp_path, monkeypatch
+    bound,
+    tmp_path,
+    monkeypatch,
 ):
     """Stop offering metadata access once the same inode's names are in the data view."""
     create, workspace, scratch = bound
@@ -682,7 +704,9 @@ def test_advisory_review_rebuilds_when_its_first_group_is_already_complete(bound
 
 
 def test_advisory_link_review_closes_its_witness_without_closing_other_inodes(
-    bound, tmp_path, monkeypatch
+    bound,
+    tmp_path,
+    monkeypatch,
 ):
     """The review proposal needs a live missing peer, while admission closes every name."""
     create, workspace, scratch = bound
@@ -738,7 +762,10 @@ def test_linux_hardlink_binding_requires_the_current_inventory_identity(binding,
 
 @pytest.mark.parametrize("authority", ["read", "write", "workspace", "descendant"])
 def test_runtime_duplicate_does_not_reclassify_system_hardlinks_as_data(
-    bound, tmp_path, monkeypatch, authority
+    bound,
+    tmp_path,
+    monkeypatch,
+    authority,
 ):
     """Only exact authenticated read-only runtime duplicates avoid the data alias census."""
     create, _, scratch = bound
@@ -863,7 +890,9 @@ def test_prepare_paths_refuses_unsafe_scratch_before_scanning(bound, monkeypatch
 
 @pytest.mark.parametrize("stale_after", [False, True])
 def test_prepare_paths_rechecks_shared_authority_before_and_after_inspection(
-    bound, monkeypatch, stale_after
+    bound,
+    monkeypatch,
+    stale_after,
 ):
     """A stale shared request never becomes a mount preparation result."""
     create, _, scratch = bound
@@ -924,7 +953,9 @@ def test_prepare_paths_refuses_unsafe_private_entry_types(bound):
 
 @pytest.mark.parametrize("change", ["descriptor", "pathname", "root"])
 def test_prepare_paths_rejects_directory_drift_and_closes_scan_descriptors(
-    bound, monkeypatch, change
+    bound,
+    monkeypatch,
+    change,
 ):
     """Changed directory metadata or final root identity fails with every scan FD closed."""
     create, workspace, scratch = bound
@@ -1020,7 +1051,11 @@ def test_prepare_paths_rechecks_earlier_directories_after_the_complete_walk(boun
     ],
 )
 def test_prepare_paths_classifies_again_after_live_membership_change(
-    bound, monkeypatch, name, location, kind
+    bound,
+    monkeypatch,
+    name,
+    location,
+    kind,
 ):
     """A membership retry refreshes the protected and private classification before binding."""
     create, workspace, scratch = bound
@@ -1097,7 +1132,9 @@ def binding(monkeypatch, bound):
 
 @pytest.mark.parametrize("caller_failure", [False, True])
 def test_bind_paths_pins_complete_sources_and_closes_them_on_exit(
-    binding, tmp_path, caller_failure
+    binding,
+    tmp_path,
+    caller_failure,
 ):
     """All live roots and protection targets are pinned once and owned only by the context."""
     create, workspace, scratch, opened = binding
@@ -1443,7 +1480,9 @@ def test_conventional_temporary_refuses_substituted_scratch_before_creation(bind
     """A scratch descriptor that no longer matches the grant is never mutated."""
     create, _, scratch, _ = binding
     monkeypatch.setattr(
-        linux_paths, "NATIVE_CONVENTIONAL_TMP_PATH", Path("/unit-conventional-temp")
+        linux_paths,
+        "NATIVE_CONVENTIONAL_TMP_PATH",
+        Path("/unit-conventional-temp"),
     )
     monkeypatch.setattr(SandboxRequest, "directory_matches_descriptor", lambda *_: False)
     request = create(scratch_root=scratch, scratch_data=True)
@@ -1460,7 +1499,9 @@ def test_conventional_temporary_checks_acl_read_outcomes(binding, monkeypatch, e
     """An empty ACL is accepted while unexpected inspection errors fail closed."""
     create, _, scratch, _ = binding
     monkeypatch.setattr(
-        linux_paths, "NATIVE_CONVENTIONAL_TMP_PATH", Path("/unit-conventional-temp")
+        linux_paths,
+        "NATIVE_CONVENTIONAL_TMP_PATH",
+        Path("/unit-conventional-temp"),
     )
     request = create(scratch_root=scratch, scratch_data=True)
     original = os.getxattr
@@ -1490,7 +1531,9 @@ def test_conventional_temporary_rechecks_source_after_scanning(binding, monkeypa
 
     create, _, scratch, _ = binding
     monkeypatch.setattr(
-        linux_paths, "NATIVE_CONVENTIONAL_TMP_PATH", Path("/unit-conventional-temp")
+        linux_paths,
+        "NATIVE_CONVENTIONAL_TMP_PATH",
+        Path("/unit-conventional-temp"),
     )
     original = linux_paths.bind_paths
 
@@ -1515,7 +1558,9 @@ def test_conventional_temporary_rechecks_source_after_acl_inspection(binding, mo
     """Metadata changed during ACL inspection cannot become a private mount source."""
     create, _, scratch, _ = binding
     monkeypatch.setattr(
-        linux_paths, "NATIVE_CONVENTIONAL_TMP_PATH", Path("/unit-conventional-temp")
+        linux_paths,
+        "NATIVE_CONVENTIONAL_TMP_PATH",
+        Path("/unit-conventional-temp"),
     )
     subtree = scratch / linux_paths.SESSION_CONVENTIONAL_TMP_NAME
 
@@ -1547,7 +1592,9 @@ def test_mount_arguments_rejects_stale_authority_before_temporary_creation(bindi
 
 @pytest.mark.parametrize("restricted", [False, True])
 def test_conventional_temporary_mount_is_omitted_when_authority_overlaps(
-    binding, monkeypatch, restricted
+    binding,
+    monkeypatch,
+    restricted,
 ):
     """Restricted scratch or an existing grant at the destination keeps the mount unavailable."""
     create, workspace, scratch, _ = binding
@@ -1574,12 +1621,17 @@ def test_conventional_temporary_respects_protected_runtime_paths(binding, monkey
 
 @pytest.mark.parametrize("kind", ["symlink", "file", "shared", "access-acl", "default-acl"])
 def test_conventional_temporary_subtree_refuses_unsafe_existing_authority(
-    binding, monkeypatch, tmp_path, kind
+    binding,
+    monkeypatch,
+    tmp_path,
+    kind,
 ):
     """A substituted, nonprivate or ACL-bearing subtree cannot become a mount source."""
     create, _, scratch, _ = binding
     monkeypatch.setattr(
-        linux_paths, "NATIVE_CONVENTIONAL_TMP_PATH", Path("/unit-conventional-temp")
+        linux_paths,
+        "NATIVE_CONVENTIONAL_TMP_PATH",
+        Path("/unit-conventional-temp"),
     )
     subtree = scratch / linux_paths.SESSION_CONVENTIONAL_TMP_NAME
     if kind == "symlink":
@@ -1756,7 +1808,9 @@ def test_large_hardlink_sets_group_for_latency(shared_files, monkeypatch, slots)
 
 @pytest.mark.parametrize("slots", [3, 5])
 def test_hardlink_launch_still_works_when_latency_target_is_unreachable(
-    shared_files, monkeypatch, slots
+    shared_files,
+    monkeypatch,
+    slots,
 ):
     """Fall back to the least grouping needed by the actual launch limits."""
     create, link, workspace, scratch = shared_files
@@ -1778,7 +1832,8 @@ def test_hardlink_launch_still_works_when_latency_target_is_unreachable(
 
 
 def test_large_hardlink_plan_can_compact_to_its_lowest_reachable_mount_count(
-    shared_files, monkeypatch
+    shared_files,
+    monkeypatch,
 ):
     """Keep a useful grouped plan when a root-level link needs its own mount."""
     create, link, workspace, scratch = shared_files
@@ -1894,7 +1949,7 @@ def test_hardlink_grouping_updates_ancestor_costs_and_prunes_subsumed_groups(sha
                 workspace / nested / "child-0",
                 workspace / nested / "child-1",
                 *leaves,
-            ]
+            ],
         )
 
 
@@ -2011,7 +2066,10 @@ def test_prepare_paths_refuses_exact_file_scope_inside_writable_scratch(bound):
     workspace = scratch / "nested-workspace"
     workspace.mkdir()
     request = create(
-        workspace=workspace, cwd=workspace, write_roots=(), write_files=(workspace / ".coverage",)
+        workspace=workspace,
+        cwd=workspace,
+        write_roots=(),
+        write_files=(workspace / ".coverage",),
     )
 
     with pytest.raises(ValueError, match="cannot overlap the writable scratch view"):
@@ -2091,7 +2149,10 @@ def test_mount_arguments_owns_only_its_private_mask_duplicate(binding, tmp_path,
 
 @pytest.mark.parametrize("root", ["filesystem", "home"])
 def test_mount_arguments_refuses_whole_filesystem_and_home_views(
-    binding, monkeypatch, tmp_path, root
+    binding,
+    monkeypatch,
+    tmp_path,
+    root,
 ):
     """Broad grant roots cannot turn the request fragment into a host filesystem view."""
     create, _, scratch, opened = binding
@@ -2202,7 +2263,9 @@ def test_mount_arguments_pins_external_executables_once_by_file_identity(binding
 
 
 def test_mount_arguments_rejects_an_external_executable_without_a_path_root(
-    binding, monkeypatch, tmp_path
+    binding,
+    monkeypatch,
+    tmp_path,
 ):
     """An executable identity cannot mount from a directory absent from the bound PATH."""
     create, _, scratch, _ = binding
@@ -2241,7 +2304,9 @@ def test_mount_arguments_rejects_an_unsafe_external_executable_path_root(binding
 
 
 def test_mount_arguments_requires_path_descriptors_for_external_executables(
-    binding, monkeypatch, tmp_path
+    binding,
+    monkeypatch,
+    tmp_path,
 ):
     """External executable binding refuses when O_PATH cannot pin its inode."""
     create, workspace, scratch, _ = binding
@@ -2418,7 +2483,10 @@ def test_session_scratch_under_private_ancestry_keeps_masks_and_hardlink_guards(
 
 @pytest.mark.parametrize("aliases", ["local", "denied", "outside", "workspace"])
 def test_fresh_session_data_scan_keeps_shared_files_within_its_own_scope(
-    bound, tmp_path, monkeypatch, aliases
+    bound,
+    tmp_path,
+    monkeypatch,
+    aliases,
 ):
     """Verified private scratch links remain writable, and links across its scope are refused."""
     create, workspace, scratch = bound
@@ -2450,12 +2518,16 @@ def test_fresh_session_data_scan_keeps_shared_files_within_its_own_scope(
         peer = (workspace if aliases == "workspace" else tmp_path) / "shared"
         peer.hardlink_to(scratch / "library")
         monkeypatch.setattr(
-            linux_paths, "hardlink_source_paths", lambda *_, **_options: (tmp_path,)
+            linux_paths,
+            "hardlink_source_paths",
+            lambda *_, **_options: (tmp_path,),
         )
         mountinfo = Mock(side_effect=AssertionError("Scratch peers cannot use account lookup."))
         monkeypatch.setattr(linux_paths, "read_mountinfo", mountinfo)
         account_lookup = create(
-            scratch_root=scratch, scratch_data=True, permission_revision=1
+            scratch_root=scratch,
+            scratch_data=True,
+            permission_revision=1,
         ).with_backend_options((), (tmp_path,))
         with pytest.raises(ValueError, match="shared inode outside its scope"):
             prepare_paths(account_lookup, scratch)
@@ -2527,7 +2599,10 @@ def test_prepare_paths_checks_alias_authority_in_one_overlapping_walk(bound, mon
     ],
 )
 def test_prepare_paths_hides_links_only_inside_denied_directories(
-    bound, tmp_path, monkeypatch, required
+    bound,
+    tmp_path,
+    monkeypatch,
+    required,
 ):
     """Unaccounted links stay refused unless a native directory mask already conceals them."""
     create, workspace, scratch = bound

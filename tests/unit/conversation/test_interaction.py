@@ -99,7 +99,8 @@ def test_input_history_setup_reaches_the_editor(tmp_path, controller_owned):
     assert request.kwargs == {"is_user_command": expected_recognizer}
     assert mailbox.input_history_ready
     source.replace_input_history.assert_called_once_with(
-        ("Saved message",), is_user_command=expected_recognizer
+        ("Saved message",),
+        is_user_command=expected_recognizer,
     )
 
     mailbox.bind(None)
@@ -181,7 +182,9 @@ def test_approval_interaction_does_not_invent_native_async_input(tmp_path):
     ],
 )
 def test_approval_interaction_accepts_console_single_choice_without_prompt(
-    tmp_path, choices, expected
+    tmp_path,
+    choices,
+    expected,
 ):
     """The console's one-choice confirmation is an approval, including in headless mode."""
     source = MagicMock(spec=Interaction)
@@ -190,7 +193,7 @@ def test_approval_interaction_accepts_console_single_choice_without_prompt(
     assert interaction.prompt("Choose:", choices=choices) == expected
     assert (
         asyncio.run(
-            interaction.prompt_async("Choose:", choices=[ChoiceItem("O", expected, "Only option")])
+            interaction.prompt_async("Choose:", choices=[ChoiceItem("O", expected, "Only option")]),
         )
         == expected
     )
@@ -272,7 +275,8 @@ def test_approval_interaction_preserves_editor_drafts(tmp_path):
     source.set_current_input.assert_called_once_with("restored")
 
     unavailable = ApprovalInteraction(
-        MailboxInteraction(MagicMock(spec=Interaction)), PermissionManager(tmp_path)
+        MailboxInteraction(MagicMock(spec=Interaction)),
+        PermissionManager(tmp_path),
     )
     assert unavailable.current_input() is None
     unavailable.set_current_input("ignored")
@@ -375,7 +379,11 @@ def test_mailbox_async_input_uses_the_source_when_unbound():
 )
 @pytest.mark.parametrize("approval_wrapped", [False, True])
 def test_mailbox_output_forwards_semantics_to_its_source(
-    name, args, kwargs, approval_wrapped, tmp_path
+    name,
+    args,
+    kwargs,
+    approval_wrapped,
+    tmp_path,
 ):
     """Each semantic output operation preserves arguments through acknowledged dispatch."""
     source = MagicMock(spec=Interaction)
@@ -532,8 +540,10 @@ def test_scoped_async_prompt_uses_native_input_and_preserves_cancellation(mode):
     else:
         answer = asyncio.run(
             interaction.prompt_while_async(
-                "Question?", intro="One scoped question" if mode == "direct" else None, **options
-            )
+                "Question?",
+                intro="One scoped question" if mode == "direct" else None,
+                **options,
+            ),
         )
         assert answer == ("answer" if mode == "direct" else False)
         assert source.prompt_async.await_count == (mode != "expired")
@@ -579,7 +589,10 @@ def test_scoped_question_presents_context_without_changing_adapter_input():
 @pytest.mark.parametrize("suppressed", [False, True])
 @pytest.mark.parametrize("approval_wrapped", [False, True])
 def test_mailbox_response_scope_finalizes_on_success_or_failure(
-    failure, suppressed, approval_wrapped, tmp_path
+    failure,
+    suppressed,
+    approval_wrapped,
+    tmp_path,
 ):
     """Presentation contexts retain normal exception propagation and suppression semantics."""
     source = MagicMock(spec=Interaction)

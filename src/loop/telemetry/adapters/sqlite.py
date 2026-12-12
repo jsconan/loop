@@ -67,12 +67,14 @@ class SQLiteTelemetryAdapter:
                 if record.workspace_id != self._workspace_id:
                     raise ValueError(
                         f"Telemetry record workspace '{record.workspace_id}' does not match "
-                        f"storage workspace '{self._workspace_id}'."
+                        f"storage workspace '{self._workspace_id}'.",
                     )
                 payload_id = None
                 if record.payload is not None:
                     payload = json.dumps(
-                        thaw(record.payload), ensure_ascii=False, separators=(",", ":")
+                        thaw(record.payload),
+                        ensure_ascii=False,
+                        separators=(",", ":"),
                     ).encode()
                     cursor = connection.execute(
                         "INSERT INTO telemetry_payloads(encoding, size_bytes, payload) "
@@ -153,7 +155,7 @@ class SQLiteTelemetryAdapter:
             destination.execute("BEGIN IMMEDIATE")
             try:
                 for row in source_connection.execute(
-                    f"SELECT {','.join(query_names)} FROM telemetry_records"
+                    f"SELECT {','.join(query_names)} FROM telemetry_records",
                 ):
                     values = dict(zip(query_names, row, strict=True))
                     if destination.execute(
@@ -171,7 +173,7 @@ class SQLiteTelemetryAdapter:
                         ).fetchone()
                         if payload is None:
                             raise ValueError(
-                                "Legacy telemetry record references a missing payload."
+                                "Legacy telemetry record references a missing payload.",
                             )
                         values["payload_id"] = destination.execute(
                             "INSERT INTO telemetry_payloads(encoding, size_bytes, payload) "
@@ -250,7 +252,7 @@ class SQLiteTelemetryAdapter:
             CREATE INDEX IF NOT EXISTS ix_telemetry_parent ON telemetry_records(parent_span_id);
             CREATE INDEX IF NOT EXISTS ix_telemetry_event_time
                 ON telemetry_records(event_name, timestamp_ns);
-            """
+            """,
         )
         self._connection = connection
         return connection
@@ -264,7 +266,7 @@ class SQLiteTelemetryAdapter:
             if schema_version > _SCHEMA_VERSION:
                 raise RuntimeError(
                     f"Telemetry schema version {schema_version} is newer than supported "
-                    f"version {_SCHEMA_VERSION}."
+                    f"version {_SCHEMA_VERSION}.",
                 )
             if schema_version < _SCHEMA_VERSION:
                 self._migrate_records(connection, self._workspace_id)
@@ -287,11 +289,11 @@ class SQLiteTelemetryAdapter:
             connection.execute("ALTER TABLE telemetry_records ADD COLUMN workspace_id TEXT")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS ix_telemetry_workspace_time "
-            "ON telemetry_records(workspace_id, timestamp_ns) WHERE workspace_id IS NOT NULL"
+            "ON telemetry_records(workspace_id, timestamp_ns) WHERE workspace_id IS NOT NULL",
         )
         rows = connection.execute(
             "SELECT record_id, attributes FROM telemetry_records "
-            "WHERE workspace_id IS NULL OR attributes LIKE '%workspace.root%'"
+            "WHERE workspace_id IS NULL OR attributes LIKE '%workspace.root%'",
         ).fetchall()
         for record_id, encoded_attributes in rows:
             sanitized_attributes = encoded_attributes
@@ -302,7 +304,9 @@ class SQLiteTelemetryAdapter:
             if isinstance(attributes, dict) and "workspace.root" in attributes:
                 del attributes["workspace.root"]
                 sanitized_attributes = json.dumps(
-                    attributes, ensure_ascii=False, separators=(",", ":")
+                    attributes,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
                 )
             connection.execute(
                 "UPDATE telemetry_records SET workspace_id = COALESCE(workspace_id, ?), "

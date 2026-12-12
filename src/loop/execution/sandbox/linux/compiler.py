@@ -107,7 +107,7 @@ def compile_payload(
 
     with ExitStack() as inputs:
         lock_descriptor = inputs.enter_context(
-            compiler_lock.open_verified(deadline=request.deadline)
+            compiler_lock.open_verified(deadline=request.deadline),
         )
         while True:
             try:

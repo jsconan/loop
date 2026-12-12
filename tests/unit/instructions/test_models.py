@@ -30,10 +30,16 @@ def test_captured_instruction_relocates_provenance_but_keeps_captured_content(tm
     internal.write_text("policy", encoding="utf-8")
     external.write_text("shared", encoding="utf-8")
     reference = CapturedInstruction.capture(
-        internal, "policy", workspace_id="workspace", workspace_root=original
+        internal,
+        "policy",
+        workspace_id="workspace",
+        workspace_root=original,
     )
     outside = CapturedInstruction.capture(
-        external, "shared", workspace_id="workspace", workspace_root=original
+        external,
+        "shared",
+        workspace_id="workspace",
+        workspace_root=original,
     )
     moved.mkdir()
     (moved / "AGENTS.md").write_text("current", encoding="utf-8")
@@ -71,7 +77,9 @@ def test_live_instruction_source_observes_changes_and_creates_fresh_captures(tmp
     moved.mkdir()
     path.write_text("first", encoding="utf-8")
     source = LiveInstructionSource.from_path(
-        path, workspace_id="workspace", workspace_root=original
+        path,
+        workspace_id="workspace",
+        workspace_root=original,
     )
 
     first = source.capture("workspace", original)
@@ -80,7 +88,9 @@ def test_live_instruction_source_observes_changes_and_creates_fresh_captures(tmp
     external_path = tmp_path / "shared.md"
     external_path.write_text("shared", encoding="utf-8")
     external = LiveInstructionSource.from_path(
-        external_path, workspace_id="workspace", workspace_root=original
+        external_path,
+        workspace_id="workspace",
+        workspace_root=original,
     )
     plain = LiveInstructionSource.from_path(external_path)
 
@@ -97,7 +107,8 @@ def test_live_instruction_source_observes_changes_and_creates_fresh_captures(tmp
 
 
 def test_runtime_environment_uses_shared_prefixes_without_exposing_host_paths(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     """Agent guidance derives its single path contract from the shared root constants."""
     monkeypatch.setattr(VirtualPath, "WORKSPACE", "$TEST_WORKSPACE")

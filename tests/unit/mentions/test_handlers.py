@@ -83,7 +83,8 @@ def test_base_handler_rejects_markdown_links_by_default():
 
 
 def test_async_project_path_resolution_reads_on_a_worker_and_preserves_snapshot(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Async path resolution returns the same immutable content snapshot off the event loop."""
     source = tmp_path / "source.txt"
@@ -179,7 +180,8 @@ def test_async_project_path_resolution_uses_injected_bounded_worker(tmp_path):
 
 
 def test_project_paths_complete_after_cache_expiry_and_resolve_unique_snapshots(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     """Path completion refreshes after its TTL and resolution deduplicates references."""
     now = [10.0]
@@ -510,7 +512,7 @@ def test_project_paths_gracefully_resolve_valid_markdown_link_destinations(tmp_p
     handler = project_paths(tmp_path)
 
     context = handler.resolve_optional(
-        ("https://my-host.local", "missing.md", "binary.bin", "guide.md")
+        ("https://my-host.local", "missing.md", "binary.bin", "guide.md"),
     )
 
     assert [reference.path for reference in context] == ["binary.bin", "guide.md"]
@@ -525,7 +527,8 @@ def test_project_paths_attach_distinct_sections_and_keep_literal_paths(tmp_path)
     """Section links snapshot only their headings and deduplicate by path and fragment."""
     guide = tmp_path / "guide.md"
     guide.write_text(
-        "# Overview\nIntro.\n\n## Setup\nFirst.\n\n## Setup\nSecond.\n", encoding="utf-8"
+        "# Overview\nIntro.\n\n## Setup\nFirst.\n\n## Setup\nSecond.\n",
+        encoding="utf-8",
     )
     (tmp_path / "guide.md#setup").write_text("Literal filename.", encoding="utf-8")
     (tmp_path / "alias.md").symlink_to(guide)
@@ -543,7 +546,8 @@ def test_project_paths_attach_distinct_sections_and_keep_literal_paths(tmp_path)
 
 
 def test_explicit_section_mention_probes_the_literal_entry_in_its_bound_parent(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """An explicit mention checks the exact basename in the selected directory."""
     guide = tmp_path / "guide.md"
@@ -610,7 +614,7 @@ def test_section_mentions_follow_only_permitted_files_and_never_fall_back(tmp_pa
             "guide.md#missing",
             "folder#setup",
             "guide.md#setup",
-        )
+        ),
     )
 
     assert [ref.label for ref in references] == ["guide.md#setup"]
@@ -664,10 +668,11 @@ def test_skill_handler_preserves_already_active_skills(tmp_path):
     """Mentioning an active skill remains idempotent and contributes no attachment."""
     location = tmp_path / "SKILL.md"
     location.write_text(
-        "---\nname: review\ndescription: Review.\n---\nReview carefully.\n", encoding="utf-8"
+        "---\nname: review\ndescription: Review.\n---\nReview carefully.\n",
+        encoding="utf-8",
     )
     instructions = InstructionsManager(
-        skill_manager=SkillManager([Skill("review", "Review.", location)])
+        skill_manager=SkillManager([Skill("review", "Review.", location)]),
     )
     instructions.activate_skill("review")
 
@@ -712,8 +717,8 @@ def test_async_skill_mention_rolls_back_completed_activations_on_read_failure(tm
             [
                 Skill("first", "First.", first),
                 Skill("missing", "Missing.", tmp_path / "missing" / "SKILL.md"),
-            ]
-        )
+            ],
+        ),
     )
 
     with pytest.raises(FileNotFoundError):
@@ -728,7 +733,7 @@ def test_async_skill_mention_keeps_previously_active_skills(tmp_path):
     instructions = Mock(spec=InstructionsManager)
     instructions.active_skill_identities = [("review", str(location))]
     instructions.activate_skill_async = AsyncMock(
-        return_value={"name": "review", "instructions_updated": False}
+        return_value={"name": "review", "instructions_updated": False},
     )
 
     result = asyncio.run(SkillMentionHandler(instructions).resolve_async(("review",)))
@@ -746,7 +751,7 @@ def test_async_skill_mention_reports_structured_activation_errors():
             code="skill.unknown",
             title="Skill unavailable",
             detail="Skill 'missing' is not available.",
-        )
+        ),
     )
 
     with pytest.raises(ValueError, match="not available"):

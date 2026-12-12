@@ -115,7 +115,7 @@ class Command:
                         "CommandManager.handle_user_command_async()."
                     ),
                     operation=self.name,
-                )
+                ),
             )
         result = self.invoke(arguments, context)
         if inspect.isawaitable(result):
@@ -130,7 +130,7 @@ class Command:
                         "CommandManager.handle_user_command_async()."
                     ),
                     operation=self.name,
-                )
+                ),
             )
         return result
 
@@ -170,7 +170,7 @@ class Command:
                         "owner-routed context when called asynchronously."
                     ),
                     operation=self.name,
-                )
+                ),
             )
         else:
             result = await run_in_worker_async(self.invoke, arguments, context)
@@ -188,7 +188,7 @@ class Command:
                         "event loop."
                     ),
                     operation=self.name,
-                )
+                ),
             )
         return await result if inspect.isawaitable(result) else result
 
@@ -225,7 +225,7 @@ class Command:
         docstring = inspect.getdoc(function)
         if not docstring:
             raise CommandRegistrationError(
-                f"Command '{callable_name(function)}' must have a docstring."
+                f"Command '{callable_name(function)}' must have a docstring.",
             )
         return docstring.split("\n\n", maxsplit=1)[0].replace("\n", " ")
 
@@ -288,7 +288,8 @@ class CommandsProvider(Protocol):
 
 @overload
 def command[CommandFunction: Callable[..., Any]](
-    function: CommandFunction, /
+    function: CommandFunction,
+    /,
 ) -> CommandFunction: ...
 
 

@@ -97,7 +97,7 @@ def read_instruction_frontmatter(
     metadata = load_yaml("".join(frontmatter))
     if not isinstance(metadata, dict):
         raise ValueError(  # noqa: TRY004 - malformed frontmatter has one validation contract.
-            f"{location.name} frontmatter must be a mapping"
+            f"{location.name} frontmatter must be a mapping",
         )
     for field in required_fields:
         value = metadata.get(field)
@@ -228,7 +228,7 @@ def load_agents_instructions(
         raise InstructionBudgetExceededError(
             f"Applicable AGENTS instructions exceed the {max_bytes}-byte limit. "
             f"Sources: {sources}. Shorten the instruction sources or raise the configured limit "
-            "for the selected model; no instructions were truncated."
+            "for the selected model; no instructions were truncated.",
         )
     return LoadedAgentInstructions(
         content=content,

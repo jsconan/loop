@@ -164,7 +164,7 @@ def test_controller_pause_preserves_pending_questions_and_direct_input(ui, reque
         request.result.set_result("already answered")
     else:
         request.result.add_done_callback(
-            lambda _result: setattr(controller, "_pending", replacement)
+            lambda _result: setattr(controller, "_pending", replacement),
         )
     controller._pending = request
     controller._loop = Mock()
@@ -257,7 +257,10 @@ def test_sync_admission_wakes_an_async_recall_waiter(ui, monkeypatch):
             release.set()
             finish.set()
             await asyncio.gather(
-                owner, writer, *([recall] if recall else []), return_exceptions=True
+                owner,
+                writer,
+                *([recall] if recall else []),
+                return_exceptions=True,
             )
 
     asyncio.run(scenario())
@@ -327,7 +330,9 @@ def test_controller_exposes_setup_interaction_and_a_single_execution_lifecycle(u
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("bind_sessions", [False, True])
 def test_standalone_controller_sets_up_history_before_ordinary_input(
-    ui, asynchronous, bind_sessions
+    ui,
+    asynchronous,
+    bind_sessions,
 ):
     """A standalone run prepares its own history and reports its end after direct setup."""
     controller = SessionController(ui)
@@ -345,7 +350,8 @@ def test_standalone_controller_sets_up_history_before_ordinary_input(
     async def prompt(**_kwargs):
         """Check the editor at its first ordinary prompt and signal exit."""
         ui.replace_input_history.assert_called_once_with(
-            ("Saved question",) if bind_sessions else (), is_user_command=commands.is_user_command
+            ("Saved question",) if bind_sessions else (),
+            is_user_command=commands.is_user_command,
         )
         return False
 
@@ -418,10 +424,13 @@ def test_async_controller_routes_a_scoped_prompt_from_a_tool_worker(ui, tmp_path
 
     assert [json.loads(result) for result in results] == [{"ok": True, "result": "allow"}]
     ui.prompt_async.assert_awaited_once_with(
-        "Allow this origin?", choices={"allow": "Allow"}, index={"allow": "Y"}, exit_commands=None
+        "Allow this origin?",
+        choices={"allow": "Allow"},
+        index={"allow": "Y"},
+        exit_commands=None,
     )
     ui.prompt_context.assert_called_once_with(
-        "Command requests access to https://packages.example."
+        "Command requests access to https://packages.example.",
     )
 
 
@@ -523,7 +532,7 @@ def test_controller_restores_and_records_durable_input_delivery(ui):
             session_id=manager.session.id,
             message="restored message",
             bypass_commands=True,
-        )
+        ),
     ]
     assert manager.session.pending_inputs[0].input_id == accepted.input_id
     assert manager.session.events[-1].type == "input_delivered"
@@ -621,7 +630,12 @@ def test_controller_persists_confirmation_decision_after_owner_settlement(ui):
     ],
 )
 def test_controller_records_only_nonsecret_finite_choices(
-    ui, choices, secret, answer, expected_question, expected_selection
+    ui,
+    choices,
+    secret,
+    answer,
+    expected_question,
+    expected_selection,
 ):
     """Record finite decisions while omitting secret and free-text prompt content."""
     manager = SessionManager(session_store=MemorySessionStore())
@@ -910,7 +924,11 @@ def test_controller_accepts_durable_input_during_its_live_run(ui):
     ],
 )
 def test_controller_routes_active_plain_text_through_the_configured_mode(
-    ui, mode, expected_priority, steering_pending, interrupted
+    ui,
+    mode,
+    expected_priority,
+    steering_pending,
+    interrupted,
 ):
     """Active plain text follows configured priority and interruption semantics."""
     manager = SessionManager(session_store=MemorySessionStore())
@@ -944,7 +962,7 @@ def test_controller_marks_in_memory_plain_text_steering_only_after_admission(ui,
     if not admitted:
         for sequence in range(controller._inbox.capacity):
             controller._inbox.try_put(
-                InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "queued")
+                InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "queued"),
             )
 
     async def scenario():
@@ -992,7 +1010,7 @@ def test_async_steer_input_between_runs_reports_a_full_mailbox(ui):
     controller = SessionController(ui)
     for sequence in range(controller._inbox.capacity):
         controller._inbox.try_put(
-            InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "waiting")
+            InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "waiting"),
         )
 
     async def scenario():
@@ -1006,7 +1024,7 @@ def test_async_steer_input_between_runs_reports_a_full_mailbox(ui):
 
     assert asyncio.run(scenario()) is SteeringOutcome.QUEUE_FULL
     ui.warning.assert_called_once_with(
-        "Input queue is full; this input was not accepted. Try again later."
+        "Input queue is full; this input was not accepted. Try again later.",
     )
 
 
@@ -1033,12 +1051,12 @@ def test_steering_admission_reports_full_capacity_and_wakes_the_ui_owner(ui):
     controller = SessionController(ui)
     for sequence in range(controller._inbox.capacity):
         controller._inbox.try_put(
-            InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "waiting")
+            InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "waiting"),
         )
     with controller.control.execution():
         assert controller._enqueue_steering("overflow") is False
     ui.warning.assert_called_once_with(
-        "Input queue is full; this input was not accepted. Try again later."
+        "Input queue is full; this input was not accepted. Try again later.",
     )
 
     controller = SessionController(ui)
@@ -1061,7 +1079,7 @@ def test_async_admission_reports_full_capacity_when_requested(ui):
     controller = SessionController(ui)
     for sequence in range(controller._inbox.capacity):
         controller._inbox.try_put(
-            InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "waiting")
+            InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "waiting"),
         )
 
     async def scenario():
@@ -1245,12 +1263,15 @@ def test_controller_reprioritization_reports_when_target_was_removed_during_writ
     [(False, 0, 1), (True, 1, 0)],
 )
 def test_controller_reprioritizes_memory_only_input_when_storage_is_unbound(
-    ui, steer, initial_priority, expected_priority
+    ui,
+    steer,
+    initial_priority,
+    expected_priority,
 ):
     """Memory-only messages can move either way without a durable identity."""
     controller = SessionController(ui)
     controller._inbox.try_put(
-        InputAdmission(initial_priority, 0, InputAdmissionKind.MESSAGE, "waiting")
+        InputAdmission(initial_priority, 0, InputAdmissionKind.MESSAGE, "waiting"),
     )
     controller.request_interrupt = Mock(return_value=False)
 
@@ -1277,7 +1298,7 @@ def test_controller_refuses_to_reprioritize_durable_identity_without_its_manager
             InputAdmissionKind.MESSAGE,
             "waiting",
             input_id="input-1",
-        )
+        ),
     )
 
     assert asyncio.run(controller.reprioritize_latest_async(steer=False)) is (
@@ -1521,7 +1542,8 @@ def test_controller_edits_an_idle_message_only_when_its_draft_is_submitted(ui, c
             if saved_edit:
                 assert admission.message == "replacement"
                 await sessions.add_user_message_async(
-                    admission.message, input_id=admission.input_id
+                    admission.message,
+                    input_id=admission.input_id,
                 )
                 consumed.set()
                 admission = await receive(DummyCompleter())
@@ -1654,7 +1676,8 @@ def test_controller_rewinds_only_after_the_conversation_owner_settles(ui, caplog
             admission = await receive(DummyCompleter())
             if phase not in {"delivered", "rejected", "owner-exit"}:
                 await sessions.add_user_message_async(
-                    admission.message, input_id=admission.input_id
+                    admission.message,
+                    input_id=admission.input_id,
                 )
             if phase != "active":
                 ready.set()
@@ -1672,7 +1695,8 @@ def test_controller_rewinds_only_after_the_conversation_owner_settles(ui, caplog
                 if editing and not shutting_down:
                     assert admission.message == "edited input"
                     await sessions.add_user_message_async(
-                        admission.message, input_id=admission.input_id
+                        admission.message,
+                        input_id=admission.input_id,
                     )
                     consumed.set()
                     admission = await receive(DummyCompleter())
@@ -1746,7 +1770,7 @@ def test_controller_rewinds_only_after_the_conversation_owner_settles(ui, caplog
         assert sessions.session.user_message_texts == ()
         assert sessions.session.pending_inputs == ()
         ui.info.assert_any_call(
-            "Message recalled and moved to the editor. Files and tool effects remain."
+            "Message recalled and moved to the editor. Files and tool effects remain.",
         )
 
 
@@ -1982,7 +2006,7 @@ def test_withdrawn_deferred_steering_preserves_the_active_run(ui, action, earlie
     controller = SessionController(ui, input_mode="steer")
     controller.bind_session_manager(manager)
     controller.bind_command_manager(
-        CommandManager(providers=(ConversationCommands(controller),), interaction=ui)
+        CommandManager(providers=(ConversationCommands(controller),), interaction=ui),
     )
 
     async def scenario():
@@ -2400,7 +2424,10 @@ def test_cancelled_waiting_edit_keeps_mailbox_in_step_with_the_saved_input(ui, c
                 await controller.run_async(conversation)
 
     with patch.object(
-        InputMailbox, "replace", autospec=True, side_effect=InputMailbox.replace
+        InputMailbox,
+        "replace",
+        autospec=True,
+        side_effect=InputMailbox.replace,
     ) as replace_input:
         asyncio.run(scenario())
 
@@ -2542,7 +2569,7 @@ def test_durable_sync_control_rejects_mailbox_overflow(ui, method):
     assert manager.session.pending_inputs == ()
     assert manager.session.events[-1].type == "input_rejected"
     ui.warning.assert_called_once_with(
-        "Input queue is full; this input was not accepted. Try again later."
+        "Input queue is full; this input was not accepted. Try again later.",
     )
 
 
@@ -2559,7 +2586,7 @@ def test_async_durable_control_admission_and_overflow(ui):
             assert await controller.steer_async("correction", ui) is SteeringOutcome.INTERRUPTED
             for sequence in range(controller._inbox.capacity - controller._inbox.size()):
                 controller._inbox.try_put(
-                    InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "queued")
+                    InputAdmission(1, sequence, InputAdmissionKind.MESSAGE, "queued"),
                 )
             assert await controller.queue_async("queue overflow", ui) is False
             assert (
@@ -2668,7 +2695,7 @@ def test_controller_skips_mailbox_items_from_another_session(ui, asynchronous):
             "stale",
             input_id="stale-input",
             session_id="different-session",
-        )
+        ),
     )
     controller._inbox.try_put(InputAdmission(1, 1, InputAdmissionKind.MESSAGE, "current"))
 
@@ -2691,7 +2718,7 @@ def test_controller_skips_mailbox_items_from_another_session(ui, asynchronous):
 
     assert result == "current"
     ui.warning.assert_called_once_with(
-        "Queued input belongs to a different session and was skipped."
+        "Queued input belongs to a different session and was skipped.",
     )
 
 
@@ -2781,7 +2808,7 @@ def test_controller_durable_admission_without_session_manager_remains_in_memory(
     controller = SessionController(ui)
 
     admission = asyncio.run(
-        controller._durable_admission_async("correction", priority=0, bypass_commands=True)
+        controller._durable_admission_async("correction", priority=0, bypass_commands=True),
     )
 
     assert isinstance(admission.message, SteeringMessage)
@@ -2814,7 +2841,7 @@ def test_controller_accept_rejects_durable_input_when_mailbox_is_full(ui, active
     assert manager.session.pending_inputs == ()
     assert manager.session.events[-1].type == "input_rejected"
     ui.warning.assert_called_once_with(
-        "Input queue is full; this input was not accepted. Try again later."
+        "Input queue is full; this input was not accepted. Try again later.",
     )
 
 
@@ -2828,7 +2855,7 @@ def test_controller_reports_generic_mailbox_overflow(ui):
     ui.warning.assert_not_called()
     assert controller._enqueue("overflow") is False
     ui.warning.assert_called_once_with(
-        "Input queue is full; this input was not accepted. Try again later."
+        "Input queue is full; this input was not accepted. Try again later.",
     )
 
 
@@ -3025,7 +3052,7 @@ def test_controller_interaction_settlement_tracks_revocation_and_failure(ui, err
             session_id=manager.session.id,
             run_id="run-id",
             operation_id="operation-id",
-        )
+        ),
     )
     controller = SessionController(ui)
     controller.bind_session_manager(manager)
@@ -3059,7 +3086,7 @@ def test_controller_surfaces_interaction_settlement_storage_failure(ui, prompt_f
             session_id=manager.session.id,
             run_id=None,
             operation_id=None,
-        )
+        ),
     )
     controller = SessionController(ui)
     controller.bind_session_manager(manager)
@@ -3119,7 +3146,7 @@ def test_controller_commands_appear_in_help_and_complete_values_while_busy(ui):
             choose,
             capabilities=frozenset({CommandCapability.RUN_ACTIVE}),
             completion=CommandCompletion(values=(CompletionValue("blue"),)),
-        )
+        ),
     )
     manager.register(queued)
     manager.register(unavailable)
@@ -3153,7 +3180,7 @@ def test_controller_commands_appear_in_help_and_complete_values_while_busy(ui):
             if working.is_set():
                 busy_completions[:] = completions
                 busy_command_completions[:] = list(
-                    completer.get_completions(Document("/"), CompleteEvent())
+                    completer.get_completions(Document("/"), CompleteEvent()),
                 )
                 captured.set()
             return await inputs.get()
@@ -3278,7 +3305,7 @@ def test_controller_routes_idle_commands_through_the_conversation_owner(ui):
                 "Choose configuration scope:",
                 choices={"user": "Save for current user", "session": "This session only"},
                 index={"user": "u", "session": "s"},
-            )
+            ),
         )
 
     manager = CommandManager(
@@ -3311,7 +3338,7 @@ def test_controller_routes_idle_commands_through_the_conversation_owner(ui):
                 manager.handle_user_command(value)
 
         task = asyncio.create_task(
-            controller._run_sync_callback_async(conversation, route_idle_commands=True)
+            controller._run_sync_callback_async(conversation, route_idle_commands=True),
         )
         try:
             await task
@@ -3348,7 +3375,8 @@ def test_active_commands_use_native_async_blocking_interactions(ui, kind, expect
         """Request the configured blocking interaction from an eligible command."""
         if kind == "prompt":
             answer = context.interaction.prompt(
-                "Choose a scope:", choices={"session": "This session only"}
+                "Choose a scope:",
+                choices={"session": "This session only"},
             )
         else:
             answer = context.interaction.confirm("Continue?", default=False)
@@ -3441,7 +3469,7 @@ def test_active_command_finishes_after_conversation_worker_and_keeps_prompt_open
         """Wait for one choice and hold command completion until the test releases it."""
         command_started.set()
         answers.append(
-            context.interaction.prompt("Choose a scope:", choices={"session": "Session"})
+            context.interaction.prompt("Choose a scope:", choices={"session": "Session"}),
         )
         prompt_returned.set()
         assert command_release.wait(timeout=5), "test synchronization was not released"
@@ -4365,7 +4393,10 @@ def test_response_completions_handle_confirm_secret_free_text_and_invalid_choice
     assert [item.value for item in controller.response_completions()] == ["Yes", "No"]
 
     controller._pending = InteractionCall(
-        ui.prompt, ("Secret?",), {"secret": True, "choices": ("a", "b")}, kind=EVENT_PROMPT
+        ui.prompt,
+        ("Secret?",),
+        {"secret": True, "choices": ("a", "b")},
+        kind=EVENT_PROMPT,
     )
     assert controller.response_completions() == ()
 
@@ -4761,8 +4792,9 @@ def test_pending_question_preserves_choices_for_the_native_prompt(ui):
             receive(DummyCompleter())
             responses.append(
                 controller.interaction.prompt(
-                    "Clarify the target?", choices={"first": "First", "second": "Second"}
-                )
+                    "Clarify the target?",
+                    choices={"first": "First", "second": "Second"},
+                ),
             )
             controller.interaction.info("answered")
             receive(DummyCompleter())
@@ -4948,7 +4980,7 @@ def test_submitted_chat_remains_queued_when_a_modal_question_arrives(ui):
 
         ui.prompt_async.side_effect = prompt
         controller.bind_command_manager(
-            CommandManager(providers=(ConversationCommands(controller),), interaction=ui)
+            CommandManager(providers=(ConversationCommands(controller),), interaction=ui),
         )
         worker = asyncio.ensure_future(asyncio.wrap_future(request.result))
 
@@ -4988,7 +5020,7 @@ def test_cancelled_editor_task_does_not_block_a_modal_question(ui):
         controller._events.put_nowait(request)
         ui.prompt_async.side_effect = prompt
         controller.bind_command_manager(
-            CommandManager(providers=(ConversationCommands(controller),), interaction=ui)
+            CommandManager(providers=(ConversationCommands(controller),), interaction=ui),
         )
         worker = asyncio.ensure_future(asyncio.wrap_future(request.result))
 
@@ -5036,8 +5068,8 @@ def test_controller_stops_before_startup_without_opening_input(ui):
     values = []
     asyncio.run(
         controller._run_sync_callback_async(
-            lambda receive: values.append(receive(DummyCompleter()))
-        )
+            lambda receive: values.append(receive(DummyCompleter())),
+        ),
     )
 
     assert values == [False]
@@ -5155,12 +5187,12 @@ def test_controller_keeps_live_completion_reads_out_of_active_execution(ui):
             """Use the UI's injected completer without accessing controller state."""
             if started.is_set():
                 completions.append(
-                    list(kwargs["completer"].get_completions(Document("he"), CompleteEvent()))
+                    list(kwargs["completer"].get_completions(Document("he"), CompleteEvent())),
                 )
                 busy_read.set()
             else:
                 completions.append(
-                    list(kwargs["completer"].get_completions(Document("he"), CompleteEvent()))
+                    list(kwargs["completer"].get_completions(Document("he"), CompleteEvent())),
                 )
             return await inputs.get()
 
@@ -5317,7 +5349,7 @@ def test_controller_rejects_blocking_mailbox_calls_from_its_ui_thread(ui):
 
         ui.info.side_effect = show
         await controller._run_sync_callback_async(
-            lambda _receive: controller.interaction.info("ready")
+            lambda _receive: controller.interaction.info("ready"),
         )
         assert ready.is_set()
 
@@ -5591,7 +5623,7 @@ def test_async_controller_settles_a_sync_command_after_conversation_completion(u
             held,
             name="held",
             capabilities=frozenset({CommandCapability.CONTEXT_READ}),
-        )
+        ),
     )
     controller.bind_command_manager(commands)
     inputs = asyncio.Queue()
@@ -5794,8 +5826,8 @@ def test_controller_preserves_output_failures_at_the_execution_boundary(ui):
     with pytest.raises(ValueError, match="render failed"):
         asyncio.run(
             controller._run_sync_callback_async(
-                lambda _receive: controller.interaction.answer("answer")
-            )
+                lambda _receive: controller.interaction.answer("answer"),
+            ),
         )
 
     assert controller.running is False
@@ -5869,8 +5901,8 @@ def test_controller_propagates_errors_and_cancellation_from_active_request_input
     with pytest.raises(expected):
         asyncio.run(
             controller._run_sync_callback_async(
-                lambda _receive: controller.interaction.confirm("Approve?")
-            )
+                lambda _receive: controller.interaction.confirm("Approve?"),
+            ),
         )
 
     assert controller.running is False
@@ -5892,8 +5924,8 @@ def test_controller_external_stop_cancels_an_active_decision_prompt(ui):
         ui.confirm_async.side_effect = answer
         task = asyncio.create_task(
             controller._run_sync_callback_async(
-                lambda _receive: controller.interaction.confirm("Approve?", default=True)
-            )
+                lambda _receive: controller.interaction.confirm("Approve?", default=True),
+            ),
         )
         try:
             await opened.wait()
@@ -5925,8 +5957,8 @@ def test_controller_external_stop_cancels_an_active_secret_prompt(ui):
         ui.prompt_async.side_effect = answer
         task = asyncio.create_task(
             controller._run_sync_callback_async(
-                lambda _receive: controller.interaction.prompt("Credential:", secret=True)
-            )
+                lambda _receive: controller.interaction.prompt("Credential:", secret=True),
+            ),
         )
         try:
             await opened.wait()
@@ -5951,8 +5983,8 @@ def test_controller_propagates_failures_from_a_masked_prompt(ui, failure):
     with pytest.raises(failure):
         asyncio.run(
             controller._run_sync_callback_async(
-                lambda _receive: controller.interaction.prompt("Credential:", secret=True)
-            )
+                lambda _receive: controller.interaction.prompt("Credential:", secret=True),
+            ),
         )
 
     assert controller.running is False
@@ -6032,7 +6064,8 @@ def test_controller_retains_cleanup_failure_evidence_during_repeated_cancellatio
 
 @pytest.mark.parametrize("returned_input", [False, True])
 def test_controller_external_stop_releases_an_idle_reader_without_admitting_late_input(
-    ui, returned_input
+    ui,
+    returned_input,
 ):
     """Stopping an idle owner cancels its editor and rejects input returned during shutdown."""
     controller = SessionController(ui)
@@ -6053,8 +6086,8 @@ def test_controller_external_stop_releases_an_idle_reader_without_admitting_late
         ui.prompt_async.side_effect = read
         task = asyncio.create_task(
             controller._run_sync_callback_async(
-                lambda receive: messages.append(receive(DummyCompleter()))
-            )
+                lambda receive: messages.append(receive(DummyCompleter())),
+            ),
         )
         try:
             await opened.wait()
@@ -6161,7 +6194,7 @@ def test_controller_stop_preserves_real_scheduler_failures(ui, monkeypatch):
 
         ui.info.side_effect = output
         await controller._run_sync_callback_async(
-            lambda _receive: controller.interaction.info("working")
+            lambda _receive: controller.interaction.info("working"),
         )
 
     asyncio.run(scenario())
@@ -6191,8 +6224,8 @@ def test_controller_cancellation_does_not_lose_dequeued_output(ui, monkeypatch):
         monkeypatch.setattr(controller_module.asyncio, "Queue", CancellationQueue)
         task = asyncio.create_task(
             controller._run_sync_callback_async(
-                lambda _receive: controller.interaction.info("buffered output")
-            )
+                lambda _receive: controller.interaction.info("buffered output"),
+            ),
         )
         with pytest.raises(asyncio.CancelledError):
             await task

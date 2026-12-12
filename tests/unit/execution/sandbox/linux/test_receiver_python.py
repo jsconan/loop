@@ -62,9 +62,10 @@ def installation(tmp_path):
     return SimpleNamespace(
         artifacts={
             module.PYTHON_PATH_FILENAME: SimpleNamespace(
-                identity=(0, 0, 0, 0, path.stat().st_size), open_verified=open_verified
-            )
-        }
+                identity=(0, 0, 0, 0, path.stat().st_size),
+                open_verified=open_verified,
+            ),
+        },
     ), path
 
 

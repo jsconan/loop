@@ -11,7 +11,9 @@ from loop.utils.rotating_file import PrivateRotatingTextFile
 def test_private_rotating_text_file_rotates_complete_utf8_text_and_keeps_private_archives(tmp_path):
     """Rotation uses encoded size, keeps complete appends, and secures every retained file."""
     output = PrivateRotatingTextFile(
-        tmp_path / "nested" / "audit.jsonl", max_bytes=3, backup_count=2
+        tmp_path / "nested" / "audit.jsonl",
+        max_bytes=3,
+        backup_count=2,
     )
 
     output.append("é\n")

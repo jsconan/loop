@@ -195,7 +195,8 @@ def test_closed_native_view_updates_or_clears_its_review_hint(runtime, monkeypat
 
 
 @pytest.mark.parametrize(
-    "case", ["oversized", "invalid", "wrong-shape", "wrong-member", "writable", "linked", "fifo"]
+    "case",
+    ["oversized", "invalid", "wrong-shape", "wrong-member", "writable", "linked", "fifo"],
 )
 def test_linux_hint_reader_ignores_invalid_state(runtime, monkeypatch, case):
     """Malformed data and non-private files never supply directory suggestions."""
@@ -241,7 +242,10 @@ def test_linux_hint_reader_caps_a_file_that_grows_after_stat(runtime, monkeypatc
         current = inspect(descriptor)
         if os.path.samestat(current, identity):
             return SimpleNamespace(
-                st_mode=current.st_mode, st_uid=current.st_uid, st_nlink=current.st_nlink, st_size=3
+                st_mode=current.st_mode,
+                st_uid=current.st_uid,
+                st_nlink=current.st_nlink,
+                st_size=3,
             )
         return current
 

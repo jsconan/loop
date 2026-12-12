@@ -78,8 +78,8 @@ def test_default_backend_compaction_returns_a_portable_continuation_checkpoint(m
             ResponseCompleted(
                 answer="Keep the current task.",
                 usage=Usage(input_tokens=90, output_tokens=12, total_tokens=102),
-            )
-        ]
+            ),
+        ],
     )
 
     result = Backend.compact(
@@ -137,7 +137,7 @@ def test_default_backend_async_compaction_uses_the_async_response_contract():
             backend,
             [Message(role="user", content="Do the historical task")],
             model="model",
-        )
+        ),
     )
 
     assert result.items == (
@@ -238,7 +238,9 @@ def test_default_window_capabilities_and_unavailable_count():
     portable = Message(role="user", content="summary")
     assert Backend.can_replay_checkpoint(backend, [portable], "model")
     assert not Backend.can_replay_checkpoint(
-        backend, [CompactionContextItem(data={"type": "compaction"})], "model"
+        backend,
+        [CompactionContextItem(data={"type": "compaction"})],
+        "model",
     )
     kwargs = {"instructions": "guidance", "tools": (), "model": "model"}
     assert Backend.count_generation(backend, [portable], **kwargs) is None

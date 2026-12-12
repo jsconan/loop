@@ -44,7 +44,8 @@ def _normalize_alias_target(link: Path, value: Path) -> Path:
 
 
 def _runtime_executable_aliases(
-    request: SandboxRequest, runtime_roots: tuple[tuple[Path, Path], ...]
+    request: SandboxRequest,
+    runtime_roots: tuple[tuple[Path, Path], ...],
 ) -> tuple[tuple[Path, Path], ...]:
     """Recreate only missing links for selected, authenticated system executables."""
     roots = tuple(dict.fromkeys(path for pair in runtime_roots for path in pair))
@@ -66,7 +67,8 @@ def _runtime_executable_aliases(
         visited = set()
         for _ in range(_MAX_SYSTEM_ALIAS_HOPS + 1):
             link = next(
-                (part for part in reversed((current, *current.parents)) if part.is_symlink()), None
+                (part for part in reversed((current, *current.parents)) if part.is_symlink()),
+                None,
             )
             if link is None:
                 if current.resolve(strict=True) != resolved:
@@ -208,7 +210,8 @@ def _runtime_path_alias_mounts(
 
     arguments = []
     for target, resolved in sorted(
-        aliases.items(), key=lambda item: (len(item[0].parts), str(item[0]))
+        aliases.items(),
+        key=lambda item: (len(item[0].parts), str(item[0])),
     ):
         for parent in reversed(target.parents):
             if parent in available_directories or inside_runtime(parent):

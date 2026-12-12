@@ -49,7 +49,10 @@ def _validate_invocation() -> tuple[str, str, str, str, str, str, str]:
 
 
 def _read_reviewed_input(
-    path: str, expected_digest: str, *, limit: int = _MAX_SETUP_INPUT_BYTES
+    path: str,
+    expected_digest: str,
+    *,
+    limit: int = _MAX_SETUP_INPUT_BYTES,
 ) -> bytes:
     """Read one bounded regular setup input and authenticate its exact bytes."""
     # Read once, bound allocation, then authenticate that same immutable in-memory snapshot.
@@ -106,7 +109,7 @@ def _restore_import_inventory(data: bytes, input_path: Path) -> tuple[dict[str, 
     interpreter = payload["contents"].keys() & _RECEIVER_PYTHON_LIMITS.keys()
     if interpreter:
         if interpreter != _RECEIVER_PYTHON_LIMITS.keys() or not interpreter <= set(
-            payload["runtime"]
+            payload["runtime"],
         ):
             raise ValueError("Invalid reviewed receiver Python inventory.")
         for name in interpreter:
@@ -119,11 +122,14 @@ def _restore_import_inventory(data: bytes, input_path: Path) -> tuple[dict[str, 
 
 
 def _invoke_reviewed_setup(
-    contents: dict[str, bytes], runtime_names: list[str], arguments: tuple[str, ...]
+    contents: dict[str, bytes],
+    runtime_names: list[str],
+    arguments: tuple[str, ...],
 ) -> None:
     """Materialize the authenticated imports privately and invoke the fixed setup owner."""
     with tempfile.TemporaryDirectory(
-        prefix=_AUTHENTICATED_IMPORT_PREFIX, dir=_SYSTEM_RUNTIME_DIRECTORY
+        prefix=_AUTHENTICATED_IMPORT_PREFIX,
+        dir=_SYSTEM_RUNTIME_DIRECTORY,
     ) as temporary:
         root = Path(temporary)
         for name, value in contents.items():

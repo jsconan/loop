@@ -110,7 +110,10 @@ def test_value_holder_from_value_constructs_requested_holder_type(holder_type, v
     ],
 )
 def test_typed_holders_coerce_values_during_construction(
-    holder_type, initial, expected, value_type
+    holder_type,
+    initial,
+    expected,
+    value_type,
 ):
     """Every typed holder stores its constructor input as the declared scalar type."""
     holder = holder_type(initial)
@@ -128,7 +131,12 @@ def test_typed_holders_coerce_values_during_construction(
     ],
 )
 def test_typed_holders_coerce_property_and_method_mutations(
-    holder_type, initial, assigned, set_value, expected_assigned, expected_set
+    holder_type,
+    initial,
+    assigned,
+    set_value,
+    expected_assigned,
+    expected_set,
 ):
     """Property assignment and set apply the same subclass coercion hook."""
     holder = holder_type(initial)

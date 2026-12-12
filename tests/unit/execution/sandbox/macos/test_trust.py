@@ -19,7 +19,11 @@ def request(host=b"packages.example", chain=(b"leaf",), anchors=(b"root",), only
     """Encode the hostname, supplied certificates, anchor mode and optional date."""
     flags = only if date is None else only | 2
     header = struct.pack(
-        "!HHHB", len(host), len(chain), 65535 if anchors is None else len(anchors), flags
+        "!HHHB",
+        len(host),
+        len(chain),
+        65535 if anchors is None else len(anchors),
+        flags,
     )
     return (
         header
@@ -75,7 +79,8 @@ def test_tls_uses_the_caller_anchors_and_both_offline_checks(frameworks, anchors
     core, security, loader = frameworks
 
     assert trust.verify_tls_request(
-        request(b"Packages.Example", anchors=anchors), HOSTS
+        request(b"Packages.Example", anchors=anchors),
+        HOSTS,
     ) == struct.pack("!iI", 0, 4)
 
     assert [call.args[0] for call in loader.call_args_list] == [
@@ -96,7 +101,8 @@ def test_tls_uses_the_caller_anchors_and_both_offline_checks(frameworks, anchors
 
 
 @pytest.mark.parametrize(
-    "mode", ["shared", "scoped", "lookup_failure", "null_cert", "invalid_chain"]
+    "mode",
+    ["shared", "scoped", "lookup_failure", "null_cert", "invalid_chain"],
 )
 def test_tls_delegates_only_application_independent_settings(frameworks, mode):
     """Do not substitute Loop's identity where the certificate trust settings depend on it."""
@@ -183,7 +189,8 @@ def test_dated_tls_requires_a_live_lease_through_both_checks(frameworks, checks)
     ],
 )
 def test_tls_rejects_malformed_and_unapproved_inputs_before_loading_platform_code(
-    frameworks, frame
+    frameworks,
+    frame,
 ):
     """No invalid frame can invoke the host's certificate APIs."""
     _, _, loader = frameworks
@@ -200,7 +207,9 @@ def test_tls_chain_check_cannot_substitute_for_an_explicit_hostname(frameworks, 
 
     current = Mock(return_value=True) if with_lease else None
     assert trust.verify_tls_request(
-        request(host=b""), hosts, preliminary_current=current
+        request(host=b""),
+        hosts,
+        preliminary_current=current,
     ) == struct.pack("!iI", 0, 4)
     if current is not None:
         assert current.call_count == 3
@@ -241,7 +250,8 @@ def test_tls_chain_check_fails_without_current_approved_evidence(frameworks, mod
 
 
 @pytest.mark.parametrize(
-    "case", ["certificate", "trust", "anchor", "anchor_mode", "fetch", "result", "system"]
+    "case",
+    ["certificate", "trust", "anchor", "anchor_mode", "fetch", "result", "system"],
 )
 def test_tls_fails_closed_when_native_verification_is_unavailable(frameworks, case):
     """Unsupported trust initialization or network restriction refuses verification."""
@@ -270,7 +280,8 @@ def test_tls_fails_closed_when_native_verification_is_unavailable(frameworks, ca
 
 @pytest.mark.parametrize("status", [None, -67843, 42])
 def test_tls_returns_native_certificate_failure_without_converting_it_to_success(
-    frameworks, status
+    frameworks,
+    status,
 ):
     """Forward valid native errors and fail closed for absent or invalid ones."""
     core, security, _ = frameworks
@@ -364,7 +375,9 @@ def test_tls_inspection_exports_public_result_fields(frameworks, native_data, mo
 
 @pytest.mark.parametrize("dated_decision", ["matching rejection", "trusted", "unavailable"])
 def test_dated_tls_projection_requires_consistent_dated_evidence(
-    frameworks, native_data, dated_decision
+    frameworks,
+    native_data,
+    dated_decision,
 ):
     """An inspection uses dated evidence while keeping a current rejection authoritative."""
     core, security, _ = frameworks
@@ -409,7 +422,8 @@ def test_dated_tls_projection_requires_consistent_dated_evidence(
 
 
 @pytest.mark.parametrize(
-    "mode", ["corrupt", "wrong_type", "wrong_disposition", "bool_result", "empty", "null_pointer"]
+    "mode",
+    ["corrupt", "wrong_type", "wrong_disposition", "bool_result", "empty", "null_pointer"],
 )
 def test_tls_inspection_refuses_invalid_native_result(frameworks, native_data, mode):
     """Unusable or contradictory result evidence never becomes a caller-side result."""
@@ -490,7 +504,8 @@ def test_tls_chain_inspection_keeps_certificate_and_reply_bounds(frameworks, nat
     security.SecTrustEvaluateWithError.side_effect = reject
     security.SecTrustGetTrustResult.side_effect = result
     security.SecTrustGetCertificateCount.return_value = {"count": 0, "missing": 1}.get(
-        mode, 17 if mode == "too_large" else 16
+        mode,
+        17 if mode == "too_large" else 16,
     )
     if mode == "missing":
         security.SecTrustGetCertificateAtIndex.side_effect = lambda *_: None

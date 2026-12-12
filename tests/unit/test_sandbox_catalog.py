@@ -40,7 +40,8 @@ def test_hardlink_sources_use_account_home_for_selected_native_options(tmp_path,
 
     monkeypatch.setenv("HOME", str(tmp_path / "project"))
     monkeypatch.setattr(
-        "loop.sandbox_catalog.pwd.getpwuid", lambda _: SimpleNamespace(pw_dir=str(tmp_path))
+        "loop.sandbox_catalog.pwd.getpwuid",
+        lambda _: SimpleNamespace(pw_dir=str(tmp_path)),
     )
     assert hardlink_source_paths(("shared_dependencies",), "linux") == (tmp_path,)
     assert hardlink_source_paths(("shared_dependencies",), "linux", include_temporary=True) == (
@@ -60,7 +61,8 @@ def test_hardlink_sources_use_account_home_for_selected_native_options(tmp_path,
 
 
 @pytest.mark.parametrize(
-    ("prefix", "support"), [("/opt/homebrew", ("bin", "lib")), ("/usr/local", ("opt", "share"))]
+    ("prefix", "support"),
+    [("/opt/homebrew", ("bin", "lib")), ("/usr/local", ("opt", "share"))],
 )
 @pytest.mark.parametrize("state", ["installed", "missing", "redirected"])
 def test_installed_preset_requires_a_real_store(monkeypatch, prefix, support, state):
@@ -70,7 +72,9 @@ def test_installed_preset_requires_a_real_store(monkeypatch, prefix, support, st
     expected = {store, root / "etc/fonts", *(root / directory for directory in support)}
     monkeypatch.setattr(Path, "is_dir", lambda path: path == store and state != "missing")
     monkeypatch.setattr(
-        Path, "resolve", lambda path: Path("/elsewhere") if state == "redirected" else path
+        Path,
+        "resolve",
+        lambda path: Path("/elsewhere") if state == "redirected" else path,
     )
 
     roots = installed_paths("darwin")

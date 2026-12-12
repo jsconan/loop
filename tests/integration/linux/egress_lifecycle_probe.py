@@ -60,7 +60,7 @@ def _probe(mode: str, root: Path) -> None:
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(
-                lambda: json.loads(registry.call("run_command", json.dumps(request)))
+                lambda: json.loads(registry.call("run_command", json.dumps(request))),
             )
             stream = workspace / "stream"
             deadline = time.monotonic() + 10
@@ -90,7 +90,10 @@ def _probe(mode: str, root: Path) -> None:
 def _active_socket() -> bool:
     """Report whether the owned HTTPS fixture has an established host transport."""
     result = subprocess.run(
-        ["ss", "-Htn", "state", "established"], capture_output=True, text=True, check=True
+        ["ss", "-Htn", "state", "established"],
+        capture_output=True,
+        text=True,
+        check=True,
     )
     return any("11.0.0.2:18443" in line for line in result.stdout.splitlines())
 
@@ -125,18 +128,21 @@ def _control_death(root: Path) -> None:
     while time.monotonic() - started < 2.0:
         socket_closed = not _active_socket()
         status = subprocess.run(
-            ["systemctl", "is-active", unit], capture_output=True, text=True, check=False
+            ["systemctl", "is-active", unit],
+            capture_output=True,
+            text=True,
+            check=False,
         ).stdout.strip()
         if socket_closed and status != "active":
             print(
                 f"PASS authority death closed tunnel and receiver in "
-                f"{time.monotonic() - started:.3f}s; status={status}"
+                f"{time.monotonic() - started:.3f}s; status={status}",
             )
             return
         time.sleep(0.05)
     raise AssertionError(
         f"Authority death left egress or receiver live after 2s: "
-        f"socket_closed={socket_closed}, status={status}"
+        f"socket_closed={socket_closed}, status={status}",
     )
 
 

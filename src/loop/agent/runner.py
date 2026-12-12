@@ -479,7 +479,7 @@ class AgentRunner:
                 self._permission_manager.confirmation_decision(certain=False)
                 self._interaction.warning(
                     "Recovery requires an explicit decision: a tool may already have run. "
-                    "Inspect the outcome before requesting a new action."
+                    "Inspect the outcome before requesting a new action.",
                 )
                 return AgentRecoveryStatus(pending=True)
             if (
@@ -536,7 +536,7 @@ class AgentRunner:
                 self._permission_manager.confirmation_decision(certain=False)
                 self._interaction.warning(
                     "Recovery requires an explicit decision: a tool may already have run. "
-                    "Inspect the outcome before requesting a new action."
+                    "Inspect the outcome before requesting a new action.",
                 )
                 return AgentRecoveryStatus(pending=True)
             if (
@@ -639,7 +639,7 @@ class AgentRunner:
                     (pending.call,),
                     present=pending.status == "not_started",
                     retry_generation=retry_generation,
-                )
+                ),
             )
 
     async def _recover_tools_async(
@@ -696,7 +696,7 @@ class AgentRunner:
                     (pending.call,),
                     present=pending.status == "not_started",
                     retry_generation=retry_generation,
-                )
+                ),
             )
 
     def _run_from_boundary(
@@ -768,7 +768,7 @@ class AgentRunner:
                         turns_since_confirmation = 0
 
                 self._interaction.warning(
-                    f"Agent stopped after reaching the {self._max_turns}-turn safety limit."
+                    f"Agent stopped after reaching the {self._max_turns}-turn safety limit.",
                 )
                 return self._record_run_result(
                     final_response=response,
@@ -779,7 +779,7 @@ class AgentRunner:
                 )
             except AgentRunRecoveryRequired:
                 self._interaction.warning(
-                    "The agent run remains recoverable. Use /retry to continue it."
+                    "The agent run remains recoverable. Use /retry to continue it.",
                 )
                 return self._record_run_result(
                     final_response=None,
@@ -804,7 +804,7 @@ class AgentRunner:
                 self._interaction.info(
                     "Run paused; its durable state is ready to continue."
                     if stop_reason == AgentRunStopReason.PAUSED
-                    else "Run interrupted; the conversation remains open."
+                    else "Run interrupted; the conversation remains open.",
                 )
                 return self._record_run_result(
                     final_response=None,
@@ -889,7 +889,7 @@ class AgentRunner:
                         turns_since_confirmation = 0
 
                 self._interaction.warning(
-                    f"Agent stopped after reaching the {self._max_turns}-turn safety limit."
+                    f"Agent stopped after reaching the {self._max_turns}-turn safety limit.",
                 )
                 return await self._record_run_result_async(
                     final_response=response,
@@ -905,7 +905,7 @@ class AgentRunner:
                 self._interaction.info(
                     "Run paused; its durable state is ready to continue."
                     if stop_reason == AgentRunStopReason.PAUSED
-                    else "Run interrupted; the conversation remains open."
+                    else "Run interrupted; the conversation remains open.",
                 )
                 return await self._record_run_result_async(
                     final_response=None,
@@ -916,7 +916,7 @@ class AgentRunner:
                 )
             except AgentRunRecoveryRequired:
                 self._interaction.warning(
-                    "The agent run remains recoverable. Use /retry to continue it."
+                    "The agent run remains recoverable. Use /retry to continue it.",
                 )
                 return await self._record_run_result_async(
                     final_response=None,
@@ -946,7 +946,7 @@ class AgentRunner:
                     self._interaction.info(
                         "Run paused; its durable state is ready to continue."
                         if stop_reason == AgentRunStopReason.PAUSED
-                        else "Run interrupted; the conversation remains open."
+                        else "Run interrupted; the conversation remains open.",
                     )
                 return await self._record_run_result_async(
                     final_response=None,
@@ -1028,7 +1028,7 @@ class AgentRunner:
                             instructions=instructions,
                             present=present,
                             retry_generation=retry_generation,
-                        )
+                        ),
                     )
         except RunInterrupted, RunStopRequested:
             if self._interrupted_tools is not None:
@@ -1066,7 +1066,7 @@ class AgentRunner:
                             instructions=instructions,
                             present=present,
                             retry_generation=retry_generation,
-                        )
+                        ),
                     )
         except RunInterrupted, RunStopRequested:
             if self._interrupted_tools is not None:
@@ -1246,7 +1246,7 @@ class AgentRunner:
             if interruption is None:
                 raise
             interruption.add_note(
-                "Tool result publication may be incomplete; inspect recovery before retrying."
+                "Tool result publication may be incomplete; inspect recovery before retrying.",
             )
             raise interruption from repeated
         metrics = ToolExecutionMetrics(
@@ -1341,7 +1341,7 @@ class AgentRunner:
             self._reject_unstarted_retry(tool_call, tool_result, duration)
 
         publication = asyncio.create_task(
-            self._record_tool_result_async(tool_call, instructions, tool_result, duration)
+            self._record_tool_result_async(tool_call, instructions, tool_result, duration),
         )
         while not publication.done():
             try:
@@ -1475,7 +1475,7 @@ class AgentRunner:
                 ),
                 severity="warning",
                 operation=call.name,
-            )
+            ),
         )
 
     def query(self) -> Response:
@@ -1504,7 +1504,7 @@ class AgentRunner:
         if has_running_event_loop():
             raise RuntimeError(
                 f"Synchronous AgentRunner.{method}() cannot run inside an event loop; "
-                f"await AgentRunner.{async_method}() instead."
+                f"await AgentRunner.{async_method}() instead.",
             )
 
     async def query_async(self) -> Response:
@@ -1541,18 +1541,21 @@ class AgentRunner:
                 break
             occupied = context.occupied_tokens(request, model_context)
             if request.check_headroom and not self._compaction.has_generation_headroom(
-                occupied, request.window
+                occupied,
+                request.window,
             ):
                 if retried or not request.may_compact or not self._compaction.compact(retry=True):
                     self._raise_missing_headroom()
                 retried = True
             elif not can_compact or not self._compaction.compact_if_needed(
-                occupied, window=request.window
+                occupied,
+                window=request.window,
             ):
                 break
             compacted = True
         self._file_observations = FileObservations(
-            model_context, self._instructions_manager.virtual_paths
+            model_context,
+            self._instructions_manager.virtual_paths,
         )
         self._checkpoint(steer=True)
         context.verify(request)
@@ -1567,7 +1570,8 @@ class AgentRunner:
             self._checkpoint(steer=True)
             context.verify(request, persisted=True)
         if request.check_headroom and not self._compaction.has_generation_headroom(
-            occupied, request.window
+            occupied,
+            request.window,
         ):
             self._raise_missing_headroom()
         context.remember_environment(request)
@@ -1619,7 +1623,8 @@ class AgentRunner:
                 break
             occupied = await context.occupied_tokens_async(request, model_context)
             if request.check_headroom and not self._compaction.has_generation_headroom(
-                occupied, request.window
+                occupied,
+                request.window,
             ):
                 if (
                     retried
@@ -1629,7 +1634,8 @@ class AgentRunner:
                     self._raise_missing_headroom()
                 retried = True
             elif not can_compact or not await self._compaction.compact_if_needed_async(
-                occupied, window=request.window
+                occupied,
+                window=request.window,
             ):
                 break
             compacted = True
@@ -1651,7 +1657,8 @@ class AgentRunner:
             await self._checkpoint_async(steer=True)
             context.verify(request, persisted=True)
         if request.check_headroom and not self._compaction.has_generation_headroom(
-            occupied, request.window
+            occupied,
+            request.window,
         ):
             self._raise_missing_headroom()
         context.remember_environment(request)
@@ -1715,7 +1722,7 @@ class AgentRunner:
                 title="Could not prepare the request",
                 detail="There is insufficient verified space to generate from the rebuilt context.",
                 operation="prepare_generation",
-            )
+            ),
         )
 
     async def _run_blocking_async(
@@ -1856,7 +1863,7 @@ class AgentRunner:
                 if isinstance(error, BackendRepetitionError) and recovery is None:
                     telemetry_activity("agent.repetition_recovery", component="agent_runner")
                     self._interaction.warning(
-                        "The model response was stopped after repetitive output. Retrying once..."
+                        "The model response was stopped after repetitive output. Retrying once...",
                     )
                     recovery = "repetition"
                     continue
@@ -1936,7 +1943,7 @@ class AgentRunner:
                 if isinstance(error, BackendRepetitionError) and recovery is None:
                     telemetry_activity("agent.repetition_recovery", component="agent_runner")
                     self._interaction.warning(
-                        "The model response was stopped after repetitive output. Retrying once..."
+                        "The model response was stopped after repetitive output. Retrying once...",
                     )
                     recovery = "repetition"
                     continue

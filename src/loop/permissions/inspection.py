@@ -19,11 +19,11 @@ _SHELL_TOKEN = re.compile(
 )
 _SCRATCH_REDIRECTION = re.compile(
     r'(?P<quote>"?)\$(?:TMPDIR|LOOP_OUTPUT_DIR|\{TMPDIR\}|\{LOOP_OUTPUT_DIR\})'
-    r"/[A-Za-z0-9._/-]+(?P=quote)"
+    r"/[A-Za-z0-9._/-]+(?P=quote)",
 )
 _BOUND_PATH_ARGUMENT = re.compile(
     r'(?P<quote>"?)\$(?:WORKSPACE_ROOT|TMPDIR|LOOP_OUTPUT_DIR|'
-    r"\{(?:WORKSPACE_ROOT|TMPDIR|LOOP_OUTPUT_DIR)\})(?:/[A-Za-z0-9._/-]+)?(?P=quote)"
+    r"\{(?:WORKSPACE_ROOT|TMPDIR|LOOP_OUTPUT_DIR)\})(?:/[A-Za-z0-9._/-]+)?(?P=quote)",
 )
 _READ_ONLY_BUILTINS = frozenset({":", "[", "cd", "echo", "false", "printf", "pwd", "test", "true"})
 _SIMPLE_COMMAND_SEPARATORS = frozenset({";", "&&", "||", "|", "\n"})
@@ -391,7 +391,7 @@ class CommandInspection:
             "trap",
             "typeset",
             "unset",
-        }
+        },
     )
     SHELL_BUILTINS = frozenset(
         {
@@ -418,7 +418,7 @@ class CommandInspection:
             "true",
             "umask",
             "wait",
-        }
+        },
     )
     SHELL_KEYWORDS = frozenset(
         {
@@ -437,7 +437,7 @@ class CommandInspection:
             "in",
             "{",
             "}",
-        }
+        },
     )
     WRITE_REDIRECTIONS = frozenset({">", ">|", ">>", "<>", "&>", "&>>", ">&"})
     REDIRECTIONS = WRITE_REDIRECTIONS | frozenset({"<", "<&", "<<", "<<-"})
@@ -717,7 +717,7 @@ class CommandInspection:
                 executables.extend(nested.executables)
                 path_arguments.extend(nested.path_arguments)
                 if inherited and literal_shell_word(
-                    word_tokens[-len(command) + 1 + shell_source].raw
+                    word_tokens[-len(command) + 1 + shell_source].raw,
                 ):
                     inherited_executables.extend(
                         (name, cwd_stable and nested_cwd_stable)

@@ -83,13 +83,15 @@ def test_boot_record_rebinds_recreated_volatile_units(boot_record):
     assert recovered.namespace == (101, 202)
     assert recovered.config.slice_unit == linux_host.bind_host_file(arguments[0].slice_unit.path)
     assert recovered.files["socket_unit"] == linux_host.bind_host_file(
-        arguments[1]["socket_unit"].path
+        arguments[1]["socket_unit"].path,
     )
 
 
 @pytest.mark.parametrize("change", ["exact", "different", "symlink"])
 def test_partial_recovery_only_recognizes_exact_volatile_fragments(
-    boot_record, monkeypatch, change
+    boot_record,
+    monkeypatch,
+    change,
 ):
     """Checked teardown accepts exact boot replacements without enabling ordinary admission."""
     record, arguments, _, _ = boot_record

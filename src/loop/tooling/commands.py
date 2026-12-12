@@ -47,7 +47,7 @@ class ToolCommands:
                         "call": CommandCompletion(
                             provider="tools",
                             next=CommandCompletion(schema_provider="tool_arguments"),
-                        )
+                        ),
                     },
                 ),
             ),

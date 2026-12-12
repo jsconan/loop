@@ -143,7 +143,9 @@ def attest_units(
             }
             if kind == "service":
                 invariant.update(
-                    ProtectControlGroups="yes", Delegate="no", KillMode="control-group"
+                    ProtectControlGroups="yes",
+                    Delegate="no",
+                    KillMode="control-group",
                 )
             if any(key in expected and expected[key] != value for key, value in invariant.items()):
                 raise ValueError("Fixed unit expectations weaken required invariants.")
@@ -199,7 +201,7 @@ def attest_units(
                 raise ValueError(
                     "Loaded unit differs from installed enforcement authority: "
                     + ", ".join(differences)
-                    + "."
+                    + ".",
                 )
         if seen != unit_properties.keys():
             raise ValueError("Missing loaded unit properties.")

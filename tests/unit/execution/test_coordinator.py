@@ -46,7 +46,7 @@ def managed_store(tmp_path, *, rules=(), forbid_host=False):
     directory.chmod(0o755)
     identity = "b" * 32
     (directory.parent / "loop.managed.expect.json").write_text(
-        json.dumps({"version": 1, "identity": identity, "minimum_revision": 1})
+        json.dumps({"version": 1, "identity": identity, "minimum_revision": 1}),
     )
     (directory / "managed-policy.json").write_text(
         json.dumps(
@@ -56,8 +56,8 @@ def managed_store(tmp_path, *, rules=(), forbid_host=False):
                 "revision": 1,
                 "rules": list(rules),
                 "forbid_host": forbid_host,
-            }
-        )
+            },
+        ),
     )
     (directory.parent / "loop.managed.expect.json").chmod(0o644)
     (directory / "managed-policy.json").chmod(0o644)
@@ -68,7 +68,9 @@ def managed_store(tmp_path, *, rules=(), forbid_host=False):
 def test_managed_host_prohibition_blocks_explicit_request(tmp_path, yolo):
     """Neither YOLO nor a user host grant bypasses managed host prohibition."""
     manager = PermissionManager(
-        tmp_path, managed_policy_store=managed_store(tmp_path, forbid_host=True), yolo=yolo
+        tmp_path,
+        managed_policy_store=managed_store(tmp_path, forbid_host=True),
+        yolo=yolo,
     )
     manager.set_direct_host_execution(True)
     manager.trust_host_command("printf host")
@@ -77,7 +79,9 @@ def test_managed_host_prohibition_blocks_explicit_request(tmp_path, yolo):
     service = CommandExecutionCoordinator(Mock(), host, manager, interaction)
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf host"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf host"),
+            "request_host_command",
+            "Needed",
         )
         is None
     )
@@ -121,7 +125,9 @@ def test_explicit_host_ask_requires_one_time_consent_despite_trusted_grant(tmp_p
     grant = manager.trust_host_command("printf host")
     manager.add_rule(
         PermissionRule(
-            decision=Decision.ASK, tool="request_host_command", action=Action.PROCESS_EXECUTE
+            decision=Decision.ASK,
+            tool="request_host_command",
+            action=Action.PROCESS_EXECUTE,
         ),
         scope=PolicyScope.SESSION,
     )
@@ -181,7 +187,13 @@ def trusted_request(tmp_path, manager, source, **changes):
 
 
 def coordinator(
-    tmp_path, outcome, *, answer="approve", auto_approval=False, defaults=None, headless=False
+    tmp_path,
+    outcome,
+    *,
+    answer="approve",
+    auto_approval=False,
+    defaults=None,
+    headless=False,
 ):
     """Build the application boundary with observable, inert launch collaborators."""
     interaction = Mock(spec=Interaction, supports_fresh_host_approval=True)
@@ -195,13 +207,19 @@ def coordinator(
     if defaults:
         configuration.defaults.update(defaults)
     manager = PermissionManager(
-        tmp_path, configuration=configuration, allow_direct_host_execution=True
+        tmp_path,
+        configuration=configuration,
+        allow_direct_host_execution=True,
     )
     if not defaults:
         manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     return (
         CommandExecutionCoordinator(
-            backend, host, manager, None if headless else interaction, auto_approval=auto_approval
+            backend,
+            host,
+            manager,
+            None if headless else interaction,
+            auto_approval=auto_approval,
         ),
         backend,
         host,
@@ -267,7 +285,8 @@ def test_classified_failure_only_offers_host_retry(tmp_path):
 def test_sandbox_refuses_final_admission_without_starting_backend(tmp_path, mediated):
     """A revoked authority at the final admission boundary prevents native execution."""
     service, backend, host, _interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     if mediated:
         service._permissions.set_yolo(True)
@@ -307,7 +326,8 @@ def test_sandbox_prepares_output_only_for_a_current_approved_attempt(tmp_path, c
         output.write_text("keep")
     if case == "hard_denied":
         service._permissions.update_sandbox_paths(
-            ApprovalChoice.SESSION, {str(output): SandboxPathAccess.DENY}
+            ApprovalChoice.SESSION,
+            {str(output): SandboxPathAccess.DENY},
         )
 
     def replace_scratch():
@@ -323,7 +343,9 @@ def test_sandbox_prepares_output_only_for_a_current_approved_attempt(tmp_path, c
 
     backend.run.side_effect = consume_output
     attempt = service.run_sandboxed(
-        approved, "run_command", on_admitted=replace_scratch if case == "replaced" else None
+        approved,
+        "run_command",
+        on_admitted=replace_scratch if case == "replaced" else None,
     )
     interaction.prompt.assert_called_once()
     host.run_host_command.assert_not_called()
@@ -346,7 +368,8 @@ def test_sandbox_prepares_output_only_for_a_current_approved_attempt(tmp_path, c
 def test_host_refuses_final_admission_without_starting_process(tmp_path):
     """A revoked authority at host admission prevents the approved host launch."""
     service, _backend, host, _interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE),
     )
     approved = request(tmp_path)
     offer = service.run_sandboxed(approved, "run_command").offer
@@ -358,7 +381,8 @@ def test_host_refuses_final_admission_without_starting_process(tmp_path):
 def test_host_cancellation_during_authority_check_prevents_launch(tmp_path):
     """Cancellation during final authority validation prevents a host attempt."""
     service, _backend, host, _interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE),
     )
     approved = request(tmp_path)
     offer = service.run_sandboxed(approved, "run_command").offer
@@ -372,7 +396,10 @@ def test_host_cancellation_during_authority_check_prevents_launch(tmp_path):
     assert offer is not None
     assert (
         service.retry_host_command(
-            offer, approved, cancellation_event=stopped, on_authorized=authorize
+            offer,
+            approved,
+            cancellation_event=stopped,
+            on_authorized=authorize,
         )
         is None
     )
@@ -382,7 +409,8 @@ def test_host_cancellation_during_authority_check_prevents_launch(tmp_path):
 def test_host_retry_refuses_automatic_interaction_after_sandbox_failure(tmp_path):
     """An automatic answer cannot turn a sandbox failure into a host launch."""
     service, _backend, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE),
     )
     approved = request(tmp_path)
     attempt = service.run_sandboxed(approved, "run_command")
@@ -398,7 +426,8 @@ def test_host_retry_refuses_automatic_interaction_after_sandbox_failure(tmp_path
 def test_prelaunch_host_offer_displays_executed_source(tmp_path):
     """A host recovery offer identifies a different shell source before any approval."""
     service, backend, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE),
     )
     approved = request(tmp_path, source="printf shown", execution_source="printf executed")
 
@@ -493,7 +522,8 @@ def test_sandbox_rejects_unrepresentable_preparation_budget(tmp_path, monkeypatc
     """A finite runtime cannot erase the separately bounded native preparation deadline."""
     monkeypatch.setattr("loop.execution.coordinator.time.monotonic", lambda: 100.0)
     service, backend, _, _ = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     approved = request(tmp_path, deadline=130.0)
 
@@ -507,7 +537,8 @@ def test_sandbox_accepts_large_representable_runtime(tmp_path, monkeypatch):
     """A large runtime remains valid when its preparation deadline is representable."""
     monkeypatch.setattr("loop.execution.coordinator.time.monotonic", lambda: 100.0)
     service, backend, _, _ = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     approved = request(tmp_path, deadline=130.0)
 
@@ -521,7 +552,9 @@ def test_coordinator_submits_prepared_scope_for_one_exact_approval(tmp_path):
     """Broad process permission never admits inferred access without an exact decision."""
     result = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     service, backend, host, interaction = coordinator(
-        tmp_path, result, defaults={Action.PROCESS_EXECUTE: Decision.ALLOW}
+        tmp_path,
+        result,
+        defaults={Action.PROCESS_EXECUTE: Decision.ALLOW},
     )
     interaction.prompt.return_value = "deny"
     assert (
@@ -566,7 +599,9 @@ def test_sandbox_denied_during_approval_never_starts_backend(tmp_path):
         """Install a sandbox process denial before the prior prompt is answered."""
         manager.add_rule(
             PermissionRule(
-                decision=Decision.DENY, tool="run_command", action=Action.PROCESS_EXECUTE
+                decision=Decision.DENY,
+                tool="run_command",
+                action=Action.PROCESS_EXECUTE,
             ),
             scope=PolicyScope.SESSION,
         )
@@ -583,7 +618,8 @@ def test_sandbox_denied_during_approval_never_starts_backend(tmp_path):
 def test_host_cancellation_at_admission_prevents_launch(tmp_path):
     """Cancellation at the final host boundary prevents execution after approval."""
     service, backend, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="no sandbox")
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="no sandbox"),
     )
     approved = request(tmp_path)
     offer = service.run_sandboxed(approved, "run_command").offer
@@ -591,7 +627,10 @@ def test_host_cancellation_at_admission_prevents_launch(tmp_path):
     stopped = Event()
 
     result = service.retry_host_command(
-        offer, approved, cancellation_event=stopped, on_admitted=stopped.set
+        offer,
+        approved,
+        cancellation_event=stopped,
+        on_admitted=stopped.set,
     )
 
     assert result is None
@@ -637,7 +676,8 @@ def test_session_host_approval_is_reused_and_revocable(tmp_path):
     assert len(rules) == 1
     assert rules[0].source == "printf ok"
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.UNAVAILABLE, possible_effects=True
+        SandboxOutcome.UNAVAILABLE,
+        possible_effects=True,
     )
     blocked = service.run_sandboxed(request(tmp_path), "renamed_command")
     assert blocked.offer is None
@@ -691,14 +731,17 @@ def test_session_host_approval_requires_matching_runtime_signature(tmp_path, mon
 def test_denied_initial_permission_starts_nothing_and_offers_nothing(tmp_path):
     """A user rejection cannot be reclassified as a sandbox inability."""
     service, backend, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE), answer="deny"
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE),
+        answer="deny",
     )
 
     attempt = service.run_sandboxed(
         request(tmp_path),
         "run_command",
         prelaunch_failure=CommandProcessResult(
-            SandboxOutcome.UNAVAILABLE, detail="startup probe failed"
+            SandboxOutcome.UNAVAILABLE,
+            detail="startup probe failed",
         ),
     )
 
@@ -720,7 +763,8 @@ def test_policy_denial_and_headless_mode_start_nothing(tmp_path):
             request(tmp_path),
             "run_command",
             prelaunch_failure=CommandProcessResult(
-                SandboxOutcome.UNAVAILABLE, detail="startup probe failed"
+                SandboxOutcome.UNAVAILABLE,
+                detail="startup probe failed",
             ),
         ).offer
         is None
@@ -748,7 +792,8 @@ def test_explicit_host_request_requires_fresh_exact_approval(tmp_path):
     tmp_path = tmp_path / "workspace é;\nnext line"
     tmp_path.mkdir()
     service, backend, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     approved = request(tmp_path, source="printf host")
 
@@ -826,7 +871,9 @@ def test_yolo_does_not_override_explicit_host_deny(tmp_path):
     manager = PermissionManager(tmp_path, yolo=True)
     manager.add_rule(
         PermissionRule(
-            decision=Decision.DENY, tool="request_host_command", action=Action.PROCESS_EXECUTE
+            decision=Decision.DENY,
+            tool="request_host_command",
+            action=Action.PROCESS_EXECUTE,
         ),
         scope=PolicyScope.SESSION,
     )
@@ -851,7 +898,9 @@ def test_explicit_host_request_uses_exact_human_session_grant_headlessly(tmp_pat
 
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf host"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf host"),
+            "request_host_command",
+            "Needed",
         )
         == "host-result"
     )
@@ -859,14 +908,18 @@ def test_explicit_host_request_uses_exact_human_session_grant_headlessly(tmp_pat
     host.run_host_command.assert_called_once()
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf other"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf other"),
+            "request_host_command",
+            "Needed",
         )
         is None
     )
     assert manager.remove_trusted_host_command_rule(grant.id)
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf host"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf host"),
+            "request_host_command",
+            "Needed",
         )
         is None
     )
@@ -907,7 +960,9 @@ def test_explicit_host_prompt_installs_selected_grant_in_same_decision(tmp_path,
 
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf host"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf host"),
+            "request_host_command",
+            "Needed",
         )
         == "host-result"
     )
@@ -917,7 +972,9 @@ def test_explicit_host_prompt_installs_selected_grant_in_same_decision(tmp_path,
     assert len(rules) == 1 and rules[0].scope is scope
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf host"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf host"),
+            "request_host_command",
+            "Needed",
         )
         == "host-result"
     )
@@ -934,12 +991,16 @@ def test_explicit_host_prompt_refuses_stale_grant_installation(tmp_path, monkeyp
     host = Mock()
     service = CommandExecutionCoordinator(Mock(), host, manager, interaction)
     monkeypatch.setattr(
-        manager, "remember_trusted_host_command_rule_if_current", lambda *args: None
+        manager,
+        "remember_trusted_host_command_rule_if_current",
+        lambda *args: None,
     )
 
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf host"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf host"),
+            "request_host_command",
+            "Needed",
         )
         is None
     )
@@ -959,7 +1020,9 @@ def test_explicit_host_prompt_rechecks_new_grant_before_launch(tmp_path, monkeyp
 
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf host"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf host"),
+            "request_host_command",
+            "Needed",
         )
         is None
     )
@@ -979,7 +1042,9 @@ def test_trusted_host_grant_shows_boundary_without_another_prompt(tmp_path):
 
     assert (
         service.request_host_command(
-            trusted_request(tmp_path, manager, "printf host"), "request_host_command", "Needed"
+            trusted_request(tmp_path, manager, "printf host"),
+            "request_host_command",
+            "Needed",
         )
         == "host-result"
     )
@@ -1032,7 +1097,9 @@ def test_trusted_host_boundary_writes_minimized_durable_audit(tmp_path):
     grant = manager.trust_host_command("printf synthetic-secret")
     host = Mock()
     host.run_host_command.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="synthetic-secret"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="synthetic-secret",
     )
     service = CommandExecutionCoordinator(Mock(), host, manager, None)
 
@@ -1047,7 +1114,7 @@ def test_trusted_host_boundary_writes_minimized_durable_audit(tmp_path):
     with closing(sqlite3.connect(audit_path)) as connection:
         rows = connection.execute(
             "SELECT event_name, payload_json FROM permission_audit_records "
-            "WHERE event_name LIKE 'host_command.%' ORDER BY rowid"
+            "WHERE event_name LIKE 'host_command.%' ORDER BY rowid",
         ).fetchall()
     assert [event for event, _ in rows] == [
         "host_command.trusted_rule_added",
@@ -1135,7 +1202,10 @@ def test_explicit_host_request_fails_closed_without_fresh_approval(tmp_path, mod
 
     assert (
         service.request_host_command(
-            request(tmp_path), "run_command", "Needed", cancellation_event=cancelled
+            request(tmp_path),
+            "run_command",
+            "Needed",
+            cancellation_event=cancelled,
         )
         is None
     )
@@ -1148,7 +1218,8 @@ def test_explicit_host_request_fails_closed_without_fresh_approval(tmp_path, mod
 def test_explicit_host_request_requires_reason(tmp_path):
     """An empty explanation cannot initiate an unrestricted host approval."""
     service, _, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     with pytest.raises(ValueError, match="requires a reason"):
         service.request_host_command(request(tmp_path), "run_command", "  ")
@@ -1178,7 +1249,8 @@ def test_explicit_host_request_rechecks_policy_after_fresh_approval(tmp_path):
 def test_explicit_host_request_cancellation_during_prompt_prevents_launch(tmp_path):
     """Cancellation received while the fresh decision is pending prevents host execution."""
     service, _, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     cancelled = Event()
 
@@ -1190,7 +1262,10 @@ def test_explicit_host_request_cancellation_during_prompt_prevents_launch(tmp_pa
     interaction.prompt.side_effect = cancel
     assert (
         service.request_host_command(
-            request(tmp_path), "run_command", "Needed", cancellation_event=cancelled
+            request(tmp_path),
+            "run_command",
+            "Needed",
+            cancellation_event=cancelled,
         )
         is None
     )
@@ -1363,7 +1438,8 @@ def test_read_only_workspace_write_denial_stays_in_sandbox(tmp_path):
 def test_host_retry_decline_and_replay_start_none(tmp_path):
     """A declined offer is consumed and cannot later authorize host execution."""
     service, _, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.DENIED, detail="policy denial")
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.DENIED, detail="policy denial"),
     )
     approved = request(tmp_path)
     offer = service.run_sandboxed(approved, "run_command").offer
@@ -1378,7 +1454,10 @@ def test_host_retry_decline_and_replay_start_none(tmp_path):
 def test_host_command_offer_preserves_default_tool_identity(tmp_path):
     """Directly constructed offers retain the default execution tool identity."""
     offer = HostCommandOffer(
-        "token", request(tmp_path), CommandProcessResult(SandboxOutcome.DENIED), ""
+        "token",
+        request(tmp_path),
+        CommandProcessResult(SandboxOutcome.DENIED),
+        "",
     )
 
     assert offer.tool_id == "run_command"
@@ -1620,7 +1699,8 @@ def test_host_retry_rejects_replaced_ask_with_same_rule_id(tmp_path):
 def test_host_approval_details_keep_the_same_scope_and_require_a_decision(tmp_path):
     """A details toggle discloses the working directory without allowing host execution."""
     service, backend, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE),
     )
     approved = request(tmp_path)
     attempt = service.run_sandboxed(approved, "run_command")
@@ -1804,7 +1884,8 @@ def test_host_ask_added_during_rule_lookup_prevents_silent_reuse(tmp_path, monke
 def test_host_retry_requires_fresh_one_off_approval_and_runs_once(tmp_path):
     """Only the explicit host prompt launches one audited, exact host request."""
     service, _, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.DENIED, detail="policy denial")
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.DENIED, detail="policy denial"),
     )
     approved = request(tmp_path)
     offer = service.run_sandboxed(approved, "run_command").offer
@@ -1855,7 +1936,8 @@ def test_coordinator_passes_run_cancellation_to_both_process_boundaries(tmp_path
 def test_coordinator_forwards_terminal_input_to_original_backend(tmp_path):
     """One admitted request keeps the transient terminal source on its native run."""
     service, backend, _host, _interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     approved = request(tmp_path)
     terminal_input = Mock(return_value=None)
@@ -1880,7 +1962,8 @@ def test_coordinator_cancellation_before_sandbox_launch_has_no_effects(tmp_path)
     cancellation_event = Event()
     cancellation_event.set()
     service, backend, _host, _interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
 
     attempt = service.run_sandboxed(
@@ -1898,13 +1981,16 @@ def test_coordinator_cancellation_before_sandbox_launch_has_no_effects(tmp_path)
 
 @pytest.mark.parametrize("during_approval", [False, True])
 def test_detached_admission_obeys_original_run_stop_before_handoff(
-    tmp_path, monkeypatch, during_approval
+    tmp_path,
+    monkeypatch,
+    during_approval,
 ):
     """A stopped run cannot launch a detached command before job admission completes."""
     origin = Event()
     job = Event()
     service, backend, _host, _interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     admitted = Mock()
     authorization = Mock(return_value=True)
@@ -2007,7 +2093,8 @@ def test_changed_host_identity_starts_none(tmp_path, change):
 def test_generated_scratch_classification_cannot_change_a_pending_host_offer(tmp_path):
     """A chosen TMPDIR cannot be reclassified as generated to reuse an older host rule."""
     service, _, host, _ = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="launcher missing")
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="launcher missing"),
     )
     with tempfile.TemporaryDirectory(prefix="loop-seatbelt-") as directory:
         scratch = Path(directory).resolve()
@@ -2049,13 +2136,16 @@ def test_auto_approval_and_changed_root_start_none(tmp_path):
     failure = CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="launcher missing")
     approved = request(tmp_path)
     automatic, automatic_backend, automatic_host, _ = coordinator(
-        tmp_path, failure, auto_approval=True
+        tmp_path,
+        failure,
+        auto_approval=True,
     )
     offer = automatic.run_sandboxed(
         approved,
         "run_command",
         prelaunch_failure=CommandProcessResult(
-            SandboxOutcome.UNAVAILABLE, detail="launcher missing"
+            SandboxOutcome.UNAVAILABLE,
+            detail="launcher missing",
         ),
     ).offer
     assert automatic.retry_host_command(offer, approved) is None
@@ -2067,7 +2157,8 @@ def test_auto_approval_and_changed_root_start_none(tmp_path):
         approved,
         "run_command",
         prelaunch_failure=CommandProcessResult(
-            SandboxOutcome.UNAVAILABLE, detail="launcher missing"
+            SandboxOutcome.UNAVAILABLE,
+            detail="launcher missing",
         ),
     ).offer
     tmp_path.rename(tmp_path.with_name("old-workspace"))
@@ -2081,7 +2172,8 @@ def test_auto_approval_and_changed_root_start_none(tmp_path):
 def test_changed_root_during_sandbox_approval_produces_no_host_offer(tmp_path, execution_timeout):
     """Renewing an execution budget never accepts a root replaced during authorization."""
     service, backend, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     approved = request(tmp_path)
 
@@ -2105,7 +2197,8 @@ def test_sandbox_approval_wait_does_not_consume_execution_budget(tmp_path, monke
     now = [100.0]
     monkeypatch.setattr("loop.execution.coordinator.time.monotonic", lambda: now[0])
     service, backend, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     approved = request(tmp_path, deadline=130.0)
 
@@ -2172,7 +2265,9 @@ def test_sandbox_admission_does_not_pause_existing_egress(tmp_path, network):
 
 @pytest.mark.parametrize("network", [False, True])
 def test_policy_change_before_sandbox_admission_prevents_native_launch(
-    tmp_path, monkeypatch, network
+    tmp_path,
+    monkeypatch,
+    network,
 ):
     """A pending sandbox command cannot launch after its approving policy changes."""
     result = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
@@ -2193,7 +2288,7 @@ def test_policy_change_before_sandbox_admission_prevents_native_launch(
                     decision=Decision.DENY,
                     action=Action.PROCESS_EXECUTE,
                     tool="run_command",
-                )
+                ),
             )
         return unchanged
 
@@ -2201,7 +2296,9 @@ def test_policy_change_before_sandbox_admission_prevents_native_launch(
     admitted = Mock()
 
     attempt = service.run_sandboxed(
-        request(tmp_path, network=network), "run_command", on_admitted=admitted
+        request(tmp_path, network=network),
+        "run_command",
+        on_admitted=admitted,
     )
 
     assert attempt.result.outcome is SandboxOutcome.STALE
@@ -2214,7 +2311,8 @@ def test_policy_change_before_sandbox_admission_prevents_native_launch(
 def test_expired_absolute_budget_never_offers_host_execution(tmp_path, monkeypatch):
     """An already expired execution budget remains a timeout rather than an escalation."""
     service, backend, host, _ = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
     )
     approved = request(tmp_path, deadline=100.0)
     monkeypatch.setattr("loop.execution.coordinator.time.monotonic", lambda: 101.0)
@@ -2226,7 +2324,8 @@ def test_expired_absolute_budget_never_offers_host_execution(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "outcome", [SandboxOutcome.INVALID, SandboxOutcome.STALE, SandboxOutcome.UNSUPPORTED]
+    "outcome",
+    [SandboxOutcome.INVALID, SandboxOutcome.STALE, SandboxOutcome.UNSUPPORTED],
 )
 def test_unsafe_or_stale_native_preparation_never_offers_host_execution(tmp_path, outcome):
     """Native safety validation failures cannot become unrestricted host authority."""
@@ -2238,7 +2337,8 @@ def test_unsafe_or_stale_native_preparation_never_offers_host_execution(tmp_path
 
 
 @pytest.mark.parametrize(
-    "outcome", [SandboxOutcome.INVALID, SandboxOutcome.STALE, SandboxOutcome.UNSUPPORTED]
+    "outcome",
+    [SandboxOutcome.INVALID, SandboxOutcome.STALE, SandboxOutcome.UNSUPPORTED],
 )
 def test_unusable_sandbox_skips_an_approval_that_cannot_enable_execution(tmp_path, outcome):
     """Known unsafe or unsupported setup issues return before any command approval."""
@@ -2253,11 +2353,14 @@ def test_unusable_sandbox_skips_an_approval_that_cannot_enable_execution(tmp_pat
 
 @pytest.mark.parametrize("capture_revision", [True, False])
 def test_mediated_attempt_binds_exact_approval_without_host_fallback(
-    tmp_path, monkeypatch, capture_revision
+    tmp_path,
+    monkeypatch,
+    capture_revision,
 ):
     """A mediator either receives its approving revision or fails before launch."""
     service, backend, host, _interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE),
     )
     service._permissions.set_yolo(True)
     approved = request(
@@ -2268,7 +2371,9 @@ def test_mediated_attempt_binds_exact_approval_without_host_fallback(
     )
     if not capture_revision:
         monkeypatch.setattr(
-            service._permissions, "authorize_sandboxed_command", Mock(return_value=True)
+            service._permissions,
+            "authorize_sandboxed_command",
+            Mock(return_value=True),
         )
     admitted = Mock()
     attempt = service.run_sandboxed(approved, "run_command", on_admitted=admitted)
@@ -2290,7 +2395,8 @@ def test_mediated_attempt_binds_exact_approval_without_host_fallback(
 def test_host_retry_rechecks_root_after_approval(tmp_path, execution_timeout):
     """A root replacement during the one-off prompt invalidates the approved host launch."""
     service, _, host, interaction = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="launcher missing")
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="launcher missing"),
     )
     approved = request(tmp_path)
     offer = service.run_sandboxed(approved, "run_command").offer
@@ -2309,7 +2415,8 @@ def test_host_retry_rechecks_root_after_approval(tmp_path, execution_timeout):
 def test_host_retry_uses_fresh_deadline_with_the_same_command_identity(tmp_path):
     """The host retry can receive a fresh deadline without changing reviewed authority."""
     service, _, host, _ = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="launcher missing")
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="launcher missing"),
     )
     approved = request(tmp_path)
     offer = service.run_sandboxed(approved, "run_command").offer
@@ -2349,7 +2456,8 @@ def test_host_approval_wait_does_not_consume_execution_budget(tmp_path, monkeypa
 def test_host_executor_failure_is_audited_and_not_replayed(tmp_path):
     """A failed approved host start consumes the offer before reporting the failure."""
     service, _, host, _ = coordinator(
-        tmp_path, CommandProcessResult(SandboxOutcome.DENIED, detail="policy denial")
+        tmp_path,
+        CommandProcessResult(SandboxOutcome.DENIED, detail="policy denial"),
     )
     approved = request(tmp_path)
     offer = service.run_sandboxed(approved, "run_command").offer
@@ -2407,7 +2515,9 @@ def test_local_host_executor_does_not_launch_after_deadline(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("deadline", [float("nan"), float("inf"), float("-inf")])
 def test_local_host_executor_rejects_nonfinite_deadline_before_spawn(
-    tmp_path, monkeypatch, deadline
+    tmp_path,
+    monkeypatch,
+    deadline,
 ):
     """A direct host request with a non-finite deadline cannot launch a child."""
     spawn = Mock()
@@ -2419,14 +2529,18 @@ def test_local_host_executor_rejects_nonfinite_deadline_before_spawn(
 
 
 def test_local_host_executor_allows_completion_near_deadline(
-    tmp_path, monkeypatch, process_exit_observer
+    tmp_path,
+    monkeypatch,
+    process_exit_observer,
 ):
     """A completed child in the final budget interval remains successful without real waits."""
     clock = SimpleNamespace(monotonic=lambda: 100.09)
     monkeypatch.setattr("loop.execution.coordinator.time", clock)
     monkeypatch.setattr("loop.utils.process.time", clock)
     process = Mock(
-        stdout=TextIOWrapper(BytesIO(b"finished")), stderr=TextIOWrapper(BytesIO()), returncode=0
+        stdout=TextIOWrapper(BytesIO(b"finished")),
+        stderr=TextIOWrapper(BytesIO()),
+        returncode=0,
     )
     launch = Mock(return_value=process)
     kill = Mock()
@@ -2463,7 +2577,7 @@ def test_local_host_executor_cancels_and_cleans_up(tmp_path, monkeypatch, proces
     monkeypatch.setattr("loop.execution.coordinator.kill_process_group", kill)
 
     result = LocalHostCommandExecutor().run_host_command(
-        HostCommandRequest.from_sandbox(request(tmp_path))
+        HostCommandRequest.from_sandbox(request(tmp_path)),
     )
 
     assert result.outcome is SandboxOutcome.CANCELLED
@@ -2516,7 +2630,7 @@ def test_local_host_executor_fails_if_child_pipes_are_missing(tmp_path, monkeypa
     monkeypatch.setattr("loop.execution.coordinator.kill_process_group", kill)
 
     result = LocalHostCommandExecutor().run_host_command(
-        HostCommandRequest.from_sandbox(request(tmp_path))
+        HostCommandRequest.from_sandbox(request(tmp_path)),
     )
 
     assert result.outcome is SandboxOutcome.UNAVAILABLE
@@ -2526,7 +2640,9 @@ def test_local_host_executor_fails_if_child_pipes_are_missing(tmp_path, monkeypa
 
 @pytest.mark.parametrize("failed_stream", ["stdout", "stderr"])
 def test_local_host_executor_preserves_partial_output_after_reader_failure(
-    tmp_path, monkeypatch, failed_stream
+    tmp_path,
+    monkeypatch,
+    failed_stream,
 ):
     """Incomplete host output remains available without being reported as a successful run."""
     from loop.utils.process import ProcessCapture, ProcessCaptureStatus
@@ -2542,7 +2658,7 @@ def test_local_host_executor_preserves_partial_output_after_reader_failure(
     monkeypatch.setattr("loop.execution.coordinator.supervise_process", Mock(return_value=capture))
 
     result = LocalHostCommandExecutor().run_host_command(
-        HostCommandRequest.from_sandbox(request(tmp_path))
+        HostCommandRequest.from_sandbox(request(tmp_path)),
     )
 
     assert result.outcome is SandboxOutcome.UNAVAILABLE
@@ -2559,13 +2675,15 @@ def test_host_pipe_failure_does_not_wait_past_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr("loop.execution.coordinator.subprocess.Popen", lambda *a, **k: process)
     monkeypatch.setattr("loop.execution.coordinator.kill_process_group", Mock())
     result = LocalHostCommandExecutor().run_host_command(
-        HostCommandRequest.from_sandbox(request(tmp_path))
+        HostCommandRequest.from_sandbox(request(tmp_path)),
     )
     assert result.outcome is SandboxOutcome.UNAVAILABLE
 
 
 def test_local_host_executor_detects_stuck_reader_and_bounded_cleanup(
-    tmp_path, monkeypatch, process_exit_observer
+    tmp_path,
+    monkeypatch,
+    process_exit_observer,
 ):
     """A reader that outlives the deadline does not hold the host call open."""
 
@@ -2593,7 +2711,7 @@ def test_local_host_executor_detects_stuck_reader_and_bounded_cleanup(
     monkeypatch.setattr("loop.execution.coordinator.kill_process_group", Mock())
 
     result = LocalHostCommandExecutor().run_host_command(
-        HostCommandRequest.from_sandbox(request(tmp_path))
+        HostCommandRequest.from_sandbox(request(tmp_path)),
     )
 
     assert result.outcome is SandboxOutcome.TIMED_OUT
@@ -2611,7 +2729,9 @@ def test_explicit_host_rechecks_authority_after_admission_callback(tmp_path, mon
     service = CommandExecutionCoordinator(Mock(), host, manager, interaction)
     current = request(tmp_path)
     offer = service.run_sandboxed(
-        current, "run_command", prelaunch_failure=CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+        current,
+        "run_command",
+        prelaunch_failure=CommandProcessResult(SandboxOutcome.UNAVAILABLE),
     ).offer
     assert offer is not None
 

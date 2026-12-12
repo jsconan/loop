@@ -162,10 +162,12 @@ def test_structured_output_format_retains_and_uses_a_pydantic_model() -> None:
     assert output_format.schema["required"] == ["name", "age"]
     assert output_format.validate('{"name":"Ada","age":36}') == Person(name="Ada", age=36)
     assert output_format.validate('\n```json\n{"name":"Grace","age":37}\n```\n') == Person(
-        name="Grace", age=37
+        name="Grace",
+        age=37,
     )
     assert output_format.validate('```\n{"name":"Linus","age":38}\n```') == Person(
-        name="Linus", age=38
+        name="Linus",
+        age=38,
     )
     assert StructuredOutputFormat.from_model(Person).name == "Person"
     assert StructuredOutputFormat.from_model(Person, strict=False).schema == (
@@ -221,10 +223,10 @@ def test_single_string_field_format_accepts_scalar_provider_fallbacks() -> None:
 
     assert output_format.validate('"JSON string title"') == Title(title="JSON string title")
     assert output_format.validate("\n\nOverview of naming.py session generation'\n") == Title(
-        title="Overview of naming.py session generation'"
+        title="Overview of naming.py session generation'",
     )
     assert output_format.validate("```\nPlain fenced title\n```") == Title(
-        title="Plain fenced title"
+        title="Plain fenced title",
     )
     with pytest.raises(StructuredOutputValidationError, match="Count"):
         StructuredOutputFormat.from_model(Count).validate("plain text")

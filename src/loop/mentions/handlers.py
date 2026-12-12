@@ -433,7 +433,7 @@ class ProjectPathMentionHandler(MentionHandler):
                 if len(content_bytes) > constants.MAX_FETCH_BYTES:
                     raise ValueError(
                         f"Mentioned path '{value}' exceeds the "
-                        f"{constants.MAX_FETCH_BYTES}-byte snapshot limit."
+                        f"{constants.MAX_FETCH_BYTES}-byte snapshot limit.",
                     )
             except PermissionNamespaceError as error:
                 raise PermissionError("Workspace file permissions are unavailable.") from error
@@ -498,7 +498,7 @@ class ProjectPathMentionHandler(MentionHandler):
                 raise PermissionError(f"Mentioned path '{value}' changed while opening.")
             if os.fstat(stream.fileno()).st_size > limit:
                 raise ValueError(
-                    f"Mentioned path '{value}' exceeds the {limit}-byte snapshot limit."
+                    f"Mentioned path '{value}' exceeds the {limit}-byte snapshot limit.",
                 )
             content = stream.read(limit + 1)
         if requested.resolve() != expected or not self._can_inspect(
@@ -534,7 +534,7 @@ class ProjectPathMentionHandler(MentionHandler):
                 raise ValueError(
                     "Mentioned binary paths must fit the eager attachment budget: "
                     + ", ".join(repr(value) for value in lazy_binary_sources)
-                    + "."
+                    + ".",
                 )
         remaining_preview_bytes = constants.MAX_REFERENCE_TOTAL_PREVIEW_BYTES
         references = []
@@ -674,7 +674,7 @@ class SkillMentionHandler(MentionHandler):
                 result = self._instructions_manager.activate_skill(name)
                 if isinstance(result, (Problem, SkillOperationError)):
                     raise ValueError(  # noqa: TRY004 - mention resolution exposes ValueError.
-                        result.detail
+                        result.detail,
                     )
                 if name not in previously_active:
                     activated.append(name)
@@ -707,7 +707,7 @@ class SkillMentionHandler(MentionHandler):
                 result = await self._instructions_manager.activate_skill_async(name)
                 if isinstance(result, (Problem, SkillOperationError)):
                     raise ValueError(  # noqa: TRY004 - mention resolution exposes ValueError.
-                        result.detail
+                        result.detail,
                     )
                 if name not in previously_active:
                     activated.append(name)

@@ -554,7 +554,8 @@ def _remove_local_socket_attachment(device: str | None, marker: str, deadline: f
 def _eject_local_socket_volume(volume: LocalSocketVolume) -> None:
     """Eject a RAM volume only while its original filesystem identity is current."""
     identity = _local_socket_disk_info(
-        volume.device, time.monotonic() + _LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS
+        volume.device,
+        time.monotonic() + _LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS,
     )
     if identity is None and not volume.mount.exists():
         return
@@ -627,7 +628,9 @@ def _mount_local_socket_volume(deadline: float) -> LocalSocketVolume:
         if pin_test.returncode == 0:
             detached = _local_socket_registry(marker, deadline) == []
         if pin_test.returncode != errno.EBUSY or not _local_socket_attachment_matches(
-            device, marker, deadline
+            device,
+            marker,
+            deadline,
         ):
             raise OSError("The macOS local socket attachment cannot be safely pinned.")
         formatted = subprocess.run(
@@ -680,7 +683,11 @@ def _mount_local_socket_volume(deadline: float) -> LocalSocketVolume:
         ):
             raise OSError("Unsafe macOS local socket filesystem ownership or device.")
         return LocalSocketVolume(
-            device, expected_mount, details.st_dev, name, identity["VolumeUUID"]
+            device,
+            expected_mount,
+            details.st_dev,
+            name,
+            identity["VolumeUUID"],
         )
     except BaseException as error:
         if descriptor is not None:
@@ -690,11 +697,15 @@ def _mount_local_socket_volume(deadline: float) -> LocalSocketVolume:
             raise
         try:
             _remove_local_socket_attachment(
-                device, marker, time.monotonic() + _LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS
+                device,
+                marker,
+                time.monotonic() + _LOCAL_SOCKET_VOLUME_SETUP_TIMEOUT_SECONDS,
             )
         except OSError, TimeoutError, subprocess.TimeoutExpired:
             telemetry_audit(
-                "sandbox.local_socket_volume.cleanup_pending", device=device, attachment=marker
+                "sandbox.local_socket_volume.cleanup_pending",
+                device=device,
+                attachment=marker,
             )
             if isinstance(error, Exception):
                 raise LocalSocketAttachmentError(device, marker) from error
@@ -1118,7 +1129,9 @@ def _trusted_probe_directory(path: Path, deadline: float) -> DirectoryIdentity |
                 return None
             previous = current
         if previous.st_mode & constants.GROUP_AND_OTHER_WRITE_MODE_MASK or not getattr(
-            previous, "st_flags", 0
+            previous,
+            "st_flags",
+            0,
         ) & (immutable | restricted):
             return None
         identity = DirectoryIdentity(path, previous.st_dev, previous.st_ino)
@@ -1180,7 +1193,7 @@ def _read_runtime_openings(deadline: float) -> dict[Path, DirectoryOpening]:
     def observe(root: Path, parent: Path, name: str, details: os.stat_result) -> None:
         """Leave guarded aliases to the full live policy classification."""
         if stat.S_ISLNK(details.st_mode) and any(
-            map(is_private_component, (parent / name).relative_to(root).parts)
+            map(is_private_component, (parent / name).relative_to(root).parts),
         ):
             raise ValueError("An installed runtime contains a private alias.")
 
@@ -1396,7 +1409,7 @@ def _inspect_granted_roots(
                         path in request.write_files
                         or any(path.is_relative_to(root) for root in writable)
                         for path in map(Path, names)
-                    }
+                    },
                 )
                 > 1
             ):
@@ -1523,7 +1536,7 @@ def _package_ca_rules(request: SandboxRequest) -> str:
         except OSError, RuntimeError:
             continue
         rules.append(
-            f"(allow file-read* (require-all (literal {_literal(path)}) (vnode-type REGULAR-FILE)))"
+            f"(allow file-read* (require-all (literal {_literal(path)}) (vnode-type REGULAR-FILE)))",
         )
     return "\n".join(rules)
 
@@ -1645,7 +1658,7 @@ def _profile(
                 f"(require-all (literal {_literal(path)}) (vnode-type REGULAR-FILE))"
                 for path in request.write_files
             ),
-        )
+        ),
     )
     git_granted = (
         request.git_create or request.workspace / constants.GIT_DIRECTORY in request.write_roots
@@ -1656,7 +1669,7 @@ def _profile(
         (
             f"^{workspace_pattern}/([^/]*/)*"
             f"({'|'.join(re.escape(name) for name in protection.instruction_names)})$"
-        )
+        ),
     ]
     for directory in protection.directories:
         prefix = "([^/]*/)*"
@@ -1674,7 +1687,7 @@ def _profile(
                 exclusions = " ".join(f"(subpath {_literal(child)})" for child in children)
                 outputs.append(
                     f"(require-all (subpath {_literal(root)}) "
-                    f"(require-not (require-any (literal {_literal(root / file)}) {exclusions})))"
+                    f"(require-not (require-any (literal {_literal(root / file)}) {exclusions})))",
                 )
             output_filter = " ".join(outputs)
             if len(output_filter.encode("utf-8")) <= _OUTPUT_GUARD_SOURCE_BYTES:
@@ -1715,7 +1728,7 @@ def _profile(
         rules = []
         for root in roots:
             pattern = _regex(
-                f"^{re.escape(str(root).rstrip('/'))}/([^/]*/)*{private_names}(/[^/]*)*$"
+                f"^{re.escape(str(root).rstrip('/'))}/([^/]*/)*{private_names}(/[^/]*)*$",
             )
             nested = tuple(path for path in anchors if path != root and path.is_relative_to(root))
             if nested:
@@ -1769,27 +1782,27 @@ def _profile(
             (
                 f'(deny file-read* file-write* process-exec {subtree} (with message "{tag}"))',
                 f'(deny file-read-metadata {subtree} (with message "{tag}"))',
-            )
+            ),
         )
     for path in request.protected_host_roots:
         expression = f"(subpath {_literal(path)})"
         if request.session_scratch:
             expression = f"(require-all {expression} (require-not (subpath {_literal(scratch)})))"
         hard_rules.append(
-            f'(deny file-read-data file-write* process-exec {expression} (with message "{tag}"))'
+            f'(deny file-read-data file-write* process-exec {expression} (with message "{tag}"))',
         )
         ancestors = " ".join(f"(literal {_literal(parent)})" for parent in scratch.parents)
         metadata = f"(require-all {expression} (require-not (require-any {ancestors})))"
         hard_rules.append(f'(deny file-read-metadata {metadata} (with message "{tag}"))')
     for endpoint in protected_sockets:
         hard_rules.append(
-            f'(deny file-write* (subpath {_literal(endpoint.parent)}) (with message "{tag}"))'
+            f'(deny file-write* (subpath {_literal(endpoint.parent)}) (with message "{tag}"))',
         )
         anchors = " ".join(f"(literal {_literal(path)})" for path in endpoint.parent.parents)
         hard_rules.append(f'(deny file-write-unlink {anchors} (with message "{tag}"))')
     random_part = "[a-z0-9_]" * 8
     reserved_runtime = _regex(
-        f"^{re.escape(str(_PRIVATE_TEMP_ROOT))}/{_ATTEMPT_RUNTIME_PREFIX}{random_part}(/|$)"
+        f"^{re.escape(str(_PRIVATE_TEMP_ROOT))}/{_ATTEMPT_RUNTIME_PREFIX}{random_part}(/|$)",
     )
     foreign_runtime = (
         f"(require-all {reserved_runtime} (require-not (subpath {_literal(runtime_directory)})))"
@@ -1797,7 +1810,7 @@ def _profile(
         else reserved_runtime
     )
     hard_rules.append(
-        f'(deny file-read* file-write* process-exec {foreign_runtime} (with message "{tag}"))'
+        f'(deny file-read* file-write* process-exec {foreign_runtime} (with message "{tag}"))',
     )
     if runtime_directory is not None:
         anchors = " ".join(
@@ -1807,7 +1820,7 @@ def _profile(
         hard_rules.append(f'(deny file-write-unlink {anchors} (with message "{tag}"))')
     if proxy_library is not None:
         hard_rules.append(
-            f'(deny file-write* (subpath {_literal(proxy_library.parent)}) (with message "{tag}"))'
+            f'(deny file-write* (subpath {_literal(proxy_library.parent)}) (with message "{tag}"))',
         )
     hard_denials = "\n".join(hard_rules)
     scratch_ancestors = " ".join(f"(literal {_literal(path)})" for path in scratch.parents)
@@ -1861,11 +1874,11 @@ def _profile(
                 (
                     f"(allow network-bind (local unix-socket {socket_path}))",
                     f"(allow network-outbound (remote unix-socket {socket_path}))",
-                )
+                ),
             )
         for endpoint in protected_sockets:
             network_rules.append(
-                f"(allow network-outbound (remote unix-socket (literal {_literal(endpoint)})))"
+                f"(allow network-outbound (remote unix-socket (literal {_literal(endpoint)})))",
             )
         network = (
             "(allow system-socket (socket-domain AF_UNIX))\n" + "\n".join(network_rules)
@@ -2145,7 +2158,10 @@ def _read_denial_from_log(
         records = []
         while time.monotonic() < deadline and seen < _LOG_LIMIT:
             readable, _, _ = select.select(
-                [process.stdout], [], [], max(0, deadline - time.monotonic())
+                [process.stdout],
+                [],
+                [],
+                max(0, deadline - time.monotonic()),
             )
             if not readable:
                 break
@@ -2191,7 +2207,8 @@ def _read_denial_from_log(
 
 
 def _installed_package_layout(
-    resolved: Path, spelling: Path | None
+    resolved: Path,
+    spelling: Path | None,
 ) -> tuple[Path, Path, Path] | None:
     """Find a selected package, its store and prefix from a bound alias or Cellar path."""
     if spelling is not None and spelling.is_absolute():
@@ -2264,7 +2281,7 @@ class MacOSSeatbeltBackend:
             SandboxCapability.MEDIATED_EGRESS,
             SandboxCapability.INGRESS,
             SandboxCapability.WRITE_FILES,
-        }
+        },
     )
     qualification_capabilities: frozenset[SandboxCapability] = frozenset()
 
@@ -2354,7 +2371,7 @@ class MacOSSeatbeltBackend:
                 "listen($server, 1) or die $!; "
                 "socket(my $client, PF_UNIX, SOCK_STREAM, 0) or die $!; "
                 "connect($client, pack_sockaddr_un($path)) or die $!; "
-                "defined accept(my $peer, $server) or die $!;"
+                "defined accept(my $peer, $server) or die $!;",
             )
             # Only the payload needs the checkout and installed runtime grants.
             with tempfile.TemporaryDirectory(dir=self.qualification_layout().probe_parent) as root:
@@ -2538,7 +2555,8 @@ class MacOSSeatbeltBackend:
                 except LocalSocketAttachmentError as error:
                     self._pending_local_attachment = error
                     if error.device is None and isinstance(
-                        error.__cause__, (TimeoutError, subprocess.TimeoutExpired)
+                        error.__cause__,
+                        (TimeoutError, subprocess.TimeoutExpired),
                     ):
                         raise TimeoutError(str(error)) from error
                     raise
@@ -2829,7 +2847,9 @@ class MacOSSeatbeltBackend:
                 # Descriptor-relative opens otherwise hide the original path from audit hooks.
                 sys.audit("open", str(receipt), "r", os.O_RDONLY | os.O_CLOEXEC)
                 descriptor = open_selected_file(
-                    Path("/"), receipt, (receipt_details.st_dev, receipt_details.st_ino)
+                    Path("/"),
+                    receipt,
+                    (receipt_details.st_dev, receipt_details.st_ino),
                 )
                 try:
                     before = os.fstat(descriptor)
@@ -2881,7 +2901,7 @@ class MacOSSeatbeltBackend:
                 if alias.is_symlink() and alias.resolve(strict=True) == package_root:
                     alias_details = alias.lstat()
                     opt_aliases.append(
-                        (alias, alias_details.st_dev, alias_details.st_ino, package_root)
+                        (alias, alias_details.st_dev, alias_details.st_ino, package_root),
                     )
         return tuple(dict.fromkeys(roots)), tuple(opt_aliases)
 
@@ -2926,7 +2946,8 @@ class MacOSSeatbeltBackend:
             )
             with (
                 tempfile.TemporaryDirectory(
-                    prefix=self.scratch_prefix, dir=workspace_parent
+                    prefix=self.scratch_prefix,
+                    dir=workspace_parent,
                 ) as directory,
                 tempfile.TemporaryDirectory(prefix=self.scratch_prefix) as scratch_name,
             ):
@@ -3031,11 +3052,13 @@ class MacOSSeatbeltBackend:
         """
         if not set(request.backend_options).issubset(self.backend_options):
             return CommandProcessResult(
-                SandboxOutcome.UNSUPPORTED, detail="This sandbox option is unavailable."
+                SandboxOutcome.UNSUPPORTED,
+                detail="This sandbox option is unavailable.",
             )
         if HTTP_PROXY_SERVICE in request.backend_options and not request.egress_origins:
             return CommandProcessResult(
-                SandboxOutcome.UNSUPPORTED, detail="The HTTP proxy service requires egress_origins."
+                SandboxOutcome.UNSUPPORTED,
+                detail="The HTTP proxy service requires egress_origins.",
             )
         if request.terminal != (terminal_input is not None):
             return CommandProcessResult(
@@ -3239,8 +3262,8 @@ class MacOSSeatbeltBackend:
                             *request.read_roots,
                             *request.write_roots,
                             scratch,
-                        )
-                    )
+                        ),
+                    ),
                 )
                 mediated = bool(request.egress_origins) or review_origin is not None
                 egress_probe = None
@@ -3260,7 +3283,9 @@ class MacOSSeatbeltBackend:
                         )
 
                     egress_probe = probes.submit(
-                        self._qualify_mediated_egress, request, probe_cancelled
+                        self._qualify_mediated_egress,
+                        request,
+                        probe_cancelled,
                     )
                 guards = _inspect_granted_roots(
                     roots,
@@ -3276,7 +3301,7 @@ class MacOSSeatbeltBackend:
                 environment = request.shell_environment()
                 environment[TMPDIR_ENVIRONMENT_VARIABLE] = str(scratch)
                 environment[OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE] = str(
-                    request.output_directory(scratch)
+                    request.output_directory(scratch),
                 )
                 terminal = (
                     attempt_stack.enter_context(_owned_terminal()) if request.terminal else None
@@ -3285,24 +3310,25 @@ class MacOSSeatbeltBackend:
                 synchronization_socket = None
                 if request.local_network and not request.network:
                     local_socket_directory = attempt_stack.enter_context(
-                        self._local_socket_directory(request, scratch)
+                        self._local_socket_directory(request, scratch),
                     )
                     if not qualification and not self._qualify_local_network(request):
                         raise OSError("Attempt-local Unix socket qualification failed.")
                     _inspect_granted_roots((local_socket_directory,), request.deadline)
                     environment[_LOCAL_SOCKET_DIRECTORY_ENVIRONMENT_VARIABLE] = str(
-                        local_socket_directory
+                        local_socket_directory,
                     )
                     if not qualification and request.ingress_port is None:
                         private = attempt_stack.enter_context(
                             tempfile.TemporaryDirectory(
-                                prefix="sync-", dir=local_socket_directory.parent
-                            )
+                                prefix="sync-",
+                                dir=local_socket_directory.parent,
+                            ),
                         )
                         synchronization_socket = Path(private) / "counter.sock"
                         attempt_stack.enter_context(SynchronizationBroker(synchronization_socket))
                         environment[_SYNCHRONIZATION_SOCKET_ENVIRONMENT_VARIABLE] = str(
-                            synchronization_socket
+                            synchronization_socket,
                         )
                 egress_socket = None
                 proxy_library = None
@@ -3319,7 +3345,7 @@ class MacOSSeatbeltBackend:
                     endpoint = local_socket_directory / "service.sock"
                     environment[INGRESS_SOCKET_ENVIRONMENT_VARIABLE] = str(endpoint)
                     broker = attempt_stack.enter_context(
-                        MacOSNetworkBroker(request, endpoint, policy_authority, approved_revision)
+                        MacOSNetworkBroker(request, endpoint, policy_authority, approved_revision),
                     )
                 if egress_probe is not None and not egress_probe.result():
                     if cancellation_event is not None and cancellation_event.is_set():
@@ -3346,9 +3372,10 @@ class MacOSSeatbeltBackend:
                     runtime_directory = Path(
                         attempt_stack.enter_context(
                             tempfile.TemporaryDirectory(
-                                prefix=_ATTEMPT_RUNTIME_PREFIX, dir=_PRIVATE_TEMP_ROOT
-                            )
-                        )
+                                prefix=_ATTEMPT_RUNTIME_PREFIX,
+                                dir=_PRIVATE_TEMP_ROOT,
+                            ),
+                        ),
                     ).resolve(strict=True)
                     if compatible_proxy or isolated_pools or cleanup:
                         assets = runtime_directory / "b"
@@ -3387,7 +3414,7 @@ class MacOSSeatbeltBackend:
                                 if review_origin is not None
                                 else {}
                             ),
-                        )
+                        ),
                     )
                     proxy = f"socks5h://localhost{egress_socket}"
                     for key in (
@@ -3430,7 +3457,11 @@ class MacOSSeatbeltBackend:
                         semaphore_directory=semaphore_directory,
                     )
                     if failure := self._check_native_launch(
-                        request, scratch, profile, probe_tag, monitor
+                        request,
+                        scratch,
+                        profile,
+                        probe_tag,
+                        monitor,
                     ):
                         return failure
                     system_directory = self._diagnostics.system_directory(request.deadline)
@@ -3508,7 +3539,9 @@ class MacOSSeatbeltBackend:
                         monitor.unregister(tag)
         except ValueError as exc:
             return CommandProcessResult(
-                SandboxOutcome.INVALID, detail=str(exc), possible_effects=possible_effects
+                SandboxOutcome.INVALID,
+                detail=str(exc),
+                possible_effects=possible_effects,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             if result is not None:
@@ -3523,7 +3556,9 @@ class MacOSSeatbeltBackend:
                 )
             if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
                 return CommandProcessResult(
-                    SandboxOutcome.TIMED_OUT, detail=str(exc), possible_effects=possible_effects
+                    SandboxOutcome.TIMED_OUT,
+                    detail=str(exc),
+                    possible_effects=possible_effects,
                 )
             return CommandProcessResult(
                 SandboxOutcome.UNAVAILABLE,
@@ -3559,7 +3594,8 @@ class MacOSSeatbeltBackend:
         diagnostic_status = "unavailable" if monitor is None else "unknown"
         if cancellation_event is not None and cancellation_event.is_set():
             return CommandProcessResult(
-                SandboxOutcome.CANCELLED, diagnostic_status=diagnostic_status
+                SandboxOutcome.CANCELLED,
+                diagnostic_status=diagnostic_status,
             )
         started = time.strftime("%Y-%m-%d %H:%M:%S%z", time.localtime())
         telemetry_audit(
@@ -3569,7 +3605,8 @@ class MacOSSeatbeltBackend:
         )
         if cancellation_event is not None and cancellation_event.is_set():
             return CommandProcessResult(
-                SandboxOutcome.CANCELLED, diagnostic_status=diagnostic_status
+                SandboxOutcome.CANCELLED,
+                diagnostic_status=diagnostic_status,
             )
         if (
             request.runtime_timeout is not None
@@ -3760,7 +3797,7 @@ class MacOSSeatbeltBackend:
                     pass
                 if controller.is_alive():
                     terminal_failures.append(
-                        TimeoutError("Interactive terminal controller did not stop.")
+                        TimeoutError("Interactive terminal controller did not stop."),
                     )
             pending_stderr.close()
         if terminal_failures:

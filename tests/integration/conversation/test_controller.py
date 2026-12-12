@@ -90,7 +90,9 @@ def test_recovery_error_safely_renders_untrusted_fifo_name(tmp_path, async_mode)
     sessions.add_user_message("Synthetic delete request")
     sessions.begin_run()
     call = ToolCall(
-        call_id="owned", name="delete_path", arguments=json.dumps({"path": str(target)})
+        call_id="owned",
+        name="delete_path",
+        arguments=json.dumps({"path": str(target)}),
     )
     sessions.add_response(Response(answer="", reasoning="", tool_calls=(call,), items=(call,)))
     sessions.record_tool_execution_started(call.call_id)
@@ -167,13 +169,15 @@ def test_async_loop_commands_can_reserve_the_native_terminal(tmp_path):
                 controller.run_async(
                     lambda receive: loop.run_async(input_source=receive),
                     route_idle_commands=True,
-                )
+                ),
             )
             ready = asyncio.create_task(completed.wait())
             try:
                 pipe.send_text("/terminal_probe\n")
                 done, _ = await asyncio.wait(
-                    {task, ready}, timeout=5, return_when=asyncio.FIRST_COMPLETED
+                    {task, ready},
+                    timeout=5,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
                 if task in done:
                     await task
@@ -192,11 +196,16 @@ def test_async_loop_commands_can_reserve_the_native_terminal(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("open_at_startup", "bind_sessions"), [(False, True), (True, True), (True, False)]
+    ("open_at_startup", "bind_sessions"),
+    [(False, True), (True, True), (True, False)],
 )
 @pytest.mark.parametrize(("use_file_history", "prefix"), [(False, "/"), (True, "/"), (True, ":")])
 def test_async_loop_scopes_prompt_history_to_the_active_conversation(
-    tmp_path, open_at_startup, bind_sessions, use_file_history, prefix
+    tmp_path,
+    open_at_startup,
+    bind_sessions,
+    use_file_history,
+    prefix,
 ):
     """Commands are recallable only while the conversation that accepted them is active."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="fixture-workspace")
@@ -235,7 +244,10 @@ def test_async_loop_scopes_prompt_history_to_the_active_conversation(
             opened.put_nowait(None)
 
         prompt = PromptSession(
-            input=pipe, output=DummyOutput(), key_bindings=bindings, history=history
+            input=pipe,
+            output=DummyOutput(),
+            key_bindings=bindings,
+            history=history,
         )
         prompt.app.on_reset += observe_prompt
         choices = PromptSession(input=pipe, output=DummyOutput())
@@ -280,8 +292,9 @@ def test_async_loop_scopes_prompt_history_to_the_active_conversation(
 
             task = asyncio.create_task(
                 controller.run_async(
-                    lambda receive: loop.run_async(input_source=receive), route_idle_commands=True
-                )
+                    lambda receive: loop.run_async(input_source=receive),
+                    route_idle_commands=True,
+                ),
             )
             up, down = "\x1b[A", "\x1b[B"
             try:
@@ -342,7 +355,10 @@ def test_async_loop_scopes_prompt_history_to_the_active_conversation(
     [("/", "/help", ""), ("/", "/help", " with details"), (":", ":help", ""), ("/", "q", "")],
 )
 def test_native_history_submits_saved_literal_messages_without_dispatch(
-    tmp_path, marker, saved, edit
+    tmp_path,
+    marker,
+    saved,
+    edit,
 ):
     """Recalled literal messages reach both the model and the supplied history."""
     rendered = StringIO()
@@ -402,8 +418,9 @@ def test_native_history_submits_saved_literal_messages_without_dispatch(
             """Submit history navigation and manually typed commands through real input."""
             task = asyncio.create_task(
                 controller.run_async(
-                    lambda receive: loop.run_async(input_source=receive), route_idle_commands=True
-                )
+                    lambda receive: loop.run_async(input_source=receive),
+                    route_idle_commands=True,
+                ),
             )
             try:
                 async with asyncio.timeout(5):
@@ -499,7 +516,7 @@ def test_async_loop_dispatches_model_commands_without_blocking_the_ui(tmp_path):
                 controller.run_async(
                     lambda receive: loop.run_async(input_source=receive),
                     route_idle_commands=True,
-                )
+                ),
             )
             try:
                 pipe.send_text("/models\n")
@@ -577,7 +594,7 @@ def test_async_model_check_can_select_a_fallback_without_stopping_the_loop(tmp_p
                 controller.run_async(
                     lambda receive: loop.run_async(input_source=receive),
                     route_idle_commands=True,
-                )
+                ),
             )
             try:
                 pipe.send_text("/check\n")
@@ -608,7 +625,8 @@ def test_native_input_queues_and_controls_active_model_execution(tmp_path, mode)
         prompt = PromptSession(input=pipe, output=DummyOutput())
         source = ConsoleInteraction(session=prompt, console=Console(file=output), markdown=False)
         controller = SessionController(
-            source, input_mode="steer" if mode in {"default-steer", "recall-steer"} else "queue"
+            source,
+            input_mode="steer" if mode in {"default-steer", "recall-steer"} else "queue",
         )
 
         async def scenario():
@@ -646,7 +664,8 @@ def test_native_input_queues_and_controls_active_model_execution(tmp_path, mode)
                 return [
                     AnswerCompleted(text=answer),
                     ResponseCompleted(
-                        answer=answer, items=(Message(role="assistant", content=answer),)
+                        answer=answer,
+                        items=(Message(role="assistant", content=answer),),
                     ),
                 ]
 
@@ -668,7 +687,7 @@ def test_native_input_queues_and_controls_active_model_execution(tmp_path, mode)
             )
             controller.bind_session_manager(sessions)
             task = asyncio.create_task(
-                controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive))
+                controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive)),
             )
             try:
                 pipe.send_text("first\n")
@@ -676,7 +695,7 @@ def test_native_input_queues_and_controls_active_model_execution(tmp_path, mode)
                 pipe.send_text(
                     "second\n"
                     if mode in {"default-queue", "default-steer", "recall-steer"}
-                    else "/queue second\n"
+                    else "/queue second\n",
                 )
                 await asyncio.wait_for(queued.wait(), timeout=5)
                 assert len(requests) == 1
@@ -795,7 +814,8 @@ def test_native_edit_and_recall_open_the_draft_at_the_right_boundary(tmp_path, c
                 answer = "replacement answer"
             yield AnswerCompleted(text=answer)
             yield ResponseCompleted(
-                answer=answer, items=(Message(role="assistant", content=answer),)
+                answer=answer,
+                items=(Message(role="assistant", content=answer),),
             )
 
         source.info, source.run_metrics = info, run_metrics
@@ -814,8 +834,9 @@ def test_native_edit_and_recall_open_the_draft_at_the_right_boundary(tmp_path, c
         controller.bind_command_manager(loop.command_manager)
         task = asyncio.create_task(
             controller.run_async(
-                lambda receive: loop.run_async(input_source=receive), route_idle_commands=True
-            )
+                lambda receive: loop.run_async(input_source=receive),
+                route_idle_commands=True,
+            ),
         )
         try:
             async with asyncio.timeout(5):
@@ -897,7 +918,9 @@ def test_native_edit_draft_keeps_the_selected_message_as_work_advances(tmp_path,
 
         prompt = PromptSession(input=pipe, output=DummyOutput(), key_bindings=bindings)
         source = ConsoleInteraction(
-            session=prompt, console=Console(file=StringIO()), markdown=False
+            session=prompt,
+            console=Console(file=StringIO()),
+            markdown=False,
         )
         controller = SessionController(source)
         controller.bind_session_manager(sessions)
@@ -940,7 +963,8 @@ def test_native_edit_draft_keeps_the_selected_message_as_work_advances(tmp_path,
             answer = f"answer to {user_text}"
             yield AnswerCompleted(text=answer)
             yield ResponseCompleted(
-                answer=answer, items=(Message(role="assistant", content=answer),)
+                answer=answer,
+                items=(Message(role="assistant", content=answer),),
             )
 
         source.info, source.run_metrics = info, run_metrics
@@ -958,8 +982,9 @@ def test_native_edit_draft_keeps_the_selected_message_as_work_advances(tmp_path,
         controller.bind_command_manager(loop.command_manager)
         task = asyncio.create_task(
             controller.run_async(
-                lambda receive: loop.run_async(input_source=receive), route_idle_commands=True
-            )
+                lambda receive: loop.run_async(input_source=receive),
+                route_idle_commands=True,
+            ),
         )
         try:
             async with asyncio.timeout(5):
@@ -972,7 +997,7 @@ def test_native_edit_draft_keeps_the_selected_message_as_work_advances(tmp_path,
                 pipe.send_text("\x15edited prompt\x1bOQ")
                 assert await drafts.get() == "edited prompt"
                 assert [item.content for item in store.load(session_id).pending_inputs] == [
-                    "queued prompt"
+                    "queued prompt",
                 ]
                 finish_first.set()
                 assert await completed.get() == "first prompt"
@@ -1029,7 +1054,7 @@ def test_native_edit_draft_keeps_the_selected_message_as_work_advances(tmp_path,
     expected_requests = [["first prompt"], [*earlier, "queued prompt"]]
     if later_message:
         expected_requests.append(
-            [*earlier, "queued prompt", "answer to queued prompt", "later prompt"]
+            [*earlier, "queued prompt", "answer to queued prompt", "later prompt"],
         )
     final_text = "edited prompt" if save_edit else "queued prompt"
     if save_edit:
@@ -1088,7 +1113,8 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
                 return [
                     AnswerCompleted(text="done"),
                     ResponseCompleted(
-                        answer="done", items=(Message(role="assistant", content="done"),)
+                        answer="done",
+                        items=(Message(role="assistant", content="done"),),
                     ),
                 ]
 
@@ -1113,7 +1139,7 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
             loop.register_command_provider(ConversationCommands(controller))
             controller.bind_command_manager(loop.command_manager)
             task = asyncio.create_task(
-                controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive))
+                controller._run_sync_callback_async(lambda receive: loop.run(input_source=receive)),
             )
             try:
                 if from_history:
@@ -1201,7 +1227,7 @@ def test_idle_config_command_opens_its_choice_prompt_immediately(tmp_path):
         async def scenario():
             """Select a choice directly after the command opens its prompt."""
             task = asyncio.create_task(
-                controller._run_sync_callback_async(conversation, route_idle_commands=True)
+                controller._run_sync_callback_async(conversation, route_idle_commands=True),
             )
             try:
                 pipe.send_text("/config set app.max_agent_turns 100\n")
@@ -1466,7 +1492,7 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
                                 index={"deny": "N", "allow": "Y", "details": "R" if full else "F"},
                                 expired=lambda: False,
                                 intro=intro + ("\nOrigin approval is required." if full else ""),
-                            )
+                            ),
                         )
                         submitted = False
                     await restored.wait()

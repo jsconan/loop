@@ -22,7 +22,12 @@ from loop.execution.sandbox.linux.constants import NATIVE_CANCEL_FRAME
 def transport(monkeypatch):
     """Isolate native sockets and protected file authority without launching processes."""
     config = GenerationAdmission(
-        "test", 1000, 1000, Path("/native/loop_receiver.py"), Mock(), Mock()
+        "test",
+        1000,
+        1000,
+        Path("/native/loop_receiver.py"),
+        Mock(),
+        Mock(),
     )
     config.slice_unit.path = Path("/run/systemd/system/loopgen_test.slice")
     config.reservation.open_verified.return_value = nullcontext(4)
@@ -77,7 +82,7 @@ def test_transport_preserves_frame_halfclose_and_bounded_response(transport):
     )
     connection.connect.assert_called_once_with("/run/loopgen_test.socket")
     connection.sendall.assert_called_once_with(
-        b"LOOP\x01" + struct.pack("!I", len(payload)) + payload
+        b"LOOP\x01" + struct.pack("!I", len(payload)) + payload,
     )
     connection.shutdown.assert_called_once_with(socket.SHUT_WR)
 
@@ -127,7 +132,11 @@ def test_transport_sends_terminal_input_only_after_receiver_ready(transport):
     frames = iter((b"I\x00\x02ok", None))
 
     result = linux_transport.exchange_request(
-        config, files, b"request", 20, terminal_input=lambda: next(frames)
+        config,
+        files,
+        b"request",
+        20,
+        terminal_input=lambda: next(frames),
     )
 
     assert result == b'{"result":1}'
@@ -433,7 +442,10 @@ def test_transport_restores_large_attempt_bound_result(transport, end):
     config, files, connection, *_ = transport
     attempt = "1248c892-42dc-4b68-a3fb-30d2a70a93a7"
     result = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=17, stdout="😀" * 65536, stderr="ordinary failure"
+        SandboxOutcome.COMPLETED,
+        exit_code=17,
+        stdout="😀" * 65536,
+        stderr="ordinary failure",
     )
     wire = result.to_wire(attempt)
     connection.recv.side_effect = [*(wire[i : i + 4096] for i in range(0, len(wire), 4096)), end]
@@ -606,7 +618,9 @@ def test_egress_lease_polls_a_high_descriptor_before_sending(mediated_lease, wri
 
 @pytest.mark.parametrize("case", ["allow", "deny", "closed", "send-failed"])
 def test_egress_lease_answers_one_query_on_its_own_control_channel(
-    mediated_lease, monkeypatch, case
+    mediated_lease,
+    monkeypatch,
+    case,
 ):
     """The owner callback can wait independently and cannot outlive its lease authority."""
     _, authority, connection, _, _ = mediated_lease

@@ -17,7 +17,8 @@ def test_skill_mentions_work_in_prose_and_require_a_token_boundary(tmp_path):
     """Skill mentions replace only an active bounded token and expose descriptions."""
     skill = Skill("coding", "Implement Python code.", tmp_path / "SKILL.md")
     adapter = MarkerCompletionAdapter(
-        "$", lambda: (CompletionValue(skill.name, skill.description),)
+        "$",
+        lambda: (CompletionValue(skill.name, skill.description),),
     )
     completer = CompletionManager((adapter,))
 
@@ -33,7 +34,7 @@ def test_skill_mentions_work_in_prose_and_require_a_token_boundary(tmp_path):
 def test_marker_completion_quotes_spaces_and_continues_inside_delimiters():
     """Multi-word targets insert quotes and remain completable inside supported delimiters."""
     completer = CompletionManager(
-        (MarkerCompletionAdapter("$", lambda: (CompletionValue("code review"),)),)
+        (MarkerCompletionAdapter("$", lambda: (CompletionValue("code review"),)),),
     )
 
     bare = complete(completer, "Use $code")
@@ -49,10 +50,10 @@ def test_marker_completion_quotes_spaces_and_continues_inside_delimiters():
     assert complete(completer, "Use $[code review]") == []
 
     escaped = CompletionManager(
-        (MarkerCompletionAdapter("$", lambda: (CompletionValue('say "hi" \\ now'),)),)
+        (MarkerCompletionAdapter("$", lambda: (CompletionValue('say "hi" \\ now'),)),),
     )
     assert [item.text for item in complete(escaped, r'Use $"say \"hi\" \\ n')] == [
-        '$"say \\"hi\\" \\\\ now"'
+        '$"say \\"hi\\" \\\\ now"',
     ]
 
 

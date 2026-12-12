@@ -56,7 +56,10 @@ def apple_clang(require_macos):
         pytest.skip("Apple Clang and the macOS SDK are required")
     command = [xcrun, "--no-cache", "--sdk", "macosx"]
     probe = subprocess.run(
-        [*command, "--find", "clang"], check=False, capture_output=True, timeout=10
+        [*command, "--find", "clang"],
+        check=False,
+        capture_output=True,
+        timeout=10,
     )
     if probe.returncode:
         pytest.skip("Apple Clang and the macOS SDK are required")
@@ -86,7 +89,9 @@ def macos_local_volume(require_macos):
 def owned_runtime_paths(monkeypatch):
     """Use explicit read roots for native test runtimes."""
     monkeypatch.setattr(
-        macos_backend.MacOSSeatbeltBackend, "installed_read_roots", staticmethod(lambda: ())
+        macos_backend.MacOSSeatbeltBackend,
+        "installed_read_roots",
+        staticmethod(lambda: ()),
     )
 
 
@@ -121,7 +126,7 @@ def backend(monkeypatch, local_socket_parent, native_execution_clock):
         failure = selected.capability_failure()
         if isinstance(failure, CommandProcessResult):
             pytest.fail(
-                f"Native sandbox capability failed ({failure.outcome.value}): {failure.detail}"
+                f"Native sandbox capability failed ({failure.outcome.value}): {failure.detail}",
             )
         pytest.skip(failure)
     try:
@@ -233,7 +238,7 @@ def public_command(backend, native_workspace, native_execution_clock, request):
     skill_root.mkdir()
     skill_file = skill_root / "SKILL.md"
     skill_file.write_text(
-        "---\nname: fixture\ndescription: Native fixture.\n---\nRead resources.\n"
+        "---\nname: fixture\ndescription: Native fixture.\n---\nRead resources.\n",
     )
     instructions = InstructionsManager(
         runtime_environment=RuntimeEnvironment(native_workspace, scratch),
@@ -262,7 +267,7 @@ def public_command(backend, native_workspace, native_execution_clock, request):
                 json.dumps(arguments),
                 interaction=chosen_interaction or interaction,
                 instructions_manager=instructions,
-            )
+            ),
         )
 
     try:

@@ -40,7 +40,7 @@ def test_workspace_sandbox_environment_loads_literal_and_output_path_values(tmp_
     workspace_path.parent.mkdir(parents=True)
     workspace_path.write_text(
         '[tools.sandbox_environment]\nPATH = "/usr/bin:/bin"\n'
-        'LABEL = "$LOOP_OUTPUT_DIR"\nREPORT_FILE = { output = "reports/my report.txt" }\n'
+        'LABEL = "$LOOP_OUTPUT_DIR"\nREPORT_FILE = { output = "reports/my report.txt" }\n',
     )
     manager = ConfigurationManager(tmp_path / "config.toml", workspace_path)
 
@@ -146,7 +146,7 @@ def test_recovery_defaults_preserve_original_until_explicit_save(tmp_path, opera
     operations[operation]()
     assert user.read_bytes() != original
     assert [path.read_bytes() for path in tmp_path.glob(".user.toml.backup-*/user.toml")] == [
-        original
+        original,
     ]
     assert ConfigurationManager(user).load({}).app.debug is (operation == "set")
 
@@ -284,7 +284,8 @@ def test_legacy_workspace_section_cannot_activate_yolo(tmp_path):
     workspace_path.write_text("[loop]\nyolo = true\n", encoding="utf-8")
 
     with pytest.raises(
-        ValueError, match="Workspace configuration cannot control trusted execution settings."
+        ValueError,
+        match="Workspace configuration cannot control trusted execution settings.",
     ):
         manager.load({})
 
@@ -375,7 +376,7 @@ def test_named_environment_fields_precede_saved_values_and_session_overrides(tmp
     manager.set("app.model", "saved", scope="user")
 
     settings = manager.load(
-        {"APP": '{"model":"json-model","debug":true}', "LOOP_MODEL": "named-model"}
+        {"APP": '{"model":"json-model","debug":true}', "LOOP_MODEL": "named-model"},
     )
 
     assert settings.app.model == "named-model"
@@ -427,7 +428,9 @@ def test_persistent_yolo_requires_stable_private_user_storage(tmp_path, monkeypa
     monkeypatch.undo()
 
     monkeypatch.setattr(
-        configuration_module, "open_selected_file", lambda *_: os.open("/absent", 0)
+        configuration_module,
+        "open_selected_file",
+        lambda *_: os.open("/absent", 0),
     )
     with pytest.raises(ValueError, match="source is untrusted"):
         ConfigurationManager(path).load({})
@@ -473,7 +476,7 @@ def test_yolo_user_source_must_be_outside_the_workspace(tmp_path):
     with pytest.raises(ValueError, match="inside the workspace"):
         manager.set("app.yolo", True, scope="user")
     user_path.write_text(
-        user_path.read_text(encoding="utf-8").replace("yolo = false", "yolo = true")
+        user_path.read_text(encoding="utf-8").replace("yolo = false", "yolo = true"),
     )
     with pytest.raises(ValueError, match="inside the workspace"):
         ConfigurationManager(user_path, workspace_path).load({})
@@ -660,7 +663,7 @@ def test_environment_overrides_persisted_values(tmp_path):
             "LOOP_TEMPERATURE": "0.7",
             "LOOP_REASONING_EFFORT": "low",
             "OPENAI_HYPERPARAMETER_POLICY": "fallback",
-        }
+        },
     )
 
     assert settings.backend.default_model == "environment-model"
@@ -700,7 +703,8 @@ def test_command_runtime_limit_requires_a_positive_finite_duration(tmp_path, val
 
 
 @pytest.mark.parametrize(
-    "setting", ["command_default_initial_wait_seconds", "command_default_poll_wait_seconds"]
+    "setting",
+    ["command_default_initial_wait_seconds", "command_default_poll_wait_seconds"],
 )
 @pytest.mark.parametrize("value", [0, constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS])
 def test_command_wait_defaults_accept_values_through_the_configured_cap(tmp_path, setting, value):
@@ -725,7 +729,8 @@ def test_command_poll_wait_requires_a_nonnegative_finite_duration(tmp_path, valu
 
 
 @pytest.mark.parametrize(
-    "setting", ["command_default_initial_wait_seconds", "command_default_poll_wait_seconds"]
+    "setting",
+    ["command_default_initial_wait_seconds", "command_default_poll_wait_seconds"],
 )
 def test_command_wait_defaults_cannot_exceed_the_shared_maximum(tmp_path, setting):
     """Configuration rejects defaults larger than the explicit per-call wait cap."""
@@ -745,7 +750,8 @@ def test_command_wait_defaults_cannot_exceed_the_shared_maximum(tmp_path, settin
 
 
 @pytest.mark.parametrize(
-    "value", [-1, float("inf"), float("-inf"), float("nan"), constants.MAX_COMMAND_WAIT_SECONDS + 1]
+    "value",
+    [-1, float("inf"), float("-inf"), float("nan"), constants.MAX_COMMAND_WAIT_SECONDS + 1],
 )
 def test_command_max_wait_requires_a_finite_supported_duration(tmp_path, value):
     """Configuration rejects unsupported shared wait caps."""
@@ -766,7 +772,7 @@ def test_legacy_command_environment_names_are_ignored(tmp_path):
             "LOOP_COMMAND_TIMEOUT": "20",
             "LOOP_COMMAND_HARD_TIMEOUT": "120",
             "LOOP_COMMAND_JOB_WAIT_SECONDS": "15",
-        }
+        },
     )
 
     assert settings.tools.command_default_initial_wait_seconds == 10.0
@@ -812,7 +818,8 @@ def test_maximum_command_wait_cap_is_configurable(tmp_path):
     manager.load()
 
     settings = manager.set_session(
-        "tools.command_max_wait_seconds", constants.MAX_COMMAND_WAIT_SECONDS
+        "tools.command_max_wait_seconds",
+        constants.MAX_COMMAND_WAIT_SECONDS,
     )
 
     assert settings.tools.command_max_wait_seconds == constants.MAX_COMMAND_WAIT_SECONDS
@@ -1111,7 +1118,7 @@ def test_unset_user_value_restores_the_stored_default(tmp_path):
     assert settings.backend.default_model == "environment-model"
     assert manager.source_for("backend.default_model") == "environment"
     assert 'default_model = "nvidia/Qwen3.6-35B-A3B-NVFP4"' in manager.path.read_text(
-        encoding="utf-8"
+        encoding="utf-8",
     )
 
 
@@ -1205,7 +1212,8 @@ def test_invalid_environment_is_not_hidden_by_session_override(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "content", ["config_version = 999\n", "app = 7\n", "[app]\nunknown_secret = 1\n"]
+    "content",
+    ["config_version = 999\n", "app = 7\n", "[app]\nunknown_secret = 1\n"],
 )
 def test_invalid_workspace_diagnostic_identifies_source_without_unknown_keys(tmp_path, content):
     """Schema diagnostics identify the file while redacting unrecognized names."""
@@ -1228,7 +1236,8 @@ def test_workspace_can_declare_the_supported_configuration_version(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "field", ["request_timeout_seconds", "max_generation_seconds", "repetition_penalty"]
+    "field",
+    ["request_timeout_seconds", "max_generation_seconds", "repetition_penalty"],
 )
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_backend_nonfinite_fields_remain_invalid(field, value):
@@ -1558,7 +1567,11 @@ def test_workspace_alias_changed_after_selection_is_reported(tmp_path):
     ],
 )
 def test_invalid_source_repetition_pair_cannot_be_masked(
-    tmp_path, scope, invalid, override, message
+    tmp_path,
+    scope,
+    invalid,
+    override,
+    message,
 ):
     """An explicit contradictory pair is rejected before higher-precedence values merge."""
     user = tmp_path / "user.toml"
@@ -1598,7 +1611,7 @@ def test_environment_repetition_pair_cannot_be_hidden_by_session_value(tmp_path)
     manager.set_session("backend.repetition_min_pattern_size", 2)
     with pytest.raises(ValidationError, match="Minimum repetition pattern size") as error:
         manager.reload(
-            {"LOOP_REPETITION_MIN_PATTERN_SIZE": "10", "LOOP_REPETITION_MAX_PATTERN_SIZE": "5"}
+            {"LOOP_REPETITION_MIN_PATTERN_SIZE": "10", "LOOP_REPETITION_MAX_PATTERN_SIZE": "5"},
         )
     assert "environment variables" in error.value.title
 
@@ -1702,7 +1715,9 @@ def test_context_follows_normal_scope_precedence_and_reset_rules(tmp_path):
     assert loaded.timezone == "Pacific/Auckland"
     assert manager.source_for("context.timezone") == "workspace"
     assert manager.set(
-        "context.show_workspace_path", True, scope="workspace"
+        "context.show_workspace_path",
+        True,
+        scope="workspace",
     ).context.show_workspace_path
     workspace_contents = workspace.read_bytes()
     assert manager.set_session("context.timezone", "Asia/Tokyo").context.timezone == "Asia/Tokyo"

@@ -463,7 +463,8 @@ class _DirectoryJournal:
             )
         elif skip_generation is not None:
             rows = self._connection.execute(
-                f"{self._SELECT} WHERE generation!=? ORDER BY {order}", (skip_generation,)
+                f"{self._SELECT} WHERE generation!=? ORDER BY {order}",
+                (skip_generation,),
             )
         else:
             rows = self._connection.execute(f"{self._SELECT} ORDER BY {order}")
@@ -507,7 +508,8 @@ class _DirectoryJournal:
                     yield self._pending[name]
             return
         for row in self._connection.execute(
-            f"{self._SELECT} WHERE path>? AND path<? ORDER BY path", self._range(path)
+            f"{self._SELECT} WHERE path>? AND path<? ORDER BY path",
+            self._range(path),
         ):
             yield self._decode(row)
 
@@ -549,7 +551,8 @@ class _DirectoryJournal:
         if (
             self._has_policy_evidence(limits)
             or self._connection.execute(
-                "SELECT 1 FROM directories WHERE path>=? AND path<? LIMIT 1", self._range(target)
+                "SELECT 1 FROM directories WHERE path>=? AND path<? LIMIT 1",
+                self._range(target),
             ).fetchone()
             is not None
         ):
@@ -952,7 +955,7 @@ class HardlinkInventory:
         if group is None:
             group = census.groups[identity] = _LinkGroup(details, {})
         elif group.details is not details and _inventory_state(group.details) != _inventory_state(
-            details
+            details,
         ):
             group.mixed = True
         key = parent.st_dev, parent.st_ino, name
@@ -971,7 +974,9 @@ class HardlinkInventory:
                 current = _inventory_state(os.fstat(descriptor))
                 self._check_directory_authority(admitted, self._roots[admitted], current)
                 with open_alias_directory(
-                    root.relative_to(admitted), self._FLAGS, descriptor
+                    root.relative_to(admitted),
+                    self._FLAGS,
+                    descriptor,
                 ) as fd:
                     yield fd
         finally:
@@ -1078,7 +1083,7 @@ class HardlinkInventory:
                         descriptor = base
                     elif parent is None:
                         descriptor = owner.enter_context(
-                            open_alias_directory(directory.relative_to(root), self._FLAGS, base)
+                            open_alias_directory(directory.relative_to(root), self._FLAGS, base),
                         )
                     else:
                         descriptor = os.open(directory.name, self._FLAGS, dir_fd=parent)
@@ -1088,7 +1093,8 @@ class HardlinkInventory:
                     # Closing verification still checks their canonical paths after traversal.
                     matched = expected is not None and os.path.samestat(before, expected)
                     if (parent is None or not matched) and not os.path.samestat(
-                        before, directory.lstat()
+                        before,
+                        directory.lstat(),
                     ):
                         raise ValueError("Alias inventory directory changed.")
                 except (
@@ -1166,7 +1172,10 @@ class HardlinkInventory:
                 and self._rename_allowed(child, target)
                 and self._verify_moved(census, child, target, descriptor, authority)
                 and self._directories.relocate(
-                    child, target, _inventory_state(contents.children[target]), census.generation
+                    child,
+                    target,
+                    _inventory_state(contents.children[target]),
+                    census.generation,
                 )
             ):
                 census.renamed[child] = target
@@ -1217,7 +1226,10 @@ class HardlinkInventory:
                 if checkpoint.fingerprint is None or checkpoint.policy or state[:5] != current[:5]:
                     return False
                 if (state != current or checkpoint.recheck) and not self._verify_directory_entries(
-                    path, state, checkpoint.fingerprint, anchor=anchor
+                    path,
+                    state,
+                    checkpoint.fingerprint,
+                    anchor=anchor,
                 ):
                     return False
         except (
@@ -1241,7 +1253,7 @@ class HardlinkInventory:
                         changed.add(target.parent)
                     elif not self._verify_descendants(target, descriptor):
                         raise _AliasInventoryChanged(
-                            "Alias inventory requires fresh path classification."
+                            "Alias inventory requires fresh path classification.",
                         )
             except (
                 FileNotFoundError,
@@ -1333,11 +1345,13 @@ class HardlinkInventory:
                                     Path(directory[len(root.rstrip("/")) + 1 :]),
                                     self._FLAGS,
                                     base,
-                                )
+                                ),
                             )
                         else:
                             descriptor = os.open(
-                                directory.rsplit("/", 1)[1], self._FLAGS, dir_fd=parent
+                                directory.rsplit("/", 1)[1],
+                                self._FLAGS,
+                                dir_fd=parent,
                             )
                             owner.callback(os.close, descriptor)
                     except PermissionError:
@@ -1386,7 +1400,7 @@ class HardlinkInventory:
                         else:
                             details = entry.stat(follow_symlinks=False)
                             if (details.st_dev, details.st_ino) == identity and stat.S_ISDIR(
-                                details.st_mode
+                                details.st_mode,
                             ):
                                 children.append((path, details))
                         if not missing:
@@ -1475,7 +1489,7 @@ class HardlinkInventory:
                 else:
                     origin, parent = anchor
                     descriptor = owner.enter_context(
-                        open_alias_directory(path.relative_to(origin), self._FLAGS, parent)
+                        open_alias_directory(path.relative_to(origin), self._FLAGS, parent),
                     )
                 details = os.fstat(descriptor)
                 if (details.st_dev, details.st_ino) != state[:2]:
@@ -1711,7 +1725,10 @@ class HardlinkInventory:
                     remaining[key] = str(current)
             if remaining:
                 retained[identity] = _LinkGroup(
-                    group.details, remaining, len(remaining), group.mixed
+                    group.details,
+                    remaining,
+                    len(remaining),
+                    group.mixed,
                 )
                 if len(remaining) != len(group.entries) and identity not in census.groups:
                     pending.update(Path(path).parent for path in remaining.values())
@@ -1720,7 +1737,7 @@ class HardlinkInventory:
             previous = retained.get(identity)
             if previous is not None:
                 if previous.visible != len(
-                    previous.entries
+                    previous.entries,
                 ) or not previous.entries.keys().isdisjoint(group.entries):
                     raise _AliasInventoryChanged("Alias inventory requires fresh peer evidence.")
                 if _inventory_state(previous.details) != _inventory_state(group.details):
@@ -1783,7 +1800,7 @@ class HardlinkInventory:
                         self._stage_repair(census, changed)
                         if self._defer_regular_metadata and census.groups:
                             raise _AliasInventoryChanged(
-                                "Alias inventory requires complete opening peer observations."
+                                "Alias inventory requires complete opening peer observations.",
                             )
                         unavailable: set[Path] = set()
                         stale = (
@@ -1828,7 +1845,8 @@ class HardlinkInventory:
             # A peer added during repair can change a retained singleton without changing
             # its parent. Close the resulting view with membership evidence once again.
             stale = self._close_renames(census) | self._verify_directories(
-                set(), stop_on_change=True
+                set(),
+                stop_on_change=True,
             )
             if stale:
                 raise _AliasInventoryChanged("Alias inventory directory changed.")
@@ -1864,7 +1882,9 @@ class HardlinkInventory:
         # checking those same names first against a view that is already known to be stale.
         if not changed:
             changed = self._changed_links(
-                self._census.groups.values(), unavailable, verify_at_binding=verify_at_binding
+                self._census.groups.values(),
+                unavailable,
+                verify_at_binding=verify_at_binding,
             )
         if self._scratch is not None and not self._saw_scratch:
             raise ValueError("Alias inventory did not traverse the bound scratch directory.")
@@ -1889,7 +1909,8 @@ class HardlinkInventory:
                 )
                 | self._close_renames(census)
                 | self._changed_directories(
-                    self._directories.records(census.generation), unavailable=unavailable
+                    self._directories.records(census.generation),
+                    unavailable=unavailable,
                 )
                 | self._changed_links(self._census.groups.values(), unavailable)
             )
@@ -2068,7 +2089,7 @@ def write_file_state(path: Path) -> tuple[int, int] | None:
         return None
     if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
         raise ValueError(
-            "A write-file grant requires an absent path or a single-link regular file."
+            "A write-file grant requires an absent path or a single-link regular file.",
         )
     return details.st_dev, details.st_ino
 
@@ -2179,8 +2200,8 @@ def protected_workspace_paths(configured: Iterable[str] = ()) -> ProtectedWorksp
     """
     names = tuple(
         dict.fromkeys(
-            (constants.DEFAULT_AGENTS_FILENAME, constants.DEFAULT_SKILL_FILENAME, *configured)
-        )
+            (constants.DEFAULT_AGENTS_FILENAME, constants.DEFAULT_SKILL_FILENAME, *configured),
+        ),
     )
     if any(
         not isinstance(name, str)

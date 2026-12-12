@@ -70,7 +70,7 @@ def markdown_section_bounds(content: bytes, fragment: str) -> tuple[int, int]:
     if len(content) > constants.MAX_MARKDOWN_SECTION_BYTES:
         raise ValueError(
             "Markdown section lookup exceeds the "
-            f"{constants.MAX_MARKDOWN_SECTION_BYTES}-byte limit."
+            f"{constants.MAX_MARKDOWN_SECTION_BYTES}-byte limit.",
         )
     if b"\0" in content:
         raise ValueError("Content appears to be binary.")

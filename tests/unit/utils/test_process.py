@@ -462,7 +462,12 @@ def test_kill_process_group_preserves_non_darwin_eprem(monkeypatch):
     ],
 )
 def test_kill_process_group_preserves_darwin_eprem_when_inspection_is_incomplete(
-    monkeypatch, snapshots, process_states, capacity, passes, expected_error
+    monkeypatch,
+    snapshots,
+    process_states,
+    capacity,
+    passes,
+    expected_error,
 ):
     """Bounded or failed macOS inspection never classifies an uncertain group as empty."""
     from loop.utils import process as process_utils
@@ -527,7 +532,7 @@ def test_supervise_process_logs_cleanup_wait_timeout(caplog, process_os):
 
     assert capture.status is ProcessCaptureStatus.COMPLETED
     assert [record.getMessage() for record in caplog.records] == [
-        "Process 123 did not exit within the cleanup wait time."
+        "Process 123 did not exit within the cleanup wait time.",
     ]
     assert all(record.levelno == logging.WARNING for record in caplog.records)
     assert "private command" not in caplog.text
@@ -613,7 +618,11 @@ def test_supervise_process_reaps_child_when_deadline_is_nonfinite(process_os, de
     ],
 )
 def test_supervise_process_cleans_up_when_reader_setup_fails(
-    process_os, failure, index, alive, exception
+    process_os,
+    failure,
+    index,
+    alive,
+    exception,
 ):
     """A reader setup error cannot leave the already spawned process unsupervised."""
     process = MagicMock(returncode=-9)
@@ -624,7 +633,9 @@ def test_supervise_process_cleans_up_when_reader_setup_fails(
     if alive:
         threads[index].is_alive.return_value = True
         threads[index].join.side_effect = lambda _timeout: setattr(
-            threads[index].is_alive, "return_value", False
+            threads[index].is_alive,
+            "return_value",
+            False,
         )
     if failure == "start":
         threads[index].start.side_effect = exception
@@ -703,7 +714,10 @@ def test_supervise_process_preserves_capture_when_live_observer_fails(process_os
         raise OSError("live sink failed")
 
     capture = supervise_process(
-        process, time.monotonic() + 1, stdout_limit=3, output_observer=fail_observer
+        process,
+        time.monotonic() + 1,
+        stdout_limit=3,
+        output_observer=fail_observer,
     )
 
     assert capture.status is ProcessCaptureStatus.UNAVAILABLE
@@ -744,7 +758,11 @@ def test_supervise_process_decodes_available_live_bytes_before_pipe_eof(process_
     [(b"\xc3", 0, "", 1), (b"\xc3", 1, "\ufffd", 0), (b"ok", 2, "ok", 0)],
 )
 def test_supervise_process_flushes_partial_utf8_at_pty_eof(
-    process_os, data, limit, expected, discarded
+    process_os,
+    data,
+    limit,
+    expected,
+    discarded,
 ):
     """A closing PTY counts incomplete UTF-8 and handles a fully decoded final chunk."""
 
@@ -784,14 +802,17 @@ def test_supervise_process_flushes_partial_utf8_at_pty_eof(
     assert capture.stdout == expected
     assert capture.stdout_discarded == discarded
     assert "".join(content for stream, content in observed if stream == "stdout") == data.decode(
-        "utf-8", errors="replace"
+        "utf-8",
+        errors="replace",
     )
 
 
 @pytest.mark.parametrize("failed_stream", ["stdout", "stderr"])
 @pytest.mark.parametrize("failure", ["exception", "incomplete"])
 def test_supervise_process_does_not_report_success_after_reader_failure(
-    process_os, failed_stream, failure
+    process_os,
+    failed_stream,
+    failure,
 ):
     """A failed reader preserves partial output and cannot report a complete successful capture."""
     process = MagicMock(returncode=0)
@@ -873,7 +894,10 @@ def test_supervise_process_configures_payload_pipes_before_reading(process_os):
     process.stderr.read.side_effect = ["x\ry", ""]
 
     capture = supervise_process(
-        process, time.monotonic() + 1, terminate=MagicMock(), preserve_newlines=True
+        process,
+        time.monotonic() + 1,
+        terminate=MagicMock(),
+        preserve_newlines=True,
     )
 
     assert capture.stdout == "a\rb\r\nc\n"
@@ -919,7 +943,9 @@ def test_supervise_process_reaps_child_after_group_signal_failure(process_os):
     [(None, OSError), (PermissionError("signal denied"), PermissionError)],
 )
 def test_supervise_process_surfaces_cleanup_wait_errors_after_reader_cleanup(
-    process_os, signal_error, expected_error
+    process_os,
+    signal_error,
+    expected_error,
 ):
     """A failed reap does not strand reader pipes or replace an earlier signal error."""
     process = MagicMock(returncode=0)
@@ -1002,7 +1028,10 @@ def test_supervise_process_drains_pipes_across_representable_waits(monkeypatch, 
         return thread
 
     capture = supervise_process(
-        process, 4 * threading.TIMEOUT_MAX, terminate=MagicMock(), thread_factory=thread_factory
+        process,
+        4 * threading.TIMEOUT_MAX,
+        terminate=MagicMock(),
+        thread_factory=thread_factory,
     )
 
     assert capture.status is ProcessCaptureStatus.COMPLETED
@@ -1013,7 +1042,9 @@ def test_supervise_process_drains_pipes_across_representable_waits(monkeypatch, 
 
 @pytest.mark.parametrize("cancel_reader", [0, 1])
 def test_supervise_process_cancels_while_descendants_retain_pipes(
-    monkeypatch, process_os, cancel_reader
+    monkeypatch,
+    process_os,
+    cancel_reader,
 ):
     """Cancellation interrupts pipe draining after leader exit and retains cleanup output."""
     clock = SimpleNamespace(current=10.0)
@@ -1073,7 +1104,10 @@ def test_supervise_process_cancels_while_descendants_retain_pipes(
     ],
 )
 def test_supervise_process_bounds_cancellable_draining_after_leader_exit(
-    monkeypatch, process_os, mode, expected
+    monkeypatch,
+    process_os,
+    mode,
+    expected,
 ):
     """Cancellable draining preserves completion, deadlines and cancellation at leader exit."""
     clock = SimpleNamespace(current=10.0)
@@ -1128,7 +1162,10 @@ def test_supervise_process_bounds_cancellable_draining_after_leader_exit(
     ],
 )
 def test_supervise_process_uses_kqueue_when_waitid_is_unavailable(
-    monkeypatch, process_os, cancelled, expected
+    monkeypatch,
+    process_os,
+    cancelled,
+    expected,
 ):
     """The kqueue fallback honors the same deadline and cancellation outcomes as waitid."""
     from loop.utils import process as process_utils
@@ -1172,7 +1209,8 @@ def test_supervise_process_uses_kqueue_when_waitid_is_unavailable(
 
 
 def test_supervise_process_fails_closed_without_a_non_reaping_posix_observer(
-    monkeypatch, process_os
+    monkeypatch,
+    process_os,
 ):
     """An unsupported POSIX host never falls back to reaping before group cleanup."""
     from loop.utils import process as process_utils
@@ -1193,7 +1231,9 @@ def test_supervise_process_fails_closed_without_a_non_reaping_posix_observer(
 
 @pytest.mark.parametrize("lookup_error", [False, True])
 def test_supervise_process_completes_through_kqueue_exit_or_vanished_child(
-    monkeypatch, process_os, lookup_error
+    monkeypatch,
+    process_os,
+    lookup_error,
 ):
     """The macOS observer accepts a queued exit event or an already exited child."""
     from loop.utils import process as process_utils
@@ -1280,7 +1320,8 @@ def test_supervise_process_polls_waitid_without_reaping_before_exit(monkeypatch,
 
 
 @pytest.mark.parametrize(
-    "case", ["ready", "cancel", "expired", "unavailable", "reaped", "unconfirmed", "fallback"]
+    "case",
+    ["ready", "cancel", "expired", "unavailable", "reaped", "unconfirmed", "fallback"],
 )
 def test_supervise_process_uses_a_non_reaping_exit_descriptor(monkeypatch, process_os, case):
     """Use event-driven child exit and close the descriptor before group cleanup and reaping."""
@@ -1330,7 +1371,10 @@ def test_supervise_process_uses_a_non_reaping_exit_descriptor(monkeypatch, proce
         child.wait.assert_not_called()
     else:
         capture = supervise_process(
-            child, 10 if case == "expired" else 11, terminate=cleanup, cancel_event=cancellation
+            child,
+            10 if case == "expired" else 11,
+            terminate=cleanup,
+            cancel_event=cancellation,
         )
         assert capture.status is {
             "expired": ProcessCaptureStatus.TIMED_OUT,
@@ -1399,7 +1443,8 @@ def test_supervise_process_captures_buffered_output_after_termination(failure, s
 
 
 def test_supervise_process_drains_queued_output_before_descendant_pipe_closes(
-    monkeypatch, process_os
+    monkeypatch,
+    process_os,
 ):
     """A timeout retains queued pipe data before the signaled writer reaches EOF."""
     monkeypatch.setattr("loop.utils.process.time.monotonic", lambda: 101.0)
@@ -1430,7 +1475,11 @@ def test_supervise_process_drains_queued_output_before_descendant_pipe_closes(
         return thread
 
     result = supervise_process(
-        process, 100, stdout_limit=5, terminate=terminate, thread_factory=thread_factory
+        process,
+        100,
+        stdout_limit=5,
+        terminate=terminate,
+        thread_factory=thread_factory,
     )
 
     assert result.status is ProcessCaptureStatus.TIMED_OUT

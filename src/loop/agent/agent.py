@@ -155,7 +155,8 @@ class Agent:
             self.instructions,
             content=(
                 self.instructions.content.replace("{{name}}", escape(self.name.strip())).replace(
-                    "{{description}}", description
+                    "{{description}}",
+                    description,
                 )
             ),
         )

@@ -189,7 +189,7 @@ def supervise_payload(
     try:
         group = admission_group(config)
         original = group.lstat()
-    except (OSError, ValueError):
+    except OSError, ValueError:
         supervise_process(process, time.monotonic())
         raise
     stopped, cancelled, failed = threading.Event(), threading.Event(), threading.Event()
@@ -349,7 +349,7 @@ def supervise_payload(
                 if mask & disconnected:
                     cancelled.set()
                     return
-        except (OSError, TimeoutError, ValueError):
+        except OSError, TimeoutError, ValueError:
             failed.set()
             cancelled.set()
 

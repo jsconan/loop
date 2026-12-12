@@ -14,7 +14,9 @@ def _filter_count():
     """Read the kernel's current count of inherited seccomp filters."""
     status = Path("/proc/self/status").read_text(encoding="utf-8")
     return int(
-        next(line.split()[1] for line in status.splitlines() if line.startswith("Seccomp_filters:"))
+        next(
+            line.split()[1] for line in status.splitlines() if line.startswith("Seccomp_filters:")
+        ),
     )
 
 
@@ -162,7 +164,7 @@ def _adversarial_checks(workspace, bwrap):
     if mount_errno == 0:
         raise RuntimeError("Outer sandbox unexpectedly permitted an inner mount")
     remount_errno = attempt(
-        lambda: libc.mount(None, os.fsencode(workspace), None, 32 | 4096 | 1, None)
+        lambda: libc.mount(None, os.fsencode(workspace), None, 32 | 4096 | 1, None),
     )  # MS_REMOUNT | MS_BIND | MS_RDONLY
     if remount_errno == 0:
         raise RuntimeError("Outer sandbox unexpectedly permitted remounting the workspace")

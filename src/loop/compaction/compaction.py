@@ -346,14 +346,17 @@ class ContextCompaction:
         available = capacity - backend.generation_reserve(capacity)
         baseline = [window.baseline_item(rebuilt=True)] if window.layout != "leading" else []
         overhead = estimate_context(
-            baseline, instructions=window.leading_instructions(rebuilt=True), tools=window.tools
+            baseline,
+            instructions=window.leading_instructions(rebuilt=True),
+            tools=window.tools,
         )
         overhead += self._context.rebuild_guidance_tokens(window)
         retain_budget = available - overhead
         if retain_budget < 0:
             raise CompactionLimitError("Instructions and tools exceed the available context limit.")
         candidates = RetainedContext.candidates(
-            session, retain_budget - min(_SUMMARY_RESERVE, retain_budget // 4)
+            session,
+            retain_budget - min(_SUMMARY_RESERVE, retain_budget // 4),
         )
         previous_coverage = (
             previous.coverage if previous is not None and previous.id == checkpoint_id else None
@@ -427,7 +430,9 @@ class ContextCompaction:
             return self._portable(attempt)
         hydrated = self._session_manager.hydrate_context(middle)
         result = attempt.backend.compact(
-            hydrated, model=attempt.window.model, prefix=attempt.has_prefix
+            hydrated,
+            model=attempt.window.model,
+            prefix=attempt.has_prefix,
         )
         if result is None and attempt.previous_items:
             return self._portable(attempt)
@@ -442,7 +447,9 @@ class ContextCompaction:
             return await self._portable_async(attempt)
         hydrated = await self._session_manager.hydrate_context_async(middle)
         result = await attempt.backend.compact_async(
-            hydrated, model=attempt.window.model, prefix=attempt.has_prefix
+            hydrated,
+            model=attempt.window.model,
+            prefix=attempt.has_prefix,
         )
         if result is None and attempt.previous_items:
             return await self._portable_async(attempt)
@@ -479,7 +486,9 @@ class ContextCompaction:
             context = self._portable_input(result.items, batch, attempt.summary_budget)
             model_input = await self._session_manager.hydrate_context_async(context)
             result = await attempt.backend.compact_async(
-                model_input, model=attempt.window.model, native=False
+                model_input,
+                model=attempt.window.model,
+                native=False,
             )
             if result is None or not result.items:
                 return None
@@ -508,8 +517,8 @@ class ContextCompaction:
         reasoning = self._context.reasoning_configuration(attempt.window)
         context = attempt.backend.prepare_context(
             self._session_manager.hydrate_context(
-                self._rebuilt_items(attempt, result, reasoning[1])
-            )
+                self._rebuilt_items(attempt, result, reasoning[1]),
+            ),
         )
         tokens = attempt.backend.count_generation(
             context,
@@ -538,7 +547,7 @@ class ContextCompaction:
             return None
         reasoning = self._context.reasoning_configuration(attempt.window)
         hydrated = await self._session_manager.hydrate_context_async(
-            self._rebuilt_items(attempt, result, reasoning[1])
+            self._rebuilt_items(attempt, result, reasoning[1]),
         )
         context = attempt.backend.prepare_context(hydrated)
         tokens = await attempt.backend.count_generation_async(
@@ -584,7 +593,7 @@ class ContextCompaction:
             or self._context.rebuild_guidance_tokens(window) != fit.guidance
         ):
             raise ModelWindowConflictError(
-                "The captured generation budget changed during compaction."
+                "The captured generation budget changed during compaction.",
             )
 
     def _rebuilt_items(
@@ -626,9 +635,9 @@ class ContextCompaction:
             coverage=attempt.retained.coverage.model_copy(
                 update={
                     "preserve_reasoning": bool(
-                        attempt.native_tail is not None and self._native_result(result)
-                    )
-                }
+                        attempt.native_tail is not None and self._native_result(result),
+                    ),
+                },
             ),
             instructions=InstructionSnapshot(
                 working_directory=str(snapshot.working_directory or self._working_directory),
@@ -654,13 +663,15 @@ class ContextCompaction:
             input_tokens_after=checkpoint.input_tokens_after,
         )
         self._interaction.info(
-            f"Compacted session context to an estimated {checkpoint.input_tokens_after:,} tokens."
+            f"Compacted session context to an estimated {checkpoint.input_tokens_after:,} tokens.",
         )
 
     def _empty_result(self) -> bool:
         """Report an empty result without replacing the previous checkpoint."""
         telemetry_error(
-            "compaction.failed", error_type="compaction.empty_result", component="compaction"
+            "compaction.failed",
+            error_type="compaction.empty_result",
+            component="compaction",
         )
         self._interaction.warning("The selected backend did not produce compacted context.")
         return False
@@ -679,6 +690,6 @@ class ContextCompaction:
     def _stale(self) -> bool:
         """Keep the current window when the rebuild lost its captured state."""
         self._interaction.warning(
-            "The session or its instruction sources changed during compaction."
+            "The session or its instruction sources changed during compaction.",
         )
         return False

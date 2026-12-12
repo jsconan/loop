@@ -77,7 +77,12 @@ def test_clock_defaults_and_nullable_schema(monkeypatch, selector, asynchronous)
     ],
 )
 def test_clock_converts_one_instant_and_leaves_its_default(
-    monkeypatch, hour, selector, wall_time, offset, zone
+    monkeypatch,
+    hour,
+    selector,
+    wall_time,
+    offset,
+    zone,
 ):
     """Explicit zones preserve the instant and leave the following default invocation unchanged."""
     calls = []
@@ -105,7 +110,8 @@ def test_clock_accepts_an_unambiguous_timezone_alias(monkeypatch):
     lookup = Mock(return_value=ZoneInfo("Asia/Shanghai"))
     monkeypatch.setattr("loop.utils.dates.ZoneInfo", lookup)
     monkeypatch.setattr(
-        "loop.tools.dates.utc_now", lambda: datetime(2026, 10, 25, 0, 30, tzinfo=UTC)
+        "loop.tools.dates.utc_now",
+        lambda: datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
     )
     registry = ToolRegistry([get_current_datetime])
 
@@ -117,7 +123,8 @@ def test_clock_accepts_an_unambiguous_timezone_alias(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "selector", ["CST", "EST", "MST", "CET", "No/Such_Zone", "UTC+3", "+5:45", "+01:60", "+24:00"]
+    "selector",
+    ["CST", "EST", "MST", "CET", "No/Such_Zone", "UTC+3", "+5:45", "+01:60", "+24:00"],
 )
 def test_clock_reports_correctable_selector_errors(selector):
     """Invalid names, abbreviations and offsets produce model-readable argument errors."""
@@ -136,7 +143,7 @@ def test_clock_command_reports_a_structured_selector_error():
     registry = ToolRegistry([get_current_datetime])
 
     result = json.loads(
-        registry.command("get_current_datetime", ["timezone=Europe/Belvius"]).output
+        registry.command("get_current_datetime", ["timezone=Europe/Belvius"]).output,
     )
 
     assert result["ok"] is False

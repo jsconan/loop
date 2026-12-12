@@ -42,12 +42,12 @@ def test_migration_coordinates_owned_importers_and_copies_policy(tmp_path) -> No
             "event_sequence INTEGER NOT NULL,"
             "trace_id TEXT,span_id TEXT,parent_span_id TEXT,attributes TEXT NOT NULL,"
             "payload_id INTEGER,"
-            "payload_sha256 TEXT,schema_version INTEGER NOT NULL)"
+            "payload_sha256 TEXT,schema_version INTEGER NOT NULL)",
         )
         connection.execute(
             "INSERT INTO telemetry_records VALUES "
             "('record',1,1,'activity','legacy','info',NULL,NULL,NULL,1,"
-            "NULL,NULL,NULL,'{}',NULL,NULL,1)"
+            "NULL,NULL,NULL,'{}',NULL,NULL,1)",
         )
     (legacy / "permissions.yaml").write_text("version: 2\n", encoding="utf-8")
     (legacy / "permissions-audit.jsonl").write_text(
@@ -67,11 +67,11 @@ def test_migration_coordinates_owned_importers_and_copies_policy(tmp_path) -> No
         assert connection.execute("SELECT value FROM records").fetchone() == ("preserved",)
     with closing(sqlite3.connect(paths.telemetry)) as connection:
         assert connection.execute(
-            "SELECT record_id, workspace_id FROM telemetry_records"
+            "SELECT record_id, workspace_id FROM telemetry_records",
         ).fetchall() == [("record", "id")]
     with closing(sqlite3.connect(paths.permissions_audit)) as connection:
         assert connection.execute(
-            "SELECT record_id, workspace_id FROM permission_audit_records"
+            "SELECT record_id, workspace_id FROM permission_audit_records",
         ).fetchall() == [("audit", "id")]
     assert workspace_paths.permissions.read_text(encoding="utf-8") == "version: 2\n"
     imported_log = json.loads(paths.operational_log.read_text(encoding="utf-8"))
@@ -136,7 +136,7 @@ def test_checkout_policy_migration_cannot_enable_host_services(tmp_path, marker)
             **ordinary,
             "backend_options": ["account_lookup"],
             "command_backend_options": {"1" * 64: ["process_pools"]},
-        }
+        },
     )
     source.write_text(original)
     ApplicationMigration(workspace, paths, central).run()
@@ -221,7 +221,8 @@ def test_migration_marks_only_a_complete_import_and_retries_after_failure(tmp_pa
 
 
 def test_migration_skips_absent_sources_completed_directories_and_marker_failures(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ) -> None:
     """Migration needs no state and does not let an unwritable marker block imported data."""
     project = tmp_path / "project"

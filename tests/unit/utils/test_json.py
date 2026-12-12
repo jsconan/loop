@@ -27,7 +27,7 @@ def test_json_encode_writes_encoded_value_to_stream():
 def test_unique_json_preserves_values_and_nested_objects():
     """Ordinary JSON retains exact bool/int/null and nested object values."""
     assert load_unique_json('{"a": [true, 1, null, {"b": 2}]}', duplicate_message="duplicate") == {
-        "a": [True, 1, None, {"b": 2}]
+        "a": [True, 1, None, {"b": 2}],
     }
 
 

@@ -57,7 +57,9 @@ def test_manager_registers_explicit_discovered_and_configured_commands():
     manager = CommandManager(
         (
             CommandRegistration(
-                explicit.function, name=explicit.name, description=explicit.description
+                explicit.function,
+                name=explicit.name,
+                description=explicit.description,
             ),
             discovered,
             configured,
@@ -212,7 +214,7 @@ def test_command_capabilities_are_inherited_and_can_be_overridden():
         CommandRegistration(
             configured,
             capabilities=frozenset({CommandCapability.CONTEXT_UPDATE}),
-        )
+        ),
     )
     manager.register(CommandRegistration(configured, name="serialized"))
 
@@ -275,7 +277,7 @@ def test_capabilities_filter_dispatch_and_consume_inactive_commands(marker):
         CommandRegistration(
             immediate,
             capabilities=frozenset({CommandCapability.CONTEXT_UPDATE}),
-        )
+        ),
     )
     manager.register(idle_only)
     manager.set_capability_provider(
@@ -286,8 +288,8 @@ def test_capabilities_filter_dispatch_and_consume_inactive_commands(marker):
                 CommandCapability.CONVERSATION_ACTIVE,
                 CommandCapability.CONVERSATION_CONTROL,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
 
     assert manager.handle_user_command(f"{marker}idle_only") is True
@@ -296,7 +298,7 @@ def test_capabilities_filter_dispatch_and_consume_inactive_commands(marker):
     assert calls == ["immediate"]
     interaction.warning.assert_called_once_with(
         f"Command '{marker}idle_only' is unavailable in the current conversation state. "
-        f"Type {marker}help to see commands that can run now."
+        f"Type {marker}help to see commands that can run now.",
     )
     assert interaction.report.call_args.args[0].detail == (
         f"Unknown command '{marker}missing'. Type {marker}help for available commands."
@@ -320,7 +322,7 @@ def test_help_and_completion_share_context_capability_filtering(marker):
         CommandRegistration(
             readable,
             capabilities=frozenset({CommandCapability.CONTEXT_READ}),
-        )
+        ),
     )
     manager.set_capability_provider(lambda: frozenset({CommandCapability.CONTEXT_READ}))
 
@@ -420,7 +422,7 @@ def test_register_rejects_invalid_command_names(marker, name):
                 declared_command(name).function,
                 name=name,
                 description="Test command.",
-            )
+            ),
         )
 
 
@@ -429,22 +431,26 @@ def test_register_rejects_duplicates_and_allows_registration_metadata_overrides(
     manager = CommandManager()
     manager.register(
         CommandRegistration(
-            declared_command("test").function, name="test", description="Test command."
-        )
+            declared_command("test").function,
+            name="test",
+            description="Test command.",
+        ),
     )
 
     with pytest.raises(ValueError, match="already registered"):
         manager.register(
             CommandRegistration(
-                declared_command("test").function, name="test", description="Test command."
-            )
+                declared_command("test").function,
+                name="test",
+                description="Test command.",
+            ),
         )
     manager.register(
         CommandRegistration(
             declared_command().function,
             name="renamed",
             description="Test command.",
-        )
+        ),
     )
 
     def configured() -> None:
@@ -593,7 +599,9 @@ def test_sync_blocking_operation_reuses_existing_worker_and_releases_failed_admi
 
     with monkeypatch.context() as scoped:
         scoped.setattr(
-            module.ThreadPoolExecutor, "submit", Mock(side_effect=RuntimeError("submit"))
+            module.ThreadPoolExecutor,
+            "submit",
+            Mock(side_effect=RuntimeError("submit")),
         )
         with pytest.raises(RuntimeError, match="submit"):
             manager.run_blocking(lambda: None)
@@ -1147,7 +1155,7 @@ def test_handle_user_command_reports_invalid_and_unknown_commands(marker):
 
     assert manager.handle_user_command(f"{marker}pair invalid") is True
     assert interaction.report.call_args.args[0].detail.startswith(
-        f"Invalid arguments for command '{marker}pair'"
+        f"Invalid arguments for command '{marker}pair'",
     )
     assert manager.handle_user_command(f"{marker}pair unknown=1") is True
     assert "Unknown parameter 'unknown'" in interaction.report.call_args.args[0].detail

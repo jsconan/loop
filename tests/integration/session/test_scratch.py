@@ -157,7 +157,8 @@ with manager.execution():
 
 @pytest.mark.parametrize("owner_method", ["execution", "command_job_storage"])
 def test_native_ownership_serializes_one_session_and_releases_after_owner_death(
-    tmp_path, owner_method
+    tmp_path,
+    owner_method,
 ):
     """Cooperating processes exclude shared-session execution while independent sessions overlap."""
     database = tmp_path / "sessions.db"
@@ -222,7 +223,8 @@ except SessionExecutionConflictError:
 
 @pytest.mark.parametrize("crash", [False, True])
 def test_concurrent_load_preserves_live_confirmation_and_recovers_abandoned_requests(
-    tmp_path, crash
+    tmp_path,
+    crash,
 ):
     """A rejected process cannot revoke live approval; owner death permits one recovery."""
     database = tmp_path / "sessions.db"
@@ -278,13 +280,17 @@ else:
             assert owner.returncode == 0
         assert stdout == stderr == ""
         restored = SessionManager(
-            interaction=Mock(spec=Interaction), session=session_id, session_store=store
+            interaction=Mock(spec=Interaction),
+            session=session_id,
+            session_store=store,
         )
         assert restored.session.pending_interactions == ()
         assert restored.session.events[-1].outcome == ("revoked" if crash else "answered")
         revision = restored.session.revision
         reopened = SessionManager(
-            interaction=Mock(spec=Interaction), session=session_id, session_store=store
+            interaction=Mock(spec=Interaction),
+            session=session_id,
+            session_store=store,
         )
         assert reopened.session.revision == revision
         assert sum(event.type == "interaction_settled" for event in reopened.session.events) == 1
@@ -298,7 +304,8 @@ else:
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    "outcome", ["answer", "reject", "cancel", "crash", "failure", "registration-stop"]
+    "outcome",
+    ["answer", "reject", "cancel", "crash", "failure", "registration-stop"],
 )
 def test_idle_export_confirmation_excludes_concurrent_recovery(tmp_path, mode, outcome):
     """Idle export confirmations retain ownership through answer, cancellation, or owner death."""
@@ -425,7 +432,9 @@ else:
         assert stdout == ("settlement failed\n" if outcome == "failure" else "")
         assert stderr == ""
         restored = SessionManager(
-            interaction=Mock(spec=Interaction), session=session_id, session_store=store
+            interaction=Mock(spec=Interaction),
+            session=session_id,
+            session_store=store,
         )
         expected = (
             "revoked"
@@ -437,7 +446,9 @@ else:
         assert sum(event.type == "interaction_settled" for event in restored.session.events) == 1
         revision = restored.session.revision
         reopened = SessionManager(
-            interaction=Mock(spec=Interaction), session=session_id, session_store=store
+            interaction=Mock(spec=Interaction),
+            session=session_id,
+            session_store=store,
         )
         assert reopened.session.revision == revision
         with reopened.execution():
@@ -455,7 +466,9 @@ else:
 @pytest.mark.parametrize("selection", [False, True])
 @pytest.mark.parametrize("late_value", [False, True])
 def test_requester_cancellation_retains_ownership_through_revocation(
-    tmp_path, selection, late_value
+    tmp_path,
+    selection,
+    late_value,
 ):
     """A cancelled owner closes its prompt and retains native exclusion until revocation commits."""
     database = tmp_path / "sessions.db"
@@ -522,7 +535,9 @@ asyncio.run(main())
         snapshot = store.load(session_id).serialize()
         with pytest.raises(SessionExecutionConflictError):
             SessionManager(
-                interaction=Mock(spec=Interaction), session=session_id, session_store=store
+                interaction=Mock(spec=Interaction),
+                session=session_id,
+                session_store=store,
             )
         owner.stdin.write("cancel\n")
         owner.stdin.flush()
@@ -530,13 +545,17 @@ asyncio.run(main())
         assert store.load(session_id).serialize() == snapshot
         with pytest.raises(SessionExecutionConflictError):
             SessionManager(
-                interaction=Mock(spec=Interaction), session=session_id, session_store=store
+                interaction=Mock(spec=Interaction),
+                session=session_id,
+                session_store=store,
             )
         stdout, stderr = owner.communicate("commit\n")
         assert owner.returncode == 0, stderr
         assert stdout == "done\n" and stderr == ""
         restored = SessionManager(
-            interaction=Mock(spec=Interaction), session=session_id, session_store=store
+            interaction=Mock(spec=Interaction),
+            session=session_id,
+            session_store=store,
         )
         assert restored.session.pending_interactions == ()
         assert restored.session.events[-1].outcome == "revoked"
@@ -565,7 +584,7 @@ def test_busy_database_admission_does_not_block_an_independent_store(tmp_path, m
         """Observe the actual writer-lock request before SQLite waits for the owned writer."""
         connection = connect(*args, **kwargs)
         connection.set_trace_callback(
-            lambda statement: waiting.set() if statement == "BEGIN IMMEDIATE" else None
+            lambda statement: waiting.set() if statement == "BEGIN IMMEDIATE" else None,
         )
         return connection
 
@@ -614,7 +633,8 @@ def test_ownership_descriptor_closes_on_exec(tmp_path):
 
 
 def test_native_commands_file_tools_and_sqlite_survive_independent_resume(
-    tmp_path, native_directory
+    tmp_path,
+    native_directory,
 ):
     """A new harness process reads and edits command-created bytes and retains SQLite state."""
     if sys.platform == "linux":

@@ -244,7 +244,7 @@ class ConversationCommands:
             CommandRegistration(
                 self.status,
                 capabilities=frozenset(
-                    {CommandCapability.CONVERSATION_ACTIVE, CommandCapability.CONTEXT_READ}
+                    {CommandCapability.CONVERSATION_ACTIVE, CommandCapability.CONTEXT_READ},
                 ),
             ),
             CommandRegistration(
@@ -279,7 +279,7 @@ class ConversationCommands:
         """
         if self._control.request_interrupt():
             context.interaction.info(
-                "Interrupt requested; waiting for the active operation to settle..."
+                "Interrupt requested; waiting for the active operation to settle...",
             )
         else:
             context.interaction.warning("No agent run is active.")
@@ -303,7 +303,7 @@ class ConversationCommands:
         """
         if self._control.request_stop_run():
             context.interaction.info(
-                f"Run stop requested. Use {context.marker}continue to resume it later."
+                f"Run stop requested. Use {context.marker}continue to resume it later.",
             )
         else:
             context.interaction.warning("No agent run is active.")
@@ -365,7 +365,7 @@ class ConversationCommands:
                 context.interaction.warning("No pending message to steer")
             elif outcome is PendingInputPriorityOutcome.INTERRUPTED:
                 context.interaction.info(
-                    "Interrupt requested; waiting for the active operation to settle..."
+                    "Interrupt requested; waiting for the active operation to settle...",
                 )
             else:
                 context.interaction.info("Newest pending message set to steering priority.")
@@ -378,7 +378,7 @@ class ConversationCommands:
             context.interaction.warning("No agent run is active.")
         elif outcome is SteeringOutcome.INTERRUPTED:
             context.interaction.info(
-                "Interrupt requested; waiting for the active operation to settle..."
+                "Interrupt requested; waiting for the active operation to settle...",
             )
         elif outcome is SteeringOutcome.QUEUED:
             context.interaction.info("Steering input accepted for the next run.")
@@ -425,7 +425,7 @@ class ConversationCommands:
         """
         if await self._control.edit_latest_async():
             context.interaction.info(
-                "Editing the message. Press Enter to save or Ctrl+C to cancel."
+                "Editing the message. Press Enter to save or Ctrl+C to cancel.",
             )
         else:
             context.interaction.warning("No message to edit.")
@@ -453,13 +453,13 @@ class ConversationCommands:
                     title="Could not recall the message",
                     detail="The message could not be recalled from the active session.",
                     operation="recall",
-                )
+                ),
             ) from error
         if outcome is MessageRecallOutcome.NO_MESSAGE:
             context.interaction.warning("No message to recall.")
         elif outcome is MessageRecallOutcome.REWOUND:
             context.interaction.info(
-                "Message recalled and moved to the editor. Files and tool effects remain."
+                "Message recalled and moved to the editor. Files and tool effects remain.",
             )
         else:
             context.interaction.info("Pending message moved to the editor.")
@@ -510,7 +510,7 @@ class ConversationRecoveryCommands:
             return
         if await self._control.recover_pending_async():
             context.interaction.warning(
-                f"Recovery remains pending. Use {context.marker}retry to try again."
+                f"Recovery remains pending. Use {context.marker}retry to try again.",
             )
         else:
             context.interaction.info("Run continued.")
@@ -529,7 +529,7 @@ class ConversationRecoveryCommands:
             return
         if await self._control.recover_pending_async(retry=True):
             context.interaction.warning(
-                f"Recovery remains pending. Use {context.marker}retry to try again."
+                f"Recovery remains pending. Use {context.marker}retry to try again.",
             )
         else:
             context.interaction.info("Recovery completed.")

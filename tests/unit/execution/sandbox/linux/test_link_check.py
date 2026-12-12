@@ -60,7 +60,9 @@ def test_link_batch_verifier_checks_exact_names_and_nanos(monkeypatch, case):
         return errno.ESTALE if case == "stale" else 0
 
     monkeypatch.setattr(
-        link_check.ctypes, "CDLL", lambda _path: SimpleNamespace(loop_verify_link_states=native)
+        link_check.ctypes,
+        "CDLL",
+        lambda _path: SimpleNamespace(loop_verify_link_states=native),
     )
     if case == "thread-refused":
         monkeypatch.setattr(link_check, "ThreadPoolExecutor", Mock(side_effect=RuntimeError))

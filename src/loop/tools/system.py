@@ -45,14 +45,14 @@ def resolve_executable(
             description=f"One executable name or up to {constants.MAX_COMMAND_PATH_COUNT} "
             "names to check on the host PATH without running them. A default_read result "
             "is ready to use. Pass a returned grant_reference to run_command to bind the "
-            "selected system alias or external installation."
+            "selected system alias or external installation.",
         ),
     ],
     cwd: Annotated[
         str,
         VirtualPath.METADATA_KEY,
         Field(
-            description="Workspace working directory used to resolve relative host PATH entries."
+            description="Workspace working directory used to resolve relative host PATH entries.",
         ),
     ] = ".",
 ) -> dict | Problem:
@@ -83,10 +83,10 @@ def _command_plan(arguments: dict[str, object]) -> OperationPlan:
         if origins and arguments.get("network"):
             raise ValueError(
                 "For exact HTTP(S) destinations, keep egress_origins and set network=false. "
-                "network=true requests general access."
+                "network=true requests general access.",
             )
         normalized["egress_origins"] = list(
-            dict.fromkeys(normalize_egress_origin(origin) for origin in origins)
+            dict.fromkeys(normalize_egress_origin(origin) for origin in origins),
         )
     return OperationPlan(
         arguments=normalized,
@@ -227,7 +227,9 @@ def _run_command_definition(
 
 
 def _poll_command_job_definition(
-    definition: ToolDefinition, settings: ToolRuntimeSettings, _services: tuple[str, ...]
+    definition: ToolDefinition,
+    settings: ToolRuntimeSettings,
+    _services: tuple[str, ...],
 ) -> ToolDefinition:
     """Include active poll-wait and whole-command durations in the schema."""
     return _configure_wait_definition(
@@ -349,7 +351,7 @@ def run_command(
         VirtualPath.METADATA_KEY,
         Field(
             description=f"Workspace directory using {VirtualPath.WORKSPACE}/...; "
-            "defaults to the workspace root. Shell source is passed unchanged."
+            "defaults to the workspace root. Shell source is passed unchanged.",
         ),
     ] = ".",
     read_roots: Annotated[
@@ -362,7 +364,7 @@ def run_command(
             "use resolve_executable and executable_grant when it cannot be identified. "
             "Unused PATH entries grant lookup metadata only; a safe executable named directly "
             "may receive access to that exact file without its neighbors. "
-            "When no extra read roots are needed, use JSON null (unquoted)."
+            "When no extra read roots are needed, use JSON null (unquoted).",
         ),
         BeforeValidator(_command_path_roots),
     ] = None,
@@ -386,7 +388,7 @@ def run_command(
             "parent directory already exists. Each path covers one known fixed filename. "
             "Use private scratch or a dedicated directory in write_roots for outputs with "
             "generated names, siblings, temporary files or caches. Use JSON null (unquoted) "
-            "for no exact file writes."
+            "for no exact file writes.",
         ),
         BeforeValidator(normalize_optional_null),
     ] = None,
@@ -395,7 +397,7 @@ def run_command(
         Field(
             description="For an already readable tool, use JSON null (unquoted). An external "
             "tool lookup can return a grant_reference. Copy its exact value here only when "
-            "the requested installation needs it."
+            "the requested installation needs it.",
         ),
         BeforeValidator(normalize_optional_null),
     ] = None,
@@ -404,14 +406,14 @@ def run_command(
         Field(
             description="Request general network access only when the effective private-network "
             "limit is disabled and network origins include '*'. The native general grant is not "
-            "destination-scoped and can reach private host services."
+            "destination-scoped and can reach private host services.",
         ),
     ] = False,
     runtime_services: Annotated[
         list[str] | None,
         Field(
             description="Include known runtime dependencies in the initial command review "
-            "when the command needs them. Use JSON null (unquoted) for ordinary execution."
+            "when the command needs them. Use JSON null (unquoted) for ordinary execution.",
         ),
         BeforeValidator(normalize_optional_null),
     ] = None,
@@ -432,7 +434,7 @@ def run_command(
         bool,
         Field(
             description="Request private local communication for this attempt. Defaults off. "
-            "This does not publish a host port or grant outbound IP access."
+            "This does not publish a host port or grant outbound IP access.",
         ),
     ] = False,
     egress_origins: Annotated[
@@ -442,7 +444,7 @@ def run_command(
             "Keep network=false for this scope. "
             "Each new connection is checked against hard limits and the approved scope; "
             "unsupported clients fail closed without a host retry. "
-            "Pass a list of origins when needed; otherwise use JSON null (unquoted)."
+            "Pass a list of origins when needed; otherwise use JSON null (unquoted).",
         ),
         BeforeValidator(normalize_optional_null),
     ] = None,
@@ -451,7 +453,7 @@ def run_command(
         Field(
             description="Control Git metadata write scope. Use JSON null (unquoted) to present "
             "recognized metadata changes for fresh approval. Use true for opaque Git "
-            "invocations or repository creation. Use false to suppress the metadata grant."
+            "invocations or repository creation. Use false to suppress the metadata grant.",
         ),
         BeforeValidator(normalize_null_spelling),
     ] = None,
@@ -488,7 +490,7 @@ def run_command(
             description="Open one owned sandboxed pseudo-terminal and return its handle after "
             "approval. Use poll_command_job and its output cursors for the same process; use "
             "read_command_output for more output pages and control_command_terminal for input. "
-            "Cannot combine with egress_origins."
+            "Cannot combine with egress_origins.",
         ),
     ] = False,
 ) -> dict | Problem:
@@ -600,7 +602,7 @@ def poll_command_job(
         Field(
             description="Use the stdout_cursor in next_tool_call.arguments to continue reading. "
             "Use JSON null (unquoted) to read from the beginning. An invalid cursor restarts there "
-            "and returns a cursor error."
+            "and returns a cursor error.",
         ),
     ] = None,
     stderr_cursor: Annotated[
@@ -609,7 +611,7 @@ def poll_command_job(
         Field(
             description="Use the stderr_cursor in next_tool_call.arguments to continue reading. "
             "Use JSON null (unquoted) to read from the beginning. An invalid cursor restarts there "
-            "and returns a cursor error."
+            "and returns a cursor error.",
         ),
     ] = None,
 ) -> dict | Problem:
@@ -648,7 +650,7 @@ def read_command_output(
         BeforeValidator(normalize_optional_null),
         Field(
             description="Opaque continuation cursor. Use JSON null (unquoted) or an empty string "
-            "for the start of the stream."
+            "for the start of the stream.",
         ),
     ] = None,
     max_bytes: Annotated[
@@ -705,7 +707,7 @@ def control_command_terminal(
         Literal["write", "resize", "eof", "interrupt", "close"],
         Field(
             description="Terminal action for the same owned process. "
-            "Write needs content; resize needs rows and columns."
+            "Write needs content; resize needs rows and columns.",
         ),
     ],
     content: Annotated[
@@ -746,5 +748,10 @@ def control_command_terminal(
             operation=context.tool_name,
         )
     return context.execution_service.control_command_terminal(
-        context, handle, action, content, rows, columns
+        context,
+        handle,
+        action,
+        content,
+        rows,
+        columns,
     )

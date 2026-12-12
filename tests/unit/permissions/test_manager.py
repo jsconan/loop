@@ -120,7 +120,7 @@ def test_open_read_file_rechecks_aliases_and_scope_after_open(tmp_path, monkeypa
         else:
             policy.write_text(
                 PermissionConfiguration(
-                    limits=PolicyLimits(hard_denied_paths=(str(source),))
+                    limits=PolicyLimits(hard_denied_paths=(str(source),)),
                 ).model_dump_json(),
                 encoding="utf-8",
             )
@@ -140,7 +140,7 @@ def test_open_read_file_rechecks_aliases_and_scope_after_open(tmp_path, monkeypa
                     name: original_time if name == "st_ctime_ns" else getattr(result, name)
                     for name in dir(result)
                     if name.startswith("st_")
-                }
+                },
             )
 
         monkeypatch.setattr(os, "fstat", unchanged_time)
@@ -156,7 +156,7 @@ def prompt_scope(message, *, full=False):
     """Read the chosen authority summary from a human approval prompt."""
     prefix = "Full scope: " if full else "Scope: "
     return json.loads(
-        next(line.removeprefix(prefix) for line in message.splitlines() if line.startswith(prefix))
+        next(line.removeprefix(prefix) for line in message.splitlines() if line.startswith(prefix)),
     )
 
 
@@ -178,7 +178,7 @@ def managed_store(
     directory.chmod(0o755)
     identity = "a" * 32
     (directory.parent / "loop.managed.expect.json").write_text(
-        json.dumps({"version": 1, "identity": identity, "minimum_revision": 1})
+        json.dumps({"version": 1, "identity": identity, "minimum_revision": 1}),
     )
     (directory / "managed-policy.json").write_text(
         json.dumps(
@@ -193,8 +193,8 @@ def managed_store(
                 "forbidden_backend_options": list(forbidden_backend_options),
                 "forbid_yolo": forbid_yolo,
                 "hard_denied_paths": hard_denied_paths,
-            }
-        )
+            },
+        ),
     )
     (directory.parent / "loop.managed.expect.json").chmod(0o644)
     (directory / "managed-policy.json").chmod(0o644)
@@ -244,11 +244,16 @@ def test_file_discovery_requires_independent_managed_child_authority(tmp_path, d
     ):
         for candidate in (selected, alias):
             assert not manager.can_inspect_file(
-                candidate, tool_id=tool, action=action, approved_root=FileTarget(path=str(tmp_path))
+                candidate,
+                tool_id=tool,
+                action=action,
+                approved_root=FileTarget(path=str(tmp_path)),
             )
     with pytest.raises(PermissionError, match="Administrator policy"):
         manager.open_read_file(
-            selected, tool_id="search_text", approved_root=FileTarget(path=str(tmp_path))
+            selected,
+            tool_id="search_text",
+            approved_root=FileTarget(path=str(tmp_path)),
         )
 
 
@@ -330,7 +335,8 @@ def test_standalone_execution_retains_scratch_until_all_leases_settle(tmp_path):
 
 
 def test_artifact_staging_is_outside_scratch_and_follows_a_protected_filesystem(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Artifact publication uses only protected storage on the pinned destination device."""
     namespace = tmp_path / "private"
@@ -377,7 +383,7 @@ def test_application_artifacts_keep_general_temporary_write_scope_eligible(tmp_p
             workspace,
             protected_host_roots=(state,),
             artifact_staging_parent=state,
-        )
+        ),
     ) as manager:
         staging = manager.artifact_staging_directory(state.stat().st_dev)
         assert staging.is_relative_to(state)
@@ -649,7 +655,9 @@ def test_managed_denial_and_host_prohibition_override_user_grants(tmp_path, yolo
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("yolo", [False, True])
 def test_managed_fresh_human_rule_never_uses_yolo_or_remembered_approval(
-    tmp_path, asynchronous, yolo
+    tmp_path,
+    asynchronous,
+    yolo,
 ):
     """A managed human requirement permits only one live approval outside YOLO."""
     store = managed_store(
@@ -660,7 +668,10 @@ def test_managed_fresh_human_rule_never_uses_yolo_or_remembered_approval(
     interaction.prompt = Mock(return_value=ApprovalChoice.ONCE)
     interaction.prompt_async = AsyncMock(return_value=ApprovalChoice.ONCE)
     manager = PermissionManager(
-        tmp_path, managed_policy_store=store, interaction=interaction, yolo=yolo
+        tmp_path,
+        managed_policy_store=store,
+        interaction=interaction,
+        yolo=yolo,
     )
     manager.add_rule(
         PermissionRule(decision=Decision.ALLOW, action=Action.SESSION_MUTATE),
@@ -728,7 +739,7 @@ def test_async_sandbox_approval_rechecks_managed_replacement(tmp_path):
         manager.authorize_sandboxed_command_async(
             native_request(tmp_path, network=True, read_roots=()),
             tool_id="run_command",
-        )
+        ),
     )
     interaction.prompt_async.assert_awaited_once()
 
@@ -771,7 +782,7 @@ def test_managed_replacement_denies_until_trusted_reload(tmp_path):
     store.directory.mkdir()
     store.directory.chmod(0o755)
     (store.directory.parent / "loop.managed.expect.json").write_text(
-        json.dumps({"version": 1, "identity": "a" * 32, "minimum_revision": 3})
+        json.dumps({"version": 1, "identity": "a" * 32, "minimum_revision": 3}),
     )
     (store.directory.parent / "loop.managed.expect.json").chmod(0o644)
     policy.write_text("invalid")
@@ -794,7 +805,7 @@ def test_unmanaged_platform_and_nonmanaged_views_remain_available(tmp_path):
     assert status.managed_error is None
     assert (
         manager.evaluate(
-            (operation(Action.SESSION_MUTATE, target=SessionTarget(identifier="item")),)
+            (operation(Action.SESSION_MUTATE, target=SessionTarget(identifier="item")),),
         ).decision
         is Decision.ASK
     )
@@ -846,11 +857,15 @@ def test_yolo_scoped_sandbox_approval_does_not_persist_or_relax_hard_limits(tmp_
         if asynchronous:
             return asyncio.run(
                 manager.authorize_sandboxed_command_async(
-                    request, tool_id="run_command", approved_revision=approved_revision
-                )
+                    request,
+                    tool_id="run_command",
+                    approved_revision=approved_revision,
+                ),
             )
         return manager.authorize_sandboxed_command(
-            request, tool_id="run_command", approved_revision=approved_revision
+            request,
+            tool_id="run_command",
+            approved_revision=approved_revision,
         )
 
     assert authorize() is True
@@ -1016,7 +1031,9 @@ def test_macos_opt_in_requires_scoped_consent_and_rechecks_revocation(tmp_path, 
     interaction.prompt.side_effect = ["details", "session"]
     interaction.prompt_async = AsyncMock(side_effect=["details", "session"])
     manager = PermissionManager(
-        **arguments, bootstrap_pristine_policy=True, interaction=interaction
+        **arguments,
+        bootstrap_pristine_policy=True,
+        interaction=interaction,
     )
     request = native_request(tmp_path, read_roots=(), write_roots=(), backend_options=(name,))
     assert "Workspace opt-in is off" in manager.sandbox_scope_limit(request)
@@ -1052,7 +1069,10 @@ def test_macos_opt_in_requires_scoped_consent_and_rechecks_revocation(tmp_path, 
     assert prompt.call_count == 3
     assert authorize()
     foreign = native_request(
-        tmp_path.parent, read_roots=(), write_roots=(), backend_options=(name,)
+        tmp_path.parent,
+        read_roots=(),
+        write_roots=(),
+        backend_options=(name,),
     )
     assert "only to their enrolled workspace" in manager.sandbox_scope_limit(foreign)
     cancelled = Event()
@@ -1066,7 +1086,8 @@ def test_macos_opt_in_requires_scoped_consent_and_rechecks_revocation(tmp_path, 
 
 
 @pytest.mark.parametrize(
-    "scope", [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER]
+    "scope",
+    [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER],
 )
 def test_disabling_unenrolled_option_revokes_only_its_exact_approvals(tmp_path, scope):
     """Revocation interrupts active use and requires new consent for one workspace option."""
@@ -1085,7 +1106,10 @@ def test_disabling_unenrolled_option_revokes_only_its_exact_approvals(tmp_path, 
         request = prepared(name)
         revisions = []
         assert manager.authorize_sandboxed_command(
-            request, tool_id="run_command", interaction=interaction, approved_revision=revisions
+            request,
+            tool_id="run_command",
+            interaction=interaction,
+            approved_revision=revisions,
         )
         return request, revisions[-1]
 
@@ -1104,14 +1128,18 @@ def test_disabling_unenrolled_option_revokes_only_its_exact_approvals(tmp_path, 
         manager = PermissionManager(**arguments)
         approve("process_pools")
     assert not manager.authorize_sandboxed_command(
-        prepared("account_lookup"), tool_id="run_command", interaction=interaction
+        prepared("account_lookup"),
+        tool_id="run_command",
+        interaction=interaction,
     )
     assert interaction.prompt.call_count == 3
 
 
 @pytest.mark.parametrize("name", ["account_lookup", "process_pools"])
 def test_macos_opt_in_uses_only_enrolled_owner_state_below_managed_ceiling(
-    tmp_path, name, monkeypatch
+    tmp_path,
+    name,
+    monkeypatch,
 ):
     """Legacy inputs cannot grant host services, and each managed prohibition is independent."""
     monkeypatch.setattr("loop.permissions.manager.sandbox_options", lambda: SANDBOX_OPTIONS)
@@ -1131,7 +1159,7 @@ def test_macos_opt_in_uses_only_enrolled_owner_state_below_managed_ceiling(
     assert "Administrator policy prohibits" in restricted.sandbox_option_limit(name)
     attempted = native_request(workspace, read_roots=(), write_roots=(), backend_options=(name,))
     assert "Administrator policy prohibits" in restricted.sandbox_scope_limit(
-        replace(attempted, reviewed_backend_options=(name,))
+        replace(attempted, reviewed_backend_options=(name,)),
     )
     assert restricted.requestable_sandbox_options((name,)) == ()
 
@@ -1190,12 +1218,17 @@ def test_macos_approval_rechecks_owner_revocation_from_another_session(tmp_path,
     arguments, _, _ = durable_policy_inputs(tmp_path)
     interaction = Mock(spec=ConsoleInteraction)
     manager = PermissionManager(
-        **arguments, bootstrap_pristine_policy=True, interaction=interaction
+        **arguments,
+        bootstrap_pristine_policy=True,
+        interaction=interaction,
     )
     manager.set_sandbox_option("process_pools", True)
     other = PermissionManager(**arguments)
     request = native_request(
-        tmp_path, read_roots=(), write_roots=(), backend_options=("process_pools",)
+        tmp_path,
+        read_roots=(),
+        write_roots=(),
+        backend_options=("process_pools",),
     )
     revisions = []
 
@@ -1208,14 +1241,18 @@ def test_macos_approval_rechecks_owner_revocation_from_another_session(tmp_path,
         interaction.prompt_async = AsyncMock(side_effect=revoke_and_approve)
         authorized = asyncio.run(
             manager.authorize_sandboxed_command_async(
-                request, tool_id="run_command", approved_revision=revisions
-            )
+                request,
+                tool_id="run_command",
+                approved_revision=revisions,
+            ),
         )
         interaction.prompt_async.assert_awaited_once()
     else:
         interaction.prompt.side_effect = revoke_and_approve
         authorized = manager.authorize_sandboxed_command(
-            request, tool_id="run_command", approved_revision=revisions
+            request,
+            tool_id="run_command",
+            approved_revision=revisions,
         )
         interaction.prompt.assert_called_once()
     assert not authorized
@@ -1315,7 +1352,7 @@ def test_prepared_workspace_writes_use_the_regular_approval(tmp_path, selection,
     with closing(sqlite3.connect(audit_path)) as connection:
         rows = connection.execute(
             "SELECT payload_json FROM permission_audit_records "
-            "WHERE event_name = 'sandbox.permission_scope' ORDER BY rowid"
+            "WHERE event_name = 'sandbox.permission_scope' ORDER BY rowid",
         ).fetchall()
     (scope,) = [json.loads(row[0]) for row in rows]
     assert scope["attempt_id"] == request.attempt_id
@@ -1358,7 +1395,8 @@ def test_workspace_write_preparation_preserves_narrow_and_denied_scopes(tmp_path
     elif restriction == "read_only":
         (workspace / "existing").mkdir()
         manager.update_sandbox_paths(
-            ApprovalChoice.SESSION, {str(workspace / "existing"): SandboxPathAccess.READ_ONLY}
+            ApprovalChoice.SESSION,
+            {str(workspace / "existing"): SandboxPathAccess.READ_ONLY},
         )
     elif restriction == "nested":
         manager.add_rule(
@@ -1390,14 +1428,20 @@ def test_workspace_write_preparation_preserves_narrow_and_denied_scopes(tmp_path
     ],
 )
 def test_workspace_write_preparation_preserves_automatic_process_scope(
-    tmp_path, source, other_review, by_rule, review_writes
+    tmp_path,
+    source,
+    other_review,
+    by_rule,
+    review_writes,
 ):
     """Keep automatic runs narrow unless the command already needs a human review."""
     manager = PermissionManager(tmp_path)
     if by_rule:
         manager.add_rule(
             PermissionRule(
-                tool="run_command", action=Action.PROCESS_EXECUTE, decision=Decision.ALLOW
+                tool="run_command",
+                action=Action.PROCESS_EXECUTE,
+                decision=Decision.ALLOW,
             ),
             scope=PolicyScope.WORKSPACE,
         )
@@ -1406,7 +1450,10 @@ def test_workspace_write_preparation_preserves_automatic_process_scope(
     request = native_request(tmp_path, source, read_roots=(), write_roots=())
 
     prepared = manager.prepare_sandbox_workspace_writes(
-        request, "run_command", lambda _argv: False, prepared_access=other_review
+        request,
+        "run_command",
+        lambda _argv: False,
+        prepared_access=other_review,
     )
 
     assert bool(prepared.write_roots) is review_writes
@@ -1415,7 +1462,9 @@ def test_workspace_write_preparation_preserves_automatic_process_scope(
 @pytest.mark.parametrize("change", ["policy", "directory"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_prepared_workspace_approval_cannot_remember_changed_authority(
-    tmp_path, change, asynchronous
+    tmp_path,
+    change,
+    asynchronous,
 ):
     """A pending prepared approval cannot persist after a change to its scope."""
     workspace = tmp_path / "project"
@@ -1455,7 +1504,8 @@ def test_prepared_workspace_approval_cannot_remember_changed_authority(
 
 
 def test_prepare_project_and_explicit_resources_obeys_workspace_and_admin_limits(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Only enrolled or requested services are prepared and their full effects remain reviewable."""
     monkeypatch.setattr(manager_module, "sandbox_options", lambda: SANDBOX_OPTIONS)
@@ -1480,7 +1530,9 @@ def test_prepare_project_and_explicit_resources_obeys_workspace_and_admin_limits
     assert manager.prepare_sandbox_options(foreign, options, project=True) is foreign
     with pytest.raises(ValueError, match="current workspace policy"):
         manager.prepare_sandbox_options(
-            replace(explicit, workspace=tmp_path.parent), options, project=True
+            replace(explicit, workspace=tmp_path.parent),
+            options,
+            project=True,
         )
     with pytest.raises(ValueError, match="unavailable"):
         manager.prepare_sandbox_options(explicit, (), project=True)
@@ -1502,7 +1554,9 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     workspace.mkdir()
     arguments, _, _ = durable_policy_inputs(workspace)
     manager = PermissionManager(
-        **arguments, bootstrap_pristine_policy=True, protected_host_roots=(protected,)
+        **arguments,
+        bootstrap_pristine_policy=True,
+        protected_host_roots=(protected,),
     )
     name = "shared_dependencies"
     monkeypatch.setattr(
@@ -1524,7 +1578,11 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     assert "intersects protected application" in manager.sandbox_scope_limit(as_data_root)
     assert manager._sandbox_scope(selected)["hardlink_metadata"] == [str(cache)]
     display = manager._sandbox_permission_message(
-        selected, scratch_roots=set(), findings=(), explicit_ask=True, reason=None
+        selected,
+        scratch_roots=set(),
+        findings=(),
+        explicit_ask=True,
+        reason=None,
     )
     assert "hardlink_metadata" not in prompt_scope(display)
     assert SANDBOX_OPTIONS[name]["notice"] in display
@@ -1538,7 +1596,11 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     assert "differ" in manager.sandbox_scope_limit(unselected)
     assert name not in manager.requestable_sandbox_options((name,))
     assert manager.prepare_sandbox_options(
-        strict, (name,), project=True, infer=infer, saved=True
+        strict,
+        (name,),
+        project=True,
+        infer=infer,
+        saved=True,
     ).hardlink_sources == (cache,)
     assert infer.call_args.args[0].permission_revision == manager.egress_policy_revision()
     assert (
@@ -1562,7 +1624,7 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     manager.classify_limit("readable_roots", LimitClassification.HARD)
     assert manager.prepare_sandbox_options(strict, (name,), project=False, infer=infer) is strict
     assert "readable_roots limit is hard" in manager.sandbox_scope_limit(
-        replace(selected, permission_revision=manager.egress_policy_revision())
+        replace(selected, permission_revision=manager.egress_policy_revision()),
     )
     allowed = cache / "allowed-storage"
     allowed.mkdir()
@@ -1580,7 +1642,7 @@ def test_hardlink_option_requires_selected_host_path_and_regular_read_policy(tmp
     monkeypatch.setattr(manager_module, "hardlink_source_paths", absent_account)
     assert manager.sandbox_access_for_review(selected, "run_command") is None
     assert "account home" in manager.sandbox_scope_limit(
-        replace(selected, permission_revision=manager.egress_policy_revision())
+        replace(selected, permission_revision=manager.egress_policy_revision()),
     )
 
 
@@ -1612,7 +1674,8 @@ def test_temporary_metadata_proposal_respects_hard_limits_and_denials(tmp_path, 
     assert bounded.hardlink_sources == (account,)
     assert manager.update_limit_values("readable_roots", str(temporary), add=True)
     assert manager.update_sandbox_paths(
-        ApprovalChoice.WORKSPACE, {str(temporary): SandboxPathAccess.DENY}
+        ApprovalChoice.WORKSPACE,
+        {str(temporary): SandboxPathAccess.DENY},
     )
     denied = manager.prepare_sandbox_options(request, (name,), project=False, infer=infer)
     assert denied.hardlink_sources == (account,)
@@ -1650,7 +1713,8 @@ def test_workspace_command_writes_require_a_bound_workspace():
 
 
 @pytest.mark.parametrize(
-    "scope", [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER]
+    "scope",
+    [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER],
 )
 def test_sandbox_path_rules_apply_to_later_commands_at_the_selected_lifetime(tmp_path, scope):
     """Read grants are scoped, editable and independent of command approvals."""
@@ -1705,7 +1769,7 @@ def test_path_preset_respects_existing_denials_and_directory_authority(tmp_path,
                 action=Action.FILESYSTEM_READ,
                 resource=str(runtime / "private"),
                 decision=Decision.DENY,
-            )
+            ),
         )
     elif case == "hard-ceiling":
         manager.classify_limit("readable_roots", LimitClassification.HARD)
@@ -1766,7 +1830,9 @@ def test_configured_path_snapshot_requires_process_approval_and_tracks_revocatio
     )
     approved_revision = []
     assert manager.authorize_sandboxed_command(
-        request, tool_id="run_command", approved_revision=approved_revision
+        request,
+        tool_id="run_command",
+        approved_revision=approved_revision,
     )
     assert approved_revision == [revision]
     interaction.prompt.assert_called_once()
@@ -1799,7 +1865,11 @@ def test_command_approval_preserves_independent_read_path_policy(tmp_path):
     interaction.prompt.return_value = "approve"
     manager = PermissionManager(workspace, interaction=interaction)
     request = native_request(
-        workspace, "echo ready", cwd=working, read_roots=(runtime,), write_roots=()
+        workspace,
+        "echo ready",
+        cwd=working,
+        read_roots=(runtime,),
+        write_roots=(),
     )
     assert manager.authorize_sandboxed_command(request, tool_id="run_command")
     assert prompt_scope(interaction.info.call_args.args[0])["read_roots"] == [str(runtime)]
@@ -1819,7 +1889,11 @@ def test_saved_write_access_is_explicit_and_live_grants_can_be_revoked(tmp_path,
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(output): SandboxPathAccess.WRITE})
     roots, revision = manager.sandbox_path_read_roots(
-        workspace, (), (output,), "run_command", requested_writes=(output,)
+        workspace,
+        (),
+        (output,),
+        "run_command",
+        requested_writes=(output,),
     )
     assert roots == (output,)
     request = native_request(
@@ -1838,7 +1912,8 @@ def test_saved_write_access_is_explicit_and_live_grants_can_be_revoked(tmp_path,
             manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(output): None})
         else:
             manager.update_sandbox_paths(
-                ApprovalChoice.SESSION, {str(nested): SandboxPathAccess.READ_ONLY}
+                ApprovalChoice.SESSION,
+                {str(nested): SandboxPathAccess.READ_ONLY},
             )
         assert cancellation.is_set()
 
@@ -1862,10 +1937,11 @@ def test_saved_write_never_supersedes_explicit_operation_policy(tmp_path, decisi
             action=Action.FILESYSTEM_DELETE,
             target=FileTarget(path=str(workspace), recursive=True),
             decision=decision,
-        )
+        ),
     )
     assert not manager.authorize_sandboxed_command(
-        native_request(workspace, "printf data", write_roots=(workspace,)), tool_id="run_command"
+        native_request(workspace, "printf data", write_roots=(workspace,)),
+        tool_id="run_command",
     )
 
 
@@ -1903,7 +1979,8 @@ def test_exact_write_grant_cancellation_and_read_only_precedence(tmp_path):
     manager = PermissionManager(workspace)
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     manager.update_sandbox_paths(
-        ApprovalChoice.SESSION, {str(output): SandboxPathAccess.WRITE_FILE}
+        ApprovalChoice.SESSION,
+        {str(output): SandboxPathAccess.WRITE_FILE},
     )
     request = native_request(
         workspace,
@@ -1921,10 +1998,12 @@ def test_exact_write_grant_cancellation_and_read_only_precedence(tmp_path):
         manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(output): None})
         assert cancellation.is_set()
     manager.update_sandbox_paths(
-        ApprovalChoice.SESSION, {str(output): SandboxPathAccess.WRITE_FILE}
+        ApprovalChoice.SESSION,
+        {str(output): SandboxPathAccess.WRITE_FILE},
     )
     manager.update_sandbox_paths(
-        ApprovalChoice.WORKSPACE, {str(workspace): SandboxPathAccess.READ_ONLY}
+        ApprovalChoice.WORKSPACE,
+        {str(workspace): SandboxPathAccess.READ_ONLY},
     )
     assert "read-only" in manager.sandbox_scope_limit(request)
     assert not manager.authorize_sandboxed_command(request, tool_id="run_command")
@@ -1939,7 +2018,8 @@ def test_exact_write_rule_refuses_protected_or_external_files(tmp_path, name):
     path = (workspace / name).resolve()
     with pytest.raises(ValueError, match="public workspace file"):
         manager.update_sandbox_paths(
-            ApprovalChoice.SESSION, {str(path): SandboxPathAccess.WRITE_FILE}
+            ApprovalChoice.SESSION,
+            {str(path): SandboxPathAccess.WRITE_FILE},
         )
 
 
@@ -2008,7 +2088,7 @@ def test_pristine_policy_namespaces_bootstrap_without_user_steps(tmp_path):
     assert manager.configuration.namespace_generation is not None
     user_path = arguments["user_configuration_path"]
     user_generation = UserPermissionConfiguration.model_validate(
-        load_yaml(user_path.read_text(encoding="utf-8"))
+        load_yaml(user_path.read_text(encoding="utf-8")),
     ).namespace_generation
     assert user_generation is not None
     assert arguments["configuration_path"].is_file()
@@ -2022,7 +2102,7 @@ def test_pristine_policy_namespaces_bootstrap_without_user_steps(tmp_path):
     second = tmp_path.parent / "second-workspace"
     second.mkdir()
     workspace = WorkspaceRepository(arguments["namespace_catalog_path"]).initialize(
-        Workspace.discover(second)
+        Workspace.discover(second),
     )
     other = PermissionManager(
         **{
@@ -2038,7 +2118,7 @@ def test_pristine_policy_namespaces_bootstrap_without_user_steps(tmp_path):
     assert other.configuration.namespace_generation is not None
     assert (
         UserPermissionConfiguration.model_validate(
-            load_yaml(user_path.read_text(encoding="utf-8"))
+            load_yaml(user_path.read_text(encoding="utf-8")),
         ).namespace_generation
         == user_generation
     )
@@ -2063,7 +2143,7 @@ def test_bootstrap_preserves_backups_and_recreates_deleted_policy(tmp_path, noti
     initialized = PermissionManager(**arguments, bootstrap_pristine_policy=True)
     assert (
         UserPermissionConfiguration.model_validate(
-            load_yaml(user_path.read_text(encoding="utf-8"))
+            load_yaml(user_path.read_text(encoding="utf-8")),
         ).namespace_generation
         is not None
     )
@@ -2071,7 +2151,9 @@ def test_bootstrap_preserves_backups_and_recreates_deleted_policy(tmp_path, noti
     user_path.unlink()
     interaction = Mock(spec=Interaction)
     missing = PermissionManager(
-        **arguments, bootstrap_pristine_policy=True, interaction=interaction if notify else None
+        **arguments,
+        bootstrap_pristine_policy=True,
+        interaction=interaction if notify else None,
     )
     missing.require_policy_ready()
     if notify:
@@ -2088,7 +2170,7 @@ def test_pristine_bootstrap_migrates_existing_user_deny_without_widening(tmp_pat
     arguments, _workspace_id, _ = durable_policy_inputs(tmp_path)
     user_path = arguments["user_configuration_path"]
     original = UserPermissionConfiguration(
-        rules=[PermissionRule(decision=Decision.DENY, action=Action.FILESYSTEM_READ)]
+        rules=[PermissionRule(decision=Decision.DENY, action=Action.FILESYSTEM_READ)],
     )
     user_path.write_text(dump_yaml(original.model_dump(mode="json")), encoding="utf-8")
 
@@ -2111,7 +2193,7 @@ def test_legacy_namespace_migrates_values_and_rejects_missing_or_restored_marker
     path = arguments["configuration_path"]
     path.parent.mkdir(parents=True)
     original = PermissionConfiguration(
-        limits=PolicyLimits(readable_roots=("workspace",), writable_roots=("workspace",))
+        limits=PolicyLimits(readable_roots=("workspace",), writable_roots=("workspace",)),
     )
     path.write_text(dump_yaml(original.model_dump(mode="json")), encoding="utf-8")
 
@@ -2182,7 +2264,7 @@ def test_markerless_legacy_policy_migrates_missing_local_limit_as_deny(tmp_path)
     with closing(sqlite3.connect(audit_path)) as connection:
         row = connection.execute(
             "SELECT payload_json FROM permission_audit_records "
-            "WHERE event_name = 'permission.policy_legacy_migrated'"
+            "WHERE event_name = 'permission.policy_legacy_migrated'",
         ).fetchone()
     assert json.loads(row[0]) == {"scope": "workspace", "version": 10}
     migrated.close()
@@ -2293,7 +2375,9 @@ def test_policy_namespace_resumes_new_publication_after_interruption(tmp_path, m
     manager = PermissionManager(**arguments)
     original = manager._persist_configuration
     monkeypatch.setattr(
-        manager, "_persist_configuration", Mock(side_effect=PermissionError("interrupted"))
+        manager,
+        "_persist_configuration",
+        Mock(side_effect=PermissionError("interrupted")),
     )
 
     with pytest.raises(PermissionError, match="interrupted"):
@@ -2320,7 +2404,10 @@ def test_policy_namespace_resumes_new_publication_after_interruption(tmp_path, m
 @pytest.mark.parametrize("scope", ["workspace", "user"])
 @pytest.mark.parametrize("bootstrap", [False, True])
 def test_reserved_new_namespace_preserves_backups_when_recreating_defaults(
-    tmp_path, monkeypatch, scope, bootstrap
+    tmp_path,
+    monkeypatch,
+    scope,
+    bootstrap,
 ):
     """Resuming a missing policy preserves existing backups and publishes defaults."""
     arguments, workspace_id, user_identity = durable_policy_inputs(tmp_path)
@@ -2328,11 +2415,15 @@ def test_reserved_new_namespace_preserves_backups_when_recreating_defaults(
     if scope == "user":
         manager.initialize_policy_namespace("workspace", workspace_id, authorized=True)
     monkeypatch.setattr(
-        manager, "_persist_configuration", Mock(side_effect=PermissionError("interrupted"))
+        manager,
+        "_persist_configuration",
+        Mock(side_effect=PermissionError("interrupted")),
     )
     with pytest.raises(PermissionError, match="interrupted"):
         manager.initialize_policy_namespace(
-            scope, workspace_id if scope == "workspace" else user_identity, authorized=True
+            scope,
+            workspace_id if scope == "workspace" else user_identity,
+            authorized=True,
         )
     path = arguments["configuration_path" if scope == "workspace" else "user_configuration_path"]
     backup = path.with_name(path.name + ".old.bak")
@@ -2564,7 +2655,8 @@ def test_marked_previous_workspace_schema_migrates_with_exact_backup(tmp_path, l
     assert migrated.configuration.backend_option_revisions.keys() == WORKSPACE_SANDBOX_OPTIONS
     assert migrated.configuration.defaults[Action.FILESYSTEM_READ] is Decision.DENY
     assert not migrated.authorize_sandboxed_command(
-        native_request(tmp_path, "pwd", read_roots=(), local_network=False), tool_id="run_command"
+        native_request(tmp_path, "pwd", read_roots=(), local_network=False),
+        tool_id="run_command",
     )
     saved = load_yaml(path.read_text(encoding="utf-8"))
     assert saved["version"] == 10
@@ -2797,7 +2889,9 @@ def test_namespaced_reset_interruption_requires_explicit_restore(tmp_path, monke
     generation = manager.configuration.namespace_generation
     original = manager._persist_configuration
     monkeypatch.setattr(
-        manager, "_persist_configuration", Mock(side_effect=PermissionError("interrupted"))
+        manager,
+        "_persist_configuration",
+        Mock(side_effect=PermissionError("interrupted")),
     )
 
     with pytest.raises(PermissionError, match="interrupted"):
@@ -2841,7 +2935,9 @@ def test_user_reset_recovers_exact_invalid_policy_but_refuses_a_direct_edit(tmp_
     path = tmp_path / "user-policy.yaml"
     path.write_text("version: invalid\n", encoding="utf-8")
     manager = PermissionManager(
-        tmp_path, user_configuration_path=path, load_policy=PermissionLoadPolicy.AUTO
+        tmp_path,
+        user_configuration_path=path,
+        load_policy=PermissionLoadPolicy.AUTO,
     )
     assert "Invalid user-wide approval policy" in caplog.text
     path.write_text("version: another-invalid\n", encoding="utf-8")
@@ -2887,7 +2983,9 @@ def test_reset_never_overwrites_an_existing_archive_name(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("scope", ["workspace", "user"])
 def test_reset_preserves_archive_when_rename_reports_failure_after_effect(
-    tmp_path, monkeypatch, scope
+    tmp_path,
+    monkeypatch,
+    scope,
 ):
     """An exception after archive publication cannot delete the only prior policy copy."""
     user_path = tmp_path / "user.yaml"
@@ -2924,7 +3022,9 @@ def test_reset_preserves_archive_when_rename_reports_failure_after_effect(
 
 @pytest.mark.parametrize("inspection_denied", [False, True])
 def test_reset_preserves_marker_when_archive_rename_fails_before_effect(
-    tmp_path, monkeypatch, inspection_denied
+    tmp_path,
+    monkeypatch,
+    inspection_denied,
 ):
     """An early archive failure removes only a verified placeholder and keeps recovery marked."""
     manager = PermissionManager(tmp_path)
@@ -2973,7 +3073,9 @@ def test_interrupted_user_reset_blocks_restart_and_yolo(tmp_path, monkeypatch, y
     path = arguments["user_configuration_path"]
     original = path.read_bytes()
     monkeypatch.setattr(
-        manager, "_persist_configuration", Mock(side_effect=PermissionError("publication refused"))
+        manager,
+        "_persist_configuration",
+        Mock(side_effect=PermissionError("publication refused")),
     )
 
     with pytest.raises(PermissionError, match="publication refused"):
@@ -2998,14 +3100,18 @@ def test_interrupted_user_reset_blocks_restart_and_yolo(tmp_path, monkeypatch, y
 
 @pytest.mark.parametrize("scope", ["workspace", "user"])
 def test_interrupted_standalone_policy_reset_denies_active_grants_until_reload(
-    tmp_path, monkeypatch, scope
+    tmp_path,
+    monkeypatch,
+    scope,
 ):
     """A loaded manager cannot reuse an allow while its own reset marker remains."""
     interaction = Mock(spec=Interaction)
     interaction.prompt.return_value = ApprovalChoice.USER
     user_path = tmp_path / "user.yaml"
     manager = PermissionManager(
-        tmp_path, user_configuration_path=user_path, interaction=interaction
+        tmp_path,
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     request = operation(
         Action.NETWORK_REQUEST,
@@ -3018,7 +3124,9 @@ def test_interrupted_standalone_policy_reset_denies_active_grants_until_reload(
     assert manager.evaluate((request,)).decision is Decision.ALLOW
     path = manager.configuration_path if scope == "workspace" else user_path
     monkeypatch.setattr(
-        manager, "_persist_configuration", Mock(side_effect=PermissionError("reset stopped"))
+        manager,
+        "_persist_configuration",
+        Mock(side_effect=PermissionError("reset stopped")),
     )
 
     with pytest.raises(PermissionError, match="reset stopped"):
@@ -3047,7 +3155,7 @@ def test_live_manager_denies_a_new_reset_marker_in_either_namespace(tmp_path, sc
     marker.touch()
 
     decision = manager.evaluate(
-        (operation(Action.FILESYSTEM_READ, target=FileTarget(path=str(tmp_path / "ordinary"))),)
+        (operation(Action.FILESYSTEM_READ, target=FileTarget(path=str(tmp_path / "ordinary"))),),
     )
 
     assert decision.decision is Decision.DENY
@@ -3236,7 +3344,7 @@ def test_sandbox_read_scope_rejects_protected_application_storage(tmp_path):
     manager = PermissionManager(workspace, protected_host_roots=(data,))
     request = native_request(workspace, read_roots=(data,))
     assert "intersects protected application policy or state" in manager.sandbox_scope_limit(
-        request
+        request,
     )
 
 
@@ -3328,7 +3436,9 @@ def test_namespace_rejects_invalid_registry_schema(tmp_path):
         connection.execute("DROP TABLE workspace_locations")
     with pytest.raises(PermissionNamespaceError, match="registry is invalid"):
         manager._read_namespaced_configuration(
-            arguments["configuration_path"], "workspace", workspace_id
+            arguments["configuration_path"],
+            "workspace",
+            workspace_id,
         )
 
 
@@ -3347,7 +3457,7 @@ def test_live_namespace_rejects_another_managers_policy_change(tmp_path, changed
     else:
         updated = second._user_configuration.model_copy(
             update={
-                "rules": [PermissionRule(decision=Decision.DENY, action=Action.FILESYSTEM_READ)]
+                "rules": [PermissionRule(decision=Decision.DENY, action=Action.FILESYSTEM_READ)],
             },
             deep=True,
         )
@@ -3412,7 +3522,8 @@ def test_sandbox_revision_validation_exception_closes_live_egress(tmp_path, monk
 
 
 def test_live_namespace_refuses_catalog_link_swapped_after_initial_validation(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """A copied registry reached through a final-component link cannot approve a request."""
     arguments, workspace_id, user_identity = durable_policy_inputs(tmp_path)
@@ -3452,7 +3563,7 @@ def test_live_namespace_refuses_changed_registry_provenance(tmp_path, monkeypatc
     if failure == "generation":
         with closing(sqlite3.connect(catalog)) as connection, connection:
             connection.execute(
-                "UPDATE policy_namespaces SET status='reserved_new' WHERE scope='user'"
+                "UPDATE policy_namespaces SET status='reserved_new' WHERE scope='user'",
             )
     elif failure == "inode":
         original_validation = manager._validate_namespace_catalog
@@ -3503,7 +3614,8 @@ def test_namespaced_async_evaluation_and_final_revision_check(tmp_path):
 
 @pytest.mark.parametrize("closure_confirmed", [False, True])
 def test_async_sandbox_admission_revokes_live_egress_on_namespace_change(
-    tmp_path, closure_confirmed
+    tmp_path,
+    closure_confirmed,
 ):
     """A changed namespace closes existing egress before async admission settles."""
     arguments, workspace_id, user_identity = durable_policy_inputs(tmp_path)
@@ -3527,12 +3639,12 @@ def test_async_sandbox_admission_revokes_live_egress_on_namespace_change(
     try:
         if closure_confirmed:
             assert not asyncio.run(
-                manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+                manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
             )
         else:
             with pytest.raises(OSError, match="policy transition is uncertain"):
                 asyncio.run(
-                    manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+                    manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
                 )
         lease.revoke_revision.assert_called_once_with(revision + 1)
     finally:
@@ -3564,8 +3676,10 @@ def test_cancelled_async_sandbox_admission_does_not_publish_approval_revision(tm
         manager.set_async_blocking_runner(paused_runner)
         pending = asyncio.create_task(
             manager.authorize_sandboxed_command_async(
-                request, tool_id="run_command", approved_revision=approved_revision
-            )
+                request,
+                tool_id="run_command",
+                approved_revision=approved_revision,
+            ),
         )
         await checked.wait()
         pending.cancel()
@@ -3581,7 +3695,8 @@ def test_cancelled_async_sandbox_admission_does_not_publish_approval_revision(tm
 
 
 def test_async_sandbox_admission_waits_without_occupying_worker_on_policy_lock(
-    tmp_path, policy_waits
+    tmp_path,
+    policy_waits,
 ):
     """A busy policy lock leaves workers available and admission resumes once it is free."""
     inspection = Mock(spec=CommandInspection)
@@ -3613,8 +3728,10 @@ def test_async_sandbox_admission_waits_without_occupying_worker_on_policy_lock(
         approved_revision = []
         pending = asyncio.create_task(
             manager.authorize_sandboxed_command_async(
-                request, tool_id="run_command", approved_revision=approved_revision
-            )
+                request,
+                tool_id="run_command",
+                approved_revision=approved_revision,
+            ),
         )
         retry = await policy_waits.get()
         release.set()
@@ -3658,7 +3775,7 @@ def test_namespaced_async_validation_settles_before_cancellation(tmp_path, bound
         pending = asyncio.create_task(
             manager.evaluate_async((target,))
             if boundary == "evaluation"
-            else manager._sandbox_policy_revision_current_async(revision)
+            else manager._sandbox_policy_revision_current_async(revision),
         )
         await started.wait()
         pending.cancel()
@@ -3732,7 +3849,9 @@ def test_namespaced_save_rechecks_final_policy_inode_after_live_validation(tmp_p
 
 @pytest.mark.parametrize("change", ["missing", "writable_mode"])
 def test_namespaced_save_rechecks_final_policy_provenance_after_live_validation(
-    tmp_path, monkeypatch, change
+    tmp_path,
+    monkeypatch,
+    change,
 ):
     """A removed or group-writable policy cannot pass the final save comparison."""
     arguments, workspace_id, user_identity = durable_policy_inputs(tmp_path)
@@ -3809,7 +3928,7 @@ def test_host_rule_stores_only_virtual_context_and_checks_runtime_binding(tmp_pa
     nested = tmp_path / "nested"
     nested.mkdir()
     nested_rule = manager.remember_host_command_rule(
-        native_request(tmp_path, "printf nested", cwd=nested, read_roots=())
+        native_request(tmp_path, "printf nested", cwd=nested, read_roots=()),
     )
     assert nested_rule.cwd == "$WORKSPACE_ROOT/nested"
     assert manager.reset_session()
@@ -3829,7 +3948,8 @@ def test_host_rule_preparation_rejects_session_reset(tmp_path, monkeypatch):
 
     monkeypatch.setattr(SandboxRequest, "host_command_runtime_signature", reset_during_signature)
     with pytest.raises(
-        ValueError, match="^Session host rules changed while preparing the approval\\.$"
+        ValueError,
+        match="^Session host rules changed while preparing the approval\\.$",
     ):
         manager.remember_host_command_rule(request)
     assert manager.host_command_rules() == ()
@@ -3839,7 +3959,10 @@ def test_host_rule_preparation_rejects_session_reset(tmp_path, monkeypatch):
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("change", ["none", "policy", "host"])
 def test_revision_bound_host_rule_rejects_changes_during_preparation(
-    tmp_path, monkeypatch, asynchronous, change
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+    change,
 ):
     """A prepared host approval commits only against its original policy and session."""
     manager = PermissionManager(tmp_path)
@@ -3916,7 +4039,9 @@ def test_trusted_host_grant_binds_exact_root_source_and_registered_tool(tmp_path
     assert manager.trusted_host_command_rules() == (rule,)
     assert (
         manager.matching_trusted_host_command_rule(
-            f"cat {tmp_path / 'private'}", tmp_path, "request_host_command"
+            f"cat {tmp_path / 'private'}",
+            tmp_path,
+            "request_host_command",
         )
         == rule
     )
@@ -3926,13 +4051,17 @@ def test_trusted_host_grant_binds_exact_root_source_and_registered_tool(tmp_path
     )
     assert (
         manager.matching_trusted_host_command_rule(
-            f"cat {tmp_path / 'private'}", tmp_path.parent, "request_host_command"
+            f"cat {tmp_path / 'private'}",
+            tmp_path.parent,
+            "request_host_command",
         )
         is None
     )
     assert (
         manager.matching_trusted_host_command_rule(
-            f"cat {tmp_path / 'private'}", tmp_path, "run_command"
+            f"cat {tmp_path / 'private'}",
+            tmp_path,
+            "run_command",
         )
         is None
     )
@@ -3977,7 +4106,9 @@ def test_trusted_host_grant_refuses_missing_or_untrusted_workspace(tmp_path):
         uninitialized.trust_host_command("printf host")
     assert (
         uninitialized.matching_trusted_host_command_rule(
-            "printf host", tmp_path / "moved", "request_host_command"
+            "printf host",
+            tmp_path / "moved",
+            "request_host_command",
         )
         is None
     )
@@ -4042,7 +4173,9 @@ def test_trusted_host_grants_persist_by_scope_and_revoke_across_restart(tmp_path
     assert unvalidated.trusted_host_command_rules() == ()
     assert (
         unvalidated.matching_trusted_host_command_rule(
-            "printf user", tmp_path, "request_host_command"
+            "printf user",
+            tmp_path,
+            "request_host_command",
         )
         is None
     )
@@ -4051,7 +4184,9 @@ def test_trusted_host_grants_persist_by_scope_and_revoke_across_restart(tmp_path
     reloaded = PermissionManager(**arguments, allow_direct_host_execution=True)
     assert (
         reloaded.matching_trusted_host_command_rule(
-            "printf workspace", tmp_path, "request_host_command"
+            "printf workspace",
+            tmp_path,
+            "request_host_command",
         )
         == workspace_rule
     )
@@ -4061,7 +4196,9 @@ def test_trusted_host_grants_persist_by_scope_and_revoke_across_restart(tmp_path
     )
     assert (
         reloaded.matching_trusted_host_command_rule(
-            "printf other", tmp_path, "request_host_command"
+            "printf other",
+            tmp_path,
+            "request_host_command",
         )
         is None
     )
@@ -4089,7 +4226,7 @@ def test_user_host_grant_matches_another_registered_workspace(tmp_path):
     second = tmp_path / "second"
     second.mkdir()
     workspace = WorkspaceRepository(arguments["namespace_catalog_path"]).initialize(
-        Workspace.discover(second)
+        Workspace.discover(second),
     )
     other = PermissionManager(
         **{
@@ -4120,8 +4257,10 @@ def test_scoped_trusted_host_grant_refuses_a_replaced_working_directory(tmp_path
     arguments, _, _ = durable_policy_inputs(tmp_path)
     with closing(
         PermissionManager(
-            **arguments, bootstrap_pristine_policy=True, allow_direct_host_execution=True
-        )
+            **arguments,
+            bootstrap_pristine_policy=True,
+            allow_direct_host_execution=True,
+        ),
     ) as manager:
         directory = tmp_path / "subdirectory"
         directory.mkdir()
@@ -4132,7 +4271,9 @@ def test_scoped_trusted_host_grant_refuses_a_replaced_working_directory(tmp_path
         grant, _ = remembered
         assert (
             manager.matching_trusted_host_command_rule(
-                "printf host", directory, "request_host_command"
+                "printf host",
+                directory,
+                "request_host_command",
             )
             == grant
         )
@@ -4141,7 +4282,9 @@ def test_scoped_trusted_host_grant_refuses_a_replaced_working_directory(tmp_path
         directory.mkdir()
         assert (
             manager.matching_trusted_host_command_rule(
-                "printf host", directory, "request_host_command"
+                "printf host",
+                directory,
+                "request_host_command",
             )
             is None
         )
@@ -4155,18 +4298,24 @@ def test_trusted_host_grant_rejects_stale_installation_and_noncanonical_cwd(tmp_
     manager.set_default(Action.PROCESS_EXECUTE, Decision.DENY, scope=PolicyScope.SESSION)
     assert (
         manager.remember_trusted_host_command_rule_if_current(
-            request, ApprovalChoice.SESSION, revision
+            request,
+            ApprovalChoice.SESSION,
+            revision,
         )
         is None
     )
     _, revision = manager.evaluate_with_revision(())
     original = Path.is_dir
     monkeypatch.setattr(
-        Path, "is_dir", lambda candidate: False if candidate == tmp_path else original(candidate)
+        Path,
+        "is_dir",
+        lambda candidate: False if candidate == tmp_path else original(candidate),
     )
     assert (
         manager.remember_trusted_host_command_rule_if_current(
-            request, ApprovalChoice.SESSION, revision
+            request,
+            ApprovalChoice.SESSION,
+            revision,
         )
         is None
     )
@@ -4272,7 +4421,7 @@ def test_revision_bound_host_rule_cancellation_during_policy_wait(tmp_path, poli
         holder = asyncio.create_task(asyncio.to_thread(hold_policy))
         assert await asyncio.to_thread(locked.wait, 2)
         pending = asyncio.create_task(
-            manager.remember_host_command_rule_if_current_async(request, revision)
+            manager.remember_host_command_rule_if_current_async(request, revision),
         )
         await policy_waits.get()
         pending.cancel()
@@ -4294,7 +4443,9 @@ def test_policy_snapshot_revision_identifies_later_change(tmp_path, asynchronous
     """Policy decisions and their revision describe the same policy snapshot."""
     manager = PermissionManager(tmp_path)
     target = ProcessTarget(
-        argv=("/bin/sh", "-c", "true"), cwd=str(tmp_path), boundary=ProcessBoundary.SANDBOXED
+        argv=("/bin/sh", "-c", "true"),
+        cwd=str(tmp_path),
+        boundary=ProcessBoundary.SANDBOXED,
     )
     operations = (operation(Action.PROCESS_EXECUTE, target=target),)
     evaluate = lambda: (
@@ -4316,7 +4467,9 @@ def test_host_policy_owns_input_configuration_and_rule_copies(tmp_path):
     """Mutating supplied models cannot bypass synchronized policy changes."""
     configuration = PermissionConfiguration(limits=PolicyLimits())
     manager = PermissionManager(
-        tmp_path, configuration=configuration, allow_direct_host_execution=True
+        tmp_path,
+        configuration=configuration,
+        allow_direct_host_execution=True,
     )
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ASK)
     target = ProcessTarget(argv=("/bin/sh", "-c", "true"), cwd=str(tmp_path))
@@ -4355,8 +4508,10 @@ def test_async_sandbox_approval_uses_native_prompt_and_returns_approved_result(t
 
     assert asyncio.run(
         manager.authorize_sandboxed_command_async(
-            request, tool_id="run_command", approved_revision=approved_revision
-        )
+            request,
+            tool_id="run_command",
+            approved_revision=approved_revision,
+        ),
     )
     assert approved_revision == [manager.egress_policy_revision()]
 
@@ -4386,8 +4541,10 @@ def test_async_sandbox_explicit_allow_runs_without_prompt(tmp_path):
 
     assert asyncio.run(
         manager.authorize_sandboxed_command_async(
-            request, tool_id="run_command", approved_revision=approved_revision
-        )
+            request,
+            tool_id="run_command",
+            approved_revision=approved_revision,
+        ),
     )
     assert approved_revision == [manager.egress_policy_revision()]
 
@@ -4419,7 +4576,7 @@ def test_default_sandbox_rechecks_policy_after_inspection(tmp_path, asynchronous
     request = native_request(tmp_path, "printf safe", read_roots=(), write_roots=())
     if asynchronous:
         approved = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         approved = manager.authorize_sandboxed_command(request, tool_id="run_command")
@@ -4431,7 +4588,8 @@ def test_default_sandbox_rechecks_policy_after_inspection(tmp_path, asynchronous
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    "scope", [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER]
+    "scope",
+    [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER],
 )
 def test_default_command_ask_remembers_only_reviewed_scope(tmp_path, asynchronous, scope):
     """Default ask offers durable scopes while changed authority still requires approval."""
@@ -4441,7 +4599,9 @@ def test_default_command_ask_remembers_only_reviewed_scope(tmp_path, asynchronou
     interaction.prompt_async = AsyncMock(return_value=answer)
     user_path = tmp_path / "user.yaml"
     manager = PermissionManager(
-        tmp_path, interaction=interaction, user_configuration_path=user_path
+        tmp_path,
+        interaction=interaction,
+        user_configuration_path=user_path,
     )
     request = native_request(tmp_path, "printf safe", read_roots=(), write_roots=())
 
@@ -4449,7 +4609,7 @@ def test_default_command_ask_remembers_only_reviewed_scope(tmp_path, asynchronou
         """Use the public sync or async authorization entry point."""
         if asynchronous:
             return asyncio.run(
-                manager.authorize_sandboxed_command_async(selected, tool_id="run_command")
+                manager.authorize_sandboxed_command_async(selected, tool_id="run_command"),
             )
         return manager.authorize_sandboxed_command(selected, tool_id="run_command")
 
@@ -4461,7 +4621,9 @@ def test_default_command_ask_remembers_only_reviewed_scope(tmp_path, asynchronou
     if scope is not ApprovalChoice.SESSION:
         manager.close()
         manager = PermissionManager(
-            tmp_path, interaction=interaction, user_configuration_path=user_path
+            tmp_path,
+            interaction=interaction,
+            user_configuration_path=user_path,
         )
     prompt.reset_mock()
     prompt.return_value = "deny"
@@ -4469,7 +4631,7 @@ def test_default_command_ask_remembers_only_reviewed_scope(tmp_path, asynchronou
         assert authorize(request)
         assert not prompt.called
         assert not authorize(
-            native_request(tmp_path, "printf changed", read_roots=(), write_roots=())
+            native_request(tmp_path, "printf changed", read_roots=(), write_roots=()),
         )
         assert prompt.call_count == 1
         assert manager.effective_configuration.defaults[Action.PROCESS_EXECUTE] is Decision.ASK
@@ -4480,7 +4642,8 @@ def test_default_command_ask_remembers_only_reviewed_scope(tmp_path, asynchronou
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    "scope", [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER]
+    "scope",
+    [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER],
 )
 def test_remembered_sandbox_command_rechecks_the_hard_path_scope(tmp_path, asynchronous, scope):
     """Removing a trusted hard denial requires review of the widened native scope."""
@@ -4491,20 +4654,23 @@ def test_remembered_sandbox_command_rechecks_the_hard_path_scope(tmp_path, async
     protected = str(tmp_path / "restricted.txt")
     with closing(
         PermissionManager(
-            tmp_path, interaction=interaction, user_configuration_path=tmp_path / "user.yaml"
-        )
+            tmp_path,
+            interaction=interaction,
+            user_configuration_path=tmp_path / "user.yaml",
+        ),
     ) as manager:
 
         def authorize():
             """Review the same request under the current trusted path policy."""
             if asynchronous:
                 return asyncio.run(
-                    manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+                    manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
                 )
             return manager.authorize_sandboxed_command(request, tool_id="run_command")
 
         assert manager.update_sandbox_paths(
-            ApprovalChoice.WORKSPACE, {protected: SandboxPathAccess.DENY}
+            ApprovalChoice.WORKSPACE,
+            {protected: SandboxPathAccess.DENY},
         )
         assert authorize()
         assert manager.sandboxed_command_rules(scope)
@@ -4531,8 +4697,10 @@ def test_async_sandbox_approval_remembers_session_rule_for_later_requests(tmp_pa
 
     assert asyncio.run(
         manager.authorize_sandboxed_command_async(
-            request, tool_id="run_command", approved_revision=approved_revision
-        )
+            request,
+            tool_id="run_command",
+            approved_revision=approved_revision,
+        ),
     )
     assert approved_revision == [manager.egress_policy_revision()]
     assert manager.sandboxed_command_rules(ApprovalChoice.SESSION)
@@ -4540,8 +4708,10 @@ def test_async_sandbox_approval_remembers_session_rule_for_later_requests(tmp_pa
     approved_revision.clear()
     assert asyncio.run(
         manager.authorize_sandboxed_command_async(
-            request, tool_id="run_command", approved_revision=approved_revision
-        )
+            request,
+            tool_id="run_command",
+            approved_revision=approved_revision,
+        ),
     )
     assert approved_revision == [manager.egress_policy_revision()]
     interaction.prompt_async.assert_not_awaited()
@@ -4550,7 +4720,10 @@ def test_async_sandbox_approval_remembers_session_rule_for_later_requests(tmp_pa
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("change", ["revoke", "deny", "ask"])
 def test_sandbox_rule_rejects_policy_change_during_lookup(
-    tmp_path, monkeypatch, asynchronous, change
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+    change,
 ):
     """A stale remembered sandbox rule cannot authorize after a concurrent policy change."""
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
@@ -4590,7 +4763,7 @@ def test_sandbox_rule_rejects_policy_change_during_lookup(
     interaction.prompt_async.reset_mock()
     if asynchronous:
         approved = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         approved = manager.authorize_sandboxed_command(request, tool_id="run_command")
@@ -4602,7 +4775,9 @@ def test_sandbox_rule_rejects_policy_change_during_lookup(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_sandbox_prompt_does_not_open_after_policy_changes_during_empty_lookup(
-    tmp_path, monkeypatch, asynchronous
+    tmp_path,
+    monkeypatch,
+    asynchronous,
 ):
     """An empty remembered-rule lookup cannot open a prompt for stale policy."""
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
@@ -4623,7 +4798,9 @@ def test_sandbox_prompt_does_not_open_after_policy_changes_during_empty_lookup(
             changed = True
             manager.add_rule(
                 PermissionRule(
-                    decision=Decision.DENY, tool="run_command", action=Action.PROCESS_EXECUTE
+                    decision=Decision.DENY,
+                    tool="run_command",
+                    action=Action.PROCESS_EXECUTE,
                 ),
                 scope=PolicyScope.SESSION,
             )
@@ -4633,7 +4810,7 @@ def test_sandbox_prompt_does_not_open_after_policy_changes_during_empty_lookup(
     request = native_request(tmp_path, "cat file")
     if asynchronous:
         approved = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         approved = manager.authorize_sandboxed_command(request, tool_id="run_command")
@@ -4647,7 +4824,10 @@ def test_sandbox_prompt_does_not_open_after_policy_changes_during_empty_lookup(
 @pytest.mark.parametrize("selected", ["approve", "session", "workspace", "user"])
 @pytest.mark.parametrize("decision", [Decision.DENY, Decision.ASK])
 def test_sandbox_prompt_rejects_new_policy_before_approval_is_remembered(
-    tmp_path, asynchronous, selected, decision
+    tmp_path,
+    asynchronous,
+    selected,
+    decision,
 ):
     """A new denial or explicit ask cannot be overridden by an earlier prompt."""
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
@@ -4670,13 +4850,15 @@ def test_sandbox_prompt_rejects_new_policy_before_approval_is_remembered(
         interaction.prompt_async = AsyncMock(side_effect=change_policy)
         approved = asyncio.run(
             manager.authorize_sandboxed_command_async(
-                native_request(tmp_path, "cat file"), tool_id="run_command"
-            )
+                native_request(tmp_path, "cat file"),
+                tool_id="run_command",
+            ),
         )
     else:
         interaction.prompt = Mock(side_effect=change_policy)
         approved = manager.authorize_sandboxed_command(
-            native_request(tmp_path, "cat file"), tool_id="run_command"
+            native_request(tmp_path, "cat file"),
+            tool_id="run_command",
         )
 
     assert not approved
@@ -4703,7 +4885,9 @@ def test_sandbox_prompt_checks_reviewed_explicit_ask(tmp_path, asynchronous, add
         if add_ask:
             manager.add_rule(
                 PermissionRule(
-                    decision=Decision.ASK, tool="run_command", action=Action.PROCESS_EXECUTE
+                    decision=Decision.ASK,
+                    tool="run_command",
+                    action=Action.PROCESS_EXECUTE,
                 ),
                 scope=PolicyScope.SESSION,
             )
@@ -4713,13 +4897,15 @@ def test_sandbox_prompt_checks_reviewed_explicit_ask(tmp_path, asynchronous, add
         interaction.prompt_async = AsyncMock(side_effect=answer)
         approved = asyncio.run(
             manager.authorize_sandboxed_command_async(
-                native_request(tmp_path, "cat file"), tool_id="run_command"
-            )
+                native_request(tmp_path, "cat file"),
+                tool_id="run_command",
+            ),
         )
     else:
         interaction.prompt = Mock(side_effect=answer)
         approved = manager.authorize_sandboxed_command(
-            native_request(tmp_path, "cat file"), tool_id="run_command"
+            native_request(tmp_path, "cat file"),
+            tool_id="run_command",
         )
 
     assert approved is not add_ask
@@ -4734,14 +4920,20 @@ def test_sandbox_prompt_checks_reviewed_explicit_ask(tmp_path, asynchronous, add
     [("same_ask", "approve"), ("unrelated", "approve"), ("unrelated", "session")],
 )
 def test_sandbox_prompt_invalidates_any_concurrent_policy_revision(
-    tmp_path, asynchronous, selected, change
+    tmp_path,
+    asynchronous,
+    selected,
+    change,
 ):
     """A changed policy revision cannot retain an earlier reviewed command decision."""
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
     interaction.info = Mock()
     manager = PermissionManager(tmp_path, interaction=interaction)
     rule = PermissionRule(
-        id="reviewed-ask", decision=Decision.ASK, tool="run_command", action=Action.PROCESS_EXECUTE
+        id="reviewed-ask",
+        decision=Decision.ASK,
+        tool="run_command",
+        action=Action.PROCESS_EXECUTE,
     )
     if change == "same_ask":
         manager.add_rule(rule, scope=PolicyScope.SESSION)
@@ -4762,7 +4954,7 @@ def test_sandbox_prompt_invalidates_any_concurrent_policy_revision(
     if asynchronous:
         interaction.prompt_async = AsyncMock(side_effect=answer)
         approved = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         interaction.prompt = Mock(side_effect=answer)
@@ -4786,23 +4978,27 @@ def test_sandbox_explicit_ask_cannot_be_skipped_by_a_remembered_approval(tmp_pat
 
     if asynchronous:
         first = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
         manager.add_rule(
             PermissionRule(
-                decision=Decision.ASK, tool="run_command", action=Action.PROCESS_EXECUTE
+                decision=Decision.ASK,
+                tool="run_command",
+                action=Action.PROCESS_EXECUTE,
             ),
             scope=PolicyScope.SESSION,
         )
         second = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
         assert interaction.prompt_async.await_count == 2
     else:
         first = manager.authorize_sandboxed_command(request, tool_id="run_command")
         manager.add_rule(
             PermissionRule(
-                decision=Decision.ASK, tool="run_command", action=Action.PROCESS_EXECUTE
+                decision=Decision.ASK,
+                tool="run_command",
+                action=Action.PROCESS_EXECUTE,
             ),
             scope=PolicyScope.SESSION,
         )
@@ -4817,7 +5013,9 @@ def test_sandbox_explicit_ask_cannot_be_skipped_by_a_remembered_approval(tmp_pat
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_sandbox_remembering_rechecks_policy_after_signature_preparation(
-    tmp_path, monkeypatch, asynchronous
+    tmp_path,
+    monkeypatch,
+    asynchronous,
 ):
     """A denial during signature preparation prevents publishing a remembered approval."""
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
@@ -4843,7 +5041,9 @@ def test_sandbox_remembering_rechecks_policy_after_signature_preparation(
             changed = True
             manager.add_rule(
                 PermissionRule(
-                    decision=Decision.DENY, tool="run_command", action=Action.PROCESS_EXECUTE
+                    decision=Decision.DENY,
+                    tool="run_command",
+                    action=Action.PROCESS_EXECUTE,
                 ),
                 scope=PolicyScope.SESSION,
             )
@@ -4854,7 +5054,7 @@ def test_sandbox_remembering_rechecks_policy_after_signature_preparation(
     if asynchronous:
         interaction.prompt_async = AsyncMock(side_effect=answer)
         approved = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         interaction.prompt = Mock(side_effect=answer)
@@ -4873,13 +5073,13 @@ def test_async_sandbox_approval_obeys_explicit_ask_rules(tmp_path):
         tmp_path,
         interaction=interaction,
         configuration=PermissionConfiguration(
-            rules=[PermissionRule(decision=Decision.ASK, action=Action.PROCESS_EXECUTE)]
+            rules=[PermissionRule(decision=Decision.ASK, action=Action.PROCESS_EXECUTE)],
         ),
     )
     request = native_request(tmp_path, "printf safe", read_roots=())
 
     assert not asyncio.run(
-        manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+        manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
     )
 
     assert "run under your command approval rule" in " ".join(console.file.getvalue().split())
@@ -4903,12 +5103,15 @@ def test_sandbox_policy_denies_the_executed_source(tmp_path, asynchronous):
                         cwd=str(tmp_path),
                         boundary=ProcessBoundary.SANDBOXED,
                     ),
-                )
-            ]
+                ),
+            ],
         ),
     )
     request = native_request(
-        tmp_path, "printf allowed", execution_source="printf blocked", read_roots=()
+        tmp_path,
+        "printf allowed",
+        execution_source="printf blocked",
+        read_roots=(),
     )
 
     if asynchronous:
@@ -4926,7 +5129,10 @@ def test_sandbox_approval_displays_executed_source(tmp_path):
     interaction.prompt.return_value = "deny"
     manager = PermissionManager(tmp_path, interaction=interaction)
     request = native_request(
-        tmp_path, "printf shown", execution_source="printf executed", read_roots=(tmp_path.parent,)
+        tmp_path,
+        "printf shown",
+        execution_source="printf executed",
+        read_roots=(tmp_path.parent,),
     )
 
     assert not manager.authorize_sandboxed_command(request, tool_id="run")
@@ -4938,17 +5144,17 @@ def test_async_sandbox_approval_denies_headless_and_policy_denied_requests(tmp_p
     request = native_request(tmp_path, "cat file")
     headless = PermissionManager(tmp_path)
     assert not asyncio.run(
-        headless.authorize_sandboxed_command_async(request, tool_id="run_command")
+        headless.authorize_sandboxed_command_async(request, tool_id="run_command"),
     )
 
     manager = PermissionManager(
         tmp_path,
         configuration=PermissionConfiguration(
-            rules=[PermissionRule(decision=Decision.DENY, action=Action.PROCESS_EXECUTE)]
+            rules=[PermissionRule(decision=Decision.DENY, action=Action.PROCESS_EXECUTE)],
         ),
     )
     assert not asyncio.run(
-        manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+        manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
     )
 
 
@@ -4961,7 +5167,7 @@ def test_async_sandbox_approval_denies_invalid_or_rejected_choices(tmp_path, sel
     request = native_request(tmp_path, "printf text > output", read_roots=())
 
     assert not asyncio.run(
-        manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+        manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
     )
 
 
@@ -5008,7 +5214,7 @@ def test_async_sandbox_approval_cancellation_settles_owned_work(tmp_path, cancel
 
         manager.set_async_blocking_runner(run_blocking)
         pending = asyncio.create_task(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
         await started.wait()
         pending.cancel()
@@ -5021,7 +5227,9 @@ def test_async_sandbox_approval_cancellation_settles_owned_work(tmp_path, cancel
 
 @pytest.mark.parametrize("choice", [None, *ApprovalChoice, "fail", "namespace", "changed"])
 def test_sandbox_origin_choices_use_existing_scope_and_preserve_live_authority(
-    tmp_path, monkeypatch, choice
+    tmp_path,
+    monkeypatch,
+    choice,
 ):
     """Record human origin decisions and retain only exact rules and safe lease extensions."""
     workspace_policy = tmp_path / "workspace.yaml"
@@ -5083,7 +5291,9 @@ def test_sandbox_origin_choices_use_existing_scope_and_preserve_live_authority(
             )
             assert (
                 manager.sandbox_origin_review_policy(
-                    tool, "https://other.example", original
+                    tool,
+                    "https://other.example",
+                    original,
                 ).decision
                 is Decision.ASK
             )
@@ -5181,7 +5391,9 @@ def test_remembered_origin_reuse_and_hard_limits_are_recorded(tmp_path):
     """Consecutive exact allows and duplicate approvals keep existing routes until a denial changes."""
     recorder = Mock()
     manager = PermissionManager(
-        tmp_path, configuration_path=tmp_path / "workspace.yaml", recorder=recorder
+        tmp_path,
+        configuration_path=tmp_path / "workspace.yaml",
+        recorder=recorder,
     )
     lease = Mock()
     revision = manager.egress_policy_revision()
@@ -5191,7 +5403,10 @@ def test_remembered_origin_reuse_and_hard_limits_are_recorded(tmp_path):
     for origin in (*hosts, hosts[0]):
         assert (
             manager.settle_sandbox_origin_review(
-                tool, origin, revision, ApprovalChoice.WORKSPACE
+                tool,
+                origin,
+                revision,
+                ApprovalChoice.WORKSPACE,
             ).decision
             is Decision.ALLOW
         )
@@ -5203,7 +5418,9 @@ def test_remembered_origin_reuse_and_hard_limits_are_recorded(tmp_path):
     assert manager.update_limit_values("network_origins", hosts[0], add=True)
     lease.revoke_revision.assert_called_once()
     decision = manager.sandbox_origin_review_policy(
-        tool, hosts[0], manager.egress_policy_revision()
+        tool,
+        hosts[0],
+        manager.egress_policy_revision(),
     )
     assert decision.decision is Decision.DENY
     assert decision.sources == ("boundary:mediated_egress",)
@@ -5216,7 +5433,7 @@ def test_origin_approval_reports_saved_scope_after_failed_broker_ack(tmp_path):
     """The active connection closes while a committed workspace decision remains available."""
     recorder = Mock()
     with closing(
-        PermissionManager(tmp_path, configuration_path=tmp_path / "policy.yaml", recorder=recorder)
+        PermissionManager(tmp_path, configuration_path=tmp_path / "policy.yaml", recorder=recorder),
     ) as manager:
         lease = Mock()
         lease.resume.return_value = False
@@ -5224,7 +5441,10 @@ def test_origin_approval_reports_saved_scope_after_failed_broker_ack(tmp_path):
         manager.bind_egress(revision, lease)
         origin = "https://packages.example"
         result = manager.settle_sandbox_origin_review(
-            "run_command", origin, revision, ApprovalChoice.WORKSPACE
+            "run_command",
+            origin,
+            revision,
+            ApprovalChoice.WORKSPACE,
         )
         assert result.decision is Decision.DENY
         assert result.source == "egress_transition"
@@ -5240,7 +5460,9 @@ def test_origin_approval_reports_saved_scope_after_failed_broker_ack(tmp_path):
         )
         assert (
             manager.sandbox_origin_review_policy(
-                "run_command", origin, manager.egress_policy_revision()
+                "run_command",
+                origin,
+                manager.egress_policy_revision(),
             ).decision
             is Decision.ALLOW
         )
@@ -5282,7 +5504,7 @@ def test_explicit_process_ask_rule_still_prompts_for_default_sandbox(tmp_path):
         tmp_path,
         interaction=interaction,
         configuration=PermissionConfiguration(
-            rules=[PermissionRule(decision=Decision.ASK, action=Action.PROCESS_EXECUTE)]
+            rules=[PermissionRule(decision=Decision.ASK, action=Action.PROCESS_EXECUTE)],
         ),
     )
     request = native_request(tmp_path, "printf safe", read_roots=())
@@ -5315,8 +5537,10 @@ def test_native_destructive_workspace_commands_require_approval(tmp_path, source
         interaction.prompt_async = AsyncMock(return_value="deny")
         assert not asyncio.run(
             manager.authorize_sandboxed_command_async(
-                request, tool_id="run_command", interaction=interaction
-            )
+                request,
+                tool_id="run_command",
+                interaction=interaction,
+            ),
         )
         prompt = interaction.prompt_async
     else:
@@ -5350,7 +5574,10 @@ def test_combined_command_findings_show_both_reasons_and_allow_once_only(tmp_pat
     interaction.prompt.return_value = "deny"
     audit_path = tmp_path / "audit.db"
     manager = PermissionManager(
-        tmp_path, interaction=interaction, audit_path=audit_path, workspace_id="workspace-1"
+        tmp_path,
+        interaction=interaction,
+        audit_path=audit_path,
+        workspace_id="workspace-1",
     )
 
     assert not manager.authorize_sandboxed_command(
@@ -5366,7 +5593,7 @@ def test_combined_command_findings_show_both_reasons_and_allow_once_only(tmp_pat
     with closing(sqlite3.connect(audit_path)) as connection:
         row = connection.execute(
             "SELECT payload_json FROM permission_audit_records "
-            "WHERE event_name = 'sandbox.permission_scope'"
+            "WHERE event_name = 'sandbox.permission_scope'",
         ).fetchone()
     assert json.loads(row[0])["review_policies"] == ["git_change", "destructive_command"]
     assert json.loads(row[0])["scratch_data"] is False
@@ -5378,12 +5605,15 @@ def test_fresh_command_finding_overrides_matching_remembered_rule(tmp_path):
     interaction.prompt.return_value = "workspace"
     user_path = tmp_path / "user.yaml"
     manager = PermissionManager(
-        tmp_path, user_configuration_path=user_path, interaction=interaction
+        tmp_path,
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     # Configure automatic process approval to isolate resource-grant behavior.
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     assert manager.authorize_sandboxed_command(
-        native_request(tmp_path, "printf benign"), tool_id="run_command"
+        native_request(tmp_path, "printf benign"),
+        tool_id="run_command",
     )
     rule = manager.sandboxed_command_rules(ApprovalChoice.WORKSPACE)[0]
     source = "git add file && rm file"
@@ -5391,19 +5621,22 @@ def test_fresh_command_finding_overrides_matching_remembered_rule(tmp_path):
         dump_yaml(
             {
                 "sandboxed_command_rules": [
-                    rule.model_copy(update={"source": source}).model_dump(mode="json")
-                ]
-            }
+                    rule.model_copy(update={"source": source}).model_dump(mode="json"),
+                ],
+            },
         ),
         encoding="utf-8",
     )
 
     interaction.prompt.return_value = "deny"
     reloaded = PermissionManager(
-        tmp_path, user_configuration_path=user_path, interaction=interaction
+        tmp_path,
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     assert not reloaded.authorize_sandboxed_command(
-        native_request(tmp_path, source), tool_id="run_command"
+        native_request(tmp_path, source),
+        tool_id="run_command",
     )
     assert interaction.prompt.call_count == 2
 
@@ -5468,16 +5701,27 @@ def test_unused_external_path_does_not_expand_read_authority(tmp_path):
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     environment = {"PATH": str(tools), "LANG": "C"}
     first = native_request(
-        tmp_path, "printf first", read_roots=(), write_roots=(), environment=environment
+        tmp_path,
+        "printf first",
+        read_roots=(),
+        write_roots=(),
+        environment=environment,
     )
     assert manager.authorize_sandboxed_command(first, tool_id="run_command")
     second = native_request(
-        tmp_path, "printf second", read_roots=(), write_roots=(), environment=environment
+        tmp_path,
+        "printf second",
+        read_roots=(),
+        write_roots=(),
+        environment=environment,
     )
     assert manager.authorize_sandboxed_command(second, tool_id="run_command")
     interaction.prompt.assert_not_called()
     expanded = native_request(
-        tmp_path, "printf first", read_roots=(tools,), environment=environment
+        tmp_path,
+        "printf first",
+        read_roots=(tools,),
+        environment=environment,
     )
     assert not manager.authorize_sandboxed_command(expanded, tool_id="run_command")
     assert interaction.prompt.call_count == 1
@@ -5503,7 +5747,7 @@ def test_sandbox_network_requires_enforceable_effective_limits(tmp_path):
     assert "private-network limit" in manager.sandbox_network_limit("run_command")
     assert not manager.authorize_sandboxed_command(request, tool_id="run_command")
     assert not asyncio.run(
-        manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+        manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
     )
     interaction.prompt.assert_not_called()
 
@@ -5573,7 +5817,7 @@ def test_broad_network_grant_respects_network_denial(tmp_path, asynchronous, pol
 
     if asynchronous:
         authorized = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         authorized = manager.authorize_sandboxed_command(request, tool_id="run_command")
@@ -5595,7 +5839,7 @@ def test_broad_network_grant_rejects_unenforceable_network_rule(tmp_path, asynch
             "target": NetworkTarget(
                 url="https://example.com/private",
                 origin="https://example.com",
-            )
+            ),
         }
     )
     manager.add_rule(
@@ -5605,7 +5849,7 @@ def test_broad_network_grant_rejects_unenforceable_network_rule(tmp_path, asynch
             tool="run_command",
             action=Action.NETWORK_REQUEST,
             **matcher,
-        )
+        ),
     )
     assert "exact-request rule" in manager.sandbox_network_limit("run_command")
     assert manager.sandbox_network_limit("other_tool") is None
@@ -5613,7 +5857,7 @@ def test_broad_network_grant_rejects_unenforceable_network_rule(tmp_path, asynch
 
     if asynchronous:
         authorized = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         authorized = manager.authorize_sandboxed_command(request, tool_id="run_command")
@@ -5673,11 +5917,15 @@ def test_mediated_origin_requires_approval_and_respects_origin_limit(tmp_path, a
         if asynchronous:
             return asyncio.run(
                 manager.authorize_sandboxed_command_async(
-                    request, tool_id="run", approved_revision=approved_revision
-                )
+                    request,
+                    tool_id="run",
+                    approved_revision=approved_revision,
+                ),
             )
         return manager.authorize_sandboxed_command(
-            request, tool_id="run", approved_revision=approved_revision
+            request,
+            tool_id="run",
+            approved_revision=approved_revision,
         )
 
     assert authorize()
@@ -5695,7 +5943,10 @@ def test_mixed_wildcard_origin_limit_allows_mediated_https(tmp_path):
     """A wildcard remains unrestricted when added after a narrower origin."""
     manager = PermissionManager(tmp_path, yolo=True)
     assert manager.update_limit_values(
-        "network_origins", "https://specific.example", add=True, scope=PolicyScope.SESSION
+        "network_origins",
+        "https://specific.example",
+        add=True,
+        scope=PolicyScope.SESSION,
     )
     assert manager.update_limit_values("network_origins", "*", add=True, scope=PolicyScope.SESSION)
 
@@ -5716,7 +5967,7 @@ def test_mediated_stronger_rule_gate_and_snapshot_share_policy_lock(tmp_path, mo
             tool="run",
             action=Action.NETWORK_REQUEST,
             resource="https://example.com/private",
-        )
+        ),
     )
     request = native_request(tmp_path, egress_origins=("https://example.com",))
     gate = manager.sandbox_egress_limit
@@ -5810,7 +6061,9 @@ def test_mediated_lease_binding_unbinds_and_close_reports_uncertain_cleanup(tmp_
 
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_mediated_managed_policy_change_revokes_before_reporting_error(
-    tmp_path, monkeypatch, confirmed
+    tmp_path,
+    monkeypatch,
+    confirmed,
 ):
     """Managed-source invalidation closes active routes or reports uncertain cleanup."""
     manager = PermissionManager(tmp_path)
@@ -5832,7 +6085,8 @@ def test_mediated_managed_policy_change_revokes_before_reporting_error(
 
 
 @pytest.mark.parametrize(
-    "phase", ["pause", "resume", "revision", "exception", "exception-uncertain"]
+    "phase",
+    ["pause", "resume", "revision", "exception", "exception-uncertain"],
 )
 def test_mediated_policy_transition_requires_confirmed_barrier_and_closure(tmp_path, phase):
     """Policy updates never publish success after a missing admission or closure ack."""
@@ -5918,7 +6172,9 @@ def test_mediated_remembered_approval_captures_its_new_policy_revision(tmp_path)
     request = native_request(tmp_path, egress_origins=("http://example.com",))
     approved_revision = []
     assert manager.authorize_sandboxed_command(
-        request, tool_id="run_command", approved_revision=approved_revision
+        request,
+        tool_id="run_command",
+        approved_revision=approved_revision,
     )
     assert approved_revision == [manager.egress_policy_revision()]
     assert manager.sandboxed_command_rules(ApprovalChoice.SESSION)
@@ -5927,7 +6183,9 @@ def test_mediated_remembered_approval_captures_its_new_policy_revision(tmp_path)
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_mediated_yolo_does_not_approve_after_a_second_revision_change(
-    tmp_path, monkeypatch, asynchronous
+    tmp_path,
+    monkeypatch,
+    asynchronous,
 ):
     """A second policy update during automatic approval denies the stale scope."""
     manager = PermissionManager(tmp_path, yolo=True)
@@ -5945,12 +6203,16 @@ def test_mediated_yolo_does_not_approve_after_a_second_revision_change(
     if asynchronous:
         approved = asyncio.run(
             manager.authorize_sandboxed_command_async(
-                request, tool_id="run_command", approved_revision=approved_revision
-            )
+                request,
+                tool_id="run_command",
+                approved_revision=approved_revision,
+            ),
         )
     else:
         approved = manager.authorize_sandboxed_command(
-            request, tool_id="run_command", approved_revision=approved_revision
+            request,
+            tool_id="run_command",
+            approved_revision=approved_revision,
         )
     assert not approved
     assert not approved_revision
@@ -5985,7 +6247,7 @@ def test_legacy_roots_remain_hard_until_trusted_reclassification(tmp_path):
     assert "readable_roots limit is hard" in manager.sandbox_scope_limit(request)
     assert not manager.authorize_sandboxed_command(request, tool_id="run_command")
     assert not asyncio.run(
-        manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+        manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
     )
     interaction.prompt.assert_not_called()
 
@@ -6004,7 +6266,9 @@ def test_legacy_roots_remain_hard_until_trusted_reclassification(tmp_path):
     with pytest.raises(ValueError, match="Unknown collection permission limit"):
         manager.classify_limit("deny_private_networks", LimitClassification.APPROVAL)
     manager.classify_limit(
-        "readable_roots", LimitClassification.APPROVAL, scope=PolicyScope.SESSION
+        "readable_roots",
+        LimitClassification.APPROVAL,
+        scope=PolicyScope.SESSION,
     )
     assert (
         manager.effective_configuration.limit_classifications.sources["readable_roots"] == "session"
@@ -6074,7 +6338,7 @@ def test_legacy_default_read_limit_needs_only_scoped_command_approval(tmp_path, 
     assert manager.update_limit_values("readable_roots", "workspace", add=False)
     assert manager.update_limit_values("readable_roots", "workspace", add=True)
     assert set(manager.configuration.limits.readable_roots) == set(
-        PermissionConfiguration().limits.readable_roots
+        PermissionConfiguration().limits.readable_roots,
     )
     assert manager.configuration.limit_classifications.readable_roots is LimitClassification.HARD
     assert manager.configuration.limit_classifications.sources["readable_roots"] == "user"
@@ -6186,7 +6450,7 @@ def test_legacy_read_review_async_settles_cancellation(tmp_path, monkeypatch, st
     async def cancel_review():
         """Cancel at the selected worker boundary and wait for its settled result."""
         task = asyncio.create_task(
-            manager.review_legacy_sandbox_read_limit_async(request, interaction)
+            manager.review_legacy_sandbox_read_limit_async(request, interaction),
         )
         assert await asyncio.to_thread(entered.wait, 5)
         try:
@@ -6214,7 +6478,8 @@ def test_manual_write_roots_cannot_intersect_control_or_private_data(tmp_path):
 
     assert manager.sandbox_write_root_limit(tmp_path, (external, inner)) is None
     assert "protected workspace" in manager.sandbox_write_root_limit(
-        tmp_path, (tmp_path / ".loop",)
+        tmp_path,
+        (tmp_path / ".loop",),
     )
     assert "workspace or private" in manager.sandbox_write_root_limit(tmp_path, (tmp_path.parent,))
     assert "workspace or private" in manager.sandbox_write_root_limit(tmp_path, (private,))
@@ -6276,7 +6541,9 @@ def test_native_scoped_approval_reuses_only_matching_authority(tmp_path, scope):
     interaction.prompt.return_value = "deny"
     assert (
         manager.authorize_sandboxed_command(
-            native_request(tmp_path, network=True), interaction=None, tool_id="run_command"
+            native_request(tmp_path, network=True),
+            interaction=None,
+            tool_id="run_command",
         )
         is False
     )
@@ -6312,23 +6579,28 @@ def test_recorded_similar_rule_requires_exact_consent_for_prepared_access(tmp_pa
                 source="git status",
                 scope=ApprovalChoice.WORKSPACE,
                 similar=True,
-            )
-        ]
+            ),
+        ],
     )
     user_path.write_text(dump_yaml(configuration.model_dump(mode="json")))
     manager = PermissionManager(
-        tmp_path, user_configuration_path=user_path, interaction=interaction
+        tmp_path,
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     related = native_request(tmp_path, "git status --short")
     assert manager.authorize_sandboxed_command(related, tool_id="run_command")
     interaction.prompt.assert_not_called()
     assert not manager.authorize_sandboxed_command(
-        related, tool_id="run_command", prepared_access=True
+        related,
+        tool_id="run_command",
+        prepared_access=True,
     )
     for source in ("git status; printf unsafe", "python -c print", "git --version"):
         assert not manager.authorize_sandboxed_command(
-            native_request(tmp_path, source), tool_id="run_command"
+            native_request(tmp_path, source),
+            tool_id="run_command",
         )
     assert interaction.prompt.call_count == 4
 
@@ -6340,7 +6612,8 @@ def test_native_prompt_shows_command_reason_and_scope(tmp_path):
     manager = PermissionManager(tmp_path, interaction=interaction)
     assert (
         manager.authorize_sandboxed_command(
-            native_request(tmp_path, "printf change"), tool_id="run_command"
+            native_request(tmp_path, "printf change"),
+            tool_id="run_command",
         )
         is False
     )
@@ -6408,7 +6681,7 @@ def test_native_prompt_reports_exact_authority_and_escapes_model_reason(tmp_path
     assert scope["read_aliases"] == [str(alias)]
     assert scope["write_roots"] == [str(workspace), str(external)]
     assert scope["executables"] == [
-        {"name": "tool", "spelling": str(executable), "target": str(executable)}
+        {"name": "tool", "spelling": str(executable), "target": str(executable)},
     ]
     assert scope["network"] is True
     assert scope["git_create"] is True
@@ -6420,7 +6693,7 @@ def test_native_prompt_reports_exact_authority_and_escapes_model_reason(tmp_path
     assert "\x1b" not in message
     with closing(sqlite3.connect(audit_path)) as connection:
         payloads = connection.execute(
-            "SELECT payload_json FROM permission_audit_records"
+            "SELECT payload_json FROM permission_audit_records",
         ).fetchall()
     assert all("Install dependencies" not in payload[0] for payload in payloads)
 
@@ -6434,8 +6707,10 @@ def test_async_native_prompt_includes_model_reason(tmp_path):
 
     assert not asyncio.run(
         manager.authorize_sandboxed_command_async(
-            native_request(tmp_path), tool_id="run_command", reason="Read the toolchain"
-        )
+            native_request(tmp_path),
+            tool_id="run_command",
+            reason="Read the toolchain",
+        ),
     )
 
     assert 'Agent explanation: "Read the toolchain"' in interaction.info.call_args.args[0]
@@ -6464,7 +6739,9 @@ def test_sandbox_scope_can_be_toggled_before_deciding(tmp_path, asynchronous, de
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
     interaction.info = Mock()
     manager = PermissionManager(
-        tmp_path, user_configuration_path=tmp_path / "user.yaml", interaction=interaction
+        tmp_path,
+        user_configuration_path=tmp_path / "user.yaml",
+        interaction=interaction,
     )
     request = native_request(tmp_path, "git status")
     responses = iter(("details", "details", "details", "details", decision))
@@ -6482,7 +6759,7 @@ def test_sandbox_scope_can_be_toggled_before_deciding(tmp_path, asynchronous, de
     if asynchronous:
         interaction.prompt_async = AsyncMock(side_effect=capture_prompt_async)
         approved = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         interaction.prompt = Mock(side_effect=capture_prompt)
@@ -6526,7 +6803,9 @@ def test_sandbox_details_do_not_bypass_policy_changes(tmp_path, asynchronous):
         if "\nFull scope: " in message:
             manager.add_rule(
                 PermissionRule(
-                    decision=Decision.DENY, tool="run_command", action=Action.PROCESS_EXECUTE
+                    decision=Decision.DENY,
+                    tool="run_command",
+                    action=Action.PROCESS_EXECUTE,
                 ),
                 scope=PolicyScope.SESSION,
             )
@@ -6536,7 +6815,7 @@ def test_sandbox_details_do_not_bypass_policy_changes(tmp_path, asynchronous):
     if asynchronous:
         interaction.prompt_async = AsyncMock(side_effect=["details", "approve"])
         approved = asyncio.run(
-            manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
         )
     else:
         interaction.prompt = Mock(side_effect=["details", "approve"])
@@ -6558,13 +6837,19 @@ def test_native_path_read_authority_is_disclosed_and_bound_to_remembered_rule(tm
     # Configure automatic process approval to isolate resource-grant behavior.
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     initial = native_request(
-        workspace, "tool", environment={"PATH": str(first)}, read_roots=(first,)
+        workspace,
+        "tool",
+        environment={"PATH": str(first)},
+        read_roots=(first,),
     )
     assert manager.authorize_sandboxed_command(initial, tool_id="run_command")
     scope = prompt_scope(interaction.info.call_args.args[0])
     assert str(first) in scope["read_roots"]
     changed = native_request(
-        workspace, "tool", environment={"PATH": str(second)}, read_roots=(second,)
+        workspace,
+        "tool",
+        environment={"PATH": str(second)},
+        read_roots=(second,),
     )
     assert not manager.authorize_sandboxed_command(changed, tool_id="run_command")
     scope = prompt_scope(interaction.info.call_args.args[0])
@@ -6614,7 +6899,9 @@ def test_native_persistent_rules_reload_and_can_be_removed(tmp_path):
     interaction = Mock(spec=Interaction)
     user_path = tmp_path / "user.yaml"
     manager = PermissionManager(
-        tmp_path, user_configuration_path=user_path, interaction=interaction
+        tmp_path,
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     # Configure automatic process approval to isolate resource-grant behavior.
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
@@ -6623,7 +6910,8 @@ def test_native_persistent_rules_reload_and_can_be_removed(tmp_path):
     assert manager.authorize_sandboxed_command(request, tool_id="run_command")
     interaction.prompt.return_value = "user"
     assert manager.authorize_sandboxed_command(
-        native_request(tmp_path, "printf user"), tool_id="run_command"
+        native_request(tmp_path, "printf user"),
+        tool_id="run_command",
     )
     loaded = PermissionManager(tmp_path, user_configuration_path=user_path)
     workspace_rules = loaded.sandboxed_command_rules(ApprovalChoice.WORKSPACE)
@@ -6635,7 +6923,8 @@ def test_native_persistent_rules_reload_and_can_be_removed(tmp_path):
     assert loaded.remove_sandboxed_command_rule(ApprovalChoice.USER, user_rules[0].id)
     assert not loaded.remove_sandboxed_command_rule(ApprovalChoice.USER, user_rules[0].id)
     assert not PermissionManager(
-        tmp_path, user_configuration_path=user_path
+        tmp_path,
+        user_configuration_path=user_path,
     ).sandboxed_command_rules(ApprovalChoice.USER)
 
 
@@ -6653,7 +6942,9 @@ def test_durable_workspace_command_grants_reload_from_their_supported_storage(tm
 
     try:
         assert manager.authorize_sandboxed_command(
-            request, tool_id="run_command", interaction=interaction
+            request,
+            tool_id="run_command",
+            interaction=interaction,
         )
         rule = manager.sandboxed_command_rules(ApprovalChoice.WORKSPACE)[0]
         assert user_path.read_bytes() == user_before
@@ -6716,10 +7007,12 @@ def test_legacy_workspace_policy_cannot_import_unregistered_command_approvals(tm
     path = arguments["configuration_path"]
     path.parent.mkdir(parents=True)
     rule = SandboxedCommandRule(
-        signature="unregistered", source="printf safe", scope=ApprovalChoice.WORKSPACE
+        signature="unregistered",
+        source="printf safe",
+        scope=ApprovalChoice.WORKSPACE,
     )
     path.write_text(
-        dump_yaml({"version": 1, "sandboxed_command_rules": [rule.model_dump(mode="json")]})
+        dump_yaml({"version": 1, "sandboxed_command_rules": [rule.model_dump(mode="json")]}),
     )
 
     manager = PermissionManager(**arguments, bootstrap_pristine_policy=True)
@@ -6737,14 +7030,20 @@ def test_native_user_rule_requires_the_same_workspace_identity(tmp_path):
     interaction.prompt.return_value = "user"
     user_path = tmp_path / "user.yaml"
     original = PermissionManager(
-        tmp_path, workspace_id="original", user_configuration_path=user_path
+        tmp_path,
+        workspace_id="original",
+        user_configuration_path=user_path,
     )
     request = native_request(tmp_path, read_roots=(), write_roots=())
     assert original.authorize_sandboxed_command(
-        request, tool_id="run_command", interaction=interaction
+        request,
+        tool_id="run_command",
+        interaction=interaction,
     )
     matching = PermissionManager(
-        tmp_path, workspace_id="original", user_configuration_path=user_path
+        tmp_path,
+        workspace_id="original",
+        user_configuration_path=user_path,
     )
     assert matching.authorize_sandboxed_command(request, tool_id="run_command")
     rekeyed = PermissionManager(tmp_path, workspace_id="rekeyed", user_configuration_path=user_path)
@@ -6757,13 +7056,16 @@ def test_native_persistent_rules_reject_duplicate_ids_and_unsupported_authority(
 
     first = SandboxedCommandRule(signature="a", source="one", scope=ApprovalChoice.WORKSPACE)
     second = SandboxedCommandRule(
-        id=first.id, signature="b", source="two", scope=ApprovalChoice.USER
+        id=first.id,
+        signature="b",
+        source="two",
+        scope=ApprovalChoice.USER,
     )
     with pytest.raises(ValueError, match="Sandbox command rule identifiers"):
         UserPermissionConfiguration(sandboxed_command_rules=[first, second])
     with pytest.raises(ValueError, match="all_sources"):
         SandboxedCommandRule.model_validate(
-            {"signature": "a", "source": "one", "all_sources": True}
+            {"signature": "a", "source": "one", "all_sources": True},
         )
     user_path = tmp_path / "user.yaml"
     user_path.write_text(
@@ -6772,8 +7074,8 @@ def test_native_persistent_rules_reject_duplicate_ids_and_unsupported_authority(
                 "sandboxed_command_rules": [
                     first.model_dump(mode="json"),
                     second.model_dump(mode="json"),
-                ]
-            }
+                ],
+            },
         ),
         encoding="utf-8",
     )
@@ -6781,7 +7083,7 @@ def test_native_persistent_rules_reject_duplicate_ids_and_unsupported_authority(
         PermissionManager(tmp_path, user_configuration_path=user_path)
     user_path.write_text(
         dump_yaml(
-            {"sandboxed_command_rules": [{**first.model_dump(mode="json"), "all_sources": True}]}
+            {"sandboxed_command_rules": [{**first.model_dump(mode="json"), "all_sources": True}]},
         ),
         encoding="utf-8",
     )
@@ -6805,7 +7107,9 @@ def test_native_workspace_approval_is_not_saved_in_repository_policy(tmp_path, r
         arguments["configuration_path"] = workspace_policy
     user_path = arguments["user_configuration_path"]
     manager = PermissionManager(
-        **arguments, interaction=interaction, bootstrap_pristine_policy=True
+        **arguments,
+        interaction=interaction,
+        bootstrap_pristine_policy=True,
     )
     # Configure automatic process approval to isolate resource-grant behavior.
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
@@ -6884,24 +7188,29 @@ def test_native_derived_cache_path_keeps_approval_but_external_cache_does_not(tm
 
     with (
         tempfile.TemporaryDirectory(
-            prefix="loop-seatbelt-", dir=Path(tempfile.gettempdir()).resolve()
+            prefix="loop-seatbelt-",
+            dir=Path(tempfile.gettempdir()).resolve(),
         ) as first_value,
         tempfile.TemporaryDirectory(
-            prefix="loop-seatbelt-", dir=Path(tempfile.gettempdir()).resolve()
+            prefix="loop-seatbelt-",
+            dir=Path(tempfile.gettempdir()).resolve(),
         ) as second_value,
     ):
         first = Path(first_value)
         second = Path(second_value)
         assert manager.authorize_sandboxed_command(
-            request(first, first / "cache"), tool_id="run_command"
+            request(first, first / "cache"),
+            tool_id="run_command",
         )
         assert manager.authorize_sandboxed_command(
-            request(second, second / "cache"), tool_id="run_command"
+            request(second, second / "cache"),
+            tool_id="run_command",
         )
         interaction.prompt.assert_called_once()
         interaction.prompt.return_value = "deny"
         assert not manager.authorize_sandboxed_command(
-            request(second, tmp_path / "external-cache"), tool_id="run_command"
+            request(second, tmp_path / "external-cache"),
+            tool_id="run_command",
         )
         assert interaction.prompt.call_count == 2
         assert not manager.authorize_sandboxed_command(
@@ -6981,7 +7290,10 @@ def test_native_read_prompt_distinguishes_tool_folder_data_and_broad_scope(tmp_p
     for roots, expected in cases:
         context = expected if expected.startswith("Use installed") else None
         request = native_request(
-            workspace, "opaque-command", read_roots=roots, read_context=context
+            workspace,
+            "opaque-command",
+            read_roots=roots,
+            read_context=context,
         )
         assert not manager.authorize_sandboxed_command(request, tool_id="run_command")
         message = interaction.info.call_args.args[0]
@@ -7068,7 +7380,9 @@ def test_native_literal_command_scratch_redirection_needs_no_review(tmp_path):
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("write_scope", ["scratch", "directory", "file"])
 def test_native_scratch_variable_redirections_respect_write_scope(
-    tmp_path, asynchronous, write_scope
+    tmp_path,
+    asynchronous,
+    write_scope,
 ):
     """An automatic process may redirect to private scratch without workspace write authority."""
     scratch = tmp_path.parent / "managed-scratch"
@@ -7091,7 +7405,7 @@ def test_native_scratch_variable_redirections_respect_write_scope(
     )
     if asynchronous:
         result = asyncio.run(
-            manager.authorize_sandboxed_command_async(bound, tool_id="run_command")
+            manager.authorize_sandboxed_command_async(bound, tool_id="run_command"),
         )
     else:
         result = manager.authorize_sandboxed_command(bound, tool_id="run_command")
@@ -7110,10 +7424,16 @@ def test_native_read_scope_audit_and_prompt_show_exact_roots(tmp_path):
     interaction.prompt.return_value = "approve"
     audit_path = tmp_path / "audit.db"
     manager = PermissionManager(
-        workspace, interaction=interaction, audit_path=audit_path, workspace_id="workspace"
+        workspace,
+        interaction=interaction,
+        audit_path=audit_path,
+        workspace_id="workspace",
     )
     approved = native_request(
-        workspace, "opaque-tool", read_roots=(external,), read_context="Use installed tool"
+        workspace,
+        "opaque-tool",
+        read_roots=(external,),
+        read_context="Use installed tool",
     )
     assert manager.authorize_sandboxed_command(approved, tool_id="run_command")
     scope = prompt_scope(interaction.info.call_args.args[0])
@@ -7121,7 +7441,7 @@ def test_native_read_scope_audit_and_prompt_show_exact_roots(tmp_path):
     with closing(sqlite3.connect(audit_path)) as connection:
         row = connection.execute(
             "SELECT payload_json FROM permission_audit_records "
-            "WHERE event_name = 'sandbox.permission_scope'"
+            "WHERE event_name = 'sandbox.permission_scope'",
         ).fetchone()
     assert json.loads(row[0])["read_roots"] == [str(external)]
 
@@ -7134,7 +7454,8 @@ def test_native_similar_choice_excludes_script_engines_and_flag_prefixes(tmp_pat
     manager = PermissionManager(tmp_path, interaction=interaction)
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     assert not manager.authorize_sandboxed_command(
-        native_request(tmp_path, source), tool_id="run_command"
+        native_request(tmp_path, source),
+        tool_id="run_command",
     )
     assert "similar_session" not in interaction.prompt.call_args.kwargs["choices"]
 
@@ -7144,11 +7465,15 @@ def test_native_persistence_failure_denies_approval(tmp_path, monkeypatch):
     interaction = Mock(spec=Interaction)
     interaction.prompt.return_value = "workspace"
     manager = PermissionManager(
-        tmp_path, user_configuration_path=tmp_path / "user.yaml", interaction=interaction
+        tmp_path,
+        user_configuration_path=tmp_path / "user.yaml",
+        interaction=interaction,
     )
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     monkeypatch.setattr(
-        manager, "_replace_user_configuration", Mock(side_effect=OSError("disk full"))
+        manager,
+        "_replace_user_configuration",
+        Mock(side_effect=OSError("disk full")),
     )
     assert not manager.authorize_sandboxed_command(native_request(tmp_path), tool_id="run_command")
 
@@ -7178,7 +7503,7 @@ def test_legacy_process_approval_never_approves_native_sandbox_request(tmp_path)
                 tool="run_command",
                 action=Action.PROCESS_EXECUTE,
                 resource="*",
-            )
+            ),
         ],
     )
     interaction = Mock(spec=Interaction)
@@ -7282,7 +7607,9 @@ def test_request_permission_forwards_index_map_to_prompt(tmp_path):
     interaction = Mock(spec=Interaction)
     interaction.prompt.return_value = ApprovalChoice.ONCE
     manager = PermissionManager(
-        tmp_path, user_configuration_path=tmp_path / "user.yaml", interaction=interaction
+        tmp_path,
+        user_configuration_path=tmp_path / "user.yaml",
+        interaction=interaction,
     )
 
     manager.request_permission("Approve?")
@@ -7349,7 +7676,8 @@ def test_request_permission_displays_details_before_choices_and_proceed_prompt(t
 
 
 @pytest.mark.parametrize(
-    "moment", ["before", "pending", "late-answer", "accepted", "async-before", "async-late"]
+    "moment",
+    ["before", "pending", "late-answer", "accepted", "async-before", "async-late"],
 )
 def test_bounded_permission_review_never_remembers_a_stale_choice(tmp_path, moment):
     """Time-limited questions retire with their owner and never save an answer after expiry."""
@@ -7381,7 +7709,7 @@ def test_bounded_permission_review_never_remembers_a_stale_choice(tmp_path, mome
     interaction.prompt_async.side_effect = late_answer
     if moment.startswith("async-"):
         result = asyncio.run(
-            manager.authorize_async((operation,), review_time_left=lambda: budget[0])
+            manager.authorize_async((operation,), review_time_left=lambda: budget[0]),
         )
     else:
         result = manager.authorize((operation,), review_time_left=lambda: budget[0])
@@ -7403,7 +7731,10 @@ def test_bounded_permission_review_never_remembers_a_stale_choice(tmp_path, mome
     ],
 )
 def test_bounded_persistent_approval_checks_expiry_at_storage_boundary(
-    tmp_path, monkeypatch, mode, expires_before_write
+    tmp_path,
+    monkeypatch,
+    mode,
+    expires_before_write,
 ):
     """Storage only commits live answers and reports any rule that already committed."""
     budget = [10.0]
@@ -7477,7 +7808,9 @@ def test_user_approval_persists_across_workspace_managers(tmp_path):
         target=NetworkTarget(url="https://example.com/api", origin="https://example.com"),
     )
     first = PermissionManager(
-        first_workspace, user_configuration_path=user_path, interaction=interaction
+        first_workspace,
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
 
     approved = first.authorize((requested,))
@@ -7500,7 +7833,9 @@ def test_workspace_deny_overrides_a_matching_user_approval(tmp_path):
     interaction = Mock(spec=Interaction)
     interaction.prompt.return_value = ApprovalChoice.USER
     approving = PermissionManager(
-        tmp_path / "first", user_configuration_path=user_path, interaction=interaction
+        tmp_path / "first",
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     approving.authorize((requested,))
     denying = PermissionManager(
@@ -7514,8 +7849,8 @@ def test_workspace_deny_overrides_a_matching_user_approval(tmp_path):
                     tool_exact=True,
                     action=requested.action,
                     target=requested.target,
-                )
-            ]
+                ),
+            ],
         ),
     )
 
@@ -7581,14 +7916,16 @@ def test_invalid_user_policy_can_continue_with_admission_blocked(tmp_path):
     interaction.prompt.return_value = "continue"
 
     manager = PermissionManager(
-        tmp_path / "workspace", user_configuration_path=user_path, interaction=interaction
+        tmp_path / "workspace",
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
 
     assert not manager.user_rules
     assert user_path.read_text(encoding="utf-8") == "version: invalid\n"
     interaction.report.assert_called_once()
     interaction.warning.assert_called_once_with(
-        "Permission operations remain blocked until the policy is repaired."
+        "Permission operations remain blocked until the policy is repaired.",
     )
 
 
@@ -7604,10 +7941,16 @@ def test_user_policy_recovery_retains_restrictions_and_discards_approvals(tmp_pa
         ],
         sandboxed_command_rules=[
             SandboxedCommandRule(
-                id="sandbox", signature="digest", source="true", scope=ApprovalChoice.USER
+                id="sandbox",
+                signature="digest",
+                source="true",
+                scope=ApprovalChoice.USER,
             ),
             SandboxedCommandRule(
-                id="workspace", signature="digest", source="true", scope=ApprovalChoice.WORKSPACE
+                id="workspace",
+                signature="digest",
+                source="true",
+                scope=ApprovalChoice.WORKSPACE,
             ),
         ],
     )
@@ -7642,7 +7985,7 @@ def test_user_policy_recovery_retains_restrictions_and_discards_approvals(tmp_pa
     if failure == "invalid":
         interaction.report.assert_called_once()
         interaction.warning.assert_called_once_with(
-            "Permission operations remain blocked until the policy is repaired."
+            "Permission operations remain blocked until the policy is repaired.",
         )
     else:
         interaction.report.assert_not_called()
@@ -7716,7 +8059,7 @@ def test_permission_audit_uses_central_sqlite_storage(tmp_path):
 
     with closing(sqlite3.connect(audit_path)) as connection:
         rows = connection.execute(
-            "SELECT workspace_id, event_name FROM permission_audit_records"
+            "SELECT workspace_id, event_name FROM permission_audit_records",
         ).fetchall()
     assert rows == [("workspace", "permission.decided")] * 4
     assert audit_path.stat().st_mode & 0o777 == 0o600
@@ -7788,10 +8131,13 @@ def test_authorization_approves_one_complete_operation_set_and_records_policy(tm
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    "scope", [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER]
+    "scope",
+    [ApprovalChoice.SESSION, ApprovalChoice.WORKSPACE, ApprovalChoice.USER],
 )
 def test_redirect_decision_records_keep_canonical_origin_and_exact_policy(
-    asynchronous, scope, tmp_path
+    asynchronous,
+    scope,
+    tmp_path,
 ):
     """A signed redirect is exact in policy without saving its URL in any scope or record."""
     origin = "https://mirror.example"
@@ -7815,7 +8161,7 @@ def test_redirect_decision_records_keep_canonical_origin_and_exact_policy(
             audit_path=audit_path,
             workspace_id="workspace",
             **options,
-        )
+        ),
     ) as manager:
         result = (
             asyncio.run(manager.authorize_async((planned,)))
@@ -8181,7 +8527,7 @@ def test_async_remembered_approval_retries_after_concurrent_policy_update(tmp_pa
     assert manager.configuration.defaults[Action.FILESYSTEM_READ] is Decision.DENY
     assert manager.configuration.rules
     persisted = PermissionConfiguration.model_validate(
-        load_yaml(policy_path.read_text(encoding="utf-8"))
+        load_yaml(policy_path.read_text(encoding="utf-8")),
     )
     assert persisted.defaults[Action.FILESYSTEM_READ] is Decision.DENY
     assert persisted.rules
@@ -8238,7 +8584,7 @@ def test_async_remembered_approvals_serialize_write_and_publication(tmp_path, po
     assert first_result.decision is second_result.decision is Decision.ALLOW
     assert writes == [True, True]
     persisted = PermissionConfiguration.model_validate(
-        load_yaml(policy_path.read_text(encoding="utf-8"))
+        load_yaml(policy_path.read_text(encoding="utf-8")),
     )
     assert {rule.target.origin for rule in persisted.rules} == {
         "https://one.example",
@@ -8252,7 +8598,9 @@ def test_async_remembered_approval_preserves_policy_changes_after_write(tmp_path
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
     interaction.prompt_async = AsyncMock(return_value=ApprovalChoice.WORKSPACE)
     manager = PermissionManager(
-        tmp_path, configuration_path=tmp_path / "permissions.yaml", interaction=interaction
+        tmp_path,
+        configuration_path=tmp_path / "permissions.yaml",
+        interaction=interaction,
     )
     original = manager._persist_configuration_candidate
     written = []
@@ -8275,7 +8623,7 @@ def test_async_remembered_approval_preserves_policy_changes_after_write(tmp_path
     assert result.decision is Decision.ALLOW
     assert written == [True]
     persisted = PermissionConfiguration.model_validate(
-        load_yaml(manager.configuration_path.read_text(encoding="utf-8"))
+        load_yaml(manager.configuration_path.read_text(encoding="utf-8")),
     )
     assert persisted.defaults[Action.FILESYSTEM_READ] is Decision.DENY
     assert len(persisted.rules) == 1
@@ -8522,7 +8870,7 @@ def test_async_remembered_approval_preserves_each_scope(scope, tmp_path):
         assert manager.user_rules
         assert user_path.exists()
         assert UserPermissionConfiguration.model_validate(
-            load_yaml(user_path.read_text(encoding="utf-8"))
+            load_yaml(user_path.read_text(encoding="utf-8")),
         ).rules
 
 
@@ -8579,7 +8927,9 @@ def test_async_recorder_cancellation_is_propagated_after_recording_settles(tmp_p
 @pytest.mark.parametrize("scope", [ApprovalChoice.WORKSPACE, ApprovalChoice.USER])
 @pytest.mark.parametrize("worker_fails", [False, True])
 def test_async_remembered_approval_settles_worker_before_cancellation(
-    tmp_path, worker_fails, scope
+    tmp_path,
+    worker_fails,
+    scope,
 ):
     """Remembered policy writes settle after cancellation, including simultaneous write errors."""
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
@@ -8646,7 +8996,9 @@ def test_async_remembered_approval_settles_worker_before_cancellation(
 
 @pytest.mark.parametrize("scope", [ApprovalChoice.WORKSPACE, ApprovalChoice.USER])
 def test_async_remembered_approval_cancels_after_publication_while_policy_is_locked(
-    tmp_path, policy_waits, scope
+    tmp_path,
+    policy_waits,
+    scope,
 ):
     """A cancelled final check records denial while preserving the already saved rule."""
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
@@ -9063,12 +9415,12 @@ def test_async_recorder_settles_during_second_cancellation(tmp_path, recorder_fa
     if recorder_fails:
         assert cancellation.__cause__ is failure
         assert cancellation.__notes__ == [
-            "The blocking permission operation also stopped with OSError."
+            "The blocking permission operation also stopped with OSError.",
         ]
     else:
         assert cancellation.__cause__ is None
         assert cancellation.__notes__ == [
-            "An additional cancellation was observed during permission recorder."
+            "An additional cancellation was observed during permission recorder.",
         ]
     recorder.record_authorization.assert_called_once()
 
@@ -9080,7 +9432,9 @@ def test_async_recorder_cancellation_retains_only_sanitized_notes(tmp_path, same
     interaction.prompt_async = AsyncMock(return_value=ApprovalChoice.WORKSPACE)
     published = Event()
     manager = PermissionManager(
-        tmp_path, configuration_path=tmp_path / "permissions.yaml", interaction=interaction
+        tmp_path,
+        configuration_path=tmp_path / "permissions.yaml",
+        interaction=interaction,
     )
     candidate, evaluate = manager._persist_configuration_candidate, manager.evaluate_async
     first = asyncio.CancelledError("first")
@@ -9123,7 +9477,7 @@ def test_async_recorder_cancellation_retains_only_sanitized_notes(tmp_path, same
         ]
     else:
         assert captured.value.__notes__ == [
-            "An additional cancellation was observed during permission recorder."
+            "An additional cancellation was observed during permission recorder.",
         ]
         assert captured.value.__cause__ is None
 
@@ -9215,7 +9569,7 @@ def test_sync_recorder_cancellation_cannot_forge_owned_diagnostics(tmp_path, con
     cancellation = asyncio.run(exercise())
     assert cancellation.args == ("first",)
     assert cancellation.__notes__ == [
-        "An additional cancellation was observed during permission recorder."
+        "An additional cancellation was observed during permission recorder.",
     ]
     assert cancellation.__cause__ is None
 
@@ -9266,7 +9620,7 @@ def test_audit_worker_cancellation_cannot_forge_owned_diagnostics(tmp_path):
 
     assert captured.value.args == ("first",)
     assert captured.value.__notes__ == [
-        "An additional cancellation was observed during permission audit."
+        "An additional cancellation was observed during permission audit.",
     ]
     assert captured.value.__cause__ is None
 
@@ -9278,7 +9632,9 @@ def test_owned_cancellation_note_transfer_is_bounded_and_type_checked(tmp_path, 
     interaction.prompt_async = AsyncMock(return_value=ApprovalChoice.WORKSPACE)
     published = Event()
     manager = PermissionManager(
-        tmp_path, configuration_path=tmp_path / "permissions.yaml", interaction=interaction
+        tmp_path,
+        configuration_path=tmp_path / "permissions.yaml",
+        interaction=interaction,
     )
     candidate, evaluate = manager._persist_configuration_candidate, manager.evaluate_async
     later = asyncio.CancelledError("audit")
@@ -9364,7 +9720,7 @@ def test_async_authorization_uses_bounded_audit_and_native_recorder_paths(tmp_pa
     recorder.record_authorization.assert_not_called()
     with closing(sqlite3.connect(audit_path)) as connection:
         row = connection.execute(
-            "SELECT workspace_id, event_name FROM permission_audit_records"
+            "SELECT workspace_id, event_name FROM permission_audit_records",
         ).fetchone()
     assert row == ("workspace", "permission.decided")
 
@@ -9477,7 +9833,7 @@ def test_async_authorization_supports_the_standalone_audit_worker(tmp_path):
     assert result.decision is Decision.ALLOW
     with closing(sqlite3.connect(audit_path)) as connection:
         row = connection.execute(
-            "SELECT workspace_id, event_name FROM permission_audit_records"
+            "SELECT workspace_id, event_name FROM permission_audit_records",
         ).fetchone()
     assert row == ("workspace", "permission.decided")
 
@@ -9489,7 +9845,7 @@ def test_authorize_async_keeps_fresh_file_changes_one_time_only(tmp_path):
     manager = PermissionManager(tmp_path, interaction=interaction)
 
     result = asyncio.run(
-        manager.authorize_async((file_operation(Action.FILESYSTEM_REPLACE, tmp_path / "a.txt"),))
+        manager.authorize_async((file_operation(Action.FILESYSTEM_REPLACE, tmp_path / "a.txt"),)),
     )
 
     assert result.decision is Decision.DENY
@@ -9553,7 +9909,7 @@ def test_session_approval_remembers_exact_batch_targets_and_deduplicates(tmp_pat
     approved = manager.authorize((first, second))
     repeated = manager.authorize((first, second))
     different = manager.evaluate(
-        (file_operation(Action.FILESYSTEM_CREATE, tmp_path / "literal-x.txt"),)
+        (file_operation(Action.FILESYSTEM_CREATE, tmp_path / "literal-x.txt"),),
     )
 
     assert approved.approval_choice is ApprovalChoice.SESSION
@@ -9607,7 +9963,7 @@ def test_session_approval_matches_tool_identifiers_literally(tmp_path):
     assert manager.evaluate((approved,)).decision is Decision.ALLOW
     assert (
         manager.evaluate(
-            (operation(Action.FILESYSTEM_CREATE, tool="writerx", target=target),)
+            (operation(Action.FILESYSTEM_CREATE, tool="writerx", target=target),),
         ).decision
         is Decision.ASK
     )
@@ -9643,7 +9999,9 @@ def test_workspace_approval_persists_exact_rules_and_audit_metadata(tmp_path):
     ],
 )
 def test_user_data_and_instruction_changes_require_fresh_one_time_approval(
-    tmp_path, action, relative
+    tmp_path,
+    action,
+    relative,
 ):
     """Broad allow rules and earlier consent never authorize another protected mutation."""
     interaction = Mock(spec=Interaction)
@@ -9775,10 +10133,10 @@ def test_process_grants_distinguish_argument_boundaries_working_directory_and_sa
             (
                 approved.model_copy(
                     update={
-                        "target": approved.target.model_copy(update={"cwd": str(tmp_path / "sub")})
-                    }
+                        "target": approved.target.model_copy(update={"cwd": str(tmp_path / "sub")}),
+                    },
                 ),
-            )
+            ),
         ).decision
         is Decision.ASK
     )
@@ -9801,10 +10159,10 @@ def test_network_grants_ignore_dns_addresses_but_retain_request_semantics(tmp_pa
     manager.authorize((get,))
 
     changed_dns = get.model_copy(
-        update={"target": get.target.model_copy(update={"addresses": ("93.184.216.35",)})}
+        update={"target": get.target.model_copy(update={"addresses": ("93.184.216.35",)})},
     )
     post = get.model_copy(
-        update={"target": get.target.model_copy(update={"method": "POST", "sends_body": True})}
+        update={"target": get.target.model_copy(update={"method": "POST", "sends_body": True})},
     )
     assert manager.evaluate((changed_dns,)).decision is Decision.ALLOW
     assert manager.evaluate((post,)).decision is Decision.ASK
@@ -9821,7 +10179,7 @@ def test_failed_workspace_persistence_denies_without_activating_grants(tmp_path,
             "O_NOFOLLOW": 1,
             "O_NONBLOCK": 0,
             "open": Mock(side_effect=OSError("disk full")),
-        }
+        },
     )
     monkeypatch.setattr(manager_module, "os", failing_os)
 
@@ -9840,7 +10198,7 @@ def test_workspace_choice_is_rejected_when_no_workspace_is_available():
     manager = PermissionManager(interaction=interaction)
 
     result = manager.authorize(
-        (operation(Action.SESSION_MUTATE, target=SessionTarget(identifier="setting")),)
+        (operation(Action.SESSION_MUTATE, target=SessionTarget(identifier="setting")),),
     )
 
     assert result.decision is Decision.DENY
@@ -9910,7 +10268,7 @@ def test_rule_composition_uses_forbid_then_approval_then_permit(tmp_path):
                 tool="read_file",
                 target=FileTarget(path=str(tmp_path / "secret.env")),
             ),
-        )
+        ),
     )
     ordinary = manager.evaluate(
         (
@@ -9919,7 +10277,7 @@ def test_rule_composition_uses_forbid_then_approval_then_permit(tmp_path):
                 tool="read_file",
                 target=FileTarget(path=str(tmp_path / "ordinary.txt")),
             ),
-        )
+        ),
     )
 
     assert secret.decision is Decision.DENY
@@ -9937,7 +10295,7 @@ def test_any_denied_operation_denies_a_batch_without_prompting(tmp_path):
         (
             file_operation(Action.FILESYSTEM_CREATE, tmp_path / "new.txt"),
             file_operation(Action.FILESYSTEM_READ, tmp_path.parent / "outside.txt"),
-        )
+        ),
     )
 
     assert result.policy.decision is Decision.DENY
@@ -9981,7 +10339,8 @@ def test_filesystem_boundaries_cannot_be_overridden(tmp_path, path, action, sour
         (
             Action.NETWORK_REQUEST,
             lambda root: NetworkTarget(
-                url="https://outside.test/data", origin="https://outside.test"
+                url="https://outside.test/data",
+                origin="https://outside.test",
             ),
             PolicyLimits(network_origins=("https://allowed.test",)),
             "limit:workspace:network_origins",
@@ -9989,7 +10348,9 @@ def test_filesystem_boundaries_cannot_be_overridden(tmp_path, path, action, sour
         (
             Action.PROCESS_EXECUTE,
             lambda root: ProcessTarget(
-                argv=("git", "status"), cwd=str(root), boundary=ProcessBoundary.HOST
+                argv=("git", "status"),
+                cwd=str(root),
+                boundary=ProcessBoundary.HOST,
             ),
             PolicyLimits(),
             "boundary:host_execution_disabled",
@@ -9997,7 +10358,11 @@ def test_filesystem_boundaries_cannot_be_overridden(tmp_path, path, action, sour
     ],
 )
 def test_check_boundaries_returns_first_hard_denial_without_policy_matching(
-    tmp_path, action, target, limits, source
+    tmp_path,
+    action,
+    target,
+    limits,
+    source,
 ):
     """Boundary preflight rejects unsafe effects before rules or defaults are evaluated."""
     manager = PermissionManager(
@@ -10038,7 +10403,7 @@ def test_read_probe_alternative_does_not_authorize_file_effects(tmp_path):
     manager = PermissionManager(
         tmp_path,
         configuration=PermissionConfiguration(
-            limits=PolicyLimits(readable_roots=(str(document),), writable_roots=(str(document),))
+            limits=PolicyLimits(readable_roots=(str(document),), writable_roots=(str(document),)),
         ),
     )
     read = file_operation(Action.FILESYSTEM_READ, literal)
@@ -10144,7 +10509,7 @@ def test_evaluate_async_resolves_file_boundaries_in_a_worker(tmp_path, monkeypat
     resolution_threads = path_resolution_threads(monkeypatch)
 
     result = asyncio.run(
-        manager.evaluate_async((file_operation(Action.FILESYSTEM_READ, tmp_path / "file.txt"),))
+        manager.evaluate_async((file_operation(Action.FILESYSTEM_READ, tmp_path / "file.txt"),)),
     )
 
     assert result.decision is Decision.ALLOW
@@ -10161,7 +10526,8 @@ def test_evaluate_async_accepts_an_empty_operation_set(tmp_path):
 
 
 def test_check_boundaries_async_resolves_files_off_loop_and_stops_at_first_denial(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Async boundary preflight keeps canonicalization off-loop and returns the first denial."""
     manager = PermissionManager(tmp_path)
@@ -10234,7 +10600,7 @@ def test_async_policy_retry_observes_a_rebound_scratch_root(tmp_path):
 
     manager.set_async_blocking_runner(rebind_after_first_pass)
     result = asyncio.run(
-        manager.evaluate_async((file_operation(Action.FILESYSTEM_READ, first / "f"),))
+        manager.evaluate_async((file_operation(Action.FILESYSTEM_READ, first / "f"),)),
     )
 
     assert result.decision is Decision.DENY
@@ -10261,7 +10627,7 @@ def test_async_policy_churn_fails_closed_after_bounded_retries(tmp_path, check_b
     result = asyncio.run(
         manager.check_boundaries_async((target,))
         if check_boundaries
-        else manager.evaluate_async((target,))
+        else manager.evaluate_async((target,)),
     )
 
     assert result is not None
@@ -10283,7 +10649,10 @@ def test_async_boundary_rechecks_a_denial_after_same_owner_limit_change(tmp_path
         calls.append(function.__name__)
         if len(calls) == 1:
             manager.update_limit_values(
-                "readable_roots", str(outside), add=True, scope=PolicyScope.SESSION
+                "readable_roots",
+                str(outside),
+                add=True,
+                scope=PolicyScope.SESSION,
             )
         return result
 
@@ -10327,7 +10696,9 @@ def test_authorize_async_checks_fresh_file_paths_in_a_worker(tmp_path, monkeypat
     resolution_threads = path_resolution_threads(monkeypatch)
 
     result = asyncio.run(
-        manager.authorize_async((file_operation(Action.FILESYSTEM_CREATE, tmp_path / "AGENTS.md"),))
+        manager.authorize_async(
+            (file_operation(Action.FILESYSTEM_CREATE, tmp_path / "AGENTS.md"),),
+        ),
     )
 
     assert result.decision is Decision.DENY
@@ -10382,7 +10753,7 @@ def test_explicit_filesystem_roots_expand_the_hard_boundary(tmp_path):
         limits=PolicyLimits(
             readable_roots=("workspace", str(outside)),
             writable_roots=(str(outside),),
-        )
+        ),
     )
     manager = PermissionManager(tmp_path, configuration=configuration)
 
@@ -10404,7 +10775,7 @@ def test_loop_temp_is_allowed_by_default_and_system_temp_requires_an_explicit_ro
 
     assert (
         manager.evaluate(
-            (file_operation(Action.FILESYSTEM_READ, manager.temporary_directory / "file.txt"),)
+            (file_operation(Action.FILESYSTEM_READ, manager.temporary_directory / "file.txt"),),
         ).decision
         is Decision.ALLOW
     )
@@ -10437,7 +10808,7 @@ def test_approval_prompt_displays_targets_outside_the_workspace(tmp_path):
         tmp_path,
         interaction=interaction,
         configuration=PermissionConfiguration(
-            limits=PolicyLimits(writable_roots=(str(outside.parent),))
+            limits=PolicyLimits(writable_roots=(str(outside.parent),)),
         ),
     )
 
@@ -10470,8 +10841,8 @@ def test_network_origin_allowlist_is_a_non_overridable_boundary():
     """Configured origin globs reject otherwise permitted destinations."""
     manager = PermissionManager(
         configuration=PermissionConfiguration(
-            limits=PolicyLimits(network_origins=("https://*.my-host.local",))
-        )
+            limits=PolicyLimits(network_origins=("https://*.my-host.local",)),
+        ),
     )
     allowed = NetworkTarget(url="https://api.my-host.local/a", origin="https://api.my-host.local")
     denied = NetworkTarget(url="https://other.test/a", origin="https://other.test")
@@ -10682,7 +11053,7 @@ def test_preset_catalog_rejects_duplicate_custom_identifiers(tmp_path):
             },
             "defaults": {action.value: "deny" for action in Action},
             "rules": [],
-        }
+        },
     )
 
     with pytest.raises(ValueError, match="identifiers must be unique"):
@@ -10717,7 +11088,7 @@ def test_preset_replacement_rejects_rule_id_collisions_with_other_scope(tmp_path
             },
             "defaults": {action.value: "deny" for action in Action},
             "rules": [{"id": "shared", "decision": "allow"}],
-        }
+        },
     )
     manager = PermissionManager(tmp_path, presets=(preset,))
     manager.add_rule(
@@ -10727,7 +11098,7 @@ def test_preset_replacement_rejects_rule_id_collisions_with_other_scope(tmp_path
 
     with pytest.raises(ValueError, match="already exists in session"):
         manager.replace_preset(
-            manager.preview_preset_replacement("collision", scope=PolicyScope.WORKSPACE)
+            manager.preview_preset_replacement("collision", scope=PolicyScope.WORKSPACE),
         )
 
 
@@ -10744,7 +11115,7 @@ def test_preset_requires_a_default_for_every_authority_action():
                 },
                 "defaults": {Action.FILESYSTEM_READ.value: Decision.ALLOW.value},
                 "rules": [],
-            }
+            },
         )
 
 
@@ -10764,14 +11135,14 @@ def test_preset_rules_retain_the_selected_artifact_provenance(tmp_path):
                     "id": "allow-read",
                     "decision": "allow",
                     "action": "filesystem.read",
-                }
+                },
             ],
-        }
+        },
     )
     manager = PermissionManager(tmp_path, presets=(preset,))
 
     manager.replace_preset(
-        manager.preview_preset_replacement("custom", scope=PolicyScope.WORKSPACE)
+        manager.preview_preset_replacement("custom", scope=PolicyScope.WORKSPACE),
     )
 
     installed = manager.persistent_rules[0]
@@ -10796,7 +11167,7 @@ def test_rule_identifiers_are_unique_across_workspace_and_session_layers(tmp_pat
             rules=[
                 PermissionRule(id="duplicate", decision=Decision.ALLOW),
                 PermissionRule(id="duplicate", decision=Decision.DENY),
-            ]
+            ],
         )
 
 
@@ -10811,24 +11182,36 @@ def test_limit_mutations_validate_names_deduplicate_and_support_in_memory_change
 
     assert (
         manager.update_limit_values(
-            "readable_roots", "workspace", add=True, scope=PolicyScope.SESSION
+            "readable_roots",
+            "workspace",
+            add=True,
+            scope=PolicyScope.SESSION,
         )
         is False
     )
     assert (
         manager.update_limit_values(
-            "readable_roots", str(tmp_path / "shared"), add=True, scope=PolicyScope.SESSION
+            "readable_roots",
+            str(tmp_path / "shared"),
+            add=True,
+            scope=PolicyScope.SESSION,
         )
         is True
     )
     assert manager.update_limit_values(
-        "readable_roots", str(tmp_path / "other"), add=True, scope=PolicyScope.SESSION
+        "readable_roots",
+        str(tmp_path / "other"),
+        add=True,
+        scope=PolicyScope.SESSION,
     )
     assert str(tmp_path / "shared") in manager.effective_configuration.limits.readable_roots
     assert str(tmp_path / "other") in manager.effective_configuration.limits.readable_roots
     assert (
         manager.update_limit_values(
-            "writable_roots", "relative", add=True, scope=PolicyScope.SESSION
+            "writable_roots",
+            "relative",
+            add=True,
+            scope=PolicyScope.SESSION,
         )
         is True
     )
@@ -10904,7 +11287,7 @@ def test_policy_mutations_are_transactional_when_persistence_fails(tmp_path, mon
             "O_NOFOLLOW": 1,
             "O_NONBLOCK": 0,
             "open": Mock(side_effect=OSError("disk full")),
-        }
+        },
     )
     monkeypatch.setattr(manager_module, "os", failing_os)
 
@@ -10937,7 +11320,7 @@ def test_policy_save_refuses_unsafe_staging_inode(tmp_path, monkeypatch, mode, l
             "open": Mock(return_value=123),
             "fstat": Mock(return_value=SimpleNamespace(st_mode=mode, st_nlink=links, st_uid=owner)),
             "close": Mock(),
-        }
+        },
     )
     monkeypatch.setattr(manager_module, "os", inspected_os)
     monkeypatch.setattr(manager, "_storage_lock", lambda _path: nullcontext())
@@ -10964,11 +11347,11 @@ def test_policy_save_preserves_stage_when_fdopen_is_denied(tmp_path, monkeypatch
             "O_NONBLOCK": 0,
             "open": Mock(return_value=123),
             "fstat": Mock(
-                return_value=SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=1, st_uid=os.getuid())
+                return_value=SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=1, st_uid=os.getuid()),
             ),
             "fdopen": Mock(side_effect=PermissionError("descriptor denied")),
             "close": Mock(),
-        }
+        },
     )
     monkeypatch.setattr(manager_module, "os", blocked_os)
     monkeypatch.setattr(manager, "_storage_lock", lambda _path: nullcontext())
@@ -10987,7 +11370,7 @@ def test_policy_save_without_nofollow_requires_exclusive_stage(tmp_path, monkeyp
     stage = path.with_suffix(".yaml.tmp")
     manager = PermissionManager(tmp_path, configuration_path=path)
     portable_os = SimpleNamespace(
-        **{name: value for name, value in vars(os).items() if name != "O_NOFOLLOW"}
+        **{name: value for name, value in vars(os).items() if name != "O_NOFOLLOW"},
     )
     monkeypatch.setattr(manager_module, "os", portable_os)
     manager.add_rule(PermissionRule(id="first", decision=Decision.DENY))
@@ -11064,7 +11447,7 @@ def test_remove_rule_scans_past_nonmatching_rules():
                 Action.SESSION_MUTATE,
                 target=SessionTarget(identifier="state"),
             ),
-        )
+        ),
     )
     assert result.sources == ("rule:session:first",)
 
@@ -11111,7 +11494,9 @@ def test_stale_manager_cannot_reset_newer_workspace_policy(tmp_path):
 
 @pytest.mark.parametrize("reset", [False, True])
 def test_policy_change_while_acquiring_storage_lock_refuses_stale_candidate(
-    tmp_path, monkeypatch, reset
+    tmp_path,
+    monkeypatch,
+    reset,
 ):
     """A reentrant policy change during lock acquisition invalidates the pending update."""
     manager = PermissionManager(tmp_path)
@@ -11231,10 +11616,14 @@ def test_stale_user_approval_cannot_overwrite_another_manager(tmp_path):
     interaction = Mock(spec=Interaction)
     interaction.prompt.return_value = ApprovalChoice.USER
     first = PermissionManager(
-        tmp_path / "first", user_configuration_path=user_path, interaction=interaction
+        tmp_path / "first",
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     stale = PermissionManager(
-        tmp_path / "second", user_configuration_path=user_path, interaction=interaction
+        tmp_path / "second",
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     first_request = operation(
         Action.NETWORK_REQUEST,
@@ -11263,10 +11652,14 @@ def test_stale_async_user_approval_cannot_overwrite_another_manager(tmp_path):
     interaction.prompt_async = AsyncMock(return_value=ApprovalChoice.USER)
     interaction.confirm_async = AsyncMock()
     first = PermissionManager(
-        tmp_path / "first", user_configuration_path=user_path, interaction=interaction
+        tmp_path / "first",
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     stale = PermissionManager(
-        tmp_path / "second", user_configuration_path=user_path, interaction=interaction
+        tmp_path / "second",
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     first_request = operation(
         Action.NETWORK_REQUEST,
@@ -11369,7 +11762,9 @@ def test_user_startup_refuses_reset_started_during_missing_policy_check(tmp_path
     monkeypatch.setattr(Path, "read_bytes", start_reset)
     with pytest.raises(PermissionConfigurationError, match="reset is pending"):
         PermissionManager(
-            tmp_path, user_configuration_path=path, load_policy=PermissionLoadPolicy.AUTO
+            tmp_path,
+            user_configuration_path=path,
+            load_policy=PermissionLoadPolicy.AUTO,
         )
 
 
@@ -11379,8 +11774,12 @@ def test_user_startup_loads_policy_published_during_missing_check(tmp_path, monk
     original = Path.read_bytes
     saved = UserPermissionConfiguration(
         rules=[
-            PermissionRule(id="deny-network", decision=Decision.DENY, action=Action.NETWORK_REQUEST)
-        ]
+            PermissionRule(
+                id="deny-network",
+                decision=Decision.DENY,
+                action=Action.NETWORK_REQUEST,
+            ),
+        ],
     )
 
     def publish(candidate):
@@ -11398,7 +11797,10 @@ def test_user_startup_loads_policy_published_during_missing_check(tmp_path, monk
 @pytest.mark.parametrize("scope", ["workspace", "user"])
 @pytest.mark.parametrize("interactive", [False, True])
 def test_policy_load_refuses_file_archived_between_exists_and_read(
-    tmp_path, monkeypatch, scope, interactive
+    tmp_path,
+    monkeypatch,
+    scope,
+    interactive,
 ):
     """A read racing reset archival fails closed under automatic and interactive recovery."""
     path = tmp_path / (".loop/permissions.yaml" if scope == "workspace" else "user.yaml")
@@ -11435,7 +11837,9 @@ def test_policy_load_refuses_file_archived_between_exists_and_read(
 
 @pytest.mark.parametrize("scope", ["workspace", "user"])
 def test_automatic_recovery_never_treats_a_policy_read_veto_as_malformed_data(
-    tmp_path, monkeypatch, scope
+    tmp_path,
+    monkeypatch,
+    scope,
 ):
     """A denied policy read remains an error under automatic recovery for either scope."""
     path = tmp_path / (".loop/permissions.yaml" if scope == "workspace" else "user.yaml")
@@ -11485,7 +11889,9 @@ def test_interrupted_reset_requires_recovery(tmp_path, monkeypatch, load_policy)
     manager.set_default(Action.FILESYSTEM_READ, Decision.DENY)
     path = manager.configuration_path
     monkeypatch.setattr(
-        manager, "_persist_configuration", Mock(side_effect=PermissionError("reset refused"))
+        manager,
+        "_persist_configuration",
+        Mock(side_effect=PermissionError("reset refused")),
     )
 
     with pytest.raises(PermissionError, match="reset refused"):
@@ -11512,7 +11918,9 @@ def test_async_evaluation_denies_a_new_pending_reset(tmp_path):
     manager = PermissionManager(tmp_path)
     manager.set_default(Action.SESSION_MUTATE, Decision.ALLOW)
     operation = Operation(
-        tool_id="example", action=Action.SESSION_MUTATE, target=SessionTarget(identifier="test")
+        tool_id="example",
+        action=Action.SESSION_MUTATE,
+        target=SessionTarget(identifier="test"),
     )
     marker = manager.configuration_path.with_name("permissions.yaml.reset-pending")
     marker.touch()
@@ -11640,7 +12048,7 @@ def test_interactive_reload_can_retain_the_active_policy(tmp_path):
     assert manager.reload() is PermissionLoadResult.BLOCKED
     assert manager.configuration.defaults[Action.FILESYSTEM_DELETE] is Decision.DENY
     interaction.warning.assert_called_once_with(
-        "Permission operations remain blocked until the policy is repaired."
+        "Permission operations remain blocked until the policy is repaired.",
     )
 
 
@@ -11672,11 +12080,14 @@ def test_interactive_loading_requires_an_interaction(tmp_path):
 
 
 def test_preset_failures_raise_strictly_and_report_during_headless_auto_recovery(
-    monkeypatch, caplog
+    monkeypatch,
+    caplog,
 ):
     """Preset failures follow the same strict or reported recovery policy as configuration."""
     failure = PermissionLoadFailure(
-        source="preset", path="presets/broken.yaml", message="invalid schema"
+        source="preset",
+        path="presets/broken.yaml",
+        message="invalid schema",
     )
     monkeypatch.setattr(
         PermissionPreset,
@@ -11769,7 +12180,7 @@ def test_approval_prompt_renders_session_targets_without_workspace():
     manager = PermissionManager(interaction=interaction)
 
     result = manager.authorize(
-        (operation(Action.SESSION_MUTATE, target=SessionTarget(identifier="config")),)
+        (operation(Action.SESSION_MUTATE, target=SessionTarget(identifier="config")),),
     )
 
     assert result.prompt is not None
@@ -12010,7 +12421,9 @@ def test_accepted_preset_exclusion_is_reported_to_interaction(monkeypatch):
     """An explicitly excluded malformed preset remains visible in the current session."""
     failure = PermissionLoadFailure(source="preset", path="broken.yaml", message="invalid")
     monkeypatch.setattr(
-        PermissionPreset, "load_builtin_presets", classmethod(lambda cls: ((), (failure,)))
+        PermissionPreset,
+        "load_builtin_presets",
+        classmethod(lambda cls: ((), (failure,))),
     )
     interaction = Mock(spec=Interaction)
     manager = PermissionManager(interaction=interaction, accepted_preset_failures=(failure,))
@@ -12138,7 +12551,8 @@ def test_policy_reset_failure_requires_fresh_retry_or_halt(tmp_path, monkeypatch
 
 
 def test_policy_reset_does_not_convert_egress_transition_failure_into_recovery(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """An uncertain egress transition remains a hard failure during policy recovery."""
     interaction = Mock(spec=Interaction)
@@ -12180,7 +12594,10 @@ def test_policy_reset_does_not_convert_egress_transition_failure_into_recovery(
     ],
 )
 def test_namespaced_policy_open_failure_is_reported_and_blocked(
-    tmp_path, monkeypatch, code, expected
+    tmp_path,
+    monkeypatch,
+    code,
+    expected,
 ):
     """Namespaced policy open errors identify their safe cause and deny admission."""
     arguments, workspace_id, user_identity = durable_policy_inputs(tmp_path)
@@ -12351,7 +12768,9 @@ def test_policy_stat_denial_never_discards_existing_denials(tmp_path, monkeypatc
 
     monkeypatch.setattr(manager_module.os, "stat", refuse_stat)
     manager = PermissionManager(
-        tmp_path, user_configuration_path=path if scope == "user" else None, interaction=interaction
+        tmp_path,
+        user_configuration_path=path if scope == "user" else None,
+        interaction=interaction,
     )
     if scope == "workspace":
         assert manager.configuration.defaults[Action.FILESYSTEM_READ] is Decision.DENY
@@ -12378,7 +12797,9 @@ def test_unreadable_policy_prompts_without_permitting_reset(tmp_path, monkeypatc
 
     monkeypatch.setattr(Path, "read_bytes", refuse_read)
     manager = PermissionManager(
-        tmp_path, user_configuration_path=path if scope == "user" else None, interaction=interaction
+        tmp_path,
+        user_configuration_path=path if scope == "user" else None,
+        interaction=interaction,
     )
     assert "reset" not in interaction.prompt.call_args.kwargs["choices"]
     detail = interaction.report.call_args.args[0].detail
@@ -12397,7 +12818,9 @@ def test_dangling_policy_symlink_cannot_load_default_permissions(tmp_path, scope
     interaction = Mock(spec=Interaction)
     interaction.prompt.return_value = "continue"
     manager = PermissionManager(
-        tmp_path, user_configuration_path=path if scope == "user" else None, interaction=interaction
+        tmp_path,
+        user_configuration_path=path if scope == "user" else None,
+        interaction=interaction,
     )
     assert "reset" not in interaction.prompt.call_args.kwargs["choices"]
     with pytest.raises(PermissionNamespaceError):
@@ -12420,7 +12843,9 @@ def test_unreadable_policy_reload_preserves_denials(tmp_path, monkeypatch, scope
         )
     interaction = Mock(spec=Interaction)
     manager = PermissionManager(
-        tmp_path, user_configuration_path=path if scope == "user" else None, interaction=interaction
+        tmp_path,
+        user_configuration_path=path if scope == "user" else None,
+        interaction=interaction,
     )
     original = Path.read_bytes
     denied = True
@@ -12501,7 +12926,9 @@ def test_policy_accepts_explicit_yaml_11(tmp_path):
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("version", [1, 2])
 def test_legacy_host_limit_migration_preserves_backup_without_enabling_gate(
-    tmp_path, enabled, version
+    tmp_path,
+    enabled,
+    version,
 ):
     """Both obsolete eligibility values are discarded, with exact recovery bytes retained."""
     arguments, _, _ = durable_policy_inputs(tmp_path)
@@ -12531,7 +12958,9 @@ def test_legacy_host_grant_remains_dormant_and_gate_changes_invalidate_revision(
     """Matching digest bytes cannot revive an older grant's approval semantics."""
     arguments, _, _ = durable_policy_inputs(tmp_path)
     manager = PermissionManager(
-        **arguments, bootstrap_pristine_policy=True, allow_direct_host_execution=True
+        **arguments,
+        bootstrap_pristine_policy=True,
+        allow_direct_host_execution=True,
     )
     rule = manager.trust_host_command("printf host", ApprovalChoice.USER)
     revision = manager.host_recovery_revision()
@@ -12585,9 +13014,9 @@ def test_native_attempt_binds_current_hard_paths_and_cancels_on_tightening(tmp_p
         policy.write_text(
             dump_yaml(
                 PermissionConfiguration(
-                    limits=PolicyLimits(hard_denied_paths=(str(tmp_path / "secret"),))
-                ).model_dump(mode="json")
-            )
+                    limits=PolicyLimits(hard_denied_paths=(str(tmp_path / "secret"),)),
+                ).model_dump(mode="json"),
+            ),
         )
         manager.reload()
         assert cancellation.is_set()
@@ -12614,12 +13043,16 @@ def test_managed_authority_loss_cancels_bound_native_attempt(tmp_path):
     """Managed hard paths are frozen and an invalid managed source requests active cleanup."""
     denied = tmp_path / "designated"
     store = managed_store(
-        tmp_path, hard_denied_paths=(str(denied),), forbidden_backend_options=("http_proxy",)
+        tmp_path,
+        hard_denied_paths=(str(denied),),
+        forbidden_backend_options=("http_proxy",),
     )
     manager = PermissionManager(tmp_path, managed_policy_store=store)
     cancellation = Event()
     with manager.sandbox_attempt(
-        native_request(tmp_path), manager.egress_policy_revision(), cancellation
+        native_request(tmp_path),
+        manager.egress_policy_revision(),
+        cancellation,
     ) as bound:
         assert denied in bound.hard_denied_paths
         assert bound.forbidden_backend_options == ("http_proxy",)
@@ -12660,10 +13093,13 @@ def test_sandbox_directory_policy_covers_future_descendants(tmp_path, asynchrono
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    "action", [Action.FILESYSTEM_READ, Action.FILESYSTEM_LIST, Action.FILESYSTEM_EXECUTE]
+    "action",
+    [Action.FILESYSTEM_READ, Action.FILESYSTEM_LIST, Action.FILESYSTEM_EXECUTE],
 )
 def test_sandbox_filesystem_defaults_and_exact_denials_override_automatic_mode(
-    tmp_path, asynchronous, action
+    tmp_path,
+    asynchronous,
+    action,
 ):
     """Read, list and native-exec restrictions apply to opaque children before admission."""
     manager = PermissionManager(tmp_path, yolo=True)
@@ -12714,7 +13150,7 @@ def test_sandbox_runtime_baseline_obeys_nested_filesystem_policy(tmp_path, async
             action=Action.FILESYSTEM_READ,
             decision=decision,
             resource=str(runtime / "future"),
-        )
+        ),
     )
     request = native_request(workspace, read_roots=(), write_roots=())
     parameters = {"tool_id": "run_command", "runtime_read_roots": (runtime,)}
@@ -12731,7 +13167,10 @@ def test_sandbox_runtime_baseline_obeys_nested_filesystem_policy(tmp_path, async
 @pytest.mark.parametrize("decision", list(Decision))
 @pytest.mark.parametrize("nested", [False, True])
 def test_sandbox_private_scratch_preserves_explicit_resource_rules(
-    tmp_path, asynchronous, decision, nested
+    tmp_path,
+    asynchronous,
+    decision,
+    nested,
 ):
     """Scratch needs no default ask, but a named restriction or default deny still applies."""
     manager = PermissionManager(tmp_path)
@@ -12744,7 +13183,7 @@ def test_sandbox_private_scratch_preserves_explicit_resource_rules(
                 action=Action.FILESYSTEM_CREATE,
                 decision=decision,
                 resource=str(scratch / "withheld"),
-            )
+            ),
         )
     else:
         manager.set_default(Action.FILESYSTEM_CREATE, decision)
@@ -12797,7 +13236,7 @@ def test_selected_recovery_defaults_preserve_policy_until_explicit_save(tmp_path
     assert not path.with_name(path.name + ".reset-pending").exists()
     if failure == "pending":
         assert [p.read_bytes() for p in path.parent.glob(path.name + ".reset-pending.*.bak")] == [
-            b"interrupted-reset"
+            b"interrupted-reset",
         ]
     if original is not None:
         assert original in [
@@ -12888,7 +13327,9 @@ def test_normal_policy_commands_can_save_selected_recovery_defaults(tmp_path, ac
     monkeypatch.setattr(manager_module, "telemetry_audit", audit)
     interaction = Mock(spec=Interaction)
     manager = PermissionManager(
-        **arguments, recovery_defaults={path: "continue"}, interaction=interaction
+        **arguments,
+        recovery_defaults={path: "continue"},
+        interaction=interaction,
     )
     audit.assert_any_call("permission.policy_defaults_selected", scope="workspace")
     assert "original is unchanged" in interaction.warning.call_args.args[0]
@@ -12941,7 +13382,8 @@ def test_recovery_registry_write_failure_remains_recoverable(tmp_path, monkeypat
 
 
 def test_explicit_namespace_initialization_reports_unreadable_backup_directory(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Explicit namespace administration still reports an unreadable backup directory."""
     arguments, workspace_id, _ = durable_policy_inputs(tmp_path)
@@ -12966,7 +13408,9 @@ def test_new_policy_defaults_are_announced_to_the_user(tmp_path):
     arguments, _, _ = durable_policy_inputs(tmp_path)
     interaction = Mock(spec=Interaction)
     manager = PermissionManager(
-        **arguments, bootstrap_pristine_policy=True, interaction=interaction
+        **arguments,
+        bootstrap_pristine_policy=True,
+        interaction=interaction,
     )
     manager.require_policy_ready()
     assert interaction.info.call_count == 2
@@ -13024,7 +13468,9 @@ def test_legacy_native_network_approval_requires_broad_scope_review(tmp_path, mo
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
     interaction.prompt = Mock(return_value="workspace")
     manager = PermissionManager(
-        tmp_path, interaction=interaction, user_configuration_path=tmp_path / "user.yaml"
+        tmp_path,
+        interaction=interaction,
+        user_configuration_path=tmp_path / "user.yaml",
     )
     manager.set_limit("deny_private_networks", False)
     selected = native_request(tmp_path, "printf approved", network=network)
@@ -13038,7 +13484,9 @@ def test_legacy_native_network_approval_requires_broad_scope_review(tmp_path, mo
         assert manager.authorize_sandboxed_command(selected, tool_id="run_command")
     manager.close()
     manager = PermissionManager(
-        tmp_path, interaction=interaction, user_configuration_path=tmp_path / "user.yaml"
+        tmp_path,
+        interaction=interaction,
+        user_configuration_path=tmp_path / "user.yaml",
     )
     interaction.prompt.reset_mock()
     interaction.prompt.return_value = "deny"
@@ -13111,14 +13559,26 @@ def test_prepared_workspace_scope_respects_existing_write_and_inspection_limits(
     assert manager.sandbox_access_for_review(request, "run_command") is None
     assert manager.can_inspect_command_path("run_command", tmp_path, tmp_path, directory=True)
     assert manager.can_inspect_command_path(
-        "run_command", tmp_path, tmp_path / "file", directory=False
+        "run_command",
+        tmp_path,
+        tmp_path / "file",
+        directory=False,
     )
     assert not manager.can_inspect_command_path(
-        "run_command", tmp_path.parent, tmp_path, directory=True
+        "run_command",
+        tmp_path.parent,
+        tmp_path,
+        directory=True,
     )
     assert not manager.can_inspect_command_path(
-        "run_command", tmp_path, tmp_path.parent, directory=True
+        "run_command",
+        tmp_path,
+        tmp_path.parent,
+        directory=True,
     )
     assert not manager.can_inspect_command_path(
-        "run_command", tmp_path, tmp_path / ".git", directory=True
+        "run_command",
+        tmp_path,
+        tmp_path / ".git",
+        directory=True,
     )

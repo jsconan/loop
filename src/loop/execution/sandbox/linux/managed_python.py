@@ -151,7 +151,7 @@ def _receiver_files(data: bytes) -> dict[str, bytes]:
                 continue
             name = member.name.removeprefix(_STDLIB)
             if (name.endswith(".py") or name == "LICENSE.txt") and not _EXCLUDED.intersection(
-                Path(name).parts
+                Path(name).parts,
             ):
                 stdlib.writestr(ZipInfo(name), archive.extractfile(member).read())
     return {

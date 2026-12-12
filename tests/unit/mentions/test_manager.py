@@ -27,7 +27,12 @@ def handler(marker, candidates, references=(), *, accepts_markdown_links=False):
 def test_manager_dispatches_only_exact_mentions_to_injected_handlers():
     """Handlers receive their own exact values and contribute context dynamically."""
     reference = ContextReference(
-        kind="file", path="a.py", content="pass", size_bytes=4, included_bytes=4, truncated=False
+        kind="file",
+        path="a.py",
+        content="pass",
+        size_bytes=4,
+        included_bytes=4,
+        truncated=False,
     )
     files = handler("#", ("a.py",), (reference,))
     people = handler("+", ("sam",))
@@ -45,14 +50,19 @@ def test_manager_dispatches_only_exact_mentions_to_injected_handlers():
 def test_async_manager_dispatches_required_and_optional_mentions_in_handler_order():
     """Async handlers retain exact mention filtering and stable output order."""
     reference = ContextReference(
-        kind="file", path="a.py", content="pass", size_bytes=4, included_bytes=4, truncated=False
+        kind="file",
+        path="a.py",
+        content="pass",
+        size_bytes=4,
+        included_bytes=4,
+        truncated=False,
     )
     files = handler("#", ("a.py",), (reference,), accepts_markdown_links=True)
     people = handler("+", ("sam",))
     manager = MentionManager((files, people))
 
     resolved = asyncio.run(
-        manager.resolve_async("Ask +sam about #a.py and [guide](docs/guide.md).")
+        manager.resolve_async("Ask +sam about #a.py and [guide](docs/guide.md)."),
     )
 
     assert resolved == (reference,)
@@ -117,5 +127,5 @@ def test_manager_rejects_multiple_markdown_link_handlers():
             (
                 handler("#", (), accepts_markdown_links=True),
                 handler("+", (), accepts_markdown_links=True),
-            )
+            ),
         )

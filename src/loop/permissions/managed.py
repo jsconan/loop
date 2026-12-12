@@ -187,12 +187,13 @@ class ManagedPolicyStore:
             try:
                 try:
                     expectation_bytes, expectation_identity = self._read_file(
-                        parent, _EXPECTATION_NAME
+                        parent,
+                        _EXPECTATION_NAME,
                     )
                 except FileNotFoundError:
                     if self.may_be_installed():
                         raise ManagedPolicyError(
-                            "Protected administrator policy expectation is missing."
+                            "Protected administrator policy expectation is missing.",
                         ) from None
                     return None
             finally:
@@ -209,7 +210,8 @@ class ManagedPolicyStore:
                 raise ManagedPolicyError("Administrator expectation parent disappeared.")
             try:
                 current_expectation, current_expectation_identity = self._read_file(
-                    current_parent, _EXPECTATION_NAME
+                    current_parent,
+                    _EXPECTATION_NAME,
                 )
             finally:
                 os.close(current_parent)
@@ -232,11 +234,13 @@ class ManagedPolicyStore:
                 raise ManagedPolicyError("Administrator policy file changed during loading.")
             expectation = ManagedExpectation.model_validate(
                 load_unique_json(
-                    expectation_bytes, duplicate_message="Duplicate administrator policy field."
-                )
+                    expectation_bytes,
+                    duplicate_message="Duplicate administrator policy field.",
+                ),
             )
             raw_policy = load_unique_json(
-                policy_bytes, duplicate_message="Duplicate administrator policy field."
+                policy_bytes,
+                duplicate_message="Duplicate administrator policy field.",
             )
             if any("id" not in rule for rule in raw_policy.get("rules", ())):
                 raise ManagedPolicyError("Managed rules require explicit stable identifiers.")
@@ -266,7 +270,7 @@ class ManagedPolicyStore:
                 trusted_messages=frozenset({"Duplicate administrator policy field."}),
             )
             raise ManagedPolicyError(
-                f"Administrator policy cannot be verified: {error_detail}"
+                f"Administrator policy cannot be verified: {error_detail}",
             ) from error
 
     def may_be_installed(self) -> bool:

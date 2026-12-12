@@ -562,7 +562,8 @@ class PermissionRule(BaseModel):
         """
         if self.resource is not None and self.target is not None:
             raise PydanticCustomError(
-                "loop_rule_matcher", "Permission rules cannot combine resource and target matchers."
+                "loop_rule_matcher",
+                "Permission rules cannot combine resource and target matchers.",
             )
         return self
 
@@ -592,7 +593,8 @@ def _validate_sandboxed_rule_ids(rules: list[SandboxedCommandRule]) -> None:
     """Reject repeated identifiers in a persisted sandbox approval collection."""
     if len({rule.id for rule in rules}) != len(rules):
         raise PydanticCustomError(
-            "loop_sandbox_rule_ids", "Sandbox command rule identifiers must be unique."
+            "loop_sandbox_rule_ids",
+            "Sandbox command rule identifiers must be unique.",
         )
 
 
@@ -738,7 +740,7 @@ class PermissionPresetError(PermissionArtifactError):
             raise ValueError("PermissionPresetError requires at least one failure.")
         self.failures = failures
         super().__init__(
-            f"Could not load {len(failures)} built-in permission preset(s): {failures[0].message}"
+            f"Could not load {len(failures)} built-in permission preset(s): {failures[0].message}",
         )
 
 
@@ -832,7 +834,8 @@ class PermissionPreset(BaseModel):
         identifiers = [rule.id for rule in self.rules]
         if len(identifiers) != len(set(identifiers)):
             raise PydanticCustomError(
-                "loop_preset_rule_ids", "Permission preset rule identifiers must be unique."
+                "loop_preset_rule_ids",
+                "Permission preset rule identifiers must be unique.",
             )
         return self
 
@@ -893,13 +896,15 @@ class PermissionPreset(BaseModel):
         if not entries:
             failures.append(
                 PermissionLoadFailure(
-                    source="preset", path=str(directory), message="Preset directory is empty."
-                )
+                    source="preset",
+                    path=str(directory),
+                    message="Preset directory is empty.",
+                ),
             )
         for entry in entries:
             try:
                 presets.append(
-                    cls.model_validate(load_yaml(entry.read_text("utf-8")), extra="forbid")
+                    cls.model_validate(load_yaml(entry.read_text("utf-8")), extra="forbid"),
                 )
             except (OSError, UnicodeError, ValueError, YAMLError) as exc:
                 failures.append(
@@ -911,7 +916,7 @@ class PermissionPreset(BaseModel):
                             cls,
                             trusted_types=(YAMLError,),
                         ),
-                    )
+                    ),
                 )
         unique_presets = []
         identifiers = set()
@@ -922,7 +927,7 @@ class PermissionPreset(BaseModel):
                         source="preset",
                         path=str(directory),
                         message="Built-in permission preset identifiers must be unique.",
-                    )
+                    ),
                 )
                 continue
             identifiers.add(preset.metadata.id)
@@ -1012,7 +1017,7 @@ class PolicyLimitClassifications(BaseModel):
             "readable_roots": "builtin",
             "writable_roots": "builtin",
             "network_origins": "builtin",
-        }
+        },
     )
 
     @model_validator(mode="after")
@@ -1030,7 +1035,8 @@ class PolicyLimitClassifications(BaseModel):
             for source in self.sources.values()
         ):
             raise PydanticCustomError(
-                "loop_limit_provenance", "Permission limit classification provenance is invalid."
+                "loop_limit_provenance",
+                "Permission limit classification provenance is invalid.",
             )
         return self
 
@@ -1106,12 +1112,15 @@ class PermissionConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: int = Field(
-        default=PERMISSION_POLICY_VERSION, ge=1, le=PERMISSION_POLICY_VERSION, strict=True
+        default=PERMISSION_POLICY_VERSION,
+        ge=1,
+        le=PERMISSION_POLICY_VERSION,
+        strict=True,
     )
     defaults: dict[Action, Decision] = Field(default_factory=_default_decisions)
     limits: PolicyLimits = Field(default_factory=PolicyLimits)
     limit_classifications: PolicyLimitClassifications = Field(
-        default_factory=PolicyLimitClassifications
+        default_factory=PolicyLimitClassifications,
     )
     namespace_generation: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     rules: list[PermissionRule] = Field(default_factory=list)
@@ -1124,7 +1133,7 @@ class PermissionConfiguration(BaseModel):
         Annotated[tuple[str, ...], AfterValidator(validate_sandbox_options)],
     ] = Field(default_factory=dict)
     backend_option_revisions: dict[str, Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
-        default_factory=dict
+        default_factory=dict,
     )
 
     _validate_options = field_validator("backend_options")(validate_sandbox_options)
@@ -1214,12 +1223,14 @@ class PermissionConfiguration(BaseModel):
         identifiers = [rule.id for rule in self.rules]
         if len(identifiers) != len(set(identifiers)):
             raise PydanticCustomError(
-                "loop_rule_ids", "Permission rule identifiers must be unique."
+                "loop_rule_ids",
+                "Permission rule identifiers must be unique.",
             )
         _validate_sandboxed_rule_ids(self.sandboxed_command_rules)
         if any(rule.scope is not ApprovalChoice.WORKSPACE for rule in self.sandboxed_command_rules):
             raise PydanticCustomError(
-                "loop_sandbox_rule_scope", "Workspace sandbox approvals require workspace scope."
+                "loop_sandbox_rule_scope",
+                "Workspace sandbox approvals require workspace scope.",
             )
         return self
 
@@ -1242,7 +1253,10 @@ class UserPermissionConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: int = Field(
-        default=PERMISSION_POLICY_VERSION, ge=1, le=PERMISSION_POLICY_VERSION, strict=True
+        default=PERMISSION_POLICY_VERSION,
+        ge=1,
+        le=PERMISSION_POLICY_VERSION,
+        strict=True,
     )
     rules: list[PermissionRule] = Field(default_factory=list)
     sandboxed_command_rules: list[SandboxedCommandRule] = Field(default_factory=list)
@@ -1266,7 +1280,8 @@ class UserPermissionConfiguration(BaseModel):
         host_identifiers = [rule.id for rule in self.trusted_host_command_rules]
         if len(identifiers) != len(set(identifiers)):
             raise PydanticCustomError(
-                "loop_rule_ids", "Permission rule identifiers must be unique."
+                "loop_rule_ids",
+                "Permission rule identifiers must be unique.",
             )
         _validate_sandboxed_rule_ids(self.sandboxed_command_rules)
         if len(host_identifiers) != len(set(host_identifiers)) or any(
@@ -1274,7 +1289,8 @@ class UserPermissionConfiguration(BaseModel):
             for rule in self.trusted_host_command_rules
         ):
             raise PydanticCustomError(
-                "loop_host_rule_ids", "Durable host grants require distinct IDs and durable scopes."
+                "loop_host_rule_ids",
+                "Durable host grants require distinct IDs and durable scopes.",
             )
         return self
 

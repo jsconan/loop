@@ -212,7 +212,9 @@ def test_safe_error_detail_does_not_expose_exception_messages():
     )
     assert (
         safe_error_detail(
-            error, PermissionConfiguration, trusted_messages=frozenset({"private value"})
+            error,
+            PermissionConfiguration,
+            trusted_messages=frozenset({"private value"}),
         )
         == "private value"
     )
@@ -227,13 +229,16 @@ def test_safe_error_detail_reports_safe_exception_locations():
     import json
 
     assert "line 1, column 2" in safe_error_detail(
-        json.JSONDecodeError("private", "{", 1), PermissionConfiguration
+        json.JSONDecodeError("private", "{", 1),
+        PermissionConfiguration,
     )
     assert "errno 2" in safe_error_detail(
-        FileNotFoundError(2, "private", "config.toml"), PermissionConfiguration
+        FileNotFoundError(2, "private", "config.toml"),
+        PermissionConfiguration,
     )
     assert "byte 0" in safe_error_detail(
-        UnicodeEncodeError("ascii", "é", 0, 1, "private"), PermissionConfiguration
+        UnicodeEncodeError("ascii", "é", 0, 1, "private"),
+        PermissionConfiguration,
     )
 
 
@@ -274,7 +279,7 @@ def test_managed_rule_diagnostic_explains_the_cause():
                 "identity": "a" * 32,
                 "revision": 1,
                 "rules": [{"id": "secret-id", "decision": "allow"}],
-            }
+            },
         )
     detail = safe_error_detail(error.value, ManagedPolicy)
     assert "safe distinct IDs and deny or ask decisions" in detail
@@ -415,7 +420,7 @@ def test_schema_diagnostics_resolve_mapping_keys_values_and_list_items():
             {
                 "defaults": {"synthetic-secret": "allow", "filesystem.read": "invalid"},
                 "rules": [{"id": "id", "decision": "invalid"}],
-            }
+            },
         )
     detail = safe_error_detail(raised.value, PermissionConfiguration)
     assert "synthetic-secret" not in detail
@@ -457,7 +462,7 @@ def test_schema_diagnostics_explain_discriminated_targets(target, expected):
     """Tagged policy targets report their field choices without exposing rejected input."""
     with pytest.raises(ValidationError) as raised:
         PermissionConfiguration.model_validate(
-            {"rules": [{"id": "id", "decision": "deny", "target": target}]}
+            {"rules": [{"id": "id", "decision": "deny", "target": target}]},
         )
     detail = safe_error_detail(raised.value, PermissionConfiguration)
     assert expected in detail
@@ -481,7 +486,8 @@ def test_schema_diagnostics_redact_forged_union_context(kind):
     if kind == "union_tag_invalid":
         context.update({"tag": "synthetic-secret", "expected_tags": "synthetic-secret"})
     error = ValidationError.from_exception_data(
-        "policy", [{"type": kind, "loc": ("rules", 0, "target"), "input": {}, "ctx": context}]
+        "policy",
+        [{"type": kind, "loc": ("rules", 0, "target"), "input": {}, "ctx": context}],
     )
     detail = safe_error_detail(error, PermissionConfiguration)
     assert 'field "kind"' in detail
@@ -502,7 +508,7 @@ def test_schema_diagnostics_fall_back_for_unknown_locations():
                 "loc": ("synthetic-secret",),
                 "input": "private",
                 "ctx": {"expected": "private"},
-            }
+            },
         ],
     )
     detail = safe_error_detail(error, PermissionConfiguration)
@@ -540,7 +546,7 @@ def test_schema_diagnostics_handle_repeated_schema_references(monkeypatch):
 
     schema = {
         "properties": {
-            "value": {"anyOf": [{"$ref": "#/$defs/Choice"}, {"$ref": "#/$defs/Choice"}]}
+            "value": {"anyOf": [{"$ref": "#/$defs/Choice"}, {"$ref": "#/$defs/Choice"}]},
         },
         "$defs": {"Choice": {"const": "only"}},
     }
@@ -584,7 +590,8 @@ def test_schema_diagnostics_fail_safely_for_unresolvable_schema_paths(monkeypatc
     schema = {"properties": {"value": field}, "$defs": {}}
     monkeypatch.setattr(Policy, "model_json_schema", classmethod(lambda cls: schema))
     error = ValidationError.from_exception_data(
-        "policy", [{"type": kind, "loc": location, "input": "synthetic-secret", "ctx": context}]
+        "policy",
+        [{"type": kind, "loc": location, "input": "synthetic-secret", "ctx": context}],
     )
     detail = safe_error_detail(error, Policy)
     assert "synthetic-secret" not in detail

@@ -35,7 +35,8 @@ def boot_entry(tmp_path, monkeypatch):
         Path,
         "lstat",
         lambda path, *args, **kwargs: SimpleNamespace(
-            st_uid=0, st_mode=lstat(path, *args, **kwargs).st_mode & ~0o6022
+            st_uid=0,
+            st_mode=lstat(path, *args, **kwargs).st_mode & ~0o6022,
         ),
     )
     monkeypatch.setattr(boot.time, "monotonic", lambda: 10)
@@ -52,7 +53,8 @@ def test_boot_entry_runs_authenticated_recovery(boot_entry):
 
 
 @pytest.mark.parametrize(
-    "change", ["user", "mapping", "name", "alias", "owner", "writable", "symlink"]
+    "change",
+    ["user", "mapping", "name", "alias", "owner", "writable", "symlink"],
 )
 def test_boot_entry_refuses_untrusted_authority(boot_entry, monkeypatch, change):
     """Invalid administrator or entry ancestry never invokes installed recovery."""
@@ -67,15 +69,21 @@ def test_boot_entry_refuses_untrusted_authority(boot_entry, monkeypatch, change)
         monkeypatch.setattr(Path, "resolve", lambda *args, **kwargs: Path("/other"))
     elif change == "owner":
         monkeypatch.setattr(
-            Path, "lstat", lambda *args, **kwargs: SimpleNamespace(st_uid=1000, st_mode=0o100444)
+            Path,
+            "lstat",
+            lambda *args, **kwargs: SimpleNamespace(st_uid=1000, st_mode=0o100444),
         )
     elif change == "writable":
         monkeypatch.setattr(
-            Path, "lstat", lambda *args, **kwargs: SimpleNamespace(st_uid=0, st_mode=0o100666)
+            Path,
+            "lstat",
+            lambda *args, **kwargs: SimpleNamespace(st_uid=0, st_mode=0o100666),
         )
     else:
         monkeypatch.setattr(
-            Path, "lstat", lambda *args, **kwargs: SimpleNamespace(st_uid=0, st_mode=0o120444)
+            Path,
+            "lstat",
+            lambda *args, **kwargs: SimpleNamespace(st_uid=0, st_mode=0o120444),
         )
     with pytest.raises((ValueError, PermissionError)):
         boot.main()

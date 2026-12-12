@@ -116,7 +116,8 @@ def test_restored_history_distinguishes_literal_messages_from_identical_commands
 
 @pytest.mark.parametrize("editing", [False, True])
 def test_managed_history_preserves_a_literal_quit_word_when_resuming_its_draft(
-    monkeypatch, editing
+    monkeypatch,
+    editing,
 ):
     """A suspended literal draft can reopen without enabling its exit shortcut."""
     session = Mock()
@@ -176,7 +177,10 @@ def test_restored_history_keeps_commands_local_and_forwards_messages():
     ],
 )
 def test_restored_history_respects_the_current_prompts_command_syntax(
-    text, options, result, recorded
+    text,
+    options,
+    result,
+    recorded,
 ):
     """Record responses according to the current prompt's exit terms and purpose."""
     history = InMemoryHistory()
@@ -253,7 +257,8 @@ def test_console_fresh_host_approval_rejects_unavailable_input(error):
     choices = Mock()
     choices.input.fileno.side_effect = error("unavailable")
     assert not ConsoleInteraction(
-        session=Mock(), choices_session=choices
+        session=Mock(),
+        choices_session=choices,
     ).supports_fresh_host_approval
 
 
@@ -340,7 +345,7 @@ def test_prompt_displays_large_choice_catalogs_in_columns(capsys):
     choices = [f"Choice {index}" for index in range(1, constants.COLUMNS_THRESHOLD + 2)]
 
     assert ConsoleInteraction(console=Console(width=80), choices_session=session).prompt(
-        choices=choices
+        choices=choices,
     ) == ("Choice 10")
 
     output = capsys.readouterr().out
@@ -407,7 +412,7 @@ def test_prompt_returns_a_choice_value_entered_without_its_number():
 
     assert (
         ConsoleInteraction(choices_session=session).prompt(
-            choices={"first": "First choice", "second": "Second choice"}
+            choices={"first": "First choice", "second": "Second choice"},
         )
         == "second"
     )
@@ -457,7 +462,7 @@ def test_prompt_autocompletes_display_labels():
     completions = list(completer.get_completions(Document("ECOND"), CompleteEvent()))
 
     assert [(item.text, item.start_position, item.display_text) for item in completions] == [
-        ("Second choice", -5, "(2) Second choice")
+        ("Second choice", -5, "(2) Second choice"),
     ]
 
 
@@ -470,7 +475,7 @@ def test_prompt_reprompts_until_a_choice_is_selected(capsys):
         ConsoleInteraction(choices_session=session).prompt(choices=["first", "second"]) == "first"
     )
     assert capsys.readouterr().out.endswith(
-        "Warning: Select one of the listed choices by index or value.\n"
+        "Warning: Select one of the listed choices by index or value.\n",
     )
     assert session.prompt.call_count == 3
 
@@ -513,7 +518,8 @@ def test_prompt_accepts_an_iterable_of_explicit_indexes():
 
     assert (
         ConsoleInteraction(choices_session=session).prompt(
-            choices=["first", "second"], index=["a", "b"]
+            choices=["first", "second"],
+            index=["a", "b"],
         )
         == "second"
     )
@@ -578,7 +584,8 @@ def test_prompt_highlights_exact_indexes_only_in_its_active_editor(custom_bindin
     session.prompt.side_effect = enter_index
     assert (
         ConsoleInteraction(choices_session=session).prompt(
-            choices={"deny": "Deny", "approve": "Allow once"}, index=("N", "Y")
+            choices={"deny": "Deny", "approve": "Allow once"},
+            index=("N", "Y"),
         )
         == "approve"
     )
@@ -593,7 +600,9 @@ def test_prompt_masks_choice_input_without_showing_its_selection():
 
     assert (
         ConsoleInteraction(choices_session=session).prompt(
-            choices={"deny": "Deny", "approve": "Allow once"}, index=("n", "y"), secret=True
+            choices={"deny": "Deny", "approve": "Allow once"},
+            index=("n", "y"),
+            secret=True,
         )
         == "approve"
     )
@@ -627,7 +636,7 @@ def test_prompt_rejects_a_custom_completer_when_it_manages_choices():
 def test_columns_displays_unumbered_mapping_labels_without_exposing_keys(capsys):
     """Column display keeps mapping keys separate from their user-facing labels."""
     ConsoleInteraction(console=Console(width=80)).columns(
-        {"internal-one": "First", "internal-two": "Second"}
+        {"internal-one": "First", "internal-two": "Second"},
     )
 
     output = capsys.readouterr().out
@@ -639,7 +648,8 @@ def test_columns_displays_unumbered_mapping_labels_without_exposing_keys(capsys)
 def test_list_displays_numbered_mapping_labels_without_exposing_keys(capsys):
     """List display keeps mapping keys separate from their numbered user-facing labels."""
     ConsoleInteraction(console=Console(width=80)).list(
-        {"internal-one": "First", "internal-two": "Second"}, marker="numbered"
+        {"internal-one": "First", "internal-two": "Second"},
+        marker="numbered",
     )
 
     assert capsys.readouterr().out.splitlines() == ["1. First", "2. Second"]
@@ -733,8 +743,10 @@ def test_prompt_async_forwards_native_async_input_options():
     assert (
         asyncio.run(
             ConsoleInteraction(session=session).prompt_async(
-                "Question:", completer=completer, secret=True
-            )
+                "Question:",
+                completer=completer,
+                secret=True,
+            ),
         )
         == "answer"
     )
@@ -755,8 +767,10 @@ def test_prompt_async_restores_initial_editor_text():
 
     result = asyncio.run(
         ConsoleInteraction(session=session).prompt_async(
-            "Question:", default="fallback", initial="unfinished draft"
-        )
+            "Question:",
+            default="fallback",
+            initial="unfinished draft",
+        ),
     )
 
     assert result == "unfinished draft"
@@ -807,7 +821,11 @@ def test_async_input_adapter_can_omit_editor_text_support():
     ],
 )
 def test_prompt_async_preserves_input_interpretation(
-    answers, options, expected, warnings, monkeypatch
+    answers,
+    options,
+    expected,
+    warnings,
+    monkeypatch,
 ):
     """Async reads retain choice constraints, retry warnings, defaults, and exit handling."""
     session = Mock()
@@ -865,7 +883,7 @@ def test_prompt_async_rejects_invalid_choices_before_reading(options, message):
 
     with pytest.raises(ValueError, match=message):
         asyncio.run(
-            ConsoleInteraction(session=session, choices_session=session).prompt_async(**options)
+            ConsoleInteraction(session=session, choices_session=session).prompt_async(**options),
         )
 
     session.prompt_async.assert_not_awaited()
@@ -932,7 +950,7 @@ def test_answer_renders_common_llm_markdown_constructs(capsys):
     ConsoleInteraction(console=Console(width=100), markdown=True).answer(
         "# Heading\n\n- item\n\n[link](https://my-host.local)\n\n"
         "| Name | Value |\n| --- | --- |\n| alpha | one |\n\n"
-        "```python\nprint('ok')\n```"
+        "```python\nprint('ok')\n```",
     )
 
     output = capsys.readouterr().out
@@ -1127,7 +1145,7 @@ def test_report_renders_a_problem_with_its_reference_and_retry_guidance(capsys):
             detail="Try again later.",
             retryable=True,
             instance="err_test",
-        )
+        ),
     )
 
     output = capsys.readouterr().out
@@ -1244,7 +1262,8 @@ def test_table_handles_missing_attributes_empty_columns_and_row_limits(capsys):
 def test_table_displays_mapping_rows_with_the_standard_table_style(capsys):
     """Tables use the same headed layout for mapping rows as tool results."""
     ConsoleInteraction(console=Console(width=200)).table(
-        [{"name": "alpha", "enabled": True}], columns=("name", "enabled")
+        [{"name": "alpha", "enabled": True}],
+        columns=("name", "enabled"),
     )
 
     output = capsys.readouterr().out
@@ -1279,7 +1298,7 @@ def test_table_can_fit_long_names_on_one_line_within_the_console_width(capsys, w
                 "name": name,
                 "updated_at": "2026-11-28 22:15:12.765432+00:00",
                 "message_count": 27,
-            }
+            },
         ],
         columns=("id", "name", "updated_at", "message_count"),
         no_wrap_columns=("id",),
@@ -1396,7 +1415,7 @@ def test_tool_result_renders_problem_envelopes_without_raw_metadata(capsys):
                 "instance": "err_test",
                 "metadata": {"fields": [{"field": "x"}]},
             },
-        }
+        },
     )
 
     ConsoleInteraction().tool_result(result, ToolResultPresentationSpec())
@@ -1429,7 +1448,7 @@ def test_tool_result_displays_local_file_content_with_source_and_line_numbers(ca
             "start_line": 3,
             "end_line": 4,
             "next_start_line": 5,
-        }
+        },
     )
 
     ConsoleInteraction().tool_result(
@@ -1455,7 +1474,7 @@ def test_tool_result_displays_cached_content_with_source_and_handle(capsys):
             "end_byte": 12,
             "included_bytes": 12,
             "truncated": False,
-        }
+        },
     )
 
     ConsoleInteraction().tool_result(
@@ -1475,7 +1494,7 @@ def test_tool_result_displays_folder_entries_as_a_hierarchical_tree(capsys):
             {"path": "README.md", "type": "file"},
             {"path": "src/loop/main.py", "type": "file"},
             {"path": "src/loop/tools", "type": "folder"},
-        ]
+        ],
     )
 
     ConsoleInteraction().tool_result(
@@ -1492,7 +1511,8 @@ def test_tool_result_displays_folder_entries_as_a_hierarchical_tree(capsys):
 def test_tool_result_displays_an_empty_folder_as_a_tree(capsys):
     """An empty list from list_folder remains identifiable as an empty folder tree."""
     ConsoleInteraction().tool_result(
-        tool_output([]), ToolResultPresentationSpec(kind=ToolResultPresentation.TREE)
+        tool_output([]),
+        ToolResultPresentationSpec(kind=ToolResultPresentation.TREE),
     )
 
     assert capsys.readouterr().out == ".\n"
@@ -1516,7 +1536,8 @@ def test_tool_result_displays_an_empty_folder_as_a_tree(capsys):
 def test_tool_result_falls_back_for_malformed_well_known_formats(capsys, presentation, result):
     """Malformed recognized-tool results retain the generic JSON presentation."""
     ConsoleInteraction().tool_result(
-        tool_output(json.loads(result)), ToolResultPresentationSpec(kind=presentation)
+        tool_output(json.loads(result)),
+        ToolResultPresentationSpec(kind=presentation),
     )
 
     assert capsys.readouterr().out.strip()
@@ -1564,7 +1585,7 @@ def test_tree_writes_typed_path_entries(capsys):
         [
             {"path": "src/main.py", "type": "file"},
             {"path": "src/tools", "type": "folder"},
-        ]
+        ],
     )
 
     assert capsys.readouterr().out == ".\n└── src\n    ├── main.py\n    └── tools\n"
@@ -1821,8 +1842,9 @@ def test_confirm_async_requires_an_explicit_choice_or_its_default(answer, defaul
     assert (
         asyncio.run(
             ConsoleInteraction(console=console, choices_session=session).confirm_async(
-                "Continue?", default=default
-            )
+                "Continue?",
+                default=default,
+            ),
         )
         is expected
     )
@@ -1849,7 +1871,7 @@ def test_confirm_async_reprompts_with_rich_validation_after_an_invalid_answer():
 
     assert (
         asyncio.run(
-            ConsoleInteraction(console=console, choices_session=session).confirm_async("Continue?")
+            ConsoleInteraction(console=console, choices_session=session).confirm_async("Continue?"),
         )
         is True
     )
@@ -1870,7 +1892,7 @@ def test_confirm_async_declines_when_terminal_input_is_interrupted(error):
 
     assert (
         asyncio.run(
-            ConsoleInteraction(choices_session=session).confirm_async("Continue?", default=True)
+            ConsoleInteraction(choices_session=session).confirm_async("Continue?", default=True),
         )
         is False
     )

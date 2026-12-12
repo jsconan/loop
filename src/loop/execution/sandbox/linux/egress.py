@@ -66,9 +66,10 @@ def start_namespace_proxy(descriptor: int) -> int:
                         with client:
                             payload = array.array("i", [client.fileno()])
                             channel.sendmsg(
-                                [b"C"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, payload)]
+                                [b"C"],
+                                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, payload)],
                             )
-                except (OSError, ValueError):
+                except OSError, ValueError:
                     pass
                 finally:
                     os._exit(0)
@@ -118,7 +119,7 @@ def has_public_route(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
             and "encap" not in routes[0]
             and isinstance(routes[0].get("dev"), str)
         )
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except OSError, ValueError, subprocess.SubprocessError:
         return False
 
 
@@ -414,7 +415,7 @@ class NetworkBroker:
                 settled.set()
                 return False
         if not settled.wait(max(0.0, self._deadline - time.monotonic())) or not self.allow_new(
-            wait=True
+            wait=True,
         ):
             return False
         with self._lock:
@@ -507,15 +508,17 @@ class NetworkBroker:
                 if not read_ready((self.channel,), POLL_SECONDS):
                     continue
                 data, controls, flags, _ = self.channel.recvmsg(
-                    1, socket.CMSG_SPACE(array.array("i", [0]).itemsize), socket.MSG_CMSG_CLOEXEC
+                    1,
+                    socket.CMSG_SPACE(array.array("i", [0]).itemsize),
+                    socket.MSG_CMSG_CLOEXEC,
                 )
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 break
             descriptors = array.array("i")
             for level, kind, payload in controls:
                 if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                     descriptors.frombytes(
-                        payload[: len(payload) - len(payload) % descriptors.itemsize]
+                        payload[: len(payload) - len(payload) % descriptors.itemsize],
                     )
             if (
                 data != b"C"
@@ -554,7 +557,7 @@ class NetworkBroker:
                     # Closure must only see workers that can be joined.
                     worker.start()
                     self._workers.add(worker)
-            except (OSError, RuntimeError):
+            except OSError, RuntimeError:
                 self.release(client)
                 break
         self.close()
@@ -594,12 +597,13 @@ class NetworkBroker:
                     handles = array.array("i", [client.fileno()])
                     if (
                         self.channel.sendmsg(
-                            [b"C" + identifier], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, handles)]
+                            [b"C" + identifier],
+                            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, handles)],
                         )
                         != 5
                     ):
                         return
-        except (OSError, ValueError, OverflowError):
+        except OSError, ValueError, OverflowError:
             return
         finally:
             self.close()
@@ -612,7 +616,7 @@ class NetworkBroker:
 
             client.settimeout(2.0)
             ProxyHandler(client, client.getpeername(), self)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         finally:
             self.release(client)

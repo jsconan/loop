@@ -65,7 +65,8 @@ class SQLiteSessionStore:
                 process restarts. Existing directories outside this namespace remain untouched.
         """
         identity = (self._path.name + "\x00" + self._workspace_id).encode(
-            "utf-8", errors="surrogatepass"
+            "utf-8",
+            errors="surrogatepass",
         )
         return self._path.parent / "scratch" / sha256_digest(identity)
 
@@ -250,7 +251,7 @@ class SQLiteSessionStore:
                                 snapshot.payload,
                                 new_revision,
                             ),
-                        )
+                        ),
                     ) as cursor:
                         inserted = cursor.rowcount
                     if inserted != 1:
@@ -285,7 +286,7 @@ class SQLiteSessionStore:
                                 "id": session.id,
                                 "revision": session.revision,
                             },
-                        )
+                        ),
                     ) as cursor:
                         updated = cursor.rowcount
                     if updated != 1:
@@ -395,7 +396,7 @@ class SQLiteSessionStore:
                     SELECT 1 FROM session_reference_artifacts
                     WHERE session_reference_artifacts.digest = reference_artifacts.digest
                 )
-                """
+                """,
             )
             deleted = cursor.rowcount
         self._enforce_private_modes()
@@ -455,7 +456,7 @@ class SQLiteSessionStore:
                 connection.execute(
                     "SELECT name, name_source, session, revision FROM sessions WHERE id = ?",
                     (session_id,),
-                )
+                ),
             ) as cursor:
                 row = cursor.fetchone()
             if row is None:
@@ -479,7 +480,7 @@ class SQLiteSessionStore:
         if session.workspace_id != self._workspace_id:
             raise SessionWorkspaceMismatchError(
                 f"Session '{session.id}' belongs to workspace '{session.workspace_id}', "
-                f"not '{self._workspace_id}'."
+                f"not '{self._workspace_id}'.",
             )
 
     def list(self) -> list[SessionInfo]:
@@ -502,8 +503,8 @@ class SQLiteSessionStore:
                            CASE WHEN message_count = 0 THEN session END
                     FROM sessions
                     ORDER BY updated_at DESC, id DESC
-                    """
-                )
+                    """,
+                ),
             ) as cursor:
                 rows = cursor.fetchall()
         sessions = []
@@ -514,7 +515,7 @@ class SQLiteSessionStore:
                     if not Session.deserialize(payload).has_history:
                         continue
             sessions.append(
-                SessionInfo(session_id, name, datetime.fromisoformat(updated_at), message_count)
+                SessionInfo(session_id, name, datetime.fromisoformat(updated_at), message_count),
             )
         return sessions
 
@@ -548,8 +549,8 @@ class SQLiteSessionStore:
                     ordinary_names INTEGER NOT NULL DEFAULT 0 CHECK (ordinary_names IN (0, 1)),
                     PRIMARY KEY (workspace_id, id)
                 )
-                """
-            )
+                """,
+            ),
         ):
             pass
         with closing(
@@ -565,8 +566,8 @@ class SQLiteSessionStore:
                     session TEXT NOT NULL,
                     revision INTEGER NOT NULL
                 )
-                """
-            )
+                """,
+            ),
         ):
             pass
         with closing(
@@ -578,8 +579,8 @@ class SQLiteSessionStore:
                     size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
                     content BLOB NOT NULL
                 )
-                """
-            )
+                """,
+            ),
         ):
             pass
         with closing(
@@ -592,13 +593,13 @@ class SQLiteSessionStore:
                     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
                     FOREIGN KEY (digest) REFERENCES reference_artifacts(digest) ON DELETE RESTRICT
                 )
-                """
-            )
+                """,
+            ),
         ):
             pass
         connection.execute(
             "CREATE INDEX IF NOT EXISTS session_reference_artifacts_digest_idx "
-            "ON session_reference_artifacts(digest)"
+            "ON session_reference_artifacts(digest)",
         )
         with closing(connection.execute("PRAGMA table_info(sessions)")) as cursor:
             columns = {row[1] for row in cursor.fetchall()}
@@ -607,7 +608,7 @@ class SQLiteSessionStore:
         if "ordinary_names" not in working_columns:
             connection.execute(
                 "ALTER TABLE working_directories ADD COLUMN ordinary_names "
-                "INTEGER NOT NULL DEFAULT 0 CHECK (ordinary_names IN (0, 1))"
+                "INTEGER NOT NULL DEFAULT 0 CHECK (ordinary_names IN (0, 1))",
             )
         if "name" not in columns:
             with closing(connection.execute("ALTER TABLE sessions ADD COLUMN name TEXT")):
@@ -618,14 +619,14 @@ class SQLiteSessionStore:
         if "revision" not in columns:
             with closing(
                 connection.execute(
-                    "ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"
-                )
+                    "ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
+                ),
             ):
                 pass
         with closing(
             connection.execute(
-                "SELECT id, session FROM sessions WHERE name IS NULL OR name_source IS NULL"
-            )
+                "SELECT id, session FROM sessions WHERE name IS NULL OR name_source IS NULL",
+            ),
         ) as cursor:
             rows = cursor.fetchall()
         for session_id, payload in rows:
@@ -643,13 +644,13 @@ class SQLiteSessionStore:
                 connection.execute(
                     "UPDATE sessions SET name = ?, name_source = ? WHERE id = ?",
                     (name, session.name_source or SESSION_NAME_SOURCE_INITIAL, session_id),
-                )
+                ),
             ):
                 pass
         with closing(
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS sessions_name_idx ON sessions(name COLLATE NOCASE)"
-            )
+                "CREATE INDEX IF NOT EXISTS sessions_name_idx ON sessions(name COLLATE NOCASE)",
+            ),
         ):
             pass
         connection.commit()
@@ -658,7 +659,7 @@ class SQLiteSessionStore:
     def _current_revision(connection: sqlite3.Connection, session_id: str) -> int | None:
         """Return the current persisted revision without opening another connection."""
         with closing(
-            connection.execute("SELECT revision FROM sessions WHERE id = ?", (session_id,))
+            connection.execute("SELECT revision FROM sessions WHERE id = ?", (session_id,)),
         ) as cursor:
             row = cursor.fetchone()
         return row[0] if row is not None else None

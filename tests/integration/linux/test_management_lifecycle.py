@@ -91,10 +91,10 @@ def public_call(workspace, source, *, write=False, seconds=5):
                         "command": source,
                         "cwd": str(workspace),
                         "write_roots": [str(workspace)] if write else [],
-                    }
+                    },
                 ),
                 interaction=ApprovingInteraction(),
-            )
+            ),
         )
     finally:
         registry.close()
@@ -127,7 +127,8 @@ def absent(generations):
             ),
         ]:
             require(
-                not path.exists() and not path.is_symlink(), "owned authority remains: " + str(path)
+                not path.exists() and not path.is_symlink(),
+                "owned authority remains: " + str(path),
             )
         for profile in (namespaces.parent / "profiles").iterdir():
             require((profile / "name").read_text().strip() != prefix, "owned global policy remains")
@@ -170,7 +171,7 @@ def live_client():
     """Keep an authorized detached descendant active while the parent tests management refusal."""
     value = json.loads(sys.stdin.read())
     print(
-        json.dumps(public_call(Path(value["workspace"]), value["source"], write=True, seconds=90))
+        json.dumps(public_call(Path(value["workspace"]), value["source"], write=True, seconds=90)),
     )
 
 
@@ -217,8 +218,8 @@ else:
                 {
                     "workspace": str(workspace),
                     "source": "/usr/bin/python3 -I -c " + shlex.quote(code),
-                }
-            )
+                },
+            ),
         )
         client.stdin.close()
         client.stdin = None
@@ -229,7 +230,7 @@ else:
         record = ROOT / "management.json"
         original = record.read_bytes()
         interaction.info(
-            "Qualification: approve this uninstall; it must refuse the live detached child without killing it."
+            "Qualification: approve this uninstall; it must refuse the live detached child without killing it.",
         )
         app.command_manager.handle_user_command("/sandbox uninstall")
         require(record.read_bytes() == original, "live removal changed original authority")
@@ -271,7 +272,7 @@ else:
             "closed-listener delivery did not fail closed: " + json.dumps(result),
         )
         for path in (Path("/sys/fs/cgroup") / ("loopgen_" + generation + ".slice")).rglob(
-            "cgroup.procs"
+            "cgroup.procs",
         ):
             require(not path.read_text().strip(), "descendants survived live removal refusal")
     finally:
@@ -335,7 +336,7 @@ print('AUTHENTICATED_IDLE_TRACKING_AND_BOOT_RECOVERY=PASS')
     python = fixture_interpreter()
     interaction.info(
         "Qualification closes and drains this installation, stops its idle slice, and restores "
-        "tracking and admission without removing policy or other native authority."
+        "tracking and admission without removing policy or other native authority.",
     )
     require(
         interaction.confirm("Run this exact administrator tracking fixture?", default=False)
@@ -398,7 +399,7 @@ print('AUTHENTICATED_IDLE_PARTIAL_REMOVAL_WITH_ORIGINAL_HELPER=PASS')
     sudo = bind_host_file(Path("/usr/bin/sudo"), system_elevation=True)
     python = fixture_interpreter()
     interaction.info(
-        "Qualification-only disappearance of this idle installation's owned policy and tracking. Admission is closed and drain is proven first; the original helper and record remain for ordinary checked retry. No unrelated state is changed."
+        "Qualification-only disappearance of this idle installation's owned policy and tracking. Admission is closed and drain is proven first; the original helper and record remain for ordinary checked retry. No unrelated state is changed.",
     )
     require(
         interaction.confirm("Run this exact administrator partial-state fixture?", default=False)
@@ -423,7 +424,8 @@ print('AUTHENTICATED_IDLE_PARTIAL_REMOVAL_WITH_ORIGINAL_HELPER=PASS')
             timeout=30,
         )
     require(
-        (ROOT / "management.json").exists(), "partial fixture removed original management authority"
+        (ROOT / "management.json").exists(),
+        "partial fixture removed original management authority",
     )
     require(
         (ROOT / "helper").stat().st_mode & 0o777 == 0o555,
@@ -469,7 +471,7 @@ print('AUTHENTICATED_IDLE_EXTERNAL_POLICY_CLEANUP=PASS')
     sudo = bind_host_file(Path("/usr/bin/sudo"), system_elevation=True)
     python = fixture_interpreter()
     interaction.info(
-        "Qualification-only removal of the idle installation's exact profiles and attachment, leaving its original namespace and files for checked recovery."
+        "Qualification-only removal of the idle installation's exact profiles and attachment, leaving its original namespace and files for checked recovery.",
     )
     require(
         interaction.confirm("Run this exact administrator policy fixture?", default=False) is True,
@@ -555,7 +557,7 @@ def main():
         manage_setup(
             "install",
             lambda text: (_ for _ in ()).throw(
-                ValueError("library unexpectedly requested consent")
+                ValueError("library unexpectedly requested consent"),
             ),
         )
     except ValueError as error:
@@ -579,16 +581,18 @@ def main():
     )
     with zipfile.ZipFile(wheel) as archive:
         loader_source = archive.read(
-            "loop/execution/sandbox/linux/resources/setup_loader.py"
+            "loop/execution/sandbox/linux/resources/setup_loader.py",
         ).decode()
         bootstrap_source = archive.read(
-            "loop/execution/sandbox/linux/resources/setup_bootstrap.sh"
+            "loop/execution/sandbox/linux/resources/setup_bootstrap.sh",
         ).decode()
     interaction = ConsoleInteraction(markdown=False)
     (incoming / "workspace").mkdir()
     app = Loop.create_default(
         OpenAIBackend(
-            base_url="http://127.0.0.1:1", api_key="unused-native-check", default_model="unused"
+            base_url="http://127.0.0.1:1",
+            api_key="unused-native-check",
+            default_model="unused",
         ),
         interaction=interaction,
         working_directory=incoming / "workspace",
@@ -619,7 +623,7 @@ def main():
         flush=True,
     )
     interaction.info(
-        "Qualification: review and approve this exact fresh install if it matches the reviewed scope."
+        "Qualification: review and approve this exact fresh install if it matches the reviewed scope.",
     )
     app.command_manager.handle_user_command("/sandbox install")
     first = json.loads((ROOT / "management.json").read_bytes())["config"]["generation"]
@@ -690,7 +694,7 @@ def main():
         "Exported app-absent idle uninstall; record SHA256 "
         + authority.digest
         + "\nCommand: "
-        + shlex.join(argv)
+        + shlex.join(argv),
     )
     require(
         interaction.confirm("Run this exact exported administrator uninstall?", default=False)
@@ -747,7 +751,7 @@ print('AUTHENTICATED_EXACT_COMPLETED_SETUP_SCAFFOLDING_CLEANUP=PASS')
                 str(os.getuid()),
                 str(os.getgid()),
                 "",
-            ]
+            ],
         ).replace("'FRAME'", "frame")
         + "\n try: scope['_execute_reviewed_setup']()\n except ValueError as error:\n  if str(error)!='Reviewed setup input changed or exceeds its bound.': raise\n else: raise ValueError('changed review bytes reached imports')\nfinally: sys.argv=previous\nprint('PRODUCTION_PRIVILEGED_REVIEWED_BYTES_DRIFT_REFUSAL_BEFORE_IMPORT=PASS')\n"
     )
@@ -777,7 +781,7 @@ print('AUTHENTICATED_EXACT_COMPLETED_SETUP_SCAFFOLDING_CLEANUP=PASS')
         "",
     ]
     interaction.info(
-        "Qualification-only altered-byte loader refusal followed by removal of the original inert fixed root, two immutable locks and empty reservations. No partial state adoption or changes to unrelated state."
+        "Qualification-only altered-byte loader refusal followed by removal of the original inert fixed root, two immutable locks and empty reservations. No partial state adoption or changes to unrelated state.",
     )
     require(
         interaction.confirm("Run this exact administrator fixture cleanup?", default=False) is True,
@@ -789,7 +793,11 @@ print('AUTHENTICATED_EXACT_COMPLETED_SETUP_SCAFFOLDING_CLEANUP=PASS')
         frame.write(bad_input)
         frame.seek(0)
         subprocess.run(
-            argv, stdin=frame, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, check=True, timeout=120
+            argv,
+            stdin=frame,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            check=True,
+            timeout=120,
         )
     require_baseline(original_baseline)
     require(not ROOT.exists(), "inert native root remains")

@@ -40,13 +40,15 @@ def test_public_search_preserves_unicode_and_python_regex(public_command, native
             "column": 3,
             "text": "€ needle",
             "context": [{"line": 1, "text": "before"}, {"line": 3, "text": "after"}],
-        }
+        },
     ]
     public_command.host.run_host_command.assert_not_called()
 
 
 def test_hostile_path_helper_and_outside_search_are_rejected(
-    public_command, native_workspace, monkeypatch
+    public_command,
+    native_workspace,
+    monkeypatch,
 ):
     """Keep public search from running arbitrary PATH helpers or outside aliases."""
     hostile = native_workspace.parent / "hostile-bin"
@@ -57,12 +59,16 @@ def test_hostile_path_helper_and_outside_search_are_rejected(
     helper.chmod(0o755)
     monkeypatch.setenv("PATH", f"{hostile}:/usr/bin:/bin")
     result = public_command.call(
-        name="search_text", path="$WORKSPACE_ROOT/ordinary", query="ordinary"
+        name="search_text",
+        path="$WORKSPACE_ROOT/ordinary",
+        query="ordinary",
     )
     assert result["ok"] is True
     assert not marker.exists()
     outside = public_command.call(
-        name="search_text", path="$WORKSPACE_ROOT/external-link", query="fake-outside"
+        name="search_text",
+        path="$WORKSPACE_ROOT/external-link",
+        query="fake-outside",
     )
     assert outside["ok"] is False
     assert "fake-outside-canary" not in json.dumps(outside)
@@ -82,12 +88,17 @@ def test_public_search_binary_bounds_and_backreferences(public_command, native_w
     )
     assert backreference["result"]["matches"][0]["column"] == 1
     bounded = public_command.call(
-        name="search_text", path="$WORKSPACE_ROOT", query="needle", max_results=1
+        name="search_text",
+        path="$WORKSPACE_ROOT",
+        query="needle",
+        max_results=1,
     )
     assert len(bounded["result"]["matches"]) == 1
     assert bounded["result"]["truncated"] is True
     binary = public_command.call(
-        name="search_text", path="$WORKSPACE_ROOT/search-binary.bin", query="needle"
+        name="search_text",
+        path="$WORKSPACE_ROOT/search-binary.bin",
+        query="needle",
     )
     assert binary["result"]["matches"] == []
 
@@ -131,7 +142,10 @@ def native_search_helper(public_command, monkeypatch):
 
 
 def test_public_native_search_preserves_dialect_unicode_and_bounds(
-    public_command, native_workspace, native_search_helper, caplog
+    public_command,
+    native_workspace,
+    native_search_helper,
+    caplog,
 ):
     """Real public ripgrep preserves its regex dialect and bounded Unicode results."""
     selected = native_workspace / "selected"
@@ -150,13 +164,19 @@ def test_public_native_search_preserves_dialect_unicode_and_bounds(
         assert len(match["context"]) == 2
     for query in (r"(?<=€ )needle", r"(needle) \1"):
         value = public_command.call(
-            name="search_text", path="$WORKSPACE_ROOT/selected", query=query, regex=True
+            name="search_text",
+            path="$WORKSPACE_ROOT/selected",
+            query=query,
+            regex=True,
         )
         assert not value["ok"] and "regex parse error" in json.dumps(value)
     assert sum("Could not search text" in record.message for record in caplog.records) == 2
     selected.write_text("needle\n" * 20000)
     bounded = public_command.call(
-        name="search_text", path="$WORKSPACE_ROOT/selected", query="needle", max_results=1
+        name="search_text",
+        path="$WORKSPACE_ROOT/selected",
+        query="needle",
+        max_results=1,
     )
     assert bounded["ok"] and len(bounded["result"]["matches"]) == 1
     assert bounded["result"]["truncated"]
@@ -166,7 +186,10 @@ def test_public_native_search_preserves_dialect_unicode_and_bounds(
 
 
 def test_public_native_search_keeps_selected_files_isolated(
-    public_command, native_workspace, native_search_helper, monkeypatch
+    public_command,
+    native_workspace,
+    native_search_helper,
+    monkeypatch,
 ):
     """Concurrent native searches disclose only selected inputs and deny outside aliases."""
     first = native_workspace / "first"
@@ -178,10 +201,12 @@ def test_public_native_search_keeps_selected_files_isolated(
         values = list(
             workers.map(
                 lambda name: public_command.call(
-                    name="search_text", path="$WORKSPACE_ROOT/" + name, query="needle"
+                    name="search_text",
+                    path="$WORKSPACE_ROOT/" + name,
+                    query="needle",
                 ),
                 ("first", "second"),
-            )
+            ),
         )
     assert all(value["ok"] for value in values), values
     assert [value["result"]["matches"][0]["text"] for value in values] == [
@@ -218,7 +243,10 @@ def test_public_native_search_keeps_selected_files_isolated(
     refusal.prompt.return_value = "deny"
     for path in ("$WORKSPACE_ROOT/.git/config", "$WORKSPACE_ROOT/external-link"):
         value = public_command.call(
-            name="search_text", path=path, query="canary", chosen_interaction=refusal
+            name="search_text",
+            path=path,
+            query="canary",
+            chosen_interaction=refusal,
         )
         assert not value["ok"], (path, value)
         assert "fake-private-canary" not in json.dumps(value)
@@ -228,7 +256,10 @@ def test_public_native_search_keeps_selected_files_isolated(
 
 
 def test_native_selected_helper_bounds_a_running_child(
-    public_command, native_workspace, native_search_helper, monkeypatch
+    public_command,
+    native_workspace,
+    native_search_helper,
+    monkeypatch,
 ):
     """A deadline stops a running native helper while retaining exactly its output budget."""
     selected = native_workspace / "selected"
@@ -257,10 +288,12 @@ def test_native_selected_helper_bounds_a_running_child(
 
     monkeypatch.setattr("loop.execution.sandbox.macos.backend.constants.MAX_OUTPUT_CHARS", limit)
     monkeypatch.setattr(
-        "loop.execution.sandbox.macos.backend.time", SimpleNamespace(monotonic=lambda: 100.0)
+        "loop.execution.sandbox.macos.backend.time",
+        SimpleNamespace(monotonic=lambda: 100.0),
     )
     monkeypatch.setattr(
-        "loop.execution.sandbox.macos.backend.supervise_process", supervise_with_observer
+        "loop.execution.sandbox.macos.backend.supervise_process",
+        supervise_with_observer,
     )
     monkeypatch.setattr("loop.utils.process.time", SimpleNamespace(monotonic=expired_after_output))
     try:

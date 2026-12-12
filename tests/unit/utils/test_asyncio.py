@@ -245,7 +245,9 @@ def test_interrupted_failed_submission_still_quarantines_pool(monkeypatch):
     monkeypatch.setattr(asyncio_utils, "_WORKER_SLOTS", slots)
     monkeypatch.setattr(asyncio_utils._WORKER_EXECUTOR, "submit", Mock(side_effect=RuntimeError))
     monkeypatch.setattr(
-        asyncio_utils.WorkerEntry, "cancel_before_start", Mock(side_effect=KeyboardInterrupt)
+        asyncio_utils.WorkerEntry,
+        "cancel_before_start",
+        Mock(side_effect=KeyboardInterrupt),
     )
 
     with pytest.raises(KeyboardInterrupt):
@@ -387,7 +389,7 @@ def test_canceled_queued_worker_keeps_slot_until_its_entry_is_skipped(monkeypatc
     async def scenario():
         """Cancel before the controlled executor runs the submitted wrapper."""
         task = asyncio.create_task(
-            run_in_worker_async(lambda: effects.append("entered"), cancel_pending=True)
+            run_in_worker_async(lambda: effects.append("entered"), cancel_pending=True),
         )
         await deliver_callbacks()
         assert len(submissions) == 1
@@ -540,7 +542,9 @@ def test_worker_submission_cancellation_releases_admission(monkeypatch):
     slots = asyncio_utils.WorkerCapacity(1)
     monkeypatch.setattr(asyncio_utils, "_WORKER_SLOTS", slots)
     monkeypatch.setattr(
-        asyncio_utils.WorkerEntry, "submit", Mock(side_effect=asyncio.CancelledError)
+        asyncio_utils.WorkerEntry,
+        "submit",
+        Mock(side_effect=asyncio.CancelledError),
     )
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(run_in_worker_async(lambda: None, cancel_pending=True))
@@ -583,7 +587,7 @@ def test_interruption_waits_for_a_worker_that_has_entered(monkeypatch, outcome, 
         assert effects == ["settled"]
         if outcome == "failure":
             assert captured.value.__notes__ == [
-                "The blocking operation also stopped with ValueError."
+                "The blocking operation also stopped with ValueError.",
             ]
 
     try:
@@ -648,7 +652,9 @@ def test_worker_completion_handles_closed_or_unavailable_owner_loop(monkeypatch,
         loop.close()
     else:
         monkeypatch.setattr(
-            loop, "call_soon_threadsafe", Mock(side_effect=RuntimeError("unavailable"))
+            loop,
+            "call_soon_threadsafe",
+            Mock(side_effect=RuntimeError("unavailable")),
         )
     function, args = submitted[0]
     try:

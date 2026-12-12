@@ -289,7 +289,7 @@ class GenerationLifecycle:
                     raise ValueError("Unit removal differs from the fixed order.")
                 recovery = phase
         if recovery >= RetirementState.TRACKING_REMOVED and set(remaining) != {
-            MANAGEMENT_RECORD_NAME
+            MANAGEMENT_RECORD_NAME,
         }:
             raise ValueError("Artifacts remain after tracking removal.")
         if recovery >= RetirementState.SLICE_REMOVED:
@@ -314,7 +314,11 @@ class GenerationLifecycle:
                 ):
                     _unit_state(tool, bound, deadline, removed=True)
                 attest_idle_generation_instances(
-                    tool, self.config, self.files["service_unit"], deadline, removed=True
+                    tool,
+                    self.config,
+                    self.files["service_unit"],
+                    deadline,
+                    removed=True,
                 )
                 inert = set()
                 for line in _manager(
@@ -325,7 +329,8 @@ class GenerationLifecycle:
                     name = line.split()[0] if line.split() else ""
                     if (
                         re.fullmatch(
-                            re.escape(prefix) + r"@[A-Za-z0-9_.:\\-]{1,128}\.service", name
+                            re.escape(prefix) + r"@[A-Za-z0-9_.:\\-]{1,128}\.service",
+                            name,
                         )
                         is None
                     ):
@@ -344,7 +349,9 @@ class GenerationLifecycle:
                 )
                 if (
                     _manager(
-                        tool, ["list-jobs", "--no-legend", "--", prefix + "*"], deadline
+                        tool,
+                        ["list-jobs", "--no-legend", "--", prefix + "*"],
+                        deadline,
                     ).strip()
                     or (SYSTEM_RUNTIME_DIRECTORY / (prefix + SYSTEMD_SOCKET_UNIT_SUFFIX)).exists()
                     or (
@@ -392,7 +399,9 @@ class GenerationLifecycle:
 
 
 def _recover_empty_external_policy(
-    installed: GenerationLifecycle, record: HostFile, deadline: float
+    installed: GenerationLifecycle,
+    record: HostFile,
+    deadline: float,
 ) -> None:
     """Retire an exact empty namespace left by external policy cleanup after draining jobs."""
     deadline = min(deadline, time.monotonic() + NATIVE_MANAGEMENT_TIMEOUT_SECONDS)
@@ -466,7 +475,7 @@ def _administration(lock: HostFile) -> Generator[None, None, None]:
         "4294967295",
     ]:
         raise PermissionError(
-            "Installation preparation requires initial host administrator authority."
+            "Installation preparation requires initial host administrator authority.",
         )
     if lock.identity[2] & constants.WRITE_MODE_MASK:
         raise ValueError("Installation lock must be read-only.")
@@ -667,7 +676,8 @@ def stage_generation_files(
             ):
                 raise ValueError("Unsafe generation staging ancestry.")
             descriptor = os.open(
-                parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             )
             pins.callback(os.close, descriptor)
             descriptors[parent] = descriptor
@@ -678,7 +688,8 @@ def stage_generation_files(
             path = directory / name
             if name not in existing:
                 descriptor, temporary = tempfile.mkstemp(
-                    prefix=f".{constants.APP_NAME}-file-", dir=path.parent
+                    prefix=f".{constants.APP_NAME}-file-",
+                    dir=path.parent,
                 )
                 staging = Path(temporary)
                 try:
@@ -798,12 +809,13 @@ def reserve_generation(directory: Path, lock: HostFile, generation: str) -> Host
         )
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(
-                f"{generation}\n{_GENERATION_PROFILES}\n{_GENERATION_BYTES}\n".encode("ascii")
+                f"{generation}\n{_GENERATION_PROFILES}\n{_GENERATION_BYTES}\n".encode("ascii"),
             )
             stream.flush()
             os.fsync(stream.fileno())
         directory_fd = os.open(
-            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            directory,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
         )
         try:
             os.fsync(directory_fd)
@@ -846,7 +858,11 @@ def provision_generation_units(
 
 
 def _provision_generation_units(
-    config: "GenerationAdmission", lock: HostFile, scope, *, boot_recovery: bool = False
+    config: "GenerationAdmission",
+    lock: HostFile,
+    scope,
+    *,
+    boot_recovery: bool = False,
 ):
     """Publish fixed fragments within the caller's continuously held administration scope."""
     sources = config.unit_sources()
@@ -883,7 +899,8 @@ def _provision_generation_units(
         if directory != _UNIT_DIRECTORY:
             raise ValueError("Runtime unit directory must use canonical protected spelling.")
         directory_fd = os.open(
-            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            directory,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
         )
         pins.callback(os.close, directory_fd)
         for path in directory.glob(prefix + "*"):
@@ -1014,7 +1031,7 @@ def _unit_state(
                 SYSTEMD_ACTIVE_STATE_PROPERTY: "inactive",
                 SYSTEMD_SUB_STATE_PROPERTY: "dead",
                 SYSTEMD_CONTROL_GROUP_PROPERTY: "",
-            }
+            },
         )
     if removed and unit.path.suffix == SYSTEMD_SOCKET_UNIT_SUFFIX:
         wanted.update(
@@ -1023,7 +1040,7 @@ def _unit_state(
                 "Accept": "no",
                 "RemoveOnStop": "no",
                 "Listen": "",
-            }
+            },
         )
     output = _manager(
         tool,
@@ -1219,7 +1236,7 @@ def _drained_generation(
     deadline = min(deadline, time.monotonic() + NATIVE_MANAGEMENT_TIMEOUT_SECONDS)
     if slice_removed and removed_receiver is None and not tracking_absent:
         raise ValueError(
-            "Known removed slice requires explicit stopped tracking and receiver binding."
+            "Known removed slice requires explicit stopped tracking and receiver binding.",
         )
     digests = retirement_unit_digests(config, files.get("service_unit"))
     if template_removed and files.get("service_unit") is None:
@@ -1356,7 +1373,11 @@ def _drained_generation(
             _unit_state(tool, socket, deadline, removed=True)
         if template_removed:
             attest_idle_generation_instances(
-                tool, config, files["service_unit"], deadline, removed=True
+                tool,
+                config,
+                files["service_unit"],
+                deadline,
+                removed=True,
             )
         if tracking_absent:
             _retired_records_absent(
@@ -1906,7 +1927,12 @@ def load_generation_policy(
     ):
         raise ValueError("Generation policy source exceeds the preparation bound.")
     name = _attachment_authority(
-        config, lock, helper, b"pending compilation", source, compiler_lock
+        config,
+        lock,
+        helper,
+        b"pending compilation",
+        source,
+        compiler_lock,
     )
     if stat.S_IMODE(helper.identity[2]) != constants.READ_ONLY_EXECUTABLE_FILE_MODE:
         raise ValueError("Policy loading requires fixed immutable generation authority.")
@@ -1923,7 +1949,7 @@ def load_generation_policy(
         namespace = parent / config.generation
         if namespace.exists() or namespace.is_symlink() or _attachment_entry(policy, device, name):
             raise ValueError(
-                "Generation policy already exists; retained authority requires management."
+                "Generation policy already exists; retained authority requires management.",
             )
         compiled = {}
         for relative, profiles in sources.items():
@@ -1963,7 +1989,15 @@ def load_generation_policy(
 
 
 def _recover_generation_policy(
-    config, lock, helper, policies, compiled, source, compiler_lock, deadline, scope
+    config,
+    lock,
+    helper,
+    policies,
+    compiled,
+    source,
+    compiler_lock,
+    deadline,
+    scope,
 ):
     """Restore fixed policy while the caller owns the administration gate."""
     config.unit_sources()
@@ -2011,7 +2045,11 @@ def _recover_generation_policy(
             if next(profile_dir.iterdir(), None) is not None:
                 raise ValueError("Payload policies exist without their bootstrap.")
             _load_policy_data(
-                namespace / ".load", policy, device, policies[""]["bootstrap"], deadline
+                namespace / ".load",
+                policy,
+                device,
+                policies[""]["bootstrap"],
+                deadline,
             )
         if _attachment_entry(policy, device, name) is None:
             _load_policy_data(policy / ".load", policy, device, compiled, deadline)
@@ -2160,7 +2198,7 @@ def activate_generation(
                 "/system.slice/" + socket.path.name,
             ):
                 raise ValueError(
-                    "Activated generation listener tracking differs from fixed authority."
+                    "Activated generation listener tracking differs from fixed authority.",
                 )
             _recursive_idle(socket_group, absent=not unit_state[SYSTEMD_CONTROL_GROUP_PROPERTY])
             for bound in (
@@ -2190,7 +2228,8 @@ def activate_generation(
                     raise ValueError("Failed activation listener remains; confinement retained.")
             except (OSError, ValueError) as cleanup:
                 raise BaseExceptionGroup(
-                    "Activation and listener closure failed.", [error, cleanup]
+                    "Activation and listener closure failed.",
+                    [error, cleanup],
                 ) from None
             raise
         return runtime, published
@@ -2204,7 +2243,9 @@ def _retired_properties(
 ) -> dict[str, str]:
     """Read unambiguous bounded properties for one already selected retired unit."""
     output = _manager(
-        tool, ["show", "--property=" + ",".join(sorted(fields)), "--", name], deadline
+        tool,
+        ["show", "--property=" + ",".join(sorted(fields)), "--", name],
+        deadline,
     )
     actual = {}
     for entry in output.splitlines():
@@ -2250,11 +2291,14 @@ def attest_idle_generation_instances(
     if removed:
         parent = protected_path(service.path.parent, directory=True)
         _removed_artifact(
-            service, service.path, parent.lstat().st_dev, constants.READ_ONLY_FILE_MODE
+            service,
+            service.path,
+            parent.lstat().st_dev,
+            constants.READ_ONLY_FILE_MODE,
         )
         if lines:
             raise ValueError(
-                "Removed service template still has instance records; capacity retained."
+                "Removed service template still has instance records; capacity retained.",
             )
         return []
     names = []
@@ -2284,7 +2328,10 @@ def attest_idle_generation_instances(
             "ExitType": "main",
         }
         actual = _retired_properties(
-            tool, name, wanted.keys() | {SYSTEMD_ACTIVE_STATE_PROPERTY}, deadline
+            tool,
+            name,
+            wanted.keys() | {SYSTEMD_ACTIVE_STATE_PROPERTY},
+            deadline,
         )
         if (
             actual.keys() != wanted.keys() | {SYSTEMD_ACTIVE_STATE_PROPERTY}
@@ -2307,7 +2354,9 @@ def _retired_records_absent(
     """Allow only known inert records, with implicit slices separately attested by the caller."""
     loaded_implicit = loaded_implicit or set()
     lines = _manager(
-        tool, ["list-units", "--all", "--plain", "--no-legend", "--", prefix + "*"], deadline
+        tool,
+        ["list-units", "--all", "--plain", "--no-legend", "--", prefix + "*"],
+        deadline,
     ).splitlines()
     seen = set()
     for line in lines:
@@ -2501,7 +2550,11 @@ def _reclaim_generation(
             _unit_state(tool, config.slice_unit, deadline, removed=True)
             _unit_state(tool, files["socket_unit"], deadline, removed=True)
             attest_idle_generation_instances(
-                tool, config, files["service_unit"], deadline, removed=True
+                tool,
+                config,
+                files["service_unit"],
+                deadline,
+                removed=True,
             )
             _recursive_idle(CGROUP_ROOT / config.slice_unit.path.name, absent=True)
             original_helper = artifacts.get("helper")
@@ -2509,7 +2562,7 @@ def _reclaim_generation(
                 raise ValueError("Missing tracking recovery lacks original helper authority.")
             if time.monotonic() >= deadline:
                 raise TimeoutError(
-                    "Generation artifact removal deadline expired; capacity retained."
+                    "Generation artifact removal deadline expired; capacity retained.",
                 )
             with original_helper.open_verified() as descriptor:
                 if bind_host_file(helper) != original_helper:
@@ -2537,7 +2590,7 @@ def _reclaim_generation(
         if removed_receiver is not None:
             if removed_helper is None or files["receiver"] != removed_receiver:
                 raise ValueError(
-                    "Removed receiver requires known removed helper and fixed binding."
+                    "Removed receiver requires known removed helper and fixed binding.",
                 )
             _removed_artifact(
                 removed_receiver,
@@ -2594,7 +2647,8 @@ def _reclaim_generation(
                 raise ValueError("Invalid empty generation directory authority.")
             details = path.lstat()
             if (details.st_dev, details.st_ino) != identity or next(
-                path.iterdir(), None
+                path.iterdir(),
+                None,
             ) is not None:
                 raise ValueError("Empty generation directory changed or is not empty.")
             directories.add(path)
@@ -2612,7 +2666,8 @@ def _reclaim_generation(
                 if protected_path(path, directory=True) != path or details.st_dev != root_device:
                     raise ValueError("Unsafe generation artifact directory.")
                 descriptor = os.open(
-                    path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                    path,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                 )
                 pinned.callback(os.close, descriptor)
                 pinned_details = os.fstat(descriptor)
@@ -2634,7 +2689,11 @@ def _reclaim_generation(
         ):
             raise ValueError("Generation artifact inventory differs; capacity retained.")
         instances = attest_idle_generation_instances(
-            tool, config, files["service_unit"], deadline, removed=template_removed
+            tool,
+            config,
+            files["service_unit"],
+            deadline,
+            removed=template_removed,
         )
         for authority in preserved:
             pinned.enter_context(authority.open_verified())
@@ -2655,7 +2714,7 @@ def _reclaim_generation(
         for bound in [*ordered, *([None] if removed_receiver is not None else [])]:
             if time.monotonic() >= deadline:
                 raise TimeoutError(
-                    "Generation artifact removal deadline expired; capacity retained."
+                    "Generation artifact removal deadline expired; capacity retained.",
                 )
             if bound is not None and bind_host_file(bound.path) != bound:
                 raise ValueError("Generation artifact changed before removal; capacity retained.")
@@ -2663,11 +2722,13 @@ def _reclaim_generation(
                 config.receiver if removed_helper is not None else helper
             ):
                 for directory in sorted(
-                    directories - retained_directories, key=lambda p: len(p.parts), reverse=True
+                    directories - retained_directories,
+                    key=lambda p: len(p.parts),
+                    reverse=True,
                 ):
                     if time.monotonic() >= deadline:
                         raise TimeoutError(
-                            "Generation directory removal deadline expired; capacity retained."
+                            "Generation directory removal deadline expired; capacity retained.",
                         )
                     details = directory.lstat()
                     if (
@@ -2697,7 +2758,11 @@ def _reclaim_generation(
             _unit_state(tool, files["socket_unit"], deadline, removed=True)
         if template_removed:
             attest_idle_generation_instances(
-                tool, config, files["service_unit"], deadline, removed=True
+                tool,
+                config,
+                files["service_unit"],
+                deadline,
+                removed=True,
             )
         for bound in units:
             if (
@@ -2721,7 +2786,11 @@ def _reclaim_generation(
             _unit_state(tool, config.slice_unit, deadline, removed=True)
             _unit_state(tool, files["socket_unit"], deadline, removed=True)
             attest_idle_generation_instances(
-                tool, config, files["service_unit"], deadline, removed=True
+                tool,
+                config,
+                files["service_unit"],
+                deadline,
+                removed=True,
             )
             _retired_records_absent(
                 tool,
@@ -2766,7 +2835,7 @@ def _reclaim_generation(
                 if config.reservation.path.exists() or config.reservation.path.is_symlink():
                     raise ValueError("Generation reservation remains after release.")
                 os.fsync(directory_fd)
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 if (
                     not config.reservation.path.exists()
                     and not config.reservation.path.is_symlink()
@@ -2869,11 +2938,21 @@ def retire_generation(
     ):
         if recovery is RetirementState.COMPLETE and cached_payloads:
             policies = generation_policy_cache(
-                config, namespace_identity, policies, helper, compiled
+                config,
+                namespace_identity,
+                policies,
+                helper,
+                compiled,
             )
         if recovery is RetirementState.COMPLETE:
             _remove_generation_policy(
-                config, files, lock, namespace_identity, policies, deadline, nullcontext()
+                config,
+                files,
+                lock,
+                namespace_identity,
+                policies,
+                deadline,
+                nullcontext(),
             )
         if recovery < RetirementState.ATTACHMENT_REMOVED:
             _remove_generation_attachment(

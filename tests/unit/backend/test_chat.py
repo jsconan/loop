@@ -39,7 +39,9 @@ def chat_sse(*chunks):
     """Build a finite Chat event stream using the SDK's real SSE parser."""
     body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
     return httpx.Response(
-        200, text=body + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+        200,
+        text=body + "data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
     )
 
 
@@ -75,7 +77,9 @@ def serve_chat(monkeypatch):
             lambda **options: httpx.AsyncClient(transport=transport, **options),
         )
         return OpenAIBackend(
-            base_url="https://chat.test/v1", api_key="fixture", default_model="fixture"
+            base_url="https://chat.test/v1",
+            api_key="fixture",
+            default_model="fixture",
         )
 
     return configure
@@ -83,7 +87,9 @@ def serve_chat(monkeypatch):
 
 @pytest.mark.parametrize(("asynchronous", "answer"), [(False, "Ready."), (True, "")])
 def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
-    serve_chat, asynchronous, answer
+    serve_chat,
+    asynchronous,
+    answer,
 ):
     """Calls are assembled by index and emitted only once a successful terminal arrives."""
     early = chat_choice(reason=None, delta={"reasoning_content": "check", "reasoning": "duplicate"})
@@ -103,7 +109,7 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
                     "type": "function",
                     "function": {"name": "lookup", "arguments": "{}"},
                 },
-            ]
+            ],
         },
     )
     final = chat_choice(
@@ -126,7 +132,7 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
             chat_chunk(calls),
             chat_chunk(final),
             chat_chunk(usage=usage),
-        )
+        ),
     )
 
     async def stream_async():
@@ -152,7 +158,11 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
         ("two", {"x": 2}),
     ]
     assert events[-1].usage == Usage(
-        input_tokens=19, output_tokens=4, total_tokens=23, cached_tokens=3, reasoning_tokens=2
+        input_tokens=19,
+        output_tokens=4,
+        total_tokens=23,
+        cached_tokens=3,
+        reasoning_tokens=2,
     )
     assert events[-1].model == "fixture"
     assert events[-1].items[-1].metadata.response_id == "chatcmpl-fixture"
@@ -208,11 +218,11 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
                                     "id": "x",
                                     "type": "function",
                                     "function": {"name": "x", "arguments": "{}"},
-                                }
-                            ]
-                        }
-                    )
-                )
+                                },
+                            ],
+                        },
+                    ),
+                ),
             ],
             BackendResponseError,
             "invalid function",
@@ -223,12 +233,12 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
                     chat_choice(
                         delta={
                             "tool_calls": [
-                                {"index": 0, "id": "x", "function": {"name": "x", "arguments": ""}}
-                            ]
+                                {"index": 0, "id": "x", "function": {"name": "x", "arguments": ""}},
+                            ],
                         },
                         reason="tool_calls",
-                    )
-                )
+                    ),
+                ),
             ],
             BackendResponseError,
             "incomplete or duplicate",
@@ -249,11 +259,11 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
                                     "id": "x",
                                     "function": {"name": "x", "arguments": "{}"},
                                 },
-                            ]
+                            ],
                         },
                         reason="tool_calls",
-                    )
-                )
+                    ),
+                ),
             ],
             BackendResponseError,
             "incomplete or duplicate",
@@ -270,11 +280,11 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
                                     "function": {"name": "x", "arguments": "{}"},
                                 },
                                 {"index": 0, "id": "y"},
-                            ]
+                            ],
                         },
                         reason="tool_calls",
-                    )
-                )
+                    ),
+                ),
             ],
             BackendResponseError,
             "changed identity",
@@ -290,11 +300,11 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
                                     "id": "x",
                                     "function": {"name": "x", "arguments": "{}"},
                                 },
-                            ]
+                            ],
                         },
                         reason="content_filter",
-                    )
-                )
+                    ),
+                ),
             ],
             BackendResponseError,
             "refused response",
@@ -302,7 +312,10 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
     ],
 )
 def test_chat_rejects_invalid_terminals_before_exposing_tool_calls(
-    serve_chat, chunks, error, match
+    serve_chat,
+    chunks,
+    error,
+    match,
 ):
     """Incomplete, malformed, or failed Chat streams cannot produce executable calls."""
     backend = serve_chat(chat_sse(*chunks))
@@ -351,7 +364,7 @@ def test_chat_structured_stream_delivers_tool_calls_with_commentary(serve_chat):
         chat_sse(
             chat_chunk(chat_choice(delta={"content": comment}, reason=None)),
             chat_chunk(chat_choice(delta={"tool_calls": [call]}, reason="tool_calls")),
-        )
+        ),
     )
     contract = StructuredOutputFormat(name="status", schema={"type": "object"})
 
@@ -361,7 +374,7 @@ def test_chat_structured_stream_delivers_tool_calls_with_commentary(serve_chat):
         backend.close()
 
     assert [event.call.name for event in events if isinstance(event, ToolCallCompleted)] == [
-        "lookup"
+        "lookup",
     ]
     assert events[-1].answer == comment
     assert events[-1].structured_output is None

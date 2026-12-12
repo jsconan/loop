@@ -172,7 +172,9 @@ def test_session_working_directory_contains_arbitrary_persisted_identifiers(iden
 
 @pytest.mark.parametrize("parent_name", ["scratch", "ordinary"])
 def test_memory_working_storage_accepts_shared_temporary_parents(
-    tmp_path, monkeypatch, parent_name
+    tmp_path,
+    monkeypatch,
+    parent_name,
 ):
     """Private memory-store roots do not require a private system temporary parent."""
     parent = tmp_path / parent_name
@@ -228,8 +230,8 @@ def test_manager_seeds_references_from_a_supplied_in_memory_session():
                         version=version,
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
     store = MemorySessionStore()
 
@@ -262,8 +264,8 @@ def test_manager_rejects_corrupt_reference_bytes_from_a_supplied_session():
                         version=version,
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
     store = MemorySessionStore()
 
@@ -541,7 +543,9 @@ def test_manager_replays_visible_session_items_in_durable_order():
     session.events.extend(
         [
             ToolExecutionStartedEvent(
-                id="start", created_at=datetime(2026, 8, 16, tzinfo=UTC), call_id="known"
+                id="start",
+                created_at=datetime(2026, 8, 16, tzinfo=UTC),
+                call_id="known",
             ),
             ToolExecutionCompletedEvent(
                 id="end",
@@ -550,7 +554,7 @@ def test_manager_replays_visible_session_items_in_durable_order():
                 succeeded=True,
                 duration_seconds=0.1,
             ),
-        ]
+        ],
     )
     manager = SessionManager(session=session)
 
@@ -609,13 +613,13 @@ def test_manager_replays_permissions_and_run_statistics():
                     update={
                         "id": "legacy",
                         "result": result.model_copy(update={"approval_choice": None}),
-                    }
+                    },
                 ),
                 prompted.model_copy(
                     update={
                         "id": "automatic",
                         "result": result.model_copy(update={"prompted": False}),
-                    }
+                    },
                 ),
                 ModelRequestCompletedEvent(
                     id="request-receipt",
@@ -629,7 +633,7 @@ def test_manager_replays_permissions_and_run_statistics():
                     stop_reason="completed",
                     metrics=metrics,
                 ),
-            ]
+            ],
         ),
     )
 
@@ -859,10 +863,12 @@ def test_manager_rejects_overlapping_execution_and_releases_normal_ownership():
     """One process cannot own the same logical session twice and releases a completed lease."""
     store = MemorySessionStore()
     first = SessionManager(
-        session=Session(id="shared", workspace_id="workspace"), session_store=store
+        session=Session(id="shared", workspace_id="workspace"),
+        session_store=store,
     )
     second = SessionManager(
-        session=Session(id="shared", workspace_id="workspace"), session_store=store
+        session=Session(id="shared", workspace_id="workspace"),
+        session_store=store,
     )
 
     with (
@@ -881,10 +887,12 @@ def test_manager_releases_execution_ownership_after_failure_or_cancellation(erro
     """Exceptions and cancellation cannot strand a process-local session lease."""
     store = MemorySessionStore()
     first = SessionManager(
-        session=Session(id="shared", workspace_id="workspace"), session_store=store
+        session=Session(id="shared", workspace_id="workspace"),
+        session_store=store,
     )
     second = SessionManager(
-        session=Session(id="shared", workspace_id="workspace"), session_store=store
+        session=Session(id="shared", workspace_id="workspace"),
+        session_store=store,
     )
 
     with pytest.raises(type(error)), first.execution():
@@ -1091,10 +1099,12 @@ def test_manager_rejects_same_session_execution_across_threads():
     """A second thread cannot inherit or bypass an active session owner."""
     store = MemorySessionStore()
     first = SessionManager(
-        session=Session(id="shared", workspace_id="workspace"), session_store=store
+        session=Session(id="shared", workspace_id="workspace"),
+        session_store=store,
     )
     second = SessionManager(
-        session=Session(id="shared", workspace_id="workspace"), session_store=store
+        session=Session(id="shared", workspace_id="workspace"),
+        session_store=store,
     )
     acquired = Event()
     release = Event()
@@ -1191,10 +1201,10 @@ def test_manager_constructs_and_persists_complete_user_messages():
             content="Review @app.py",
             context=(
                 reference.model_copy(
-                    update={"handle": manager.messages[0].context[0].handle, "version": version}
+                    update={"handle": manager.messages[0].context[0].handle, "version": version},
                 ),
             ),
-        )
+        ),
     ]
     assert session.name == "Review @app.py"
     assert session.name_source == "initial"
@@ -1262,7 +1272,7 @@ def test_concurrent_async_session_commits_serialize_candidate_creation():
     async def scenario():
         """Run overlapping commits with deterministic store admission."""
         first = asyncio.create_task(
-            manager.add_message_async(Message(role="assistant", content="first"))
+            manager.add_message_async(Message(role="assistant", content="first")),
         )
         await first_started.wait()
         second = asyncio.create_task(commit_second())
@@ -1305,7 +1315,7 @@ def test_sync_and_async_session_commits_serialize_without_blocking_the_event_loo
     async def scenario():
         """Run both writers and one event-loop control callback deterministically."""
         async_commit = asyncio.create_task(
-            manager.add_message_async(Message(role="assistant", content="async"))
+            manager.add_message_async(Message(role="assistant", content="async")),
         )
         assert await asyncio.to_thread(save_started.wait, 5)
         sync_commit = asyncio.get_running_loop().run_in_executor(executor, commit_sync)
@@ -1351,7 +1361,7 @@ def test_cancelled_async_commit_releases_a_lock_acquired_after_cancellation():
     async def scenario():
         """Cancel a queued commit, then prove the next owner can persist."""
         pending = asyncio.create_task(
-            manager.add_message_async(Message(role="assistant", content="cancelled"))
+            manager.add_message_async(Message(role="assistant", content="cancelled")),
         )
         await acquisition_started.wait()
         pending.cancel()
@@ -1388,7 +1398,7 @@ def test_async_commit_lock_worker_failure_preserves_cancellation(cancelled):
     async def scenario():
         """Observe lock-worker failure through the public async mutation."""
         pending = asyncio.create_task(
-            manager.add_message_async(Message(role="assistant", content="not committed"))
+            manager.add_message_async(Message(role="assistant", content="not committed")),
         )
         await acquisition_started.wait()
         if cancelled:
@@ -1489,7 +1499,7 @@ def test_async_session_commit_rejects_a_stale_revision_without_publishing():
         asyncio.run(stale.add_message_async(Message(role="assistant", content="stale")))
 
     assert [message.content for message in stale.messages if isinstance(message, Message)] == [
-        "first"
+        "first",
     ]
     stored_messages = store.load(session_id).messages
     assert [message.content for message in stored_messages if isinstance(message, Message)] == [
@@ -1683,7 +1693,7 @@ def test_accepted_input_survives_restart_and_consumes_with_canonical_history():
 
     assert reloaded.session.pending_inputs == ()
     assert [message.content for message in reloaded.messages if isinstance(message, Message)] == [
-        "review this"
+        "review this",
     ]
     assert reloaded.session.events[-1].type == "input_consumed"
 
@@ -1912,7 +1922,7 @@ def test_sqlite_input_acknowledgement_and_consumption_survive_restarts(tmp_path)
             workspace_id=workspace_id,
         )
         assert [event.input_id for event in after_acceptance.session.pending_inputs] == [
-            accepted.input_id
+            accepted.input_id,
         ]
 
         await after_acceptance.mark_input_delivered_async(accepted.input_id)
@@ -1922,7 +1932,7 @@ def test_sqlite_input_acknowledgement_and_consumption_survive_restarts(tmp_path)
             workspace_id=workspace_id,
         )
         assert [event.input_id for event in after_delivery.session.pending_inputs] == [
-            accepted.input_id
+            accepted.input_id,
         ]
         assert after_delivery.session.events[-1].type == "input_delivered"
 
@@ -1995,7 +2005,7 @@ def test_sqlite_uncertain_tool_execution_requires_recovery_after_restart(tmp_pat
         """Persist the model call and execution intent before the simulated crash."""
         run = await manager.begin_run_async()
         await manager.add_response_async(
-            Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
+            Response(answer="", reasoning="", tool_calls=(call,), items=(call,)),
         )
         await manager.add_tool_call_event_async(call.call_id)
         await manager.record_tool_execution_started_async(call.call_id)
@@ -2014,7 +2024,7 @@ def test_sqlite_uncertain_tool_execution_requires_recovery_after_restart(tmp_pat
     assert recovery.action == "resolve_uncertain_tools"
     assert restored.session.active_run_id == run_id
     assert [(pending.call.call_id, pending.status) for pending in recovery.pending_calls] == [
-        (call.call_id, "outcome_unknown")
+        (call.call_id, "outcome_unknown"),
     ]
 
 
@@ -2100,8 +2110,12 @@ def test_loading_an_owned_session_preserves_live_interactions(tmp_path, supplied
     with manager.execution():
         asyncio.run(
             manager.record_interaction_requested_async(
-                "live-confirmation", kind="confirm", session_id=None, run_id=None, operation_id=None
-            )
+                "live-confirmation",
+                kind="confirm",
+                session_id=None,
+                run_id=None,
+                operation_id=None,
+            ),
         )
         snapshot = store.load(manager.session.id).serialize()
         target = manager.session if supplied_session else manager.session.id
@@ -2121,8 +2135,12 @@ def test_interaction_recovery_reloads_after_acquiring_ownership(tmp_path, monkey
     manager = SessionManager(session_store=store)
     asyncio.run(
         manager.record_interaction_requested_async(
-            "confirmation", kind="confirm", session_id=None, run_id=None, operation_id=None
-        )
+            "confirmation",
+            kind="confirm",
+            session_id=None,
+            run_id=None,
+            operation_id=None,
+        ),
     )
     load = store.load
 
@@ -2151,8 +2169,12 @@ def test_failed_interaction_recovery_preserves_state_and_releases_ownership(tmp_
     manager = SessionManager(session_store=store)
     asyncio.run(
         manager.record_interaction_requested_async(
-            "confirmation", kind="confirm", session_id=None, run_id=None, operation_id=None
-        )
+            "confirmation",
+            kind="confirm",
+            session_id=None,
+            run_id=None,
+            operation_id=None,
+        ),
     )
     snapshot = store.load(manager.session.id).serialize()
     with patch.object(store, "save", side_effect=error), pytest.raises(type(error)) as failure:
@@ -2180,7 +2202,7 @@ def test_sqlite_input_write_failure_is_not_acknowledged_or_published(tmp_path):
             BEGIN
                 SELECT RAISE(ABORT, 'injected snapshot failure');
             END
-            """
+            """,
         )
 
     async def fail_to_admit():
@@ -2199,7 +2221,7 @@ def test_sqlite_input_write_failure_is_not_acknowledged_or_published(tmp_path):
     assert manager.session.pending_inputs == ()
     assert restored.session.pending_inputs == ()
     assert [message.content for message in restored.messages if isinstance(message, Message)] == [
-        "already committed"
+        "already committed",
     ]
 
 
@@ -2301,7 +2323,7 @@ def test_manager_replays_durable_runtime_lifecycle_without_rendering_it():
             session_id=manager.session.id,
             run_id=run.run_id,
             operation_id="operation-id",
-        )
+        ),
     )
     asyncio.run(manager.record_interaction_settled_async("request-id", "answered"))
 
@@ -2352,7 +2374,7 @@ def test_load_session_revokes_in_memory_interactions_without_store_write():
             request_id="stale-request",
             session_id=session.id,
             kind="confirm",
-        )
+        ),
     )
     manager = SessionManager()
 
@@ -2364,7 +2386,12 @@ def test_load_session_revokes_in_memory_interactions_without_store_write():
 
 
 def _model_window_candidate(
-    *, content=None, working_directory="/project", skills=(), references=(), tokens=None
+    *,
+    content=None,
+    working_directory="/project",
+    skills=(),
+    references=(),
+    tokens=None,
 ):
     """Build a captured baseline and matching replacement context for session writes."""
     item = Message(role="user", content="summary")
@@ -2414,7 +2441,7 @@ def test_async_compaction_without_token_estimate_preserves_session_usage():
     window, checkpoint = _model_window_candidate(skills=skills)
 
     asyncio.run(
-        manager.commit_model_window_async(session.id, None, None, window, checkpoint=checkpoint)
+        manager.commit_model_window_async(session.id, None, None, window, checkpoint=checkpoint),
     )
 
     stored = store.load(session.id)
@@ -2438,7 +2465,7 @@ def test_async_tool_result_bounds_large_output_without_a_matching_call():
             (),
             succeeded=True,
             duration_seconds=0.1,
-        )
+        ),
     )
 
     assert isinstance(manager.messages[-1], ToolResult)
@@ -2518,7 +2545,7 @@ def test_async_authorization_precedes_a_later_interaction_in_the_timeline():
                 session_id=None,
                 run_id=None,
                 operation_id=None,
-            )
+            ),
         )
         await asyncio.gather(authorization, interaction)
 
@@ -2574,7 +2601,7 @@ def test_async_session_commit_finishes_persistence_before_propagating_cancellati
         executor.shutdown(wait=True)
 
     assert [message.content for message in manager.messages if isinstance(message, Message)] == [
-        "committed"
+        "committed",
     ]
     assert store.load(manager.session.id).messages == manager.messages
     assert [event.response for event in events] == [response]
@@ -2601,7 +2628,7 @@ def test_async_session_commit_preserves_cancellation_and_reports_a_save_failure(
     async def cancel_failed_commit():
         """Cancel a pending save and then let its failure settle."""
         pending = asyncio.create_task(
-            manager.add_message_async(Message(role="assistant", content="not committed"))
+            manager.add_message_async(Message(role="assistant", content="not committed")),
         )
         await started.wait()
         pending.cancel()
@@ -2639,7 +2666,7 @@ def test_async_session_commit_does_not_publish_over_a_replacement_session(cancel
     async def replace_while_saving():
         """Replace active state before allowing the detached save to finish."""
         pending = asyncio.create_task(
-            manager.add_message_async(Message(role="assistant", content="late"))
+            manager.add_message_async(Message(role="assistant", content="late")),
         )
         await started.wait()
         manager.load_session(replacement)
@@ -2728,7 +2755,7 @@ def test_manager_rejects_a_handle_rebound_to_different_content_before_cache_acti
             "size_bytes": 6,
             "included_bytes": 6,
             "version": second_version,
-        }
+        },
     )
 
     with pytest.raises(ValueError, match="reuses an artifact handle"):
@@ -2754,7 +2781,9 @@ def test_manager_generates_names_regardless_of_the_current_name_source():
     assert session.name == "Review application architecture"
     assert session.name_source == "generated"
     generator.generate.assert_called_once_with(
-        "Please review this app", "The architecture is sound.", None
+        "Please review this app",
+        "The architecture is sound.",
+        None,
     )
     manager.rename_session("My review")
     manager.generate_session_name(generator)
@@ -2844,7 +2873,7 @@ def test_async_automatic_name_does_not_overwrite_a_user_rename():
             manager.generate_session_name_async(
                 SimpleNamespace(generate_async=generate_async),
                 context=context,
-            )
+            ),
         )
         await started.wait()
         manager.rename_session("User title")
@@ -2888,7 +2917,7 @@ def test_async_automatic_name_does_not_cross_a_session_switch():
             manager.generate_session_name_async(
                 SimpleNamespace(generate_async=generate_async),
                 context=context,
-            )
+            ),
         )
         await started.wait()
         manager.load_session(other.id)
@@ -3007,7 +3036,8 @@ def test_manager_keeps_provisional_name_without_a_usable_exchange_or_generated_n
     assert store.save.call_count == 2
 
     empty = SessionManager(
-        session=Session(name="Initial", name_source="initial"), session_store=store
+        session=Session(name="Initial", name_source="initial"),
+        session_store=store,
     )
     empty.generate_session_name(generator)
 
@@ -3030,7 +3060,7 @@ def test_manager_generates_session_names_asynchronously_and_keeps_sync_generator
     generator.generate_async.assert_awaited_once_with("Question", "Answer", "model-a")
     generator.generate.assert_not_called()
     interaction.info.assert_has_calls(
-        [call("Generating a session name..."), call("Session name: Generated title")]
+        [call("Generating a session name..."), call("Session name: Generated title")],
     )
 
     fallback_threads = []
@@ -3126,7 +3156,7 @@ def test_manager_async_name_generation_skips_incomplete_exchange_and_reports_fai
         [
             call("Generating a session name..."),
             call("No completed exchange found to generate a session name."),
-        ]
+        ],
     )
 
     manager = SessionManager(interaction=interaction)
@@ -3302,8 +3332,8 @@ def test_manager_rejects_missing_durable_content_despite_a_valid_cache():
                         version=version,
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
 
     with pytest.raises(ValueError, match="unavailable"):
@@ -3326,8 +3356,8 @@ def test_manager_rejects_incomplete_artifact_identity_while_loading():
                         truncated=False,
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
 
     with pytest.raises(ValueError, match="incomplete artifact identity"):
@@ -3461,7 +3491,7 @@ def test_manager_hydrates_a_payload_after_an_earlier_metadata_only_occurrence():
         version=version,
     )
     eager = lazy.model_copy(
-        update={"included_bytes": len(content), "truncated": False, "next_cursor": None}
+        update={"included_bytes": len(content), "truncated": False, "next_cursor": None},
     )
     manager.add_user_message("Note @source.txt", context=(lazy,))
     manager.add_user_message("Read @source.txt", context=(eager,))
@@ -3495,7 +3525,7 @@ def test_manager_hydrates_only_the_unseen_suffix_of_an_overlapping_reference():
             "included_bytes": len(content),
             "truncated": False,
             "next_cursor": None,
-        }
+        },
     )
     manager.add_user_message("Review @source.txt", context=(first,))
     manager.add_user_message("Read more @source.txt", context=(second,))
@@ -3583,7 +3613,7 @@ def test_manager_model_context_requires_a_complete_artifact_identity():
                     handle=uuid4().hex,
                 ),
             ),
-        )
+        ),
     )
     with pytest.raises(ValueError, match="artifact identity"):
         _ = manager.model_context
@@ -3634,7 +3664,7 @@ def test_manager_model_context_rejects_unusable_artifacts(failure):
                     version=version,
                 ),
             ),
-        )
+        ),
     )
 
     with pytest.raises(ValueError, match="unavailable|integrity validation"):
@@ -3663,8 +3693,8 @@ def test_manager_rejects_a_restored_reference_with_the_wrong_digest():
                         version=f"sha256:{'0' * 64}",
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
 
     with pytest.raises(ValueError, match="integrity validation"):
@@ -3693,8 +3723,8 @@ def test_manager_preserves_the_active_session_when_reference_restoration_fails()
                         version=f"sha256:{'0' * 64}",
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
     manager = SessionManager(session=active, session_store=store)
 
@@ -3728,8 +3758,8 @@ def test_manager_rejects_a_restored_reference_with_an_invalid_store_digest():
                         version=f"sha256:{sha256_digest(content)}",
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
 
     with pytest.raises(ValueError, match="integrity validation"):
@@ -3879,7 +3909,11 @@ def test_model_window_writer_refuses_stale_captures():
         manager.commit_model_window("stale-owner", None, None, window)
     with pytest.raises(ValueError, match="checkpoint does not match"):
         manager.commit_model_window(
-            session.id, None, None, window, checkpoint=checkpoint.model_copy(update={"model": "x"})
+            session.id,
+            None,
+            None,
+            window,
+            checkpoint=checkpoint.model_copy(update={"model": "x"}),
         )
     dispatch = ModelDispatch(id="dispatch", window_id=window.id, position=0)
     with pytest.raises(ValueError, match="session history changed"):
@@ -4229,7 +4263,9 @@ def test_durable_short_scratch_preserves_existing_relative_bindings(tmp_path):
     database = tmp_path / "storage" / "sessions.db"
     previous = SQLiteSessionStore(database, workspace_id="workspace")
     new = SQLiteSessionStore(
-        database, workspace_id="workspace", scratch_roots=(tmp_path / "short",)
+        database,
+        workspace_id="workspace",
+        scratch_roots=(tmp_path / "short",),
     )
     legacy = Session(id="legacy")
     adopted = previous.temporary_root / sha256_digest(legacy.id.encode())
@@ -4252,7 +4288,9 @@ def test_durable_short_scratch_reopens_an_eligible_previously_selected_root(tmp_
     original = manager.temporary_directory.get()
     (original / "artifact").write_text("retained")
     updated = SQLiteSessionStore(
-        database, workspace_id="workspace", scratch_roots=(preferred, fallback)
+        database,
+        workspace_id="workspace",
+        scratch_roots=(preferred, fallback),
     )
     reopened = SessionManager(session=manager.session, session_store=updated)
     assert reopened.temporary_directory.get() == original
@@ -4274,7 +4312,9 @@ def test_durable_short_scratch_selects_an_available_private_namespace(tmp_path, 
     before = preferred.lstat()
     fallback = tmp_path / "usable fallback"
     store = SQLiteSessionStore(
-        tmp_path / "sessions.db", workspace_id="workspace", scratch_roots=(preferred, fallback)
+        tmp_path / "sessions.db",
+        workspace_id="workspace",
+        scratch_roots=(preferred, fallback),
     )
     assert SessionManager(session_store=store).temporary_directory.get().parent.parent == fallback
     assert preferred.lstat() == before
@@ -4284,7 +4324,8 @@ def test_durable_short_scratch_selects_an_available_private_namespace(tmp_path, 
 
 
 @pytest.mark.parametrize(
-    "failure", ["missing", "unsafe", "replacement", "location", "binding", "leaf"]
+    "failure",
+    ["missing", "unsafe", "replacement", "location", "binding", "leaf"],
 )
 def test_durable_short_scratch_rejects_changed_authority(tmp_path, failure):
     """Lost or changed namespaces and malformed bindings cannot replace retained working files."""
@@ -4302,7 +4343,9 @@ def test_durable_short_scratch_rejects_changed_authority(tmp_path, failure):
         original.mkdir(mode=0o700)
     elif failure == "location":
         store = SQLiteSessionStore(
-            database, workspace_id="workspace", scratch_roots=(tmp_path / "other",)
+            database,
+            workspace_id="workspace",
+            scratch_roots=(tmp_path / "other",),
         )
     else:
         binding = store.working_binding(manager.session.id)
@@ -4391,7 +4434,8 @@ def test_native_working_ownership_conflicts_are_bounded(monkeypatch, operation):
     with pytest.raises(SessionExecutionConflictError):
         if operation == "prepare":
             _ = SessionManager(
-                session=manager.session, session_store=manager.store
+                session=manager.session,
+                session_store=manager.store,
             ).temporary_directory
         elif operation == "execute":
             with manager.execution():
@@ -4555,11 +4599,19 @@ def test_model_window_writer_rejects_stale_dispatches(
         if asynchronous:
             asyncio.run(
                 manager.commit_model_window_async(
-                    session_id or session.id, None, None, window, dispatch=dispatch
-                )
+                    session_id or session.id,
+                    None,
+                    None,
+                    window,
+                    dispatch=dispatch,
+                ),
             )
         else:
             manager.commit_model_window(
-                session_id or session.id, None, None, window, dispatch=dispatch
+                session_id or session.id,
+                None,
+                None,
+                window,
+                dispatch=dispatch,
             )
     assert session.window is None and not session.dispatches

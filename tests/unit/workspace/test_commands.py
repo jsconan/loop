@@ -50,7 +50,7 @@ def test_workspace_command_completion_shows_arguments_for_selected_operations(co
                 lambda: commands.get_commands(),
                 providers=(commands,),
             ),
-        )
+        ),
     )
 
     actions = manager.get_completions(Document("/workspace "), Mock())
@@ -166,7 +166,7 @@ def test_workspace_completion_skips_locations_without_persisted_identity(tmp_pat
 
     assert providers[0].provider() == ()
     assert {value.value for value in providers[1].provider()} == {
-        shlex.quote(str(tmp_path.resolve()))
+        shlex.quote(str(tmp_path.resolve())),
     }
 
 

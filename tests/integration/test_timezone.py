@@ -11,7 +11,8 @@ import pytest
 from loop.utils import resolve_local_datetime, utc_offset
 
 pytestmark = pytest.mark.skipif(
-    sys.platform not in {"darwin", "linux"}, reason="POSIX timezone discovery requires libc"
+    sys.platform not in {"darwin", "linux"},
+    reason="POSIX timezone discovery requires libc",
 )
 
 
@@ -37,7 +38,10 @@ def test_native_host_timezone_agrees_with_local_offset(monkeypatch):
     [("Europe/Luxembourg", "Europe/Luxembourg", "+02:00"), ("CST6", None, "-06:00")],
 )
 def test_native_clock_uses_timezone_override_or_offset_fallback(
-    monkeypatch, environment, expected_zone, expected_offset
+    monkeypatch,
+    environment,
+    expected_zone,
+    expected_offset,
 ):
     """Match DST rules for an IANA override and preserve offset-only libc operation."""
     instant = datetime(2026, 7, 1, tzinfo=UTC)

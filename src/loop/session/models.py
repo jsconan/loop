@@ -97,7 +97,7 @@ class SessionRevisionConflictError(ValueError):
         self.current_revision = current_revision
         super().__init__(
             f"Session '{session_id}' changed from revision {expected_revision} "
-            f"to {current_revision}; reload it before saving again."
+            f"to {current_revision}; reload it before saving again.",
         )
 
 
@@ -152,7 +152,9 @@ class GeneratedSessionName(BaseModel):
     """Validate structured output from the auxiliary title request."""
 
     title: str = Field(
-        description=(f"Concise session title of at most {constants.SESSION_TITLE_MAX_WORDS} words.")
+        description=(
+            f"Concise session title of at most {constants.SESSION_TITLE_MAX_WORDS} words."
+        ),
     )
 
 
@@ -199,7 +201,8 @@ class Compaction(BaseModel):
     input_tokens_after: int | None = Field(default=None, ge=0)
 
     coverage: CompactionCoverage | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None,
+        exclude_if=lambda value: value is None,
     )
 
     _normalize_created_at = field_validator("created_at")(as_utc)
@@ -525,7 +528,10 @@ SessionEvent = Annotated[
 
 ToolRecoveryStatus = Literal["not_started", "outcome_unknown", "result_available"]
 SessionRecoveryAction = Literal[
-    "query_model", "execute_tools", "resolve_uncertain_tools", "finalize_run"
+    "query_model",
+    "execute_tools",
+    "resolve_uncertain_tools",
+    "finalize_run",
 ]
 
 

@@ -50,13 +50,19 @@ class WindowSettings(BaseModel):
     agent_name: str
     file_input_mode: FileInputMode | None = None
     command_job_runtime_limit_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_JOB_RUNTIME_LIMIT_SECONDS, gt=0, allow_inf_nan=False
+        default=constants.DEFAULT_COMMAND_JOB_RUNTIME_LIMIT_SECONDS,
+        gt=0,
+        allow_inf_nan=False,
     )
     command_default_initial_wait_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS, ge=0, allow_inf_nan=False
+        default=constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS,
+        ge=0,
+        allow_inf_nan=False,
     )
     command_default_poll_wait_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_POLL_WAIT_SECONDS, ge=0, allow_inf_nan=False
+        default=constants.DEFAULT_COMMAND_POLL_WAIT_SECONDS,
+        ge=0,
+        allow_inf_nan=False,
     )
     command_max_wait_seconds: float = Field(
         default=constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS,
@@ -84,7 +90,8 @@ class WindowSettings(BaseModel):
             ValueError: A default wait exceeds the pinned maximum.
         """
         if max(
-            self.command_default_initial_wait_seconds, self.command_default_poll_wait_seconds
+            self.command_default_initial_wait_seconds,
+            self.command_default_poll_wait_seconds,
         ) > (self.command_max_wait_seconds):
             raise ValueError("Pinned command waits exceed the configured maximum.")
         return self
@@ -168,7 +175,7 @@ class ModelWindow(BaseModel):
             "An instruction revision replaces the listed sections, removes deactivated "
             "sections, and supplies their new order. Obsolete sections no longer apply. "
             f"{history}\n<instruction_baseline>\n{content}\n</instruction_baseline>"
-            f"{self.tool_instructions}"
+            f"{self.tool_instructions}",
         )
 
     def leading_instructions(

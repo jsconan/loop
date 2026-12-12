@@ -102,9 +102,9 @@ def _call(
                     "write_roots": [str(workspace)] if write else [],
                     "read_roots": read_roots or [],
                     "egress_origins": origins,
-                }
+                },
             ),
-        )
+        ),
     )
 
 
@@ -297,7 +297,7 @@ def test_installed_egress_resumes_origin_review_after_interrupted_poll(tmp_path)
                 permission_manager=manager,
                 execution_service=CommandExecutionService(backend, RefusingHost()),
                 session_manager=sessions,
-            )
+            ),
         ) as tools:
             gate = manager.temporary_directory / "origin-gate"
             with gate.open("w") as lock:
@@ -311,9 +311,9 @@ def test_installed_egress_resumes_origin_review_after_interrupted_poll(tmp_path)
                                 "command": command,
                                 "cwd": str(workspace),
                                 "wait_seconds": 0.01,
-                            }
+                            },
                         ),
-                    )
+                    ),
                 )
                 assert started["ok"] and started["result"]["status"] == "running", started
             arguments = json.dumps({"handle": started["result"]["handle"], "wait_seconds": 6})
@@ -359,7 +359,12 @@ def test_uv_sync_uses_the_owned_scoped_package_index(registry):
         '-c "import loop_egress_fixture; print(loop_egress_fixture.VALUE)"'
     )
     result = _call(
-        tools, workspace, command, [_ORIGIN], write=True, read_roots=[str(Path(_UV).parent)]
+        tools,
+        workspace,
+        command,
+        [_ORIGIN],
+        write=True,
+        read_roots=[str(Path(_UV).parent)],
     )
     assert result["ok"], json.dumps(result, indent=2)
     assert result["result"]["stdout"]["content"] == "ok\n"
@@ -426,7 +431,10 @@ def test_mixed_dns_answers_pin_only_the_allowed_address(registry):
         pytest.skip("Requires an owned mixed-address DNS fixture")
     tools, workspace, _manager = registry
     result = _call(
-        tools, workspace, f"curl -fsS --max-time 8 {_MIXED_DNS_ORIGIN}/", [_MIXED_DNS_ORIGIN]
+        tools,
+        workspace,
+        f"curl -fsS --max-time 8 {_MIXED_DNS_ORIGIN}/",
+        [_MIXED_DNS_ORIGIN],
     )
     assert result["ok"], result
     assert result["result"]["stdout"]["content"] == "egress-fixture-ok\n"
@@ -602,7 +610,11 @@ def test_simultaneous_attempts_keep_different_origin_grants(registry):
     tools, workspace, _manager = registry
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(
-            _call, tools, workspace, f"curl -fsS --max-time 8 {_ORIGIN}/", [_ORIGIN]
+            _call,
+            tools,
+            workspace,
+            f"curl -fsS --max-time 8 {_ORIGIN}/",
+            [_ORIGIN],
         )
         second = executor.submit(
             _call,
@@ -674,7 +686,7 @@ def test_direct_policy_edit_waits_for_active_reload(registry):
         assert stream.exists() and "started" in stream.read_text()
         policy_file = workspace / ".loop" / "permissions.yaml"
         policy_file.write_text(
-            policy_file.read_text().replace("filesystem.read: allow", "filesystem.read: deny")
+            policy_file.read_text().replace("filesystem.read: allow", "filesystem.read: deny"),
         )
         assert running.result(timeout=12)["ok"]
 

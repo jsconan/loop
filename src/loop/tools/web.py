@@ -401,12 +401,13 @@ def _open_response(
         manager.require_web_destination(operation)
         timeout = _bounded_timeout(30.0, remaining()) if remaining is not None else 30.0
         addresses = target.addresses or _resolve_addresses_until(
-            urlsplit(target.url).hostname or "", remaining
+            urlsplit(target.url).hostname or "",
+            remaining,
         )
         bound = operation.model_copy(
             update={
                 "target": target.model_copy(update={"addresses": addresses}),
-            }
+            },
         )
         public_only = manager.require_web_destination(bound)
         hops.append(bound)
@@ -449,7 +450,8 @@ def _open_response(
             remaining()
         try:
             plan = context.authorize_additional(
-                {"url": redirected_url}, review_time_left=review_time_left
+                {"url": redirected_url},
+                review_time_left=review_time_left,
             )
         finally:
             if remaining is not None:
@@ -689,7 +691,7 @@ def read_cached_content(
         str | None,
         Field(
             description="Opaque handle for cached content or a user-referenced resource. "
-            "Use JSON null (unquoted) when continuing with a cursor alone."
+            "Use JSON null (unquoted) when continuing with a cursor alone.",
         ),
     ] = None,
     cursor: Annotated[
@@ -697,7 +699,7 @@ def read_cached_content(
         Field(
             description="Opaque continuation cursor returned by a previous content result; "
             "use JSON null (unquoted) for line-based reads and set start_line to JSON null "
-            "when using a cursor."
+            "when using a cursor.",
         ),
         BeforeValidator(normalize_optional_null),
     ] = None,

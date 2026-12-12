@@ -36,7 +36,7 @@ def payload(monkeypatch, tmp_path):
                 egress_origins=(),
                 review_egress=False,
                 local_network=True,
-            )
+            ),
         ),
     )
     record = {
@@ -126,7 +126,8 @@ def test_payload_confines_its_filesystem_worker_before_command(payload, monkeypa
     if stale:
         monkeypatch.setattr(SandboxRequest, "paths_are_current", lambda _: False)
         with pytest.raises(
-            ValueError, match="authority changed before entering the filesystem worker"
+            ValueError,
+            match="authority changed before entering the filesystem worker",
         ):
             module.main()
         enter_worker.assert_not_called()
@@ -145,7 +146,11 @@ def test_payload_confines_its_filesystem_worker_before_command(payload, monkeypa
 def test_payload_attaches_only_its_receiver_owned_terminal(payload, monkeypatch, session_leader):
     """The inherited slave becomes stdin and the process's own controlling terminal."""
     SandboxRequest.from_wire.return_value = SimpleNamespace(
-        ingress_port=None, terminal=True, egress_origins=(), review_egress=False, local_network=True
+        ingress_port=None,
+        terminal=True,
+        egress_origins=(),
+        review_egress=False,
+        local_network=True,
     )
     module.os.isatty.side_effect = lambda fd: fd in (1, 2)
     module.os.getpid.return_value = 13
@@ -166,7 +171,11 @@ def test_payload_attaches_only_its_receiver_owned_terminal(payload, monkeypatch,
 def test_payload_refuses_missing_receiver_terminal_slave(payload, missing):
     """A missing slave aborts before stdin binding or source execution."""
     SandboxRequest.from_wire.return_value = SimpleNamespace(
-        ingress_port=None, terminal=True, egress_origins=(), review_egress=False, local_network=True
+        ingress_port=None,
+        terminal=True,
+        egress_origins=(),
+        review_egress=False,
+        local_network=True,
     )
     module.os.isatty.side_effect = lambda fd: fd != missing
     with pytest.raises(ValueError, match="receiver-owned terminal"):
@@ -176,7 +185,8 @@ def test_payload_refuses_missing_receiver_terminal_slave(payload, missing):
 
 
 @pytest.mark.parametrize(
-    "case", ["valid", "live", "missing", "boolean", "stdio", "not-socket", "unexpected"]
+    "case",
+    ["valid", "live", "missing", "boolean", "stdio", "not-socket", "unexpected"],
 )
 def test_payload_requires_one_bound_socket_only_for_mediated_attempts(payload, monkeypatch, case):
     """The protected handoff rejects absent, forged, or extra proxy descriptors."""
@@ -192,7 +202,7 @@ def test_payload_requires_one_bound_socket_only_for_mediated_attempts(payload, m
         local_network=True,
     )
     module.os.fstat.return_value = SimpleNamespace(
-        st_mode=(stat.S_IFREG if case == "not-socket" else stat.S_IFSOCK) | 0o600
+        st_mode=(stat.S_IFREG if case == "not-socket" else stat.S_IFSOCK) | 0o600,
     )
     if case in {"valid", "live"}:
         module.main()

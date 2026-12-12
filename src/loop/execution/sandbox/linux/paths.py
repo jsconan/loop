@@ -428,7 +428,8 @@ def _hardlink_mount_sources(
             path for path in totals if not for_latency or direct.get(path) == totals[path]
         )
         for parent in sorted(
-            candidates, key=lambda path: (totals[path][0], -path.count("/"), path.split("/"))
+            candidates,
+            key=lambda path: (totals[path][0], -path.count("/"), path.split("/")),
         ):
             _check_deadline(deadline)
             previous_count, previous_size = totals[parent]
@@ -599,7 +600,7 @@ def _inspect_data_view(
             if directory:
                 path = parent / name
                 stack.append(
-                    (path, [*scopes, (path, False, False)] if path in root_set else scopes)
+                    (path, [*scopes, (path, False, False)] if path in root_set else scopes),
                 )
             return
         path = parent / name
@@ -694,7 +695,9 @@ def _inspect_data_view(
     discovered: frozenset[str] = frozenset()
 
     def incomplete_group(
-        path: str, details: os.stat_result, topology: DirectoryTopology | None = None
+        path: str,
+        details: os.stat_result,
+        topology: DirectoryTopology | None = None,
     ) -> IncompleteHardlinkAliases:
         """Report the same missing name evidence to the review and admission callers."""
         if topology is None:
@@ -787,7 +790,9 @@ def _inspect_data_view(
                 and exposed[0].startswith(f"{request.workspace}/")
             ):
                 review_witness = LinkWitness.observe(
-                    Path(exposed[0]), details, inventory.directory_topology(scratch)
+                    Path(exposed[0]),
+                    details,
+                    inventory.directory_topology(scratch),
                 )
             if request.write_roots or (details.st_dev, details.st_ino) in scratch_inodes:
                 hardlinked.update(
@@ -930,7 +935,7 @@ def _inspect_external_aliases(
             branch = temporary / source.relative_to(temporary).parts[0]
             with open_alias_directory(branch, _DIRECTORY_FLAGS) as descriptor:
                 if not private_temporary_directory(os.fstat(descriptor)) or not no_access_acl(
-                    descriptor
+                    descriptor,
                 ):
                     raise ValueError("Linux temporary hardlink source is not private.")
         if details.st_uid != uid or not controlled(details):
@@ -967,7 +972,7 @@ def _inspect_external_aliases(
         if path in mounted_paths or control_entry(path):
             return True
         if (path in denied_paths or path.startswith(denied_descendants)) and request.denies_path(
-            Path(path)
+            Path(path),
         ):
             return True
         if temporary_child(path) and not private_temporary_directory(details):
@@ -1090,8 +1095,8 @@ def prepare_paths(
                 *(root for root in request.read_roots if root not in runtime_roots),
                 *request.write_roots,
                 scratch,
-            )
-        )
+            ),
+        ),
     )
     if request.hardlink_sources and (
         request.permission_revision is None
@@ -1249,7 +1254,9 @@ def _verify_grouped_links(
             parent = Path(spelling)
             group = next(path for path in parent.parents if str(path) in groups)
             pinned = open_alias_directory(
-                parent.relative_to(group), _DIRECTORY_FLAGS, descriptors[group]
+                parent.relative_to(group),
+                _DIRECTORY_FLAGS,
+                descriptors[group],
             )
         with pinned as fd:
             authority = view.directory_authorities.get(parent)
@@ -1330,7 +1337,7 @@ def bind_paths(
             *(canonical for _, canonical in request.path_roots),
             *(alias.parent for alias in request.read_aliases),
             *(path for inventory in inventories[:3] for path in inventory),
-        )
+        ),
     )
     with ExitStack() as opened:
         descriptors = _bind_sources(sources, opened, request.deadline)
@@ -1457,7 +1464,7 @@ def mount_arguments(
                 runtime_roots=runtime_roots,
                 projected_workspace=projected_workspace,
                 closing_links=closing_links,
-            )
+            ),
         )
         if observe_ignore_guards is not None:
             observe_ignore_guards(inventories.ignore_guards)
@@ -1476,7 +1483,8 @@ def mount_arguments(
             mount("--ro-bind-fd", descriptors[path], path)
             inherited.add(descriptors[path])
         for path in sorted(
-            roots | (set(anchors) - set(private)), key=lambda path: (len(path.parts), str(path))
+            roots | (set(anchors) - set(private)),
+            key=lambda path: (len(path.parts), str(path)),
         ):
             _check_deadline(request.deadline)
             option = (
@@ -1550,7 +1558,7 @@ def mount_arguments(
                     "--bind-fd",
                     str(temporary_descriptor),
                     str(NATIVE_CONVENTIONAL_TMP_PATH),
-                )
+                ),
             )
         executable_mounts = set()
         for _, spelling, resolved, device, inode in request.executable_identities:
@@ -1614,7 +1622,7 @@ def mount_arguments(
                     (details.st_dev, details.st_ino)
                     for path, details in hardlinked.items()
                     if path.startswith(prefix)
-                }
+                },
             )
             hardlinked = {
                 path: details for path, details in hardlinked.items() if not path.startswith(prefix)
@@ -1626,11 +1634,14 @@ def mount_arguments(
                 raise OSError("Projected hardlink identity write was incomplete.")
             stream.seek(0)
             arguments.extend(
-                ("--ro-bind-data", str(stream.fileno()), str(NATIVE_PROJECTED_LINKS_PATH))
+                ("--ro-bind-data", str(stream.fileno()), str(NATIVE_PROJECTED_LINKS_PATH)),
             )
             inherited.add(stream.fileno())
         hardlink_sources = _hardlink_mount_sources(
-            tuple(hardlinked), scratch, request, measure(tuple(arguments))
+            tuple(hardlinked),
+            scratch,
+            request,
+            measure(tuple(arguments)),
         )
         additional = _bind_sources(
             hardlink_sources,

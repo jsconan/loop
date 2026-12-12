@@ -61,7 +61,7 @@ def _serve(channel: socket.socket, port: int) -> None:
                         if not data:
                             return
                         (upstream if source is client else client).sendall(data)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         finally:
             client.close()
@@ -77,7 +77,9 @@ def _serve(channel: socket.socket, port: int) -> None:
             if not read_ready((channel,), _POLL_SECONDS):
                 continue
             data, controls, flags, _ = channel.recvmsg(
-                5, socket.CMSG_SPACE(array.array("i").itemsize), socket.MSG_CMSG_CLOEXEC
+                5,
+                socket.CMSG_SPACE(array.array("i").itemsize),
+                socket.MSG_CMSG_CLOEXEC,
             )
             handles = array.array("i")
             for level, kind, payload in controls:
@@ -105,7 +107,7 @@ def _serve(channel: socket.socket, port: int) -> None:
                     return
                 clients.add(client)
             threading.Thread(target=relay, args=(client, data[1:]), daemon=True).start()
-    except (OSError, ValueError, RuntimeError):
+    except OSError, ValueError, RuntimeError:
         return
     finally:
         stopped.set()

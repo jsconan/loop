@@ -19,7 +19,10 @@ def test_search_skips_binary_content_from_bound_descriptors(tmp_path, native):
     source.write_bytes(b"match\0content")
     runner = Mock(side_effect=AssertionError("Binary input must not start ripgrep."))
     assert search_text_paths(
-        [source], "match", root=tmp_path, native_runner=runner if native else None
+        [source],
+        "match",
+        root=tmp_path,
+        native_runner=runner if native else None,
     ) == ([], False)
     runner.assert_not_called()
 
@@ -68,7 +71,11 @@ def test_search_text_paths_regex_and_limits(tmp_path):
     source = tmp_path / "source.txt"
     source.write_text("token 1\ntoken 2\ntoken 3\n", encoding="utf-8")
     matches, truncated = search_text_paths(
-        [source], r"token \d", root=tmp_path, regex=True, max_results=2
+        [source],
+        r"token \d",
+        root=tmp_path,
+        regex=True,
+        max_results=2,
     )
     assert len(matches) == 2 and truncated
     matches, truncated = search_text_paths([source], "token", root=tmp_path, max_bytes=1)
@@ -118,7 +125,8 @@ def test_search_text_paths_observes_total_deadline(tmp_path, monkeypatch):
     source = tmp_path / "source.txt"
     source.write_text("needle\n", encoding="utf-8")
     monkeypatch.setattr(
-        "loop.utils.search.time", SimpleNamespace(monotonic=Mock(side_effect=[0, 31]))
+        "loop.utils.search.time",
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 31])),
     )
     with pytest.raises(RuntimeError, match="Search exceeded its time limit"):
         search_text_paths([source], "needle", root=tmp_path)
@@ -129,7 +137,8 @@ def test_search_text_paths_bounds_drain_of_oversized_line(tmp_path, monkeypatch)
     source = tmp_path / "source.txt"
     source.write_text("x" * 2000, encoding="utf-8")
     monkeypatch.setattr(
-        "loop.utils.search.time", SimpleNamespace(monotonic=Mock(side_effect=[0, 31]))
+        "loop.utils.search.time",
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 31])),
     )
     with pytest.raises(RuntimeError, match="Search exceeded its time limit"):
         search_text_paths([source], "needle", root=tmp_path)
@@ -244,7 +253,11 @@ def test_native_literal_search_binds_selected_fds_unicode_context_and_case(tmp_p
         )
 
     matches, truncated = search_text_paths(
-        [source], "needle", root=tmp_path, context_lines=1, native_runner=run
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=1,
+        native_runner=run,
     )
 
     assert not truncated
@@ -255,17 +268,27 @@ def test_native_literal_search_binds_selected_fds_unicode_context_and_case(tmp_p
             "column": 3,
             "text": "€ needle",
             "context": [{"line": 1, "text": "before"}, {"line": 3, "text": "after"}],
-        }
+        },
     ]
     assert "--fixed-strings" in invocations[0][0]
     assert "--smart-case" in invocations[0][0]
     assert "--context" in invocations[0][0]
     assert invocations[0][0][-3] == "needle"
     assert search_text_paths(
-        [source], "needle", root=tmp_path, context_lines=1, max_bytes=1, native_runner=run
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=1,
+        max_bytes=1,
+        native_runner=run,
     ) == ([], True)
     limited, truncated = search_text_paths(
-        [source], "needle", root=tmp_path, context_lines=1, max_bytes=128, native_runner=run
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=1,
+        max_bytes=128,
+        native_runner=run,
     )
     assert truncated and limited[0]["context"] == [{"line": 1, "text": "before"}]
     sensitive, _ = search_text_paths(
@@ -349,7 +372,11 @@ def test_search_context_counts_json_escaping(tmp_path, native):
         )
 
     matches, truncated = search_text_paths(
-        [source], "needle", root=tmp_path, context_lines=20, native_runner=run if native else None
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=20,
+        native_runner=run if native else None,
     )
     assert truncated and len(matches) == 1
     assert matches[0]["text"] == "needle"
@@ -390,7 +417,11 @@ def test_native_literal_search_falls_back_and_reports_output_limits(tmp_path):
     matches, truncated = search_text_paths([source], "needle", root=tmp_path, native_runner=run)
     assert len(matches) == 1 and truncated
     matches, truncated = search_text_paths(
-        [source], "needle", root=tmp_path, max_bytes=1, native_runner=run
+        [source],
+        "needle",
+        root=tmp_path,
+        max_bytes=1,
+        native_runner=run,
     )
     assert matches == [] and truncated
 
@@ -422,14 +453,20 @@ def test_native_literal_search_omits_empty_context_and_bounds_result_count(tmp_p
         )
 
     matches, truncated = search_text_paths(
-        [source], "needle", root=tmp_path, context_lines=1, max_results=1, native_runner=run
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=1,
+        max_results=1,
+        native_runner=run,
     )
     assert len(matches) == 1 and truncated
     assert "context" not in matches[0]
 
 
 @pytest.mark.parametrize(
-    "outcome", ("exit", "empty_exit_one", "timeout", "invalid", "wrong_path", "non_text")
+    "outcome",
+    ("exit", "empty_exit_one", "timeout", "invalid", "wrong_path", "non_text"),
 )
 def test_native_literal_search_fails_safe_on_unusable_results(tmp_path, outcome):
     """Launcher errors, timeouts, and malformed events never become trusted matches."""

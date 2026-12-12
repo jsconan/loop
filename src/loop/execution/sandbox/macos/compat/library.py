@@ -40,7 +40,9 @@ def prepare_census_library(directory: Path) -> Path:
         OSError: The reviewed library or the private copy is unavailable.
     """
     return _copy_library(
-        _CENSUS_LIBRARY, _CENSUS_SHA256, directory / f"{secrets.token_hex(16)}.dylib"
+        _CENSUS_LIBRARY,
+        _CENSUS_SHA256,
+        directory / f"{secrets.token_hex(16)}.dylib",
     )
 
 

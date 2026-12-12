@@ -158,7 +158,7 @@ class SkillManager:
             if winner is not None:
                 self._diagnostics.append(
                     f"Ignored '{skill.location}': skill '{skill.name}' "
-                    f"is overridden by '{winner.location}'."
+                    f"is overridden by '{winner.location}'.",
                 )
                 continue
             self._skills.append(skill)
@@ -313,7 +313,8 @@ class SkillManager:
             ):
                 try:
                     metadata = read_instruction_frontmatter(
-                        location, required_fields=("name", "description")
+                        location,
+                        required_fields=("name", "description"),
                     )
                     skills.append(Skill(metadata["name"], metadata["description"], location))
                 except (OSError, UnicodeError, ValueError, YAMLError) as exc:
@@ -349,7 +350,7 @@ class SkillManager:
                 stat = path.stat()
                 digest = sha256_digest(path.read_bytes()) if path.is_file() else None
                 fingerprints.append(
-                    (str(path.resolve()), stat.st_ino, stat.st_mtime_ns, stat.st_size, digest)
+                    (str(path.resolve()), stat.st_ino, stat.st_mtime_ns, stat.st_size, digest),
                 )
             except FileNotFoundError:
                 fingerprints.append((str(path.resolve()), None))
@@ -665,11 +666,11 @@ class SkillManager:
                 if refresh:
                     self._lifecycle_diagnostics.append(
                         f"Deactivated '{name}' during refresh: its definition was removed or "
-                        "shadowed."
+                        "shadowed.",
                     )
                 else:
                     self._lifecycle_diagnostics.append(
-                        f"Could not restore '{name}': its definition was removed or shadowed."
+                        f"Could not restore '{name}': its definition was removed or shadowed.",
                     )
                 continue
             try:
@@ -677,7 +678,7 @@ class SkillManager:
             except (OSError, UnicodeError, ValueError) as exc:
                 if refresh:
                     self._lifecycle_diagnostics.append(
-                        f"Deactivated '{name}' during refresh: {exc}"
+                        f"Deactivated '{name}' during refresh: {exc}",
                     )
                 else:
                     raise
@@ -720,7 +721,7 @@ class SkillManager:
                         SkillResource(
                             path=str(resolved.relative_to(root)),
                             size_bytes=path.stat().st_size,
-                        )
+                        ),
                     )
         return SkillResourceListResult(name=name, skill_root=str(root), resources=resources)
 

@@ -47,7 +47,7 @@ def approved(workspace, **changes):
             "workspace_id": "test",
             "protected_instruction_names": ("AGENTS.md", "SKILL.md"),
             **changes,
-        }
+        },
     )
 
 
@@ -250,7 +250,8 @@ def test_cleanup_refuses_removing_an_ancestor_of_a_future_hard_denial(tmp_path, 
     """A managed future path retains its existing empty parent."""
     root, target = output
     cleanup = OutputCleanup(
-        approved(tmp_path, hard_denied_paths=(target.parent / "future",)), (root,)
+        approved(tmp_path, hard_denied_paths=(target.parent / "future",)),
+        (root,),
     )
     cleanup.remove(target, directory=False)
     with pytest.raises(PermissionError, match="outside cleanup authority"):
@@ -276,7 +277,10 @@ def test_cleanup_stops_owning_a_removed_or_replaced_output_root(tmp_path, output
 
 @pytest.mark.parametrize("running", [False, True])
 def test_cleanup_socket_bounds_requests_and_audits_only_completed_removals(
-    tmp_path, output, monkeypatch, running
+    tmp_path,
+    output,
+    monkeypatch,
+    running,
 ):
     """The owned socket accepts bounded removals and reports their audit outcome."""
     root, target = output
@@ -309,7 +313,12 @@ def test_cleanup_socket_bounds_requests_and_audits_only_completed_removals(
         """Encode one complete native removal request."""
         parent = path.parent.stat()
         header = struct.pack(
-            "!32scQQQ", token, operation, parent.st_dev, parent.st_ino + wrong, deadline
+            "!32scQQQ",
+            token,
+            operation,
+            parent.st_dev,
+            parent.st_ino + wrong,
+            deadline,
         )
         return header + os.fsencode(path).ljust(1024, b"\0")
 

@@ -164,7 +164,7 @@ def write_text_atomically(
                 and parent_status.st_ino != expected_parent_inode
             ):
                 raise RuntimeError(
-                    "The target parent changed after approval; mutation was cancelled."
+                    "The target parent changed after approval; mutation was cancelled.",
                 )
             with _stage_file(parent) as (temporary, staged):
                 staged.write(content.encode("utf-8"))
@@ -178,7 +178,7 @@ def write_text_atomically(
                         )
                     except OSError as error:
                         raise RuntimeError(
-                            "The target changed after approval; replacement was cancelled."
+                            "The target changed after approval; replacement was cancelled.",
                         ) from error
                     with os.fdopen(selected, "rb") as stream:
                         status = os.fstat(stream.fileno())
@@ -199,7 +199,7 @@ def write_text_atomically(
                             or sha256_digest(stream.read()) != expected_digest
                         ):
                             raise RuntimeError(
-                                "The target changed after approval; replacement was cancelled."
+                                "The target changed after approval; replacement was cancelled.",
                             )
                     os.chmod(temporary, stat.S_IMODE(status.st_mode), dir_fd=parent)
                     os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -208,6 +208,6 @@ def write_text_atomically(
     except OSError as error:
         if not path.parent.is_dir() or path.parent.is_symlink():
             raise RuntimeError(
-                "The target parent changed after approval; mutation was cancelled."
+                "The target parent changed after approval; mutation was cancelled.",
             ) from error
         raise

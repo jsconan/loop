@@ -118,7 +118,7 @@ def test_limit_classification_requires_complete_known_provenance():
                 "readable_roots": "unknown",
                 "writable_roots": "builtin",
                 "network_origins": "builtin",
-            }
+            },
         )
 
 
@@ -147,7 +147,7 @@ def test_limit_classification_requires_complete_known_provenance():
                     "mtime_ns": 1,
                     "mode": 0,
                     "unknown": True,
-                }
+                },
             ],
         },
     ],
@@ -156,7 +156,8 @@ def test_policy_rejects_unknown_fields_in_exact_targets(target):
     """Unknown target restrictions cannot disappear during policy validation."""
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         PermissionConfiguration.model_validate(
-            {"rules": [{"decision": "deny", "target": target}]}, extra="forbid"
+            {"rules": [{"decision": "deny", "target": target}]},
+            extra="forbid",
         )
 
 
@@ -171,7 +172,8 @@ def test_policy_rejects_unknown_preset_source_fields():
     }
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         PermissionConfiguration.model_validate(
-            {"rules": [{"decision": "deny", "source": source}]}, extra="forbid"
+            {"rules": [{"decision": "deny", "source": source}]},
+            extra="forbid",
         )
 
 
@@ -254,8 +256,8 @@ def test_user_permission_configuration_rejects_duplicate_rule_identifiers():
                 "rules": [
                     {"id": "same", "decision": "allow"},
                     {"id": "same", "decision": "allow"},
-                ]
-            }
+                ],
+            },
         )
 
 
@@ -287,7 +289,7 @@ def test_user_policy_accepts_only_distinct_durable_host_grants():
     }
     with pytest.raises(ValueError, match="durable scopes"):
         UserPermissionConfiguration.model_validate(
-            {"trusted_host_command_rules": [{**rule, "scope": "session"}]}
+            {"trusted_host_command_rules": [{**rule, "scope": "session"}]},
         )
     with pytest.raises(ValueError, match="distinct IDs"):
         UserPermissionConfiguration.model_validate({"trusted_host_command_rules": [rule, rule]})
@@ -309,7 +311,7 @@ def test_permission_presets_reject_duplicate_rule_identifiers():
                     {"id": "same", "decision": "allow"},
                     {"id": "same", "decision": "deny"},
                 ],
-            }
+            },
         )
 
 
@@ -381,7 +383,8 @@ def test_builtin_preset_loading_excludes_invalid_artifacts_and_reports_them(monk
 
 
 def test_builtin_permission_presets_reject_duplicates_but_retains_one_for_recovery(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     """Strict loading rejects duplicate IDs while recovery retains one usable preset."""
     defaults = "\n".join(f"  {action.value}: deny" for action in Action)
@@ -455,7 +458,7 @@ def test_legacy_defaults_retain_process_asks_and_reject_malformed_mappings():
     assert current.defaults[Action.PROCESS_EXECUTE] is Decision.ASK
     for decision in (Decision.ASK, Decision.DENY):
         retained = PermissionConfiguration.model_validate(
-            {"version": 3, "defaults": {"process.execute": decision}}
+            {"version": 3, "defaults": {"process.execute": decision}},
         )
         assert retained.defaults[Action.PROCESS_EXECUTE] is decision
     with pytest.raises(ValidationError, match="defaults"):
@@ -496,7 +499,7 @@ def test_saved_unscoped_egress_allows_require_renewal(model):
                 },
                 {"id": "deny", "action": "network.request", "decision": "deny"},
             ],
-        }
+        },
     )
     assert [rule.decision for rule in policy.rules] == [Decision.ASK, Decision.ALLOW, Decision.DENY]
     if isinstance(policy, PermissionConfiguration):
@@ -511,7 +514,7 @@ def test_saved_unscoped_egress_allows_require_renewal(model):
 def test_legacy_network_default_is_reviewed_and_old_preset_is_complete():
     """Old HTTP defaults cannot silently widen native networking when separate scopes arrive."""
     policy = PermissionConfiguration.model_validate(
-        {"version": 4, "defaults": {"network.request": "allow"}}
+        {"version": 4, "defaults": {"network.request": "allow"}},
     )
     assert policy.defaults[Action.NETWORK_REQUEST] is Decision.ASK
     preset = PermissionPreset.builtin_presets()[0].model_dump(mode="json")
@@ -526,6 +529,8 @@ def test_legacy_network_default_is_reviewed_and_old_preset_is_complete():
 def test_ingress_operation_resource_is_exact_host_loopback():
     """The independent ingress action matches only its canonical publication resource."""
     operation = Operation(
-        tool_id="run_command", action=Action.NETWORK_INGRESS, target=NetworkIngressTarget(port=8123)
+        tool_id="run_command",
+        action=Action.NETWORK_INGRESS,
+        target=NetworkIngressTarget(port=8123),
     )
     assert operation.resource == "tcp://127.0.0.1:8123"

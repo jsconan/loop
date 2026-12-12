@@ -229,7 +229,7 @@ def test_registration_metadata_overrides_passive_declarations():
         """Select a value."""
 
     manager = CommandManager(
-        (CommandRegistration(select, name="local", description="Local selection."),)
+        (CommandRegistration(select, name="local", description="Local selection."),),
     )
 
     assert manager.commands[-1].name == "local"

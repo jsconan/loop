@@ -137,10 +137,12 @@ class ApplicationCommands:
         self,
         context: CommandContext,
         action: Annotated[
-            Literal["dirs", "logs", "audit"], Field(description="Application operation.")
+            Literal["dirs", "logs", "audit"],
+            Field(description="Application operation."),
         ] = "dirs",
         destination: Annotated[
-            str | None, Field(description="New export path for logs or audit records.")
+            str | None,
+            Field(description="New export path for logs or audit records."),
         ] = None,
         workspace_id: Annotated[str | None, Field(description="Workspace filter.")] = None,
         start_ns: Annotated[int | None, Field(description="Inclusive start timestamp.")] = None,
@@ -286,12 +288,13 @@ class ApplicationCommands:
                             }
                         timestamp = record.get("timestamp_ns")
                         if not isinstance(timestamp, int) and isinstance(
-                            record.get("timestamp"), str
+                            record.get("timestamp"),
+                            str,
                         ):
                             try:
                                 timestamp = int(
                                     datetime.fromisoformat(record["timestamp"]).timestamp()
-                                    * 1_000_000_000
+                                    * 1_000_000_000,
                                 )
                             except ValueError:
                                 timestamp = None
@@ -314,5 +317,5 @@ class ApplicationCommands:
                         if event_name is not None and record.get("event.name") != event_name:
                             continue
                         output.write(
-                            json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+                            json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n",
                         )

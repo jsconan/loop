@@ -134,7 +134,7 @@ def _application_independent_chain(
     if not 1 <= count <= _MAX_CHAIN_CERTIFICATES:
         return None
     application_key = retain(
-        core.CFStringCreateWithCString(None, b"kSecTrustSettingsApplication", 0x08000100)
+        core.CFStringCreateWithCString(None, b"kSecTrustSettingsApplication", 0x08000100),
     )
     chain = []
     for index in range(count):
@@ -145,7 +145,9 @@ def _application_independent_chain(
         for domain in _TRUST_DOMAINS:
             settings = ctypes.c_void_p()
             status = security.SecTrustSettingsCopyTrustSettings(
-                certificate, domain, ctypes.byref(settings)
+                certificate,
+                domain,
+                ctypes.byref(settings),
             )
             if status in _TRUST_SETTINGS_ABSENT:
                 continue
@@ -154,7 +156,8 @@ def _application_independent_chain(
             entries = retain(settings.value)
             if any(
                 core.CFDictionaryContainsKey(
-                    core.CFArrayGetValueAtIndex(entries, index), application_key
+                    core.CFArrayGetValueAtIndex(entries, index),
+                    application_key,
                 )
                 for index in range(core.CFArrayGetCount(entries))
             ):
@@ -185,10 +188,11 @@ def _result_dictionary(
     native = retain(security.SecTrustCopyResult(trust))
     # kCFPropertyListBinaryFormat_v1_0 preserves native dates, numbers and booleans.
     serialized = retain(
-        core.CFPropertyListCreateData(None, native, _CF_BINARY_PROPERTY_LIST, 0, None)
+        core.CFPropertyListCreateData(None, native, _CF_BINARY_PROPERTY_LIST, 0, None),
     )
     values = plistlib.loads(
-        _data_bytes(core, serialized, _MAX_TLS_INSPECTION_BYTES), fmt=plistlib.FMT_BINARY
+        _data_bytes(core, serialized, _MAX_TLS_INSPECTION_BYTES),
+        fmt=plistlib.FMT_BINARY,
     )
     if not isinstance(values, dict):
         return b""
@@ -262,7 +266,7 @@ def _evaluate(
         leaf_chain = certificates(chain)
         anchor_certificates = None if anchors is None else certificates(anchors)
         revocation = retain(
-            security.SecPolicyCreateRevocation(_REVOCATION_USE_ANY | _REVOCATION_OFFLINE)
+            security.SecPolicyCreateRevocation(_REVOCATION_USE_ANY | _REVOCATION_OFFLINE),
         )
         date = None if verify_date is None else retain(core.CFDateCreate(None, verify_date))
         verdict = _UNAVAILABLE
@@ -342,7 +346,7 @@ def _evaluate(
             return _UNAVAILABLE
         if kind == TLS_RESULT_REQUEST:
             return verdict._replace(
-                inspection=_result_dictionary(core, security, trust, verdict.result, retain)
+                inspection=_result_dictionary(core, security, trust, verdict.result, retain),
             )
         if kind == TLS_CHAIN_REQUEST:
             return verdict._replace(
@@ -352,7 +356,7 @@ def _evaluate(
                     evaluated,
                     frozenset((*chain, *(anchors or ()))),
                     retain,
-                )
+                ),
             )
         return verdict
 

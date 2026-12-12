@@ -62,7 +62,7 @@ def test_audit_imports_legacy_jsonl_idempotently_and_rolls_back_errors(tmp_path)
     with closing(sqlite3.connect(audit.path)) as connection:
         assert (
             connection.execute(
-                "SELECT record_id FROM permission_audit_records WHERE record_id = 'third'"
+                "SELECT record_id FROM permission_audit_records WHERE record_id = 'third'",
             ).fetchone()
             is None
         )

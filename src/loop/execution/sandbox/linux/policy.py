@@ -159,8 +159,8 @@ def payload_policy(
                         *request.read_aliases,
                     )
                 ),
-            )
-        )
+            ),
+        ),
     )
     writes = tuple(
         dict.fromkeys(
@@ -168,8 +168,8 @@ def payload_policy(
                 *sorted(payload_path(path, scratch) for path in request.write_roots),
                 payload_path(NATIVE_SCRATCH_PATH, scratch),
                 *((payload_path(NATIVE_CONVENTIONAL_TMP_PATH, scratch),) if conventional else ()),
-            )
-        )
+            ),
+        ),
     )
     if any(is_protected_external_read(root) for root in (*reads, *writes)):
         raise ValueError("Protected private data cannot be a policy root.")
@@ -235,7 +235,7 @@ def payload_policy(
                 f'  allow r "{projected_links}",',
                 f'  allow rmix "{_literal(str(view))}",',
                 f'  allow rwlkmix "{_tree(NATIVE_OUTPUT_PATH)}",',
-            )
+            ),
         )
     else:
         lines.extend(
@@ -243,7 +243,7 @@ def payload_policy(
                 f'  deny "{_literal(str(output_lock))}" rwklmx,',
                 f'  deny "{publication}" rwklmx,',
                 f'  deny "{projected_links}" rwklmx,',
-            )
+            ),
         )
     if output_role in (OutputRole.COMMAND, OutputRole.GUARDED_COMMAND):
         lines.extend((f'  deny "{_tree(NATIVE_OUTPUT_PATH)}" rwklmx,', "  deny /dev/fuse rwklmx,"))
@@ -264,7 +264,7 @@ def payload_policy(
             for root in (*runtime_roots, *reads, *writes)
             if (root != NATIVE_SCRATCH_PATH or request.session_scratch and not request.scratch_data)
             and (root != NATIVE_CONVENTIONAL_TMP_PATH or not conventional)
-        )
+        ),
     )
     for name in PRIVATE_READ_COMPONENTS:
         pattern = "".join(

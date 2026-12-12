@@ -55,7 +55,12 @@ def bound(tmp_path, monkeypatch):
     ],
 )
 def test_native_workspace_view_requires_kernel_support(
-    tmp_path, monkeypatch, device, release, config, supported
+    tmp_path,
+    monkeypatch,
+    device,
+    release,
+    config,
+    supported,
 ):
     """Use a present FUSE device and the bound running kernel's configuration."""
     monkeypatch.setattr(Path, "is_char_device", lambda _: device)
@@ -123,7 +128,9 @@ def test_scope_and_native_support_gate_the_stage(bound, monkeypatch):
 
 @pytest.mark.parametrize("topology", ["mount", "unavailable", "empty"])
 def test_native_projection_leaves_uncertain_or_nested_mounts_in_the_raw_view(
-    bound, monkeypatch, topology
+    bound,
+    monkeypatch,
+    topology,
 ):
     """Keep distinct descendant mounts and preserve the ordinary path when topology is unavailable."""
     request, scratch = bound
@@ -138,7 +145,8 @@ def test_native_projection_leaves_uncertain_or_nested_mounts_in_the_raw_view(
 
 
 @pytest.mark.parametrize(
-    "alternate", ["owned", "link", "shared", "scratch-error", "alternate-error"]
+    "alternate",
+    ["owned", "link", "shared", "scratch-error", "alternate-error"],
 )
 def test_cross_volume_output_stays_in_protected_workspace_storage(bound, monkeypatch, alternate):
     """Use a pinned same-volume private directory without adopting an unsafe existing entry."""
@@ -240,7 +248,9 @@ def test_publication_rechecks_only_the_routes_being_published(bound, monkeypatch
     manifest.write_text("build/\nunused/\n", encoding="utf-8")
     rename = Mock(return_value=0)
     monkeypatch.setattr(
-        outputs.ctypes, "CDLL", Mock(return_value=SimpleNamespace(renameat2=rename))
+        outputs.ctypes,
+        "CDLL",
+        Mock(return_value=SimpleNamespace(renameat2=rename)),
     )
     with outputs.prepare_output_view(request, scratch) as (guarded, stage):
         assert guarded and stage is not None
@@ -252,7 +262,11 @@ def test_publication_rechecks_only_the_routes_being_published(bound, monkeypatch
         if retained:
             stage.publish(request)
             rename.assert_called_once_with(
-                stage.stage_fd, b"build", stage.workspace_fd, b"build", 1
+                stage.stage_fd,
+                b"build",
+                stage.workspace_fd,
+                b"build",
+                1,
             )
         else:
             with pytest.raises(ValueError, match="output authority changed"):
@@ -281,7 +295,9 @@ def test_publication_preserves_unexpected_and_competing_entries(bound, monkeypat
     (request.workspace / ".agentignore").write_text("build/\n", encoding="utf-8")
     rename = Mock(return_value=1 if result == "conflict" else 0)
     monkeypatch.setattr(
-        outputs.ctypes, "CDLL", Mock(return_value=SimpleNamespace(renameat2=rename))
+        outputs.ctypes,
+        "CDLL",
+        Mock(return_value=SimpleNamespace(renameat2=rename)),
     )
     monkeypatch.setattr(outputs.ctypes, "get_errno", lambda: errno.EEXIST)
 
@@ -305,7 +321,11 @@ def test_publication_preserves_unexpected_and_competing_entries(bound, monkeypat
             stage.publish(request)
         if result in {"directory", "conflict"}:
             rename.assert_called_once_with(
-                stage.stage_fd, b"build", stage.workspace_fd, b"build", 1
+                stage.stage_fd,
+                b"build",
+                stage.workspace_fd,
+                b"build",
+                1,
             )
         else:
             rename.assert_not_called()
@@ -324,7 +344,9 @@ def test_published_directories_are_recorded_before_becoming_visible(bound, monke
     registry.write_bytes(initial)
     rename = Mock(return_value=1 if scenario == "occupied" else 0)
     monkeypatch.setattr(
-        outputs.ctypes, "CDLL", lambda *_a, **_kw: SimpleNamespace(renameat2=rename)
+        outputs.ctypes,
+        "CDLL",
+        lambda *_a, **_kw: SimpleNamespace(renameat2=rename),
     )
     monkeypatch.setattr(outputs.ctypes, "get_errno", lambda: errno.EEXIST)
     if scenario == "partial":
@@ -359,7 +381,9 @@ def test_published_directories_are_recorded_before_becoming_visible(bound, monke
 
 @pytest.mark.parametrize("conflict", ["present", "late"])
 def test_multiple_generated_roots_report_partial_publication_only_after_a_late_conflict(
-    bound, monkeypatch, conflict
+    bound,
+    monkeypatch,
+    conflict,
 ):
     """Preflight occupied roots and identify committed output if a later atomic move fails."""
     request, scratch = bound
@@ -510,13 +534,18 @@ def test_publication_checks_active_writer_scopes(bound, monkeypatch, scenario, r
                 writer = replace(request, workspace=other, write_roots=(other,))
             elif scenario in {"ancestor", "projected_ancestor"}:
                 writer = replace(
-                    request, workspace=workspace.parent, write_roots=(workspace.parent,)
+                    request,
+                    workspace=workspace.parent,
+                    write_roots=(workspace.parent,),
                 )
             # Scratch is disjoint for different attempts even in a single workspace.
             scratch_peer = scratch.with_name("peer")
             scratch_peer.mkdir()
             outputs.register_output_writer(
-                10, writer, scratch_peer, scenario in {"compatible", "projected_ancestor"}
+                10,
+                writer,
+                scratch_peer,
+                scenario in {"compatible", "projected_ancestor"},
             )
         if refused:
             with pytest.raises(ValueError, match="overlapping native writer"):
@@ -526,7 +555,8 @@ def test_publication_checks_active_writer_scopes(bound, monkeypatch, scenario, r
 
 
 @pytest.mark.parametrize(
-    "scenario", ["missing", "fresh", "shared", "replaced", "mode", "linked", "other-owner", "io"]
+    "scenario",
+    ["missing", "fresh", "shared", "replaced", "mode", "linked", "other-owner", "io"],
 )
 def test_publication_registry_requires_the_same_live_inventory(tmp_path, monkeypatch, scenario):
     """Share a live inventory and refuse an unrelated replacement until prior views close."""
@@ -562,7 +592,7 @@ def test_publication_registry_requires_the_same_live_inventory(tmp_path, monkeyp
     monkeypatch.setattr(outputs, "output_transaction", lambda *_: nullcontext())
     monkeypatch.setattr(outputs, "_other_writer", conflict)
     hold = Mock(
-        side_effect=OSError(errno.EIO, "registry lease failed") if scenario == "io" else None
+        side_effect=OSError(errno.EIO, "registry lease failed") if scenario == "io" else None,
     )
     monkeypatch.setattr(outputs, "_hold_writer", hold)
     try:
@@ -626,7 +656,8 @@ def projection(monkeypatch, bound):
 
 
 @pytest.mark.parametrize(
-    "scenario", ["ready", "timeout", "marker", "mount", "authority", "child", "cwd"]
+    "scenario",
+    ["ready", "timeout", "marker", "mount", "authority", "child", "cwd"],
 )
 def test_projection_mounts_only_a_confirmed_confined_worker(projection, scenario):
     """Establish confinement before source execution and discard setup descriptors."""

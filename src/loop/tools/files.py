@@ -114,7 +114,8 @@ def _text_read_plan(arguments: dict[str, object]) -> OperationPlan:
     try:
         path, section = parse_local_markdown_link(value)
         linked = _file_plan(
-            {**arguments, "path": resolve(path), "section": section}, Action.FILESYSTEM_READ
+            {**arguments, "path": resolve(path), "section": section},
+            Action.FILESYSTEM_READ,
         )
     except ValueError as exc:
         linked = exc
@@ -138,7 +139,7 @@ def _text_read_plan(arguments: dict[str, object]) -> OperationPlan:
         spelled_document = spelling.relative_to(shared).as_posix().removesuffix(suffix)
         # A document-only root can cover one entry under a shared directory.
         if Path(suffix).name == suffix and Path(unquote(spelled_document)) == document.relative_to(
-            shared
+            shared,
         ):
             alternative = FileTarget(path=str(document))
     return OperationPlan(
@@ -256,7 +257,7 @@ def _mutation_denial(context: ToolContext) -> Problem | None:
         raise RuntimeError("File permission authority is unavailable.")
     context.permission_manager.require_policy_ready()
     denial = context.permission_manager.check_boundaries(
-        context.operations + context.prerequisite_operations
+        context.operations + context.prerequisite_operations,
     )
     if denial is None:
         return None
@@ -278,7 +279,7 @@ def _edit_problem(code: str, detail: str) -> ProblemException:
             detail=detail,
             severity="warning",
             operation="edit_text_file",
-        )
+        ),
     )
 
 
@@ -319,7 +320,7 @@ def _edited_content(
 def _planning_problem(operation: str, code: str, title: str, detail: str) -> ProblemException:
     """Return one structured expected filesystem planning failure."""
     return ProblemException(
-        Problem(code=code, title=title, detail=detail, severity="warning", operation=operation)
+        Problem(code=code, title=title, detail=detail, severity="warning", operation=operation),
     )
 
 
@@ -379,7 +380,9 @@ def _capture_entry(
 
 
 def _read_regular_entry(
-    path: Path, relative_path: str, identity: tuple[int, int, int, int] | None
+    path: Path,
+    relative_path: str,
+    identity: tuple[int, int, int, int] | None,
 ) -> tuple[FileManifestEntry, bytes]:
     """Read one regular file and bind its digest to stable surrounding metadata."""
     before = _capture_entry(path, relative_path, digest=False)
@@ -503,7 +506,9 @@ def _finish_write_plan(arguments: dict[str, object], selected: FileTarget) -> Op
             _write_preview(path, str(arguments["content"]), None),
         )
         return OperationPlan(
-            arguments=normalized, operations=(operation,), boundary_operations=(operation,)
+            arguments=normalized,
+            operations=(operation,),
+            boundary_operations=(operation,),
         )
     if kind != "file":
         raise _planning_problem(
@@ -563,7 +568,8 @@ def _finish_edit_plan(arguments: dict[str, object], selected: FileTarget) -> Ope
     try:
         if _path_kind(path) != "file":
             raise _edit_problem(
-                "filesystem.path_not_file", f"Path '{path}' is not an existing regular file."
+                "filesystem.path_not_file",
+                f"Path '{path}' is not an existing regular file.",
             )
         entry, original_bytes = _read_regular_entry(
             path,
@@ -623,7 +629,8 @@ def _delete_plan(arguments: dict[str, object]) -> OperationPlan:
     resource = str(path)
     normalized = {**arguments, "path": resource}
     boundary = _mutation_operation(
-        Action.FILESYSTEM_DELETE, FileTarget(path=resource, recursive=True)
+        Action.FILESYSTEM_DELETE,
+        FileTarget(path=resource, recursive=True),
     )
     return OperationPlan(
         arguments=normalized,
@@ -662,15 +669,21 @@ def _inspect_delete_plan(arguments: dict[str, object]) -> OperationPlan:
         else "Permanently delete this file."
     )
     boundary = _mutation_operation(
-        Action.FILESYSTEM_DELETE, FileTarget(path=resource, recursive=recursive), reason
+        Action.FILESYSTEM_DELETE,
+        FileTarget(path=resource, recursive=recursive),
+        reason,
     )
     if kind == "symlink":
         entry = _capture_entry(path, ".", digest=False)
         final = _mutation_operation(
-            Action.FILESYSTEM_DELETE, _target_from_entry(resource, entry), reason
+            Action.FILESYSTEM_DELETE,
+            _target_from_entry(resource, entry),
+            reason,
         )
         return OperationPlan(
-            arguments=normalized, operations=(final,), boundary_operations=(boundary,)
+            arguments=normalized,
+            operations=(final,),
+            boundary_operations=(boundary,),
         )
     if not recursive:
         read = _read_operation(Action.FILESYSTEM_READ, resource)
@@ -689,7 +702,9 @@ def _inspect_delete_plan(arguments: dict[str, object]) -> OperationPlan:
 
 
 def _finish_file_delete_plan(
-    arguments: dict[str, object], reason: str, selected: FileTarget
+    arguments: dict[str, object],
+    reason: str,
+    selected: FileTarget,
 ) -> OperationPlan:
     """Capture an authorized regular-file deletion capability."""
     path = Path(str(arguments["path"]))
@@ -715,7 +730,9 @@ def _finish_file_delete_plan(
         arguments=arguments,
         operations=(
             _mutation_operation(
-                Action.FILESYSTEM_DELETE, _target_from_entry(str(path), entry), reason
+                Action.FILESYSTEM_DELETE,
+                _target_from_entry(str(path), entry),
+                reason,
             ),
         ),
     )
@@ -908,7 +925,8 @@ def _delete_selected(path: Path, target: FileTarget) -> None:
             elif entry.kind == "file":
                 identity = (entry.device, entry.inode)
                 expected_state = removed_alias_states.get(
-                    identity, (entry.ctime_ns, entry.link_count)
+                    identity,
+                    (entry.ctime_ns, entry.link_count),
                 )
                 descriptor = open_selected_file(Path(selected.anchor), selected, identity)
                 try:
@@ -1022,7 +1040,7 @@ def read_text_file(
             "For a literal filename containing #, pass the entire name as path and use JSON null "
             "for section. Exact filenames take precedence over #heading syntax. "
             f"Use the supplied {VirtualPath.PROJECT} prefix for inherited instruction links. "
-            f"Use {VirtualPath.TEMPORARY}/ for session files."
+            f"Use {VirtualPath.TEMPORARY}/ for session files.",
         ),
     ],
     start_line: Annotated[
@@ -1149,7 +1167,7 @@ def search_text(
         VirtualPath.METADATA_KEY,
         Field(
             description="Path to a text file or folder to search. "
-            f"Use {VirtualPath.TEMPORARY}/ for session files."
+            f"Use {VirtualPath.TEMPORARY}/ for session files.",
         ),
     ],
     query: Annotated[
@@ -1294,7 +1312,7 @@ def write_text_file(
         VirtualPath.METADATA_KEY,
         Field(
             description="Path to the text file to write. "
-            f"Use {VirtualPath.TEMPORARY}/ for session files."
+            f"Use {VirtualPath.TEMPORARY}/ for session files.",
         ),
     ],
     content: Annotated[str, Field(description="Content to write to the file.")],
@@ -1384,7 +1402,10 @@ def edit_text_file(
             ),
         )
         updated, replacement_count = _edited_content(
-            current_bytes.decode("utf-8"), old_content, new_content, replace_all
+            current_bytes.decode("utf-8"),
+            old_content,
+            new_content,
+            replace_all,
         )
         write_text_atomically(
             target,
@@ -1428,7 +1449,7 @@ def delete_path(
         VirtualPath.METADATA_KEY,
         Field(
             description="File, link, or folder to delete; use "
-            f"{VirtualPath.TEMPORARY}/ for session files."
+            f"{VirtualPath.TEMPORARY}/ for session files.",
         ),
     ],
 ) -> str | Problem:

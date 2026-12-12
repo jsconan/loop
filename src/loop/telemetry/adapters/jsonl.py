@@ -38,7 +38,7 @@ class JSONLTelemetryAdapter:
             if record.workspace_id != self._workspace_id:
                 raise ValueError(
                     f"Telemetry record workspace '{record.workspace_id}' does not match "
-                    f"storage workspace '{self._workspace_id}'."
+                    f"storage workspace '{self._workspace_id}'.",
                 )
         self._output.append("".join(_record_json(record) + "\n" for record in records))
 

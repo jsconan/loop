@@ -36,7 +36,7 @@ _WIRE_REQUEST = json.dumps(
                     "egress_origins",
                     "write_files",
                     "_write_file_identities",
-                }
+                },
             ),
             "policy_version": linux_runtime.NATIVE_POLICY_VERSION,
             "workspace": "/tmp",
@@ -44,7 +44,7 @@ _WIRE_REQUEST = json.dumps(
             "write_roots": [],
             "executable_identities": [],
         },
-    }
+    },
 ).encode()
 
 
@@ -74,7 +74,7 @@ def runtime_revision(installation, monkeypatch):
     arguments[-1][linux_runtime._SECCOMP_ARTIFACT] = linux_host.bind_host_file(seccomp)
     contracts = record.parent / linux_runtime._WIRE_ARTIFACT
     contracts.write_bytes(
-        Path(linux_runtime.__file__).parents[1].joinpath("contracts.py").read_bytes()
+        Path(linux_runtime.__file__).parents[1].joinpath("contracts.py").read_bytes(),
     )
     contracts.chmod(0o444)
     arguments[-1][linux_runtime._WIRE_ARTIFACT] = linux_host.bind_host_file(contracts)
@@ -220,21 +220,25 @@ def test_wire_capabilities_reject_malformed_protected_declarations(monkeypatch, 
         source += "\ninvalid =\n"
     elif case == "nested":
         source = source.replace(
-            "NATIVE_RESULT_SCHEMAS = (1,)", "if True:\n    NATIVE_RESULT_SCHEMAS = (1,)"
+            "NATIVE_RESULT_SCHEMAS = (1,)",
+            "if True:\n    NATIVE_RESULT_SCHEMAS = (1,)",
         )
     elif case == "multiple-targets":
         source = source.replace(
-            "NATIVE_RESULT_SCHEMAS = (1,)", "other = NATIVE_RESULT_SCHEMAS = (1,)"
+            "NATIVE_RESULT_SCHEMAS = (1,)",
+            "other = NATIVE_RESULT_SCHEMAS = (1,)",
         )
     data = source.encode()
     size = linux_runtime.MAX_NATIVE_SETUP_BYTES + 1 if case == "oversized" else len(data)
     artifact = SimpleNamespace(identity=(0, 0, 0, 0, size), open_verified=Mock())
     artifact.open_verified.return_value = nullcontext(9)
     monkeypatch.setattr(
-        linux_runtime.os, "pread", Mock(return_value=data[:-1] if case == "short" else data)
+        linux_runtime.os,
+        "pread",
+        Mock(return_value=data[:-1] if case == "short" else data),
     )
     installed = SimpleNamespace(
-        artifacts={} if case == "missing" else {linux_runtime._WIRE_ARTIFACT: artifact}
+        artifacts={} if case == "missing" else {linux_runtime._WIRE_ARTIFACT: artifact},
     )
     with pytest.raises(linux_runtime.NativeFeatureUnavailable, match="wire capabilities"):
         linux_runtime._wire_capabilities(installed, None)
@@ -300,7 +304,9 @@ def test_wire_negotiation_accepts_real_supported_roundtrips(installation, tmp_pa
     payload = request.to_wire()
     assert json.loads(payload)["schema"] == (1 if length == 1 else 2)
     linux_runtime._require_wire_capabilities(
-        SimpleNamespace(artifacts=arguments[-1]), payload, None
+        SimpleNamespace(artifacts=arguments[-1]),
+        payload,
+        None,
     )
     assert SandboxRequest.from_wire(payload) == request
 
@@ -320,7 +326,8 @@ def test_wire_negotiation_accepts_real_supported_roundtrips(installation, tmp_pa
     ],
 )
 def test_installed_optional_support_requires_authenticated_fields_and_features(
-    installation, missing
+    installation,
+    missing,
 ):
     """An earlier receiver remains usable without advertising unavailable optional scopes."""
     record, arguments = installation
@@ -402,7 +409,9 @@ def test_installed_optional_support_requires_authenticated_fields_and_features(
     ],
 )
 def test_wire_negotiation_rejects_unsupported_requests_before_transport(
-    installation, monkeypatch, case
+    installation,
+    monkeypatch,
+    case,
 ):
     """Negotiate the encoded request and all possible results against retained capabilities."""
     record, arguments = installation
@@ -442,7 +451,9 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
         envelope["request"]["policy_version"] = "other-native-v1"
     if case == "new-optional":
         source = source.replace(
-            b"NATIVE_REQUEST_FIELDS = (", b'NATIVE_REQUEST_FIELDS = (\n    "new_optional",', 1
+            b"NATIVE_REQUEST_FIELDS = (",
+            b'NATIVE_REQUEST_FIELDS = (\n    "new_optional",',
+            1,
         )
         source = source.replace(
             optional_fields,
@@ -450,11 +461,14 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
         )
     if case == "new-required":
         source = source.replace(
-            b"NATIVE_REQUEST_FIELDS = (", b'NATIVE_REQUEST_FIELDS = (\n    "new_required",', 1
+            b"NATIVE_REQUEST_FIELDS = (",
+            b'NATIVE_REQUEST_FIELDS = (\n    "new_required",',
+            1,
         )
     if case == "new-request-schema":
         source = source.replace(
-            b"NATIVE_REQUEST_SCHEMAS = (1, 2)", b"NATIVE_REQUEST_SCHEMAS = (1, 2, 3)"
+            b"NATIVE_REQUEST_SCHEMAS = (1, 2)",
+            b"NATIVE_REQUEST_SCHEMAS = (1, 2, 3)",
         )
     if case == "new-feature":
         source = source.replace(
@@ -479,11 +493,11 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
     if case in {"alias-not-needed", "alias-identical", "alias-required"}:
         if case == "alias-required":
             envelope["request"]["executable_identities"] = [
-                ["awk", "/usr/bin/awk", "/usr/bin/mawk", 1, 2]
+                ["awk", "/usr/bin/awk", "/usr/bin/mawk", 1, 2],
             ]
         elif case == "alias-identical":
             envelope["request"]["executable_identities"] = [
-                ["awk", "/usr/bin/awk", "/usr/bin/awk", 1, 2]
+                ["awk", "/usr/bin/awk", "/usr/bin/awk", 1, 2],
             ]
         source = source.replace(
             b'    "system-executable-alias-v1",\n',
@@ -491,18 +505,21 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
         )
     if case == "unsupported-schema":
         source = source.replace(
-            b"NATIVE_REQUEST_SCHEMAS = (1, 2)", b"NATIVE_REQUEST_SCHEMAS = (1,)"
+            b"NATIVE_REQUEST_SCHEMAS = (1, 2)",
+            b"NATIVE_REQUEST_SCHEMAS = (1,)",
         )
     if case == "unknown-request-schema":
         envelope["schema"] = 3
     if case == "missing-baseline-schema":
         source = source.replace(
-            b"NATIVE_REQUEST_SCHEMAS = (1, 2)", b"NATIVE_REQUEST_SCHEMAS = (2,)"
+            b"NATIVE_REQUEST_SCHEMAS = (1, 2)",
+            b"NATIVE_REQUEST_SCHEMAS = (2,)",
         )
     if case in {"new-result-schema", "unsupported-result"}:
         versions = b"(1, 2)" if case == "new-result-schema" else b"(1, 3)"
         source = source.replace(
-            b"NATIVE_RESULT_SCHEMAS = (1,)", b"NATIVE_RESULT_SCHEMAS = " + versions
+            b"NATIVE_RESULT_SCHEMAS = (1,)",
+            b"NATIVE_RESULT_SCHEMAS = " + versions,
         )
     if case == "unknown-field":
         envelope["request"]["future_authority"] = True
@@ -629,7 +646,9 @@ def test_reviewed_managed_bubblewrap_uses_its_verified_release_digest(installati
     record, arguments = installation
     publish(installation)
     monkeypatch.setattr(
-        linux_runtime, "is_managed_bubblewrap", lambda digest: digest == arguments[6].digest
+        linux_runtime,
+        "is_managed_bubblewrap",
+        lambda digest: digest == arguments[6].digest,
     )
     monkeypatch.setattr(linux_runtime.time, "monotonic", lambda: 10)
     monkeypatch.setattr(linux_runtime, "installation_files", Mock(return_value=arguments[1]))
@@ -642,7 +661,8 @@ def test_reviewed_managed_bubblewrap_uses_its_verified_release_digest(installati
 
 
 @pytest.mark.parametrize(
-    "failure", [ValueError("old helper"), OSError("unavailable"), TimeoutError()]
+    "failure",
+    [ValueError("old helper"), OSError("unavailable"), TimeoutError()],
 )
 def test_unfixed_installed_bubblewrap_refuses_before_transport(installation, monkeypatch, failure):
     """An installed helper without fixed setup semantics cannot enter a command."""
@@ -662,7 +682,8 @@ def test_unfixed_installed_bubblewrap_refuses_before_transport(installation, mon
 
 
 def test_system_bubblewrap_replacement_with_identical_bytes_remains_compatible(
-    installation, monkeypatch
+    installation,
+    monkeypatch,
 ):
     """A system helper inode change alone does not force a privileged refresh."""
     record, arguments = installation
@@ -691,7 +712,9 @@ def test_managed_bubblewrap_survives_system_and_manifest_updates(installation, m
 
 @pytest.mark.parametrize("change", [None, "receipt", "record"])
 def test_installed_admission_checks_original_receipt_and_late_record(
-    installation, monkeypatch, change
+    installation,
+    monkeypatch,
+    change,
 ):
     """Bind installed roles to saved originals and revalidate after receiving."""
     record, arguments = installation
@@ -732,13 +755,16 @@ def test_installed_admission_checks_original_receipt_and_late_record(
             assert generation.authority.path == record
         received.assert_called_once_with(arguments[0], receipt, 50)
     linux_runtime.installation_files.assert_called_once_with(
-        record.parent / "receipt.json", deadline=50
+        record.parent / "receipt.json",
+        deadline=50,
     )
 
 
 @pytest.mark.parametrize("change", [None, "receipt", "record", "deadline", "late_deadline"])
 def test_installed_transport_retains_original_receipt_record_and_deadline(
-    installation, monkeypatch, change
+    installation,
+    monkeypatch,
+    change,
 ):
     """Ordinary exchange uses saved original authority and refuses drift or expired budgets."""
     record, arguments = installation
@@ -774,7 +800,9 @@ def test_installed_transport_retains_original_receipt_record_and_deadline(
             else "Receipt transport differs",
         ):
             linux_runtime.exchange_installed_request(
-                record, _WIRE_REQUEST, 10 if change == "deadline" else 50
+                record,
+                _WIRE_REQUEST,
+                10 if change == "deadline" else 50,
             )
         assert exchanged.call_count == (change in {"record", "late_deadline"})
     else:
@@ -786,7 +814,8 @@ def test_installed_transport_retains_original_receipt_record_and_deadline(
 
 
 def test_installed_transport_forwards_cancellation_after_authenticating_authority(
-    installation, monkeypatch
+    installation,
+    monkeypatch,
 ):
     """Cancellation and terminal control reach only the revalidated original socket."""
     record, arguments = installation
@@ -834,12 +863,19 @@ def test_installed_transport_forwards_live_output_only_after_authority(installat
 
     assert (
         linux_runtime.exchange_installed_request(
-            record, _WIRE_REQUEST, 50, output_observer=observer
+            record,
+            _WIRE_REQUEST,
+            50,
+            output_observer=observer,
         )
         == b"result"
     )
     exchanged.assert_called_once_with(
-        arguments[0], receipt, _WIRE_REQUEST, 50, output_observer=observer
+        arguments[0],
+        receipt,
+        _WIRE_REQUEST,
+        50,
+        output_observer=observer,
     )
 
 
@@ -861,7 +897,8 @@ def test_installed_transport_forwards_only_its_bound_egress_lease(installation, 
 
 
 def test_installed_transport_refuses_deadline_expiring_after_record_check(
-    installation, monkeypatch
+    installation,
+    monkeypatch,
 ):
     """The final record verification cannot return a response after its delivery budget."""
     from types import SimpleNamespace
@@ -877,7 +914,10 @@ def test_installed_transport_refuses_deadline_expiring_after_record_check(
 
     authority = Mock(open_verified=Mock(side_effect=verified))
     owner = SimpleNamespace(
-        config=arguments[0], files=arguments[1], artifacts=arguments[-1], helper=arguments[6]
+        config=arguments[0],
+        files=arguments[1],
+        artifacts=arguments[-1],
+        helper=arguments[6],
     )
     receipt = {**arguments[1], "receipt": authority}
     monkeypatch.setattr(linux_runtime, "read_generation", Mock(return_value=(owner, authority)))
@@ -893,7 +933,9 @@ def test_installed_transport_refuses_deadline_expiring_after_record_check(
 
 @pytest.mark.parametrize("missing", [False, True, "conditional"])
 def test_installed_authority_refuses_incompatible_namespace_revision(
-    installation, monkeypatch, missing
+    installation,
+    monkeypatch,
+    missing,
 ):
     """A package upgrade cannot send new namespace semantics to an older retained receiver."""
     record, arguments = installation
@@ -997,7 +1039,9 @@ def test_installed_authority_refuses_changed_constant_value(installation, monkey
     ],
 )
 def test_installed_authority_refuses_changed_composed_interface(
-    installation, monkeypatch, source_change
+    installation,
+    monkeypatch,
+    source_change,
 ):
     """The interface reader does not execute or trust altered symbolic name expressions."""
     record, arguments = installation
@@ -1148,7 +1192,9 @@ def execution(installation, monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        linux_runtime.os, "close", lambda fd: None if fd == 999 else original_close(fd)
+        linux_runtime.os,
+        "close",
+        lambda fd: None if fd == 999 else original_close(fd),
     )
     launch = Mock()
     monkeypatch.setattr(linux_runtime.subprocess, "Popen", launch)
@@ -1190,7 +1236,10 @@ def test_receiver_refuses_changed_system_helper_before_launch(execution):
     """A compatible older client cannot launch an outdated copied system helper."""
     linux_runtime.discover_tool.return_value = Mock(digest="different")
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
     assert result.outcome is SandboxOutcome.INVALID
     assert result.detail == "System Bubblewrap changed; use /sandbox refresh."
@@ -1199,10 +1248,13 @@ def test_receiver_refuses_changed_system_helper_before_launch(execution):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["unavailable", "refused", "guard", "legacy", "published", "conflict", "busy"]
+    "outcome",
+    ["unavailable", "refused", "guard", "legacy", "published", "conflict", "busy"],
 )
 def test_native_output_stage_never_passes_raw_authority_to_ordinary_commands(
-    execution, monkeypatch, outcome
+    execution,
+    monkeypatch,
+    outcome,
 ):
     """Use the staged worker only with a private channel and publish after verified cleanup."""
     execution.request.write_roots = (Path("/workspace"),)
@@ -1231,7 +1283,7 @@ def test_native_output_stage_never_passes_raw_authority_to_ordinary_commands(
     )
     generation = linux_runtime.AdmittedGeneration(installed, authority)
     publish = Mock(
-        side_effect=OSError(errno.EEXIST, "competing output") if outcome == "conflict" else None
+        side_effect=OSError(errno.EEXIST, "competing output") if outcome == "conflict" else None,
     )
     stage = (
         None
@@ -1245,10 +1297,14 @@ def test_native_output_stage_never_passes_raw_authority_to_ordinary_commands(
     guarded = outcome not in {"unavailable", "refused"}
     publication = 86 if guarded and outcome != "legacy" else None
     monkeypatch.setattr(
-        linux_runtime, "prepare_output_view", Mock(return_value=nullcontext((guarded, stage)))
+        linux_runtime,
+        "prepare_output_view",
+        Mock(return_value=nullcontext((guarded, stage))),
     )
     monkeypatch.setattr(
-        linux_runtime, "publication_registry", Mock(return_value=nullcontext(publication))
+        linux_runtime,
+        "publication_registry",
+        Mock(return_value=nullcontext(publication)),
     )
     monkeypatch.setattr(linux_runtime.os, "listdir", Mock(return_value=["build"]))
     envelope = {}
@@ -1271,11 +1327,17 @@ def test_native_output_stage_never_passes_raw_authority_to_ordinary_commands(
     execution.supervisor.side_effect = supervise
 
     result = linux_runtime.execute_installed_request(
-        generation, execution.request, b"snapshot", execution.connection
+        generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
 
     register.assert_called_once_with(
-        83, execution.request, Path("/tmp/private"), publication is not None
+        83,
+        execution.request,
+        Path("/tmp/private"),
+        publication is not None,
     )
     if stage is None:
         if guarded:
@@ -1312,11 +1374,17 @@ def test_mount_descriptor_failures_refuse_before_payload(execution, case):
     if case == "io":
         with pytest.raises(OSError, match="descriptor preparation"):
             linux_runtime.execute_installed_request(
-                execution.generation, execution.request, b"snapshot", execution.connection
+                execution.generation,
+                execution.request,
+                b"snapshot",
+                execution.connection,
             )
         return
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
     assert result.outcome is SandboxOutcome.INVALID
     assert not result.possible_effects
@@ -1331,11 +1399,17 @@ def test_native_spawn_reports_resource_errors_without_payload(execution, number)
     if number == errno.EIO:
         with pytest.raises(OSError, match="before exec"):
             linux_runtime.execute_installed_request(
-                execution.generation, execution.request, b"snapshot", execution.connection
+                execution.generation,
+                execution.request,
+                b"snapshot",
+                execution.connection,
             )
     else:
         result = linux_runtime.execute_installed_request(
-            execution.generation, execution.request, b"snapshot", execution.connection
+            execution.generation,
+            execution.request,
+            b"snapshot",
+            execution.connection,
         )
         assert result.outcome is SandboxOutcome.INVALID
         assert not result.possible_effects
@@ -1360,11 +1434,17 @@ def test_tracking_descriptor_failures_refuse_before_payload(execution, monkeypat
     if case == "io":
         with pytest.raises(OSError, match="tracking descriptor"):
             linux_runtime.execute_installed_request(
-                execution.generation, execution.request, b"snapshot", execution.connection
+                execution.generation,
+                execution.request,
+                b"snapshot",
+                execution.connection,
             )
         return
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
     assert result.outcome is SandboxOutcome.INVALID
     assert not result.possible_effects
@@ -1391,7 +1471,10 @@ def test_execute_installed_request_refuses_changed_tracking(execution, monkeypat
         execution.membership.side_effect = [execution.group, execution.group.with_name("other")]
     with pytest.raises(ValueError, match="tracking"):
         linux_runtime.execute_installed_request(
-            execution.generation, execution.request, b"snapshot", execution.connection
+            execution.generation,
+            execution.request,
+            b"snapshot",
+            execution.connection,
         )
     execution.launch.assert_not_called()
 
@@ -1413,12 +1496,16 @@ def test_execute_installed_request_passes_the_prepared_local_network_filter(exec
 
     execution.launch.side_effect = spawn
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED
     filter_program.assert_called_once_with(
-        mediated_egress=False, deadline=execution.request.deadline
+        mediated_egress=False,
+        deadline=execution.request.deadline,
     )
     assert base64.b64decode(setup["local_network_filter"], validate=True) == b"bound filter"
 
@@ -1448,7 +1535,10 @@ def test_execute_installed_request_guards_spawn_and_supervision(execution, monke
     execution.supervisor.side_effect = supervise
 
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED
@@ -1459,7 +1549,9 @@ def test_execute_installed_request_guards_spawn_and_supervision(execution, monke
 
 @pytest.mark.parametrize("preview_available", [True, False])
 def test_receiver_uses_verified_ignore_guards_after_compiler_preview(
-    execution, monkeypatch, preview_available
+    execution,
+    monkeypatch,
+    preview_available,
 ):
     """A newly present directory changes compiled protection before payload entry."""
     root = Path("/workspace")
@@ -1485,7 +1577,10 @@ def test_receiver_uses_verified_ignore_guards_after_compiler_preview(
     linux_runtime.namespace_arguments.side_effect = mount
     execution.launch.side_effect = launch
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED
@@ -1497,11 +1592,14 @@ def test_receiver_uses_verified_ignore_guards_after_compiler_preview(
 def test_failed_native_command_reports_read_only_directory_groups(execution):
     """Expose the effective write scope without changing the original exit result."""
     linux_runtime.namespace_arguments.return_value = nullcontext(
-        (("--unshare-pid",), (77,), execution.request, 2)
+        (("--unshare-pid",), (77,), execution.request, 2),
     )
 
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 17
@@ -1512,7 +1610,10 @@ def test_failed_native_command_reports_read_only_directory_groups(execution):
 @pytest.mark.parametrize("host_sources", [False, True])
 @pytest.mark.parametrize("different_policy", [False, True])
 def test_receiver_serializes_the_mounted_view_after_admission(
-    execution, monkeypatch, host_sources, different_policy
+    execution,
+    monkeypatch,
+    host_sources,
+    different_policy,
 ):
     """Only trusted launch uses the restricted view, with the original execution deadline."""
     original = execution.request
@@ -1520,7 +1621,7 @@ def test_receiver_serializes_the_mounted_view_after_admission(
     mounted.hardlink_source_identities = ("host-only identity",) if host_sources else ()
     mounted.to_wire = Mock(return_value=b"mounted-view")
     linux_runtime.namespace_arguments.return_value = nullcontext(
-        (("--unshare-pid",), (77,), mounted, 0)
+        (("--unshare-pid",), (77,), mounted, 0),
     )
     replace = Mock(return_value=mounted)
     monkeypatch.setattr(linux_runtime, "replace", replace)
@@ -1532,13 +1633,16 @@ def test_receiver_serializes_the_mounted_view_after_admission(
         setup = json.load(kwargs["stdin"])
         assert base64.b64decode(setup["request"]) == b"mounted-view"
         assert setup["profile"].startswith(
-            "mounted_policy_" if different_policy else "payload_profile_"
+            "mounted_policy_" if different_policy else "payload_profile_",
         )
         return Mock()
 
     execution.launch.side_effect = launch
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"original-admission", execution.connection
+        execution.generation,
+        execution.request,
+        b"original-admission",
+        execution.connection,
     )
     assert result.outcome is SandboxOutcome.COMPLETED
     expected = [{"deadline": original.deadline}]
@@ -1565,7 +1669,10 @@ def test_receiver_renews_runtime_only_after_preparation(execution, monkeypatch, 
 
     monkeypatch.setattr(linux_runtime, "replace", renew)
     result = linux_runtime.execute_installed_request(
-        state.generation, state.request, b"snapshot", state.connection
+        state.generation,
+        state.request,
+        b"snapshot",
+        state.connection,
     )
 
     if prepared_in_time:
@@ -1601,7 +1708,10 @@ def test_receiver_refuses_preparation_expiring_at_final_spawn_check(execution, m
     monkeypatch.setattr(linux_runtime, "_cancelled_before_spawn", finish_preparation)
 
     result = linux_runtime.execute_installed_request(
-        state.generation, state.request, b"snapshot", state.connection
+        state.generation,
+        state.request,
+        b"snapshot",
+        state.connection,
     )
 
     assert result.outcome is SandboxOutcome.TIMED_OUT
@@ -1612,7 +1722,10 @@ def test_receiver_refuses_preparation_expiring_at_final_spawn_check(execution, m
 @pytest.mark.parametrize("confirmed", [True, False])
 @pytest.mark.parametrize("live", [False, True])
 def test_execute_installed_request_binds_and_closes_private_egress_bridge(
-    execution, monkeypatch, confirmed, live
+    execution,
+    monkeypatch,
+    confirmed,
+    live,
 ):
     """Native launch passes only this attempt's bridge FD and checks closure before success."""
     execution.request.egress_origins = () if live else ("http://example.com",)
@@ -1649,11 +1762,15 @@ def test_execute_installed_request_binds_and_closes_private_egress_bridge(
     broker_factory = Mock(return_value=broker)
     monkeypatch.setattr(linux_runtime, "NetworkBroker", broker_factory)
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
     assert result.outcome is (SandboxOutcome.COMPLETED if confirmed else SandboxOutcome.INVALID)
     factory.assert_called_once_with(
-        linux_runtime.socket.AF_UNIX, linux_runtime.socket.SOCK_SEQPACKET
+        linux_runtime.socket.AF_UNIX,
+        linux_runtime.socket.SOCK_SEQPACKET,
     )
     assert 88 in execution.launch.call_args.kwargs["pass_fds"]
     execution.connection.sendall.assert_called_once_with(b"E")
@@ -1676,7 +1793,8 @@ def test_execute_installed_request_binds_and_closes_private_egress_bridge(
 
 @pytest.mark.parametrize("entered", [False, True])
 def test_execute_installed_request_preserves_partial_output_after_reader_failure(
-    execution, entered
+    execution,
+    entered,
 ):
     """Incomplete capture retains output and never claims completion or safe replay."""
     from dataclasses import replace
@@ -1695,7 +1813,10 @@ def test_execute_installed_request_preserves_partial_output_after_reader_failure
     )
 
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
 
     assert result.outcome is (SandboxOutcome.UNAVAILABLE if entered else SandboxOutcome.INVALID)
@@ -1715,7 +1836,10 @@ def test_execute_installed_request_refuses_unverified_disconnect_guard(execution
     execution.membership.side_effect = error
     with pytest.raises(type(error), match=str(error)):
         linux_runtime.execute_installed_request(
-            execution.generation, execution.request, b"snapshot", execution.connection
+            execution.generation,
+            execution.request,
+            b"snapshot",
+            execution.connection,
         )
     execution.guard.assert_not_called()
     execution.launch.assert_not_called()
@@ -1736,7 +1860,10 @@ def test_execute_installed_request_cancels_while_waiting_to_compile(execution, m
 
     monkeypatch.setattr(linux_runtime, "compile_payload", compile_wait)
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
     assert result.outcome is SandboxOutcome.CANCELLED
     assert result.possible_effects is False
@@ -1808,7 +1935,7 @@ def test_execute_installed_request_authenticates_launch_and_result(execution, mo
         state.record.unlink()
         publish((state.record, state.arguments))
         state.generation = linux_runtime.AdmittedGeneration(
-            *linux_runtime.read_generation(state.record)
+            *linux_runtime.read_generation(state.record),
         )
     elif change == "receipt":
         linux_runtime.installation_files.return_value["receiver"] = state.arguments[6]
@@ -1827,17 +1954,21 @@ def test_execute_installed_request_authenticates_launch_and_result(execution, mo
             stream = Mock()
             stream.write.return_value = 0
             monkeypatch.setattr(
-                linux_runtime.tempfile, "TemporaryFile", lambda: nullcontext(stream)
+                linux_runtime.tempfile,
+                "TemporaryFile",
+                lambda: nullcontext(stream),
             )
     elif change in {"no-header", "no-header-overflow"}:
         state.supervisor.return_value = replace(
-            state.capture, stdout="forged" if change == "no-header" else "x" * 1_000_080
+            state.capture,
+            stdout="forged" if change == "no-header" else "x" * 1_000_080,
         )
     elif change == "unknown-discard":
         state.supervisor.return_value = replace(state.capture, stdout_discarded=None)
     elif change == "overflow":
         state.supervisor.return_value = replace(
-            state.capture, stdout=state.capture.stdout + "x" * 1_000_000
+            state.capture,
+            stdout=state.capture.stdout + "x" * 1_000_000,
         )
     elif change in {"pre-entry-timeout", "pre-entry-cancel"}:
         state.supervisor.return_value = replace(
@@ -1853,7 +1984,9 @@ def test_execute_installed_request_authenticates_launch_and_result(execution, mo
         )
     elif change == "timeout":
         state.supervisor.return_value = replace(
-            state.capture, status=ProcessCaptureStatus.TIMED_OUT, exit_code=None
+            state.capture,
+            status=ProcessCaptureStatus.TIMED_OUT,
+            exit_code=None,
         )
     failures = {
         "caller",
@@ -1874,12 +2007,18 @@ def test_execute_installed_request_authenticates_launch_and_result(execution, mo
     if change in failures:
         with pytest.raises(TimeoutError if change in {"expired", "late-expired"} else ValueError):
             linux_runtime.execute_installed_request(
-                state.generation, state.request, b"snapshot", state.connection
+                state.generation,
+                state.request,
+                b"snapshot",
+                state.connection,
             )
         state.launch.assert_not_called()
     else:
         result = linux_runtime.execute_installed_request(
-            state.generation, state.request, b"snapshot", state.connection
+            state.generation,
+            state.request,
+            b"snapshot",
+            state.connection,
         )
         assert result.outcome is (
             SandboxOutcome.INVALID
@@ -1912,12 +2051,16 @@ def test_execute_installed_request_authenticates_launch_and_result(execution, mo
         assert descriptors[:3] == (77, 999, 999)
         assert len(descriptors) == 4 and isinstance(descriptors[3], int)
         state.supervisor.assert_called_once_with(
-            state.launch.return_value, state.arguments[0], 50, connection=0
+            state.launch.return_value,
+            state.arguments[0],
+            50,
+            connection=0,
         )
 
 
 def test_installed_execution_streams_only_payload_output_after_verified_entry(
-    execution, monkeypatch
+    execution,
+    monkeypatch,
 ):
     """The receiver sends bounded framed streams without exposing its entry marker."""
     state = execution
@@ -1939,7 +2082,10 @@ def test_installed_execution_streams_only_payload_output_after_verified_entry(
     state.supervisor.side_effect = supervise
 
     result = linux_runtime.execute_installed_request(
-        state.generation, state.request, b"snapshot", state.connection
+        state.generation,
+        state.request,
+        b"snapshot",
+        state.connection,
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED
@@ -1987,7 +2133,10 @@ def test_installed_execution_owns_terminal_master_and_attests_ready(execution, m
 
     state.supervisor.side_effect = supervise
     result = linux_runtime.execute_installed_request(
-        state.generation, state.request, b"snapshot", state.connection
+        state.generation,
+        state.request,
+        b"snapshot",
+        state.connection,
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED
@@ -2017,7 +2166,10 @@ def test_installed_execution_does_not_stream_setup_output_before_payload_entry(e
 
     state.supervisor.side_effect = supervise
     linux_runtime.execute_installed_request(
-        state.generation, state.request, b"snapshot", state.connection
+        state.generation,
+        state.request,
+        b"snapshot",
+        state.connection,
     )
     state.connection.send.assert_not_called()
 
@@ -2056,12 +2208,18 @@ def test_installed_execution_bounds_live_output_delivery(execution, monkeypatch,
         expected = {"disconnected": OSError, "expired": TimeoutError, "oversize": ValueError}
         with pytest.raises(expected[delivery]):
             linux_runtime.execute_installed_request(
-                state.generation, state.request, b"snapshot", state.connection
+                state.generation,
+                state.request,
+                b"snapshot",
+                state.connection,
             )
     else:
         assert (
             linux_runtime.execute_installed_request(
-                state.generation, state.request, b"snapshot", state.connection
+                state.generation,
+                state.request,
+                b"snapshot",
+                state.connection,
             ).outcome
             is SandboxOutcome.COMPLETED
         )
@@ -2088,7 +2246,11 @@ def test_installed_execution_bounds_live_output_delivery(execution, monkeypatch,
     ],
 )
 def test_execute_installed_request_observes_queued_cancellation_before_spawn(
-    execution, monkeypatch, events, control, outcome
+    execution,
+    monkeypatch,
+    events,
+    control,
+    outcome,
 ):
     """Do not launch after queued cancellation; preserve request half-close behavior."""
     execution.poller.poll.return_value = events
@@ -2098,12 +2260,18 @@ def test_execute_installed_request_observes_queued_cancellation_before_spawn(
     if outcome in {"invalid", "error"}:
         with pytest.raises(ValueError if outcome == "invalid" else OSError):
             linux_runtime.execute_installed_request(
-                execution.generation, execution.request, b"snapshot", execution.connection
+                execution.generation,
+                execution.request,
+                b"snapshot",
+                execution.connection,
             )
         execution.launch.assert_not_called()
     else:
         result = linux_runtime.execute_installed_request(
-            execution.generation, execution.request, b"snapshot", execution.connection
+            execution.generation,
+            execution.request,
+            b"snapshot",
+            execution.connection,
         )
         if outcome == "cancel":
             assert result.outcome is SandboxOutcome.CANCELLED
@@ -2114,7 +2282,8 @@ def test_execute_installed_request_observes_queued_cancellation_before_spawn(
             assert result.outcome is SandboxOutcome.COMPLETED
             execution.launch.assert_called_once()
     execution.poller.register.assert_called_once_with(
-        0, select.POLLIN | select.POLLHUP | select.POLLERR
+        0,
+        select.POLLIN | select.POLLHUP | select.POLLERR,
     )
     execution.poller.poll.assert_called_once_with(0)
     if control is None:
@@ -2131,7 +2300,10 @@ def test_execute_installed_request_refuses_unreadable_queued_control(execution, 
 
     with pytest.raises(type(error), match=str(error)):
         linux_runtime.execute_installed_request(
-            execution.generation, execution.request, b"snapshot", execution.connection
+            execution.generation,
+            execution.request,
+            b"snapshot",
+            execution.connection,
         )
     execution.launch.assert_not_called()
     execution.supervisor.assert_not_called()
@@ -2151,7 +2323,10 @@ def test_execute_installed_request_preserves_path_output_with_bounded_capture(ex
         stderr_discarded=None if unknown else 3,
     )
     result = linux_runtime.execute_installed_request(
-        state.generation, state.request, b"snapshot", state.connection
+        state.generation,
+        state.request,
+        b"snapshot",
+        state.connection,
     )
     assert result.stdout == text
     assert result.stderr.startswith(result.stdout)
@@ -2167,7 +2342,7 @@ def test_execute_installed_request_returns_typed_path_preparation_refusal(execut
     """Return an authenticated invalid result when path preparation refuses before launch."""
     state = execution
     linux_runtime.namespace_arguments.side_effect = ValueError(
-        "Linux hardlinked file aliases protected or private data."
+        "Linux hardlinked file aliases protected or private data.",
     )
     cancellation = Mock()
 
@@ -2190,7 +2365,10 @@ def test_execute_installed_request_returns_typed_path_preparation_refusal(execut
     monkeypatch.setattr(linux_runtime, "ThreadPoolExecutor", executor)
 
     result = linux_runtime.execute_installed_request(
-        state.generation, state.request, b"snapshot", state.connection
+        state.generation,
+        state.request,
+        b"snapshot",
+        state.connection,
     )
 
     assert result.outcome is SandboxOutcome.INVALID
@@ -2226,12 +2404,17 @@ def test_execution_authority_requires_complete_trusted_entry(installation, monke
 
 @pytest.mark.parametrize("stage", ["payload_profile", "compile_payload"])
 def test_policy_preparation_refusal_is_authenticated_without_payload_effects(
-    execution, monkeypatch, stage
+    execution,
+    monkeypatch,
+    stage,
 ):
     """Unrepresentable or oversized policy returns a typed refusal before spawning payload code."""
     monkeypatch.setattr(linux_runtime, stage, Mock(side_effect=ValueError("Policy bound exceeded")))
     result = linux_runtime.execute_installed_request(
-        execution.generation, execution.request, b"snapshot", execution.connection
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
     )
     assert result.outcome is SandboxOutcome.INVALID
     assert result.detail == "Policy bound exceeded"

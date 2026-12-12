@@ -152,7 +152,7 @@ class ToolExecutionPortal:
                             "This context operation must be awaited through the asynchronous "
                             "tool API."
                         ),
-                    )
+                    ),
                 )
             return _detach_owner_value(result, self)
 
@@ -199,7 +199,7 @@ class ToolExecutionPortal:
                             "This interaction must provide asynchronous input when a tool "
                             "runs in the async application."
                         ),
-                    )
+                    ),
                 )
 
             if callable(async_method):
@@ -275,7 +275,10 @@ class ToolOwnerServiceProxy:
 
                 return invoke_async
             return lambda *args, **kwargs: self._portal.call_method(
-                self._target, name, *args, **kwargs
+                self._target,
+                name,
+                *args,
+                **kwargs,
             )
         return value
 
@@ -441,7 +444,7 @@ class ToolRegistry:
                     self._execution_service,
                     permission_manager or self._permission_manager,
                     instructions_manager,
-                )
+                ),
             ),
         ):
             if (
@@ -474,7 +477,7 @@ class ToolRegistry:
                 title="Asynchronous tool invocation required",
                 detail=f"Tool '{tool.name}' must be called through the asynchronous tool API.",
                 operation=tool.name,
-            )
+            ),
         )
 
     def _invoke(self, tool: Tool, function: Callable[..., Any], *args: Any) -> Any:
@@ -522,7 +525,8 @@ class ToolRegistry:
                     failure = future.exception()
                     if failure is None:
                         await self._settle_cancelled_callback_result_async(
-                            future.result(), operation
+                            future.result(),
+                            operation,
                         )
                     self._log_callback_failure(failure, operation)
                 raise
@@ -564,7 +568,7 @@ class ToolRegistry:
                             f"Tool '{tool.name}' returned a result attached to a different "
                             "event loop."
                         ),
-                    )
+                    ),
                 )
             try:
                 result = await self._await_owned_future_async(result)
@@ -578,7 +582,8 @@ class ToolRegistry:
                     failure = result.exception()
                     if failure is None:
                         await self._settle_cancelled_callback_result_async(
-                            result.result(), operation
+                            result.result(),
+                            operation,
                         )
                     self._log_callback_failure(failure, operation)
                 raise
@@ -651,7 +656,7 @@ class ToolRegistry:
                                 "retry after active work settles."
                             )
                         ),
-                    )
+                    ),
                 )
             call_context = contextvars.copy_context()
             gate = WorkerEntry(self._worker_slots, token)
@@ -663,7 +668,7 @@ class ToolRegistry:
                             code="tool.dispatch_busy",
                             title="Tool dispatch busy",
                             detail="Synchronous tool capacity is full or unavailable.",
-                        )
+                        ),
                     )
                 future = gate.submit(self._executor, asyncio.get_running_loop(), operation_call)
             return await self._await_owned_future_async(future)
@@ -717,7 +722,8 @@ class ToolRegistry:
                             worker_error = result.exception()
                             if worker_error is None:
                                 await self._settle_cancelled_callback_result_async(
-                                    result.result(), operation
+                                    result.result(),
+                                    operation,
                                 )
                     elif inspect.isawaitable(result):
                         if inspect.iscoroutine(result):
@@ -759,11 +765,12 @@ class ToolRegistry:
                     failure = future.exception()
                     if failure is None:
                         await self._settle_cancelled_callback_result_async(
-                            future.result(), operation
+                            future.result(),
+                            operation,
                         )
                     elif failure is not interruption:
                         interruption.add_note(
-                            f"The blocking operation also stopped with {type(failure).__name__}."
+                            f"The blocking operation also stopped with {type(failure).__name__}.",
                         )
             raise
         finally:
@@ -817,7 +824,8 @@ class ToolRegistry:
 
     @staticmethod
     async def _settle_returned_future_async(
-        future: asyncio.Future[Any], owned: OwnedToolTask | None = None
+        future: asyncio.Future[Any],
+        owned: OwnedToolTask | None = None,
     ) -> None:
         """Settle returned work, cancelling it only when ownership was explicitly transferred."""
         if owned is not None:
@@ -1098,7 +1106,9 @@ class ToolRegistry:
             for item in tool.platform_argument_capabilities:
                 item = cast(PlatformArgumentCapability, item)
                 capabilities = getattr(
-                    self._execution_service, "requestable_backend_capabilities", frozenset()
+                    self._execution_service,
+                    "requestable_backend_capabilities",
+                    frozenset(),
                 )
                 if not (
                     isinstance(capabilities, frozenset)
@@ -1225,7 +1235,10 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             return self._problem(
-                "tool.unknown", "Tool unavailable", f"Tool '{name}' is not available.", name
+                "tool.unknown",
+                "Tool unavailable",
+                f"Tool '{name}' is not available.",
+                name,
             ), 0
         if has_running_event_loop():
             return serialize_tool_problem(self._async_required(tool).problem), 0
@@ -1424,7 +1437,10 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             return self._problem(
-                "tool.unknown", "Tool unavailable", f"Tool '{name}' is not available.", name
+                "tool.unknown",
+                "Tool unavailable",
+                f"Tool '{name}' is not available.",
+                name,
             ), 0
         validated, error = tool.validate_arguments(arguments)
         if error is not None:
@@ -1528,7 +1544,7 @@ class ToolRegistry:
                             value = owned.claim(loop)
                         except RuntimeError as error:
                             raise ToolExecutionOutcomeUnknown(
-                                "Tool work returned a handle owned by another dispatcher."
+                                "Tool work returned a handle owned by another dispatcher.",
                             ) from error
                     else:
                         value = owned.task
@@ -1610,8 +1626,11 @@ class ToolRegistry:
         if tool is None:
             return ToolExecutionResult(
                 self._problem(
-                    "tool.unknown", "Tool unavailable", f"Tool '{name}' is not available.", name
-                )
+                    "tool.unknown",
+                    "Tool unavailable",
+                    f"Tool '{name}' is not available.",
+                    name,
+                ),
             )
         try:
             validated = parse_model_arguments(tool.arguments_model, arguments).model_dump()
@@ -1632,10 +1651,13 @@ class ToolRegistry:
                     "Tool planning failed",
                     "Command path context is unavailable.",
                     tool.name or "tool",
-                )
+                ),
             )
         plan, planning_error = self._command_plan(
-            tool, validated, instructions_manager, command_paths=command_paths
+            tool,
+            validated,
+            instructions_manager,
+            command_paths=command_paths,
         )
         if planning_error is not None:
             return ToolExecutionResult(planning_error)
@@ -1780,7 +1802,8 @@ class ToolRegistry:
             return plan
         (literal,) = plan.boundary_operations
         exists = permission_manager.inspect_read_entry(
-            literal, alternate=plan.read_probe_alternative
+            literal,
+            alternate=plan.read_probe_alternative,
         )
         if isinstance(exists, PolicyDecision):
             raise ProblemException(self._authorization_denial(tool, exists.reason))
@@ -1844,8 +1867,8 @@ class ToolRegistry:
                         update={
                             "prerequisite_operations": (
                                 prerequisites + plan.prerequisite_operations
-                            )
-                        }
+                            ),
+                        },
                     ), None
                 prerequisites += plan.operations
                 plan = tool.normalize_plan(self._invoke(tool, plan.continuation))
@@ -1853,7 +1876,10 @@ class ToolRegistry:
             return None, serialize_tool_problem(exc.problem)
         except (OSError, ValueError) as exc:
             return None, self._problem(
-                "tool.planning_failed", "Tool planning failed", str(exc), tool.name or "tool"
+                "tool.planning_failed",
+                "Tool planning failed",
+                str(exc),
+                tool.name or "tool",
             )
 
     async def _authorized_plan_async(
@@ -1882,7 +1908,7 @@ class ToolRegistry:
             prerequisites = ()
             while True:
                 boundary_denial = await permission_manager.check_boundaries_async(
-                    plan.boundary_operations
+                    plan.boundary_operations,
                 )
                 if boundary_denial is not None:
                     return None, self._denied_problem(tool, boundary_denial.reason)
@@ -1920,8 +1946,8 @@ class ToolRegistry:
                         update={
                             "prerequisite_operations": (
                                 prerequisites + plan.prerequisite_operations
-                            )
-                        }
+                            ),
+                        },
                     ), None
                 prerequisites += plan.operations
                 plan = tool.normalize_plan(
@@ -1929,13 +1955,16 @@ class ToolRegistry:
                         tool,
                         plan.continuation,
                         operation=tool.name or "tool continuation",
-                    )
+                    ),
                 )
         except ProblemException as exc:
             return None, serialize_tool_problem(exc.problem)
         except (OSError, ValueError) as exc:
             return None, self._problem(
-                "tool.planning_failed", "Tool planning failed", str(exc), tool.name or "tool"
+                "tool.planning_failed",
+                "Tool planning failed",
+                str(exc),
+                tool.name or "tool",
             )
 
     @staticmethod
@@ -1945,7 +1974,7 @@ class ToolRegistry:
             return operations
         return tuple(
             operation.model_copy(
-                update={"target": target.model_copy(update={"display_origin_only": True})}
+                update={"target": target.model_copy(update={"display_origin_only": True})},
             )
             if isinstance(target := operation.target, NetworkTarget)
             else operation
@@ -1966,11 +1995,12 @@ class ToolRegistry:
             metadata = tool.arguments_model.model_fields[name].metadata
             if VirtualPathArgument in metadata:
                 resolved[name] = VirtualPathArgument(
-                    str(value), command_paths or instructions_manager.virtual_paths
+                    str(value),
+                    command_paths or instructions_manager.virtual_paths,
                 )
             elif VirtualPath.METADATA_KEY in metadata:
                 resolved[name] = (command_paths or instructions_manager.virtual_paths).resolve(
-                    str(value)
+                    str(value),
                 )
             else:
                 resolved[name] = value
@@ -2010,13 +2040,16 @@ class ToolRegistry:
                 prerequisites += plan.operations
                 plan = tool.normalize_plan(self._invoke(tool, plan.continuation))
             return plan.model_copy(
-                update={"prerequisite_operations": prerequisites + plan.prerequisite_operations}
+                update={"prerequisite_operations": prerequisites + plan.prerequisite_operations},
             ), None
         except ProblemException as exc:
             return None, serialize_tool_problem(exc.problem)
         except (OSError, ValueError) as exc:
             return None, self._problem(
-                "tool.planning_failed", "Tool planning failed", str(exc), tool.name or "tool"
+                "tool.planning_failed",
+                "Tool planning failed",
+                str(exc),
+                tool.name or "tool",
             )
 
     def _authorized_plan_additional(
@@ -2073,7 +2106,8 @@ class ToolRegistry:
                         deadline.reschedule(loop.time())
                     else:
                         cancellation_check = loop.call_later(
-                            min(remaining, _REVIEW_CANCELLATION_INTERVAL), check_owner
+                            min(remaining, _REVIEW_CANCELLATION_INTERVAL),
+                            check_owner,
                         )
 
                 check_owner()
@@ -2113,7 +2147,7 @@ class ToolRegistry:
             update={
                 "title": "Additional operation denied",
                 "detail": f"Tool '{tool.name}' stopped: {reason}",
-            }
+            },
         )
 
     @staticmethod
@@ -2202,7 +2236,10 @@ class ToolRegistry:
         """Return a serialized denial or asynchronously authorize the complete operation plan."""
         if tool.requires_fresh_host_approval:
             return await self._authorize_host_async(
-                tool, operations, interaction, permission_manager
+                tool,
+                operations,
+                interaction,
+                permission_manager,
             )
         if tool.execution_authorization:
             return self._authorization_unavailable(tool, operations)
@@ -2245,13 +2282,17 @@ class ToolRegistry:
         target = cast(ProcessTarget, operation.target)
         return bool(
             permission_manager.matching_trusted_host_command_rule(
-                target.argv[2], Path(target.cwd), operation.tool_id
-            )
+                target.argv[2],
+                Path(target.cwd),
+                operation.tool_id,
+            ),
         )
 
     @staticmethod
     def _record_host_denial(
-        permission_manager: PermissionManager, operation: Operation | None, source: str
+        permission_manager: PermissionManager,
+        operation: Operation | None,
+        source: str,
     ) -> None:
         """Persist a minimized denial before the host coordinator receives a request."""
         target = operation.target if operation is not None else None
@@ -2400,7 +2441,7 @@ class ToolRegistry:
     def _problem(code: str, title: str, detail: str, operation: str) -> str:
         """Serialize one tool problem with its operation context."""
         return serialize_tool_problem(
-            Problem(code=code, title=title, detail=detail, operation=operation)
+            Problem(code=code, title=title, detail=detail, operation=operation),
         )
 
     def _context_for(

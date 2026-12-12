@@ -51,7 +51,7 @@ class CommandAuthorities:
     def _resources(resources: Iterable[object | None]) -> tuple[object, ...]:
         """Retain each non-null object once, regardless of equality semantics."""
         return tuple(
-            {id(resource): resource for resource in resources if resource is not None}.values()
+            {id(resource): resource for resource in resources if resource is not None}.values(),
         )
 
     def reserve(self, resources: Iterable[object | None]) -> CommandAuthorityLease:
@@ -116,7 +116,7 @@ class CommandAuthorities:
                 for resource in selected
             ):
                 raise CommandAuthorityConflict(
-                    "Cannot compose the session while commands are active."
+                    "Cannot compose the session while commands are active.",
                 )
             for resource in selected:
                 identity = id(resource)

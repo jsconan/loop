@@ -64,7 +64,7 @@ def main() -> None:
                     providers=providers,
                 ),
                 *mention_manager.completion_adapters,
-            )
+            ),
         )
 
         while not command_manager.exit_requested:
@@ -83,7 +83,7 @@ def main() -> None:
                         code="mention.resolution_failed",
                         title="Could not resolve mention",
                         operation="resolve_mention",
-                    )
+                    ),
                 )
                 continue
             session_manager.add_user_message(prompt, context=context)

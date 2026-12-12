@@ -45,11 +45,13 @@ def receiver(tmp_path, monkeypatch, wire_restorer):
     )
     admitted = Mock(return_value=b"opaque private request")
     admitted.side_effect = lambda *args: nullcontext(
-        (admitted.return_value, Mock(), "bound generation")
+        (admitted.return_value, Mock(), "bound generation"),
     )
     monkeypatch.setattr(linux_runtime, "receive_installed_request", admitted)
     monkeypatch.setattr(
-        records, "read_generation", Mock(return_value=("installed", "bound authority"))
+        records,
+        "read_generation",
+        Mock(return_value=("installed", "bound authority")),
     )
     restored = Mock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=17))
     monkeypatch.setattr(
@@ -57,8 +59,10 @@ def receiver(tmp_path, monkeypatch, wire_restorer):
         "from_wire",
         Mock(
             return_value=SimpleNamespace(
-                attempt_id="1248c892-42dc-4b68-a3fb-30d2a70a93a7", deadline=20, cleanup_proof=False
-            )
+                attempt_id="1248c892-42dc-4b68-a3fb-30d2a70a93a7",
+                deadline=20,
+                cleanup_proof=False,
+            ),
         ),
     )
     monkeypatch.setattr(linux_runtime, "execute_installed_request", restored)
@@ -73,13 +77,19 @@ def test_receiver_forwards_typed_result_after_protected_admission(receiver, monk
     factory = Mock(return_value=connection)
     monkeypatch.setattr(module.socket, "fromfd", factory)
     restored.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=17, stdout="x" * 1000000, stderr="y" * 1000000
+        SandboxOutcome.COMPLETED,
+        exit_code=17,
+        stdout="x" * 1000000,
+        stderr="y" * 1000000,
     )
     module.main()
     records.read_generation.assert_called_once_with(entry.parent / "management.json", deadline=15)
     admitted.assert_called_once_with("installed", "bound authority", 15)
     restored.assert_called_once_with(
-        "bound generation", SandboxRequest.from_wire.return_value, b"opaque private request", ANY
+        "bound generation",
+        SandboxRequest.from_wire.return_value,
+        b"opaque private request",
+        ANY,
     )
     factory.assert_called_once_with(1, module.socket.AF_UNIX, module.socket.SOCK_STREAM)
     connection.settimeout.assert_called_once_with(15)
@@ -110,7 +120,9 @@ def test_receiver_negotiates_only_concrete_cleanup_proof(receiver, monkeypatch):
     connection.__enter__.return_value = connection
     monkeypatch.setattr(module.socket, "fromfd", Mock(return_value=connection))
     restored.return_value = CommandProcessResult(
-        SandboxOutcome.CANCELLED, possible_effects=True, cleanup_verified=True
+        SandboxOutcome.CANCELLED,
+        possible_effects=True,
+        cleanup_verified=True,
     )
 
     module.main()
@@ -137,7 +149,8 @@ def test_receiver_expired_delivery_refuses_before_socket_send(receiver, monkeypa
 
 
 @pytest.mark.parametrize(
-    "change", ["name", "alias", "owner", "mode", "symlink", "root", "admission"]
+    "change",
+    ["name", "alias", "owner", "mode", "symlink", "root", "admission"],
 )
 def test_receiver_invalid_authority_never_reports_admission(receiver, monkeypatch, change, capsys):
     """Unsafe ancestry, root entry and failed native admission refuse without a success response."""
@@ -191,7 +204,10 @@ def test_receiver_invalid_request_never_reports_readiness(receiver, capsys):
         module.main()
     admitted.assert_called_once()
     restored.assert_called_once_with(
-        "bound generation", SandboxRequest.from_wire.return_value, b"opaque private request", ANY
+        "bound generation",
+        SandboxRequest.from_wire.return_value,
+        b"opaque private request",
+        ANY,
     )
     assert capsys.readouterr().out == ""
 
@@ -229,7 +245,8 @@ def test_receiver_delivers_timeout_capture_after_execution_expiry(receiver, monk
     connection.settimeout.assert_called_once_with(4.0)
     assert (
         CommandProcessResult.from_wire(
-            connection.sendall.call_args.args[0], "1248c892-42dc-4b68-a3fb-30d2a70a93a7"
+            connection.sendall.call_args.args[0],
+            "1248c892-42dc-4b68-a3fb-30d2a70a93a7",
         )
         == expected
     )
@@ -257,7 +274,9 @@ def test_receiver_delivers_preparation_expiry_with_original_identity(receiver, m
 
     _, _, executed = receiver
     request = SimpleNamespace(
-        attempt_id="1248c892-42dc-4b68-a3fb-30d2a70a93a7", deadline=20, cleanup_proof=False
+        attempt_id="1248c892-42dc-4b68-a3fb-30d2a70a93a7",
+        deadline=20,
+        cleanup_proof=False,
     )
     if phase == "restoration":
         SandboxRequest.from_wire.side_effect = SandboxRequestExpired(request)
@@ -269,7 +288,8 @@ def test_receiver_delivers_preparation_expiry_with_original_identity(receiver, m
     monkeypatch.setattr(module.socket, "fromfd", Mock(return_value=connection))
     module.main()
     result = CommandProcessResult.from_wire(
-        connection.sendall.call_args.args[0], request.attempt_id
+        connection.sendall.call_args.args[0],
+        request.attempt_id,
     )
     assert result.outcome is SandboxOutcome.TIMED_OUT
     connection.settimeout.assert_called_once_with(4)
@@ -281,7 +301,10 @@ def test_receiver_delivers_preparation_expiry_with_original_identity(receiver, m
 
 @pytest.mark.parametrize("malformed", [False, True])
 def test_receiver_real_expired_snapshot_preserves_validated_authority(
-    receiver, wire_restorer, monkeypatch, malformed
+    receiver,
+    wire_restorer,
+    monkeypatch,
+    malformed,
 ):
     """Real restoration authenticates expiry results and refuses malformed expired frames."""
     entry, admitted, executed = receiver
@@ -315,7 +338,8 @@ def test_receiver_real_expired_snapshot_preserves_validated_authority(
     else:
         module.main()
         result = CommandProcessResult.from_wire(
-            connection.sendall.call_args.args[0], request.attempt_id
+            connection.sendall.call_args.args[0],
+            request.attempt_id,
         )
         assert result.outcome is SandboxOutcome.TIMED_OUT
         assert result.stdout_discarded == result.stderr_discarded == 0

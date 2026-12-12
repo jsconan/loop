@@ -228,7 +228,10 @@ def test_cleanup_evidence_requires_a_negotiated_exact_result_wire_field(tmp_path
     """Legacy results omit proof while a new receiver can attest completed cleanup."""
     approved = request(tmp_path)
     result = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, possible_effects=True, cleanup_verified=True
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        possible_effects=True,
+        cleanup_verified=True,
     )
     encoded = result.to_wire(approved.attempt_id)
     assert "cleanup_verified" not in json.loads(encoded)["result"]
@@ -299,7 +302,7 @@ def test_local_network_deny_is_exact_and_preserves_default_approval(tmp_path):
     assert json.loads(denied.to_wire())["request"]["local_network"] is False
     assert SandboxRequest.from_wire(denied.to_wire()) == denied
     assert ordinary.sandbox_command_signature("workspace") != denied.sandbox_command_signature(
-        "workspace"
+        "workspace",
     )
     for invalid in (0, "false", None):
         with pytest.raises(TypeError, match="local-network flag"):
@@ -322,7 +325,7 @@ def test_egress_grant_binds_wire_and_remembered_signature(tmp_path):
     assert SandboxRequest.from_wire(scoped.to_wire()) == scoped
     assert "egress_origins" not in json.loads(plain.to_wire())["request"]
     assert scoped.sandbox_command_signature("workspace") != plain.sandbox_command_signature(
-        "workspace"
+        "workspace",
     )
     assert scoped.host_command_runtime_signature() != plain.host_command_runtime_signature()
     with pytest.raises(ValueError):
@@ -350,7 +353,8 @@ def test_native_live_origin_review_round_trips_as_an_optional_regular_scope(tmp_
         {"terminal": True},
     ):
         with pytest.raises(
-            ValueError, match="Live origin review requires a scoped regular command"
+            ValueError,
+            match="Live origin review requires a scoped regular command",
         ):
             request(tmp_path, review_egress=True, **conflicting)
 
@@ -363,7 +367,7 @@ def test_native_output_stream_flag_round_trips_without_changing_approval(tmp_pat
     assert SandboxRequest.from_wire(streamed.to_wire()) == streamed
     assert "stream_output" not in json.loads(plain.to_wire())["request"]
     assert streamed.sandbox_command_signature("workspace") == plain.sandbox_command_signature(
-        "workspace"
+        "workspace",
     )
     with pytest.raises(TypeError, match="streaming flag"):
         request(tmp_path, stream_output="yes")
@@ -399,7 +403,7 @@ def test_exact_write_file_binds_leaf_state_through_wire(tmp_path, existing):
     assert SandboxRequest.from_wire(wire) == granted
     baseline = request(tmp_path, write_roots=())
     assert baseline.sandbox_command_signature("workspace") != granted.sandbox_command_signature(
-        "workspace"
+        "workspace",
     )
     assert baseline.host_command_runtime_signature() != granted.host_command_runtime_signature()
 
@@ -471,7 +475,7 @@ def test_request_binds_workspace_selected_executable_through_wire(tmp_path):
     plain = request(tmp_path, read_roots=(installation,))
     assert "workspace_executable_identities" not in json.loads(plain.to_wire())["request"]
     assert approved.sandbox_command_signature("session") != plain.sandbox_command_signature(
-        "session"
+        "session",
     )
     assert approved.host_command_runtime_signature() != plain.host_command_runtime_signature()
 
@@ -509,7 +513,9 @@ def test_workspace_selected_executable_resolution_failure_is_stale(tmp_path, mon
     details = executable.stat()
     identity = ("./selected", selected, executable, details.st_dev, details.st_ino)
     approved = request(
-        tmp_path, read_roots=(installation,), workspace_executable_identities=(identity,)
+        tmp_path,
+        read_roots=(installation,),
+        workspace_executable_identities=(identity,),
     )
 
     def unavailable(*_args):
@@ -652,17 +658,17 @@ def test_sandbox_command_signature_normalizes_scratch_and_binds_scope(tmp_path):
         )
 
         assert first.sandbox_command_signature("workspace-1") == second.sandbox_command_signature(
-            "workspace-1"
+            "workspace-1",
         )
         assert first.sandbox_command_signature("workspace-1") != first.sandbox_command_signature(
-            "user"
+            "user",
         )
         user_chosen = request(
             tmp_path,
             environment=dict(first.environment),
         )
         assert first.sandbox_command_signature(
-            "workspace-1"
+            "workspace-1",
         ) != user_chosen.sandbox_command_signature("workspace-1")
         with pytest.raises(ValueError, match="Generated command environment"):
             request(
@@ -684,7 +690,7 @@ def test_generated_environment_signatures_bind_relative_values(tmp_path, suffix)
 
         assert first.host_command_runtime_signature() != second.host_command_runtime_signature()
         assert first.sandbox_command_signature("session") != second.sandbox_command_signature(
-            "session"
+            "session",
         )
 
 
@@ -721,7 +727,7 @@ def test_generated_environment_accepts_equivalent_scratch_spellings(tmp_path, sp
                     tmp_path,
                     environment={"TMPDIR": scratch_value, "CACHE": str(scratch / "cache")},
                     generated_environment=("TMPDIR", "CACHE"),
-                )
+                ),
             )
         assert all(item.paths_are_current() for item in requests)
         host_matches = (
@@ -852,10 +858,12 @@ def test_host_command_signature_separates_virtual_rule_from_runtime_authority(tm
         assert first.host_command_signature() == second.host_command_signature()
         assert first.host_command_runtime_signature() == second.host_command_runtime_signature()
         user_selected_first = request(
-            tmp_path, environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(first_scratch)}
+            tmp_path,
+            environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(first_scratch)},
         )
         user_selected_second = request(
-            tmp_path, environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(second_scratch)}
+            tmp_path,
+            environment={"PATH": "/usr/bin:/bin", "TMPDIR": str(second_scratch)},
         )
         assert (
             user_selected_first.host_command_runtime_signature()
@@ -895,7 +903,7 @@ def test_command_signatures_bind_exact_executed_source(tmp_path):
     second = replace(first, execution_source="printf second")
     assert first.host_command_runtime_signature() != second.host_command_runtime_signature()
     assert first.sandbox_command_signature("workspace") != second.sandbox_command_signature(
-        "workspace"
+        "workspace",
     )
 
 
@@ -934,7 +942,9 @@ def test_host_runtime_signature_binds_captured_directory_identity(tmp_path, monk
 
 @pytest.mark.parametrize("overlap", ["ancestor", "descendant"])
 def test_host_runtime_signature_binds_overlapping_ephemeral_identity(
-    tmp_path, monkeypatch, overlap
+    tmp_path,
+    monkeypatch,
+    overlap,
 ):
     """Generated directories retain identity when an explicit authority overlaps them."""
     workspace = tmp_path / "workspace"
@@ -1123,7 +1133,9 @@ def test_request_revalidates_exact_executable_before_launch(tmp_path):
     details = executable.stat()
     identity = ("sampletool", executable, executable, details.st_dev, details.st_ino)
     approved = request(
-        tmp_path, environment={"PATH": str(binaries)}, executable_identities=(identity,)
+        tmp_path,
+        environment={"PATH": str(binaries)},
+        executable_identities=(identity,),
     )
     assert approved.paths_are_current()
     with pytest.raises(ValueError, match="Executable identity changed"):
@@ -1361,7 +1373,8 @@ def test_request_wire_encoding_refuses_unsafe_authority(tmp_path, change):
 
 
 @pytest.mark.parametrize(
-    "data", [None, "text", b"", b"x" * 65537, b"\xff", b"[" * 1100 + b"]" * 1100, b"{"]
+    "data",
+    [None, "text", b"", b"x" * 65537, b"\xff", b"[" * 1100 + b"]" * 1100, b"{"],
 )
 def test_request_wire_invalid_bytes_refuse_before_restoration(data):
     """Wrong type, bounds, malformed UTF-8/JSON and excessive nesting cannot restore authority."""
@@ -1521,7 +1534,8 @@ def test_sandbox_results_distinguish_exit_status_from_boundary_failure():
 
 
 @pytest.mark.parametrize(
-    "outcome", [item for item in SandboxOutcome if item is not SandboxOutcome.UNSUPPORTED]
+    "outcome",
+    [item for item in SandboxOutcome if item is not SandboxOutcome.UNSUPPORTED],
 )
 def test_result_wire_preserves_typed_outcomes_and_attempt(outcome):
     """Each terminal outcome retains exact output, effects and its original attempt binding."""
@@ -1688,7 +1702,10 @@ def test_result_wire_bounds_bytes_and_maximum_unicode_output(monkeypatch):
     monkeypatch.setattr(constants, "MAX_OUTPUT_CHARS", 2)
     monkeypatch.setattr(constants, "MAX_NATIVE_RESULT_BYTES", 24 * 2 + 131072)
     result = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="😀😀", stderr="😀😀"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="😀😀",
+        stderr="😀😀",
     )
     assert CommandProcessResult.from_wire(result.to_wire(attempt), attempt) == result
     with pytest.raises(ValueError, match="bounded sandbox result envelope"):
@@ -1734,7 +1751,7 @@ def test_explicit_session_data_binding_survives_transport_and_binds_approval(tmp
     assert SandboxRequest.from_wire(approved.to_wire()) == approved
     restricted = request(workspace, **{**values, "scratch_data": False})
     assert approved.sandbox_command_signature("session") != restricted.sandbox_command_signature(
-        "session"
+        "session",
     )
     assert approved.host_command_runtime_signature() != restricted.host_command_runtime_signature()
     scratch.rename(scratch.with_name("retired"))

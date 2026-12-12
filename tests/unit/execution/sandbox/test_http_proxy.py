@@ -95,7 +95,11 @@ def test_visible_head_and_default_port_forward_only_checked_headers(monkeypatch)
     ],
 )
 def test_visible_http_fails_closed_when_transport_or_body_is_incomplete(
-    monkeypatch, method, headers, body, fault
+    monkeypatch,
+    method,
+    headers,
+    body,
+    fault,
 ):
     """No denied or incomplete HTTP request can continue forwarding another response."""
     handler = _handler(method, ORIGIN + "/", headers, body)

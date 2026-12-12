@@ -214,7 +214,8 @@ class AgentContext:
         """
         effective = window.settings if window is not None else self._candidate_settings()
         self._instructions.bind_agent_budget(
-            self._agent_for(effective), pinned=window.baseline if window is not None else None
+            self._agent_for(effective),
+            pinned=window.baseline if window is not None else None,
         )
         registry = self.agent.tools.registry
         registry.settings = replace(
@@ -329,7 +330,8 @@ class AgentContext:
         revision = None
         if target.current is not None and stored is None:
             revision = InstructionRevision.compare(
-                self._effective_snapshot(window, records), replace(snapshot, suffix=None)
+                self._effective_snapshot(window, records),
+                replace(snapshot, suffix=None),
             )
         dispatch = (
             stored
@@ -377,7 +379,7 @@ class AgentContext:
                 target.current is not None
                 and target.checkpoint
                 and target.checkpoint.coverage
-                and (not records or stored is not None and stored.position == records[0].position)
+                and (not records or stored is not None and stored.position == records[0].position),
             ),
             input=context,
             instructions=instructions,
@@ -464,7 +466,7 @@ class AgentContext:
                 title="Could not prepare the request",
                 detail="The model request changed before dispatch. Retry the turn.",
                 operation="prepare_generation",
-            )
+            ),
         )
 
     def remember_environment(self, request: AgentRequest) -> None:
@@ -580,7 +582,9 @@ class AgentContext:
         """Reuse observed usage only where the measured replay still applies."""
         if count is not None:
             return count + _guidance_tokens(
-                request.leading, request.instructions, request.trailing_guidance
+                request.leading,
+                request.instructions,
+                request.trailing_guidance,
             )
         window = request.window
         if request.check_headroom:
@@ -602,7 +606,7 @@ class AgentContext:
             and session.usage_boundary is not None
         ):
             additions: list[ModelContextItem] = list(
-                session.messages[session.usage_boundary : dispatch.position]
+                session.messages[session.usage_boundary : dispatch.position],
             )
             additions.extend(dispatch.model_items(inline=inline))
             observed += estimate_context(additions)
@@ -673,8 +677,10 @@ class AgentContext:
         """Resolve the pending file projection for this deployment."""
         return self._saved.model_copy(
             update={
-                "file_input_mode": self.backend.resolve_file_input_mode(self._saved.file_input_mode)
-            }
+                "file_input_mode": self.backend.resolve_file_input_mode(
+                    self._saved.file_input_mode,
+                ),
+            },
         )
 
     def _agent_for(self, settings: WindowSettings) -> Agent:
@@ -685,7 +691,8 @@ class AgentContext:
         """Render schemas using candidate timings without mutating execution behavior."""
         registry = self.agent.tools.registry
         effective = replace(
-            registry.settings, **{name: getattr(settings, name) for name in COMMAND_TIMING_FIELDS}
+            registry.settings,
+            **{name: getattr(settings, name) for name in COMMAND_TIMING_FIELDS},
         )
         return tuple(registry.definitions(settings=effective))
 
@@ -777,12 +784,12 @@ class AgentContext:
     ) -> str | None:
         """Check the instruction budget and render an environment sample if space remains."""
         instruction_bytes = len(snapshot.content_with_suffix.encode()) + len(
-            window.tool_instructions.encode()
+            window.tool_instructions.encode(),
         )
         if instruction_bytes > self._instructions.max_bytes:
             raise InstructionBudgetExceededError(
                 "Prepared instructions exceed the configured instruction limit when including "
-                "tool instructions."
+                "tool instructions.",
             )
         cached = self._environment_sample
         if cached is not None and cached[0] == dispatch_id:
@@ -823,5 +830,6 @@ def _guidance_tokens(
 ) -> int:
     """Budget transient fields locally because they are sent only with generation."""
     return estimate_context(trailing, instructions=instructions) - estimate_context(
-        (), instructions=leading
+        (),
+        instructions=leading,
     )

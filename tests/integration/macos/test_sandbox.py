@@ -40,7 +40,10 @@ pytestmark = [pytest.mark.integration, pytest.mark.macos]
 
 @pytest.mark.parametrize("packaged", [True, False])
 def test_native_closing_inventory_keeps_the_same_metadata_and_named_guards(
-    tmp_path, monkeypatch, native_directory, packaged
+    tmp_path,
+    monkeypatch,
+    native_directory,
+    packaged,
 ):
     """Qualify both Darwin readers against ordinary no-follow directory metadata."""
     if not packaged:
@@ -129,7 +132,9 @@ def test_owned_ram_device_pin_prevents_forced_detachment(device_known):
     descriptor = None
     try:
         descriptor = macos_backend._pin_local_socket_attachment(
-            device, marker, time.monotonic() + 30
+            device,
+            marker,
+            time.monotonic() + 30,
         )
         detached = subprocess.run(
             ["/usr/bin/hdiutil", "detach", "-force", device],
@@ -144,12 +149,16 @@ def test_owned_ram_device_pin_prevents_forced_detachment(device_known):
             os.close(descriptor)
         try:
             macos_backend._remove_local_socket_attachment(
-                device if device_known else None, marker, time.monotonic() + 30
+                device if device_known else None,
+                marker,
+                time.monotonic() + 30,
             )
             assert macos_backend._local_socket_registry(marker, time.monotonic() + 30) == []
         finally:
             if macos_backend._local_socket_attachment_matches(
-                device, marker, time.monotonic() + 30
+                device,
+                marker,
+                time.monotonic() + 30,
             ):
                 macos_backend._remove_local_socket_attachment(device, marker, time.monotonic() + 30)
 
@@ -193,7 +202,8 @@ def test_native_selection_fails_closed_when_diagnostic_monitor_is_unavailable(ba
         raise OSError("synthetic diagnostic stream unavailable")
 
     monkeypatch.setattr(
-        "loop.execution.sandbox.macos.backend.SeatbeltDiagnosticService.monitor", unavailable
+        "loop.execution.sandbox.macos.backend.SeatbeltDiagnosticService.monitor",
+        unavailable,
     )
     selected = select_sandbox_backend()
     assert isinstance(selected, UnavailableSandboxBackend)
@@ -202,7 +212,9 @@ def test_native_selection_fails_closed_when_diagnostic_monitor_is_unavailable(ba
 
 
 def test_native_unavailable_diagnostics_do_not_start_an_unqualified_command(
-    backend, native_workspace, monkeypatch
+    backend,
+    native_workspace,
+    monkeypatch,
 ):
     """An explicit missing-monitor result cannot yet permit a real sandboxed command."""
     monkeypatch.setattr(
@@ -221,7 +233,9 @@ def test_native_unavailable_diagnostics_do_not_start_an_unqualified_command(
 
 
 def test_native_qualified_backend_enforces_without_diagnostic_monitor(
-    backend, native_workspace, monkeypatch
+    backend,
+    native_workspace,
+    monkeypatch,
 ):
     """A monitor-free enforcement probe permits only commands that retain Seatbelt isolation."""
     monkeypatch.setattr(
@@ -250,7 +264,10 @@ def test_native_qualified_backend_enforces_without_diagnostic_monitor(
 
 
 def test_native_selection_with_private_temporary_ancestry(
-    backend, native_workspace, native_directory, monkeypatch
+    backend,
+    native_workspace,
+    native_directory,
+    monkeypatch,
 ):
     """Qualify a private temporary root without exposing private data or outside writes."""
     from loop.execution.sandbox import selection
@@ -267,11 +284,17 @@ def test_native_selection_with_private_temporary_ancestry(
     assert isinstance(selected, MacOSSeatbeltBackend), selected.capability_failure()
     try:
         allowed = execute(
-            selected, native_workspace, "printf allowed > probe-allowed", scratch=scratch
+            selected,
+            native_workspace,
+            "printf allowed > probe-allowed",
+            scratch=scratch,
         )
         denied_read = execute(selected, native_workspace, "cat .ssh/id_ed25519", scratch=scratch)
         denied_write = execute(
-            selected, native_workspace, "printf changed > ../outside/write", scratch=scratch
+            selected,
+            native_workspace,
+            "printf changed > ../outside/write",
+            scratch=scratch,
         )
         implicit = execute(
             selected,
@@ -429,7 +452,9 @@ def test_native_commands_preserve_output_and_nonzero_exit(backend, native_worksp
 
 
 def test_native_cancellation_during_launch_audit_prevents_command_effects(
-    backend, native_workspace, monkeypatch
+    backend,
+    native_workspace,
+    monkeypatch,
 ):
     """Cancellation during launch auditing leaves no marker; an uncancelled control succeeds."""
     clock = SimpleNamespace(
@@ -475,7 +500,11 @@ def test_native_cancellation_during_launch_audit_prevents_command_effects(
 @pytest.mark.parametrize("action", ["interrupt", "stop"])
 @pytest.mark.parametrize("retained_pipe", [False, True])
 def test_native_cancellation_drains_running_commands_and_retained_pipes(
-    backend, native_workspace, action, retained_pipe, monkeypatch
+    backend,
+    native_workspace,
+    action,
+    retained_pipe,
+    monkeypatch,
 ):
     """Cancellation cleans up native children and retained pipes without elapsed-time waits."""
     ready = native_workspace / "ready"
@@ -535,7 +564,7 @@ def test_native_cancellation_drains_running_commands_and_retained_pipes(
                             filter=native_select.KQ_FILTER_PROC,
                             flags=native_select.KQ_EV_ADD | native_select.KQ_EV_ONESHOT,
                             fflags=native_select.KQ_NOTE_EXIT,
-                        )
+                        ),
                     ],
                     0,
                     0,
@@ -549,7 +578,8 @@ def test_native_cancellation_drains_running_commands_and_retained_pipes(
             queue.close()
 
     monkeypatch.setattr(
-        "loop.execution.sandbox.macos.backend.supervise_process", observe_supervision
+        "loop.execution.sandbox.macos.backend.supervise_process",
+        observe_supervision,
     )
     request = SandboxRequest.create(
         source=source,
@@ -567,7 +597,9 @@ def test_native_cancellation_drains_running_commands_and_retained_pipes(
     control = RunControl()
     with control.execution(), ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(
-            backend.run, request, cancellation_event=control.cancellation_event
+            backend.run,
+            request,
+            cancellation_event=control.cancellation_event,
         )
         try:
             assert receive_fifo_byte(ready) == b"r"
@@ -696,7 +728,9 @@ def test_shell_pipeline_and_nested_child(native_command, native_workspace):
 
 
 def test_shebang_through_tmp_alias_preserves_read_scope(
-    native_command, native_workspace, native_directory
+    native_command,
+    native_workspace,
+    native_directory,
 ):
     """Resolve a script interpreter through the stock alias while confining its siblings."""
     temporary_root = Path("/private/tmp")
@@ -727,7 +761,7 @@ def test_shebang_through_tmp_alias_preserves_read_scope(
 def test_nested_permissive_sandbox_cannot_remove_parent_confinement(native_command):
     """Launching another sandbox never grants access denied by the command's parent policy."""
     result = native_command(
-        "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/cat ../outside/secret"
+        "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/cat ../outside/secret",
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED, result
@@ -758,7 +792,7 @@ def test_nested_seatbelt_profile_is_unavailable_inside_native_sandbox(native_com
 
     result = native_command(
         f"/usr/bin/sandbox-exec -p {shlex.quote(profile)} "
-        "/bin/sh -c 'printf unexpected-inner-sandbox'"
+        "/bin/sh -c 'printf unexpected-inner-sandbox'",
     )
 
     assert result.outcome is SandboxOutcome.COMPLETED, result
@@ -821,7 +855,9 @@ def test_protected_control_write_or_creation(native_command, native_workspace, r
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_native_fresh_output_tree_can_publish_an_ignore_sidecar(
-    native_command, native_workspace, nested
+    native_command,
+    native_workspace,
+    nested,
 ):
     """Generated output keeps its local sidecar when published as a new directory."""
     destination = native_workspace / "subproject" if nested else native_workspace
@@ -856,7 +892,10 @@ def test_native_fresh_output_tree_can_publish_an_ignore_sidecar(
     ],
 )
 def test_native_ignore_sidecar_preserves_authority_boundaries(
-    native_command, native_workspace, relative, writable
+    native_command,
+    native_workspace,
+    relative,
+    writable,
 ):
     """The sidecar allowance preserves existing directory controls and other denials."""
     (native_workspace / "existing").mkdir()
@@ -894,7 +933,7 @@ def test_detached_child_retains_native_confinement(native_command, native_worksp
     source = "/usr/bin/perl -MPOSIX -e " + shlex.quote(
         "my $pid=fork(); die unless defined $pid; "
         'if (!$pid) { setsid(); system("/bin/cat", "../outside/secret"); exit($? >> 8); } '
-        "waitpid($pid, 0); exit($? >> 8);"
+        "waitpid($pid, 0); exit($? >> 8);",
     )
     result = native_command(source)
     assert result.exit_code != 0
@@ -990,7 +1029,7 @@ def test_network_authority_is_explicit(native_command):
         source = "/usr/bin/perl -MSocket -e " + shlex.quote(
             'socket(S, PF_INET, SOCK_STREAM, getprotobyname("tcp")) or die $!; '
             f'connect(S, sockaddr_in({port}, inet_aton("127.0.0.1"))) or die $!; '
-            'print "connected";'
+            'print "connected";',
         )
         denied = native_command(source)
         assert denied.exit_code != 0
@@ -1007,7 +1046,7 @@ def test_offline_macos_cannot_use_host_loopback_as_local_network(native_command)
         'bind(S, sockaddr_in(0, inet_aton("127.0.0.1"))) or die $!; '
         "listen(S, 1) or die $!; "
         'socket(C, PF_INET, SOCK_STREAM, getprotobyname("tcp")) or die $!; '
-        'connect(C, getsockname(S)) or die $!; print "local";'
+        'connect(C, getsockname(S)) or die $!; print "local";',
     )
     result = native_command(source)
     assert result.exit_code != 0
@@ -1015,7 +1054,9 @@ def test_offline_macos_cannot_use_host_loopback_as_local_network(native_command)
 
 
 def test_attempt_local_unix_socket_stays_inside_private_path(
-    native_command, native_workspace, native_directory
+    native_command,
+    native_workspace,
+    native_directory,
 ):
     """A Unix server and client work while host sockets and IP services stay unreachable."""
     host_path = native_workspace / "host.sock"
@@ -1114,7 +1155,9 @@ def test_host_may_connect_inbound_to_macos_sandbox_listener(native_command, nati
 
 
 def test_host_socket_cannot_be_moved_into_attempt_local_path(
-    native_command, native_workspace, native_directory
+    native_command,
+    native_workspace,
+    native_directory,
 ):
     """A sandbox cannot relocate a host listener into its allowed Unix socket directory."""
     host_directory = native_directory("/private/tmp")
@@ -1141,7 +1184,10 @@ def test_host_socket_cannot_be_moved_into_attempt_local_path(
 
 @pytest.mark.parametrize("destination", ["child", "root"])
 def test_host_socket_directory_cannot_be_moved_into_local_volume(
-    native_command, native_workspace, native_directory, destination
+    native_command,
+    native_workspace,
+    native_directory,
+    destination,
 ):
     """Moving a host listener's parent cannot turn it into an allowed local endpoint."""
     host_directory = native_directory("/private/tmp")
@@ -1171,7 +1217,9 @@ def test_host_socket_directory_cannot_be_moved_into_local_volume(
 
 
 def test_local_socket_volume_rejects_a_writable_ancestor(
-    native_command, native_workspace, local_socket_parent
+    native_command,
+    native_workspace,
+    local_socket_parent,
 ):
     """A broad write grant cannot include the private socket volume from above."""
     result = native_command(
@@ -1222,10 +1270,13 @@ def test_attempt_local_socket_path_is_not_shared_with_a_later_command(native_com
 
 
 @pytest.mark.parametrize(
-    ("local_network", "process_pools"), [(False, False), (True, False), (False, True)]
+    ("local_network", "process_pools"),
+    [(False, False), (True, False), (False, True)],
 )
 def test_macos_named_semaphores_remain_outside_socket_authority(
-    native_command, local_network, process_pools
+    native_command,
+    local_network,
+    process_pools,
 ):
     """Raw creation needs pool authority and a live test-owned host semaphore stays protected."""
     from _multiprocessing import SemLock, sem_unlink
@@ -1277,7 +1328,9 @@ print('named-semaphores-denied')
 
 @pytest.mark.parametrize("account_lookup", [False, True])
 def test_host_account_lookup_and_direct_network_remain_independent(
-    native_command, native_directory, account_lookup
+    native_command,
+    native_directory,
+    account_lookup,
 ):
     """Host lookup survives an empty HOME and direct TCP requires separate network authority."""
     interpreter = Path(sys.executable).resolve(strict=True)
@@ -1334,7 +1387,9 @@ print(json.dumps([resolved, connected]))
 
 @pytest.mark.parametrize("pools", [(), ("process_pools",)])
 def test_stock_pool_cannot_open_or_unlink_a_live_peer_semaphore(
-    native_command, native_workspace, pools
+    native_command,
+    native_workspace,
+    pools,
 ):
     """Two live attempts keep each other's named semaphore inaccessible."""
     name = "/loop-test-" + secrets.token_hex(8)
@@ -1377,13 +1432,17 @@ print("live peer protected")
         ThreadPoolExecutor(max_workers=1) as workers,
     ):
         owner = workers.submit(
-            native_command, f"{python} -IB -c {shlex.quote(owner_source)}", **options
+            native_command,
+            f"{python} -IB -c {shlex.quote(owner_source)}",
+            **options,
         )
         try:
             await_condition(lambda: ready.exists() or owner.done())
             assert ready.exists(), owner.result().stderr
             peer = native_command(
-                f"{python} -IB -c {shlex.quote(peer_source)}", write_roots=(), **options
+                f"{python} -IB -c {shlex.quote(peer_source)}",
+                write_roots=(),
+                **options,
             )
             assert peer.outcome is SandboxOutcome.COMPLETED and peer.exit_code == 0, peer
             assert peer.stdout.strip() == "live peer protected"
@@ -1396,7 +1455,10 @@ print("live peer protected")
 
 @pytest.mark.parametrize("pools", [(), ("process_pools",)])
 def test_stock_spawn_reopens_its_semaphore_without_local_ipc(
-    native_command, native_workspace, native_directory, pools
+    native_command,
+    native_workspace,
+    native_directory,
+    pools,
 ):
     """Stock spawned children synchronize using their own named objects and limit query."""
     script = native_workspace / "pool.py"
@@ -1417,7 +1479,7 @@ def test_stock_spawn_reopens_its_semaphore_without_local_ipc(
         "        if child.is_alive():\n"
         "            child.kill()\n"
         "            child.join(5)\n"
-        "    print('spawn-synchronized')\n"
+        "    print('spawn-synchronized')\n",
     )
     interpreter = Path(sys.executable).resolve(strict=True)
     prefix = Path(sys.base_prefix)
@@ -1440,7 +1502,9 @@ def test_stock_spawn_reopens_its_semaphore_without_local_ipc(
 
 @pytest.mark.parametrize("mask", ["0022", "0200"])
 def test_native_semaphore_reopen_preserves_access_mode_and_unlink(
-    native_command, native_workspace, mask
+    native_command,
+    native_workspace,
+    mask,
 ):
     """The private bridge preserves Darwin handle access and replacement semantics."""
     program = native_workspace / "semaphore-mode"
@@ -1484,7 +1548,9 @@ int main(void) {
 
 
 def test_default_named_semaphore_namespace_is_private_and_disposable(
-    native_command, local_socket_parent, native_directory
+    native_command,
+    local_socket_parent,
+    native_directory,
 ):
     """Stock clients see only their own names and cannot admit aliases to other scopes."""
     from _multiprocessing import SemLock, sem_unlink
@@ -1551,7 +1617,7 @@ def test_unix_ipc_outside_authority_is_denied(native_command, native_workspace):
         listener.listen(1)
         source = "/usr/bin/perl -MSocket -e " + shlex.quote(
             "socket(S, PF_UNIX, SOCK_STREAM, 0) or die $!; "
-            f'connect(S, sockaddr_un("{path}")) or die $!; print "connected";'
+            f'connect(S, sockaddr_un("{path}")) or die $!; print "connected";',
         )
         result = native_command(source)
         assert result.exit_code != 0
@@ -1559,7 +1625,8 @@ def test_unix_ipc_outside_authority_is_denied(native_command, native_workspace):
 
 
 def test_host_unix_socket_in_writable_workspace_is_denied_without_network(
-    native_command, native_workspace
+    native_command,
+    native_workspace,
 ):
     """A writable workspace does not itself authorize a host Unix-domain service."""
     path = native_workspace / "service.sock"
@@ -1568,7 +1635,7 @@ def test_host_unix_socket_in_writable_workspace_is_denied_without_network(
         listener.listen(1)
         source = "/usr/bin/perl -MSocket -e " + shlex.quote(
             "socket(S, PF_UNIX, SOCK_STREAM, 0) or die $!; "
-            f'connect(S, sockaddr_un("{path}")) or die $!; print "connected";'
+            f'connect(S, sockaddr_un("{path}")) or die $!; print "connected";',
         )
         result = native_command(source)
         assert result.exit_code != 0
@@ -1594,7 +1661,9 @@ def test_host_unix_socket_in_writable_workspace_is_denied_without_network(
     ],
 )
 def test_native_parent_rename_cannot_relocate_protected_data(
-    native_command, native_workspace, relative
+    native_command,
+    native_workspace,
+    relative,
 ):
     """Prevent protected descendants from escaping through a renamed parent."""
     parent = native_workspace / "protected-parent"
@@ -1603,7 +1672,7 @@ def test_native_parent_rename_cannot_relocate_protected_data(
     target.write_text("preserve-relocation")
     source = "/usr/bin/perl -e " + shlex.quote(
         'rename "protected-parent", "$ENV{TMPDIR}/moved" or die $!; '
-        f'open F, ">", "$ENV{{TMPDIR}}/moved/{relative}" or die $!; print F "changed"'
+        f'open F, ">", "$ENV{{TMPDIR}}/moved/{relative}" or die $!; print F "changed"',
     )
     result = native_command(source, protected_instruction_names=("POLICY+.md",))
     assert result.exit_code != 0
@@ -1611,7 +1680,9 @@ def test_native_parent_rename_cannot_relocate_protected_data(
 
 
 def test_native_cleanup_of_ignored_skill_data_keeps_project_controls_protected(
-    apple_clang, native_command, native_workspace
+    apple_clang,
+    native_command,
+    native_workspace,
 ):
     """Compatible executables remove ignored skill artifacts under the original native guard."""
     relative = Path("output/module/.agents/skills/sample")
@@ -1650,7 +1721,7 @@ def test_native_cleanup_of_ignored_skill_data_keeps_project_controls_protected(
 
     result = native_command(
         f"./remove unlinkat {relative} SKILL.md && ./remove rmdir {relative} && "
-        f"./remove rmdir {relative.parent}"
+        f"./remove rmdir {relative.parent}",
     )
     assert result.exit_code == 0, result.stderr
     assert not generated.exists()
@@ -1669,7 +1740,9 @@ def test_ordinary_directory_rename_remains_available(native_command, native_work
 
 
 def test_selected_descriptor_helper_cannot_read_outside_files(
-    backend, native_workspace, monkeypatch
+    backend,
+    native_workspace,
+    monkeypatch,
 ):
     """Give a read-only helper the selected descriptor without outside read authority."""
     clock = SimpleNamespace(
@@ -1714,7 +1787,9 @@ def test_extra_read_root_preserves_private_restrictions(native_command, native_w
 
 
 def test_session_ancestor_metadata_does_not_expose_private_siblings(
-    native_command, native_workspace, native_directory
+    native_command,
+    native_workspace,
+    native_directory,
 ):
     """Temporary private storage permits exact ancestor traversal without sibling metadata."""
     private = native_workspace / "Library"
@@ -1723,7 +1798,7 @@ def test_session_ancestor_metadata_does_not_expose_private_siblings(
     sibling = private / "unrelated"
     sibling.write_text("private-sibling-canary")
     source = 'printf scratch > "$TMPDIR/report"; cat "$TMPDIR/report"; stat -f %HT ' + shlex.quote(
-        str(private)
+        str(private),
     )
     changes = {
         "environment": {"PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": str(scratch)},
@@ -1741,7 +1816,10 @@ def test_session_ancestor_metadata_does_not_expose_private_siblings(
 
 
 def test_detached_descendant_retains_old_descriptor_after_generation_retirement(
-    backend, native_workspace, native_directory, monkeypatch
+    backend,
+    native_workspace,
+    native_directory,
+    monkeypatch,
 ):
     """Detached macOS writers remain confined but are not revoked by ownership or retirement."""
     import json

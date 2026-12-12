@@ -53,7 +53,9 @@ def _read_task(path: Path) -> tuple[bytes, os.stat_result] | None:
     with open_selected_parent(path) as parent:
         try:
             descriptor = os.open(
-                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent
+                path.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=parent,
             )
         except FileNotFoundError:
             return None
@@ -115,7 +117,8 @@ class VerificationCommands:
                         CompletionValue("list", "List saved workspace tasks."),
                         CompletionValue("show", "Show a saved task and its requested scopes."),
                         CompletionValue(
-                            "save", "Save a quoted shell command or a scoped task definition."
+                            "save",
+                            "Save a quoted shell command or a scoped task definition.",
                         ),
                         CompletionValue("remove", "Remove a task from workspace state."),
                         CompletionValue("run", "Run a saved task under normal sandbox approval."),
@@ -152,7 +155,7 @@ class VerificationCommands:
         ):
             raise CommandArgumentError(
                 "Use /verify list, /verify save NAME 'command', /verify show NAME, "
-                "/verify remove NAME, or /verify run NAME [wait_seconds=SECONDS]."
+                "/verify remove NAME, or /verify run NAME [wait_seconds=SECONDS].",
             )
         if name is None:
             names = self._names()
@@ -196,15 +199,15 @@ class VerificationCommands:
             raise
         except BlockingIOError as error:
             raise CommandArgumentError(
-                "Another client is updating saved verification tasks. Try again."
+                "Another client is updating saved verification tasks. Try again.",
             ) from error
         except ValidationError as error:
             raise CommandArgumentError(
-                "The verification task must contain a command and valid optional scopes."
+                "The verification task must contain a command and valid optional scopes.",
             ) from error
         except (OSError, RuntimeError, ValueError) as error:
             raise CommandArgumentError(
-                "The verification task storage is unavailable or unsafe."
+                "The verification task storage is unavailable or unsafe.",
             ) from error
         interaction.info(task.model_dump_json(indent=2))
 
@@ -226,7 +229,7 @@ class VerificationCommands:
             raise
         except (OSError, RuntimeError, ValueError) as error:
             raise CommandArgumentError(
-                "The verification task storage is unavailable or unsafe."
+                "The verification task storage is unavailable or unsafe.",
             ) from error
 
         def admission_refusal() -> str | None:
@@ -251,7 +254,9 @@ class VerificationCommands:
             return None
 
         return task.model_dump(exclude={"environment", "backend_options"}), VerificationScope(
-            task.environment, admission_refusal, task.backend_options
+            task.environment,
+            admission_refusal,
+            task.backend_options,
         )
 
     @staticmethod

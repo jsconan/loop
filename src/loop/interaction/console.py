@@ -884,7 +884,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         if problem.retryable:
             content.append("\nThis operation can be retried.", style="dim")
         self._console.print(
-            Panel(content, title=Text(render_terminal_text(problem.title)), border_style=color)
+            Panel(content, title=Text(render_terminal_text(problem.title)), border_style=color),
         )
 
     def error(self, message: str) -> None:
@@ -1018,7 +1018,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         """
         renderables = [Text(value) for value in self._marked_values(values, marker)]
         self._console.print(
-            Columns(renderables, padding=(0, 2), equal=True, expand=True, column_first=True)
+            Columns(renderables, padding=(0, 2), equal=True, expand=True, column_first=True),
         )
 
     def json(self, value: Any) -> None:
@@ -1071,7 +1071,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 line_numbers=start_line is not None,
                 start_line=start_line or 1,
                 word_wrap=True,
-            )
+            ),
         )
 
     def tool_call(self, name: str, arguments: str) -> None:
@@ -1083,7 +1083,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         """
         display_name = render_terminal_text(name).replace("\n", "␊")
         display_arguments = render_terminal_text(format_tool_call_arguments(arguments)).replace(
-            "\n", "␊"
+            "\n",
+            "␊",
         )
         self._console.print(
             f"\n[TOOL CALL]: {display_name}({display_arguments})",

@@ -715,7 +715,8 @@ def verify_host_files(
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("Native host authority deadline expired.")
         if protected_path(parent, directory=True) != parent or not os.path.samestat(
-            original, parent.lstat()
+            original,
+            parent.lstat(),
         ):
             raise ValueError("Installed native generation ancestry changed.")
     if deadline is not None and time.monotonic() >= deadline:
@@ -879,7 +880,8 @@ def is_managed_bubblewrap(digest: str) -> bool:
     try:
         current = managed_bubblewrap_identity().digest
         return digest == current or digest in _OLDER_MANAGED_BUBBLEWRAP_DIGESTS.get(
-            platform.machine(), frozenset()
+            platform.machine(),
+            frozenset(),
         )
     except OSError:
         return False

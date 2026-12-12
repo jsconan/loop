@@ -154,7 +154,11 @@ def test_yolo_admits_exact_registered_host_tool_without_fresh_input(tmp_path, as
     assert json.loads(denied)["problem"]["code"] == "host_command.denied"
     manager.set_yolo(True)
     manager.add_rule(
-        PermissionRule(tool="host_extension", action=Action.PROCESS_EXECUTE, decision=Decision.DENY)
+        PermissionRule(
+            tool="host_extension",
+            action=Action.PROCESS_EXECUTE,
+            decision=Decision.DENY,
+        ),
     )
     assert not registry.definitions()
 
@@ -244,10 +248,10 @@ def _permission_manager_mock():
     permissions.sandbox_network_limit.return_value = None
     permissions.temporary_directory_allows_private_names = False
     permissions.standalone_execution.side_effect = lambda: nullcontext(
-        permissions.temporary_directory
+        permissions.temporary_directory,
     )
     permissions.sandbox_attempt.side_effect = lambda request, _revision, _cancel: nullcontext(
-        request
+        request,
     )
     return permissions
 
@@ -437,7 +441,8 @@ def test_command_admission_rejects_a_session_rebound_after_context_creation(asyn
     effects = []
 
     def preserve_command_admission(
-        context: ToolContext, worker_context: ToolContext
+        context: ToolContext,
+        worker_context: ToolContext,
     ) -> ToolContext:
         """Pass the declared command admission lease into a worker context."""
         return replace(worker_context, command_admission=context.command_admission)
@@ -523,7 +528,8 @@ def test_failed_mutations_do_not_publish_committed_file_versions(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "code,published", [("filesystem.path_missing", True), ("filesystem.read_failed", False)]
+    "code,published",
+    [("filesystem.path_missing", True), ("filesystem.read_failed", False)],
 )
 def test_read_receipts_attest_only_to_success_or_explicit_absence(tmp_path, code, published):
     """Failed reads cannot refresh file state except for a verified missing source."""
@@ -563,7 +569,7 @@ def test_async_dispatch_rejects_stale_file_context_before_approval(tmp_path, del
                         version=content_digest("old"),
                     ),
                 ),
-            )
+            ),
         ],
         VirtualPath(tmp_path),
     )
@@ -576,8 +582,8 @@ def test_async_dispatch_rejects_stale_file_context_before_approval(tmp_path, del
                 "write_text_file",
                 json.dumps({"path": str(target), "content": "model edit"}),
                 file_observations=observations,
-            )
-        )
+            ),
+        ),
     )
 
     assert output["problem"]["code"] == "filesystem.stale_context"
@@ -614,7 +620,7 @@ def test_async_dispatch_checks_file_observations_in_a_worker(tmp_path, monkeypat
                 "calculate",
                 "{}",
                 file_observations=FileObservations((), VirtualPath(tmp_path)),
-            )
+            ),
         )
     finally:
         registry.close()
@@ -689,8 +695,8 @@ def test_deletion_receipts_preserve_inspection_and_creation_authorization(tmp_pa
                     action=(
                         Action.FILESYSTEM_READ if denial == "read" else Action.FILESYSTEM_CREATE
                     ),
-                )
-            ]
+                ),
+            ],
         ),
     )
     permissions.request_permission = Mock()
@@ -705,7 +711,8 @@ def test_deletion_receipts_preserve_inspection_and_creation_authorization(tmp_pa
         assert json.loads(output)["read_versions"] == {"$WORKSPACE_ROOT/file.txt": None}
         assert json.loads(output)["problem"]["code"] == "filesystem.stale_context"
         refreshed = FileObservations(
-            [original, call, ToolResult(call_id=call.call_id, output=output)], paths
+            [original, call, ToolResult(call_id=call.call_id, output=output)],
+            paths,
         )
         assert (
             json.loads(registry.call(call.name, call.arguments, file_observations=observations))[
@@ -887,7 +894,7 @@ def test_register_accepts_container_specific_registration_records():
             name="local_calculate",
             description="Calculate locally.",
             actions=frozenset(),
-        )
+        ),
     )
 
     registered = registry.tools[0]
@@ -920,7 +927,7 @@ def test_register_skips_unavailable_optional_tools_and_reports_the_problem():
     registry = ToolRegistry(interaction=interaction)
 
     @declare_tool(
-        preflight=lambda: ToolPreflightResult(ToolStatus.BROKEN, "Install the dependency.")
+        preflight=lambda: ToolPreflightResult(ToolStatus.BROKEN, "Install the dependency."),
     )
     def unavailable() -> None:
         """Attempt unavailable work."""
@@ -974,7 +981,7 @@ def test_register_halts_when_the_user_rejects_a_broken_required_tool(raises):
         Mock(side_effect=RuntimeError("broken check"))
         if raises
         else Mock(
-            return_value=ToolPreflightResult(ToolStatus.BROKEN, "Required capability is missing.")
+            return_value=ToolPreflightResult(ToolStatus.BROKEN, "Required capability is missing."),
         )
     )
 
@@ -1079,10 +1086,14 @@ def test_independent_registries_allow_the_same_name_and_isolate_runtime_state():
     first_permissions = _permission_manager_mock()
     second_permissions = _permission_manager_mock()
     first = ToolRegistry(
-        [calculate], interaction=first_interaction, permission_manager=first_permissions
+        [calculate],
+        interaction=first_interaction,
+        permission_manager=first_permissions,
     )
     second = ToolRegistry(
-        [calculate], interaction=second_interaction, permission_manager=second_permissions
+        [calculate],
+        interaction=second_interaction,
+        permission_manager=second_permissions,
     )
 
     assert first.names == second.names == ["calculate"]
@@ -1512,7 +1523,7 @@ def test_cancelled_queued_worker_never_enters_callable(callback, monkeypatch):
         try:
             await all_started.wait()
             target = asyncio.create_task(
-                registry.call_async("effect", "{}", execution_started=effect if callback else None)
+                registry.call_async("effect", "{}", execution_started=effect if callback else None),
             )
             await submitted.wait()
             target.cancel()
@@ -1534,7 +1545,10 @@ def test_cancelled_queued_worker_never_enters_callable(callback, monkeypatch):
         finally:
             release.set()
             await asyncio.gather(
-                *holders, *queued, *([target] if target is not None else []), return_exceptions=True
+                *holders,
+                *queued,
+                *([target] if target is not None else []),
+                return_exceptions=True,
             )
             await asyncio.to_thread(registry.close)
         assert effects == []
@@ -1728,7 +1742,9 @@ def test_worker_submission_cancellation_releases_registry_capacity(monkeypatch):
         """Interrupt before submission and then dispatch another tool normally."""
         with monkeypatch.context() as scoped:
             scoped.setattr(
-                tool_registry_module.WorkerEntry, "submit", Mock(side_effect=asyncio.CancelledError)
+                tool_registry_module.WorkerEntry,
+                "submit",
+                Mock(side_effect=asyncio.CancelledError),
             )
             with pytest.raises(asyncio.CancelledError):
                 await registry.call_async("effect", "{}")
@@ -1775,7 +1791,7 @@ def test_exceptional_worker_wait_settles_entered_tool(monkeypatch, outcome, canc
         assert effects == ["settled"]
         if outcome == "failure":
             assert captured.value.__notes__ == [
-                "The blocking operation also stopped with ValueError."
+                "The blocking operation also stopped with ValueError.",
             ]
 
     try:
@@ -2042,7 +2058,7 @@ def test_cancellation_waits_for_sync_tool_settlement():
 
     async def dispatch():
         task = asyncio.create_task(
-            registry.call_async("wait_for_release", "{}", cancellation_event=cancellation)
+            registry.call_async("wait_for_release", "{}", cancellation_event=cancellation),
         )
         await asyncio.to_thread(started.wait)
         task.cancel()
@@ -2275,7 +2291,7 @@ def test_cancelled_worker_does_not_start_or_await_additional_execution(during_st
                 "invoke",
                 "{}",
                 execution_started=hold if during_start else None,
-            )
+            ),
         )
         try:
             await started.wait()
@@ -2350,8 +2366,10 @@ def test_cancelled_dispatch_preserves_preclaimed_owned_work(started, boundary):
         registry = ToolRegistry([calculate])
         task = asyncio.create_task(
             registry.call_async(
-                "calculate", "{}", execution_started=None if boundary == "tool" else before
-            )
+                "calculate",
+                "{}",
+                execution_started=None if boundary == "tool" else before,
+            ),
         )
         try:
             await boundary_started.wait()
@@ -2433,7 +2451,9 @@ def test_cancelled_final_outcome_preserves_preclaimed_owned_work(started):
 @pytest.mark.parametrize("during_start", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
 def test_cancelled_callback_retrieves_its_completed_future_without_starting_more_work(
-    during_start, outcome, caplog
+    during_start,
+    outcome,
+    caplog,
 ):
     """Completed futures preserve invocation results while cancelled start callbacks stay closed."""
     started = asyncio.Event()
@@ -2471,7 +2491,7 @@ def test_cancelled_callback_retrieves_its_completed_future_without_starting_more
                 "invoke",
                 "{}",
                 execution_started=future_callback if during_start else None,
-            )
+            ),
         )
         try:
             await started.wait()
@@ -2509,7 +2529,11 @@ def test_cancelled_callback_retrieves_its_completed_future_without_starting_more
 @pytest.mark.parametrize("repeated", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "failure", "problem", "cancelled"])
 def test_cancelled_start_callback_settles_returned_task_without_invoking_tool(
-    caplog, monkeypatch, signal, repeated, outcome
+    caplog,
+    monkeypatch,
+    signal,
+    repeated,
+    outcome,
 ):
     """Cancellation after callback worker return owns cleanup and never admits the tool body."""
     started, awaiting, cancelling, finish = (asyncio.Event() for _ in range(4))
@@ -2544,7 +2568,7 @@ def test_cancelled_start_callback_settles_returned_task_without_invoking_tool(
                         code="test.callback_failed",
                         title="Callback rejected",
                         detail="Callback rejected before execution.",
-                    )
+                    ),
                 )
             if outcome == "cancelled":
                 raise
@@ -2573,7 +2597,7 @@ def test_cancelled_start_callback_settles_returned_task_without_invoking_tool(
                 "{}",
                 execution_started=execution_started,
                 cancellation_event=cancellation,
-            )
+            ),
         )
         try:
             await awaiting.wait()
@@ -2729,7 +2753,9 @@ def test_foreign_future_ownership_is_preserved_during_dispatch_cancellation(canc
 @pytest.mark.parametrize("callback", [False, True])
 @pytest.mark.parametrize("clear_cancellation", [False, True])
 def test_cancellation_settles_returned_task_already_cancelling(
-    monkeypatch, callback, clear_cancellation
+    monkeypatch,
+    callback,
+    clear_cancellation,
 ):
     """Borrowed cleanup finishes even when its cancellation state has been cleared."""
     started, cleaning, attached, release = (asyncio.Event() for _ in range(4))
@@ -2775,8 +2801,10 @@ def test_cancellation_settles_returned_task_already_cancelling(
         await cleaning.wait()
         dispatch = asyncio.create_task(
             registry.call_async(
-                "invoke", "{}", execution_started=execution_started if callback else None
-            )
+                "invoke",
+                "{}",
+                execution_started=execution_started if callback else None,
+            ),
         )
         try:
             await attached.wait()
@@ -2801,7 +2829,10 @@ def test_cancellation_settles_returned_task_already_cancelling(
 @pytest.mark.parametrize("signal", [False, True])
 @pytest.mark.parametrize("fails", [False, True])
 def test_returned_task_cancellation_signals_context_and_retains_its_final_outcome(
-    monkeypatch, caplog, signal, fails
+    monkeypatch,
+    caplog,
+    signal,
+    fails,
 ):
     """Drains returned-task cleanup on cancellation and publishes its result exactly once."""
     cancelling, finish, awaiting = (asyncio.Event() for _ in range(3))
@@ -2841,7 +2872,7 @@ def test_returned_task_cancellation_signals_context_and_retains_its_final_outcom
         owned = OwnedToolTask(effect())
         owned_task = owned.start(asyncio.get_running_loop())
         task = asyncio.create_task(
-            registry.call_async("invoke", "{}", cancellation_event=cancellation)
+            registry.call_async("invoke", "{}", cancellation_event=cancellation),
         )
         try:
             await awaiting.wait()
@@ -2892,7 +2923,7 @@ def test_worker_failure_is_logged_when_cancellation_waits_for_settlement(caplog)
 
     async def dispatch():
         task = asyncio.create_task(
-            registry.call_async("fail_after_release", "{}", cancellation_event=cancellation)
+            registry.call_async("fail_after_release", "{}", cancellation_event=cancellation),
         )
         await asyncio.to_thread(started.wait)
         task.cancel()
@@ -2936,8 +2967,10 @@ def test_cancelled_worker_reports_only_unexpected_admission_failures(caplog, fai
         if failure == "problem":
             raise ProblemException(
                 Problem(
-                    code="policy.unavailable", title="Unavailable", detail="private policy detail"
-                )
+                    code="policy.unavailable",
+                    title="Unavailable",
+                    detail="private policy detail",
+                ),
             )
         return False
 
@@ -2947,8 +2980,11 @@ def test_cancelled_worker_reports_only_unexpected_admission_failures(caplog, fai
         """Cancel while the worker is still evaluating admission."""
         task = asyncio.create_task(
             registry.call_with_timing_async(
-                "effect", "{}", execution_admission=admission, cancellation_event=cancellation
-            )
+                "effect",
+                "{}",
+                execution_admission=admission,
+                cancellation_event=cancellation,
+            ),
         )
         assert await asyncio.to_thread(started.wait, 5)
         task.cancel()
@@ -3003,7 +3039,7 @@ def test_worker_context_relays_interaction_and_instruction_effects_and_returns_r
     service_threads = []
     path = tmp_path / "observed.txt"
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     observe_path = instructions.observe_path
 
@@ -3036,7 +3072,7 @@ def test_worker_context_relays_interaction_and_instruction_effects_and_returns_r
                 "{}",
                 interaction=interaction,
                 instructions_manager=instructions,
-            )
+            ),
         )
     finally:
         registry.close()
@@ -3269,7 +3305,7 @@ def test_async_additional_authorization_preserves_its_denial_contract():
 
     try:
         output = json.loads(
-            asyncio.run(registry.call_async("fetch_redirect", '{"url":"https://first.local"}'))
+            asyncio.run(registry.call_async("fetch_redirect", '{"url":"https://first.local"}')),
         )
     finally:
         registry.close()
@@ -3822,7 +3858,7 @@ def test_worker_context_service_values_are_detached():
 
     try:
         output = asyncio.run(
-            registry.call_async("inspect_values", "{}", instructions_manager=OwnerService())
+            registry.call_async("inspect_values", "{}", instructions_manager=OwnerService()),
         )
     finally:
         registry.close()
@@ -3849,7 +3885,8 @@ def test_owner_portal_runs_sync_calls_and_rejects_unawaited_owner_results():
         assert portal.call(lambda: "owner") == "owner"
         assert (
             await portal.call_method_async(
-                SimpleNamespace(result_async=Mock(return_value="owner")), "result_async"
+                SimpleNamespace(result_async=Mock(return_value="owner")),
+                "result_async",
             )
             == "owner"
         )
@@ -3922,7 +3959,7 @@ def test_worker_context_rejects_sync_prompt_without_native_async_input():
                 "confirm",
                 "{}",
                 interaction=Mock(spec=Interaction, supports_fresh_host_approval=True),
-            )
+            ),
         )
     finally:
         registry.close()
@@ -4024,7 +4061,8 @@ def test_worker_legacy_read_review_uses_native_async_prompt(tmp_path):
     def review(context: ToolContext) -> bool:
         """Review an external read scope before the sandbox command is authorized."""
         return context.permission_manager.review_legacy_sandbox_read_limit(
-            request, context.interaction
+            request,
+            context.interaction,
         )
 
     registry = ToolRegistry([review], interaction=interaction, permission_manager=permissions)
@@ -4078,7 +4116,9 @@ def test_tool_transforms_customize_generic_definitions_and_worker_contexts():
     """Tool-owned transforms customize definitions and worker context without name checks."""
 
     def customize_definition(
-        definition: ToolDefinition, settings: ToolRuntimeSettings, services: tuple[str, ...]
+        definition: ToolDefinition,
+        settings: ToolRuntimeSettings,
+        services: tuple[str, ...],
     ) -> ToolDefinition:
         """Include a current runtime value in a model-facing definition."""
         assert services == ()
@@ -4086,7 +4126,8 @@ def test_tool_transforms_customize_generic_definitions_and_worker_contexts():
         return definition
 
     def customize_worker_context(
-        owner_context: ToolContext, worker_context: ToolContext
+        owner_context: ToolContext,
+        worker_context: ToolContext,
     ) -> ToolContext:
         """Copy one tool-owned marker into its worker context."""
         return replace(
@@ -4192,7 +4233,7 @@ def test_registry_view_forwards_definitions_and_timed_calls():
                 execution_started=execution_started,
                 execution_admission=execution_admission,
                 cancellation_event=cancellation_event,
-            )
+            ),
         )
         == timed_result
     )
@@ -4291,8 +4332,10 @@ def test_async_registry_passes_run_cancellation_to_tool_context():
     registry.register(inspect_cancellation)
     asyncio.run(
         registry.call_with_timing_async(
-            "inspect_cancellation", "{}", cancellation_event=cancellation_event
-        )
+            "inspect_cancellation",
+            "{}",
+            cancellation_event=cancellation_event,
+        ),
     )
 
     assert seen == [cancellation_event]
@@ -4349,7 +4392,7 @@ def test_call_routes_arguments_and_runtime_context():
                 instructions_manager=manager,
                 call_id="call-123",
                 execution_started=execution_started,
-            )
+            ),
         )
         == "calculate"
     )
@@ -4531,11 +4574,12 @@ def test_call_command_resolves_virtual_paths_before_execution(tmp_path):
     target = tmp_path / "notes.txt"
     target.write_text("virtual content", encoding="utf-8")
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "temporary")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "temporary"),
     )
 
     execution = ToolRegistry(
-        [read_text_file], permission_manager=PermissionManager(tmp_path)
+        [read_text_file],
+        permission_manager=PermissionManager(tmp_path),
     ).command("read_text_file", ("$WORKSPACE_ROOT/notes.txt",), instructions_manager=instructions)
 
     assert result_value(execution.output)["content"] == "virtual content"
@@ -4623,7 +4667,7 @@ def test_call_async_routes_arguments_and_context():
                 interaction=interaction,
                 call_id="async-call",
                 execution_started=execution_started,
-            )
+            ),
         )
     finally:
         registry.close()
@@ -4697,7 +4741,7 @@ def test_unavailable_command_paths_do_not_disclose_host_paths():
     registry = ToolRegistry([run_command])
     sync = registry.call("run_command", '{"command": ":"}', instructions_manager=instructions)
     asynchronous = asyncio.run(
-        registry.call_async("run_command", '{"command": ":"}', instructions_manager=instructions)
+        registry.call_async("run_command", '{"command": ":"}', instructions_manager=instructions),
     )
     direct = registry.command("run_command", (":",), instructions_manager=instructions).output
     for output in (sync, asynchronous, direct):
@@ -4836,7 +4880,7 @@ def test_async_execution_started_callback_is_awaited_before_tool_invocation():
             "calculate",
             "{}",
             execution_started=execution_started,
-        )
+        ),
     )
 
     assert result_value(result) == "done"
@@ -4867,7 +4911,7 @@ def test_cancelled_async_execution_started_callback_cannot_admit_tool():
                 return
 
         task = asyncio.create_task(
-            registry.call_async("calculate", "{}", execution_started=execution_started)
+            registry.call_async("calculate", "{}", execution_started=execution_started),
         )
         await started.wait()
         task.cancel()
@@ -4955,7 +4999,7 @@ def test_async_planning_stops_at_operation_boundaries():
     """Async planning rejects a boundary violation before requesting permission."""
     permissions = _permission_manager_mock()
     permissions.check_boundaries_async.return_value = SimpleNamespace(
-        reason="Outside allowed roots."
+        reason="Outside allowed roots.",
     )
 
     @declare_tool(
@@ -5006,7 +5050,9 @@ def test_async_planning_stops_at_operation_boundaries():
     ],
 )
 def test_async_execution_authorization_keeps_sandbox_boundary(
-    has_execution_service, operations, expected
+    has_execution_service,
+    operations,
+    expected,
 ):
     """Async dispatch only accepts operations authorized for the sandbox boundary."""
     execution_service = Mock() if has_execution_service else None
@@ -5033,7 +5079,7 @@ def test_async_execution_authorization_keeps_sandbox_boundary(
             None,
             PermissionManager(),
             None,
-        )
+        ),
     )
 
     assert (json.loads(result)["problem"]["code"] if result is not None else None) == expected
@@ -5074,7 +5120,8 @@ def test_call_with_timing_async_returns_zero_before_invocation(name, arguments, 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_virtual_file_paths_resolve_before_authorization_and_return_virtual_metadata(
-    tmp_path, asynchronous
+    tmp_path,
+    asynchronous,
 ):
     """Virtual paths preserve file access while approvals receive the actual execution target."""
     path = tmp_path / "é notes.txt"
@@ -5086,7 +5133,7 @@ def test_virtual_file_paths_resolve_before_authorization_and_return_virtual_meta
     permissions.authorize_async.return_value = SimpleNamespace(decision=Decision.ALLOW)
     registry = ToolRegistry([read_text_file], permission_manager=permissions)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     kwargs = {"instructions_manager": instructions}
     args = json.dumps({"path": "$WORKSPACE_ROOT/é notes.txt"})
@@ -5108,7 +5155,7 @@ def test_observed_file_scope_does_not_change_command_working_directory(tmp_path,
     nested.mkdir(parents=True)
     (tmp_path / "scratch").mkdir(mode=0o700)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     instructions.observe_path(nested, directory=True)
     permissions = _permission_manager_mock()
@@ -5123,12 +5170,15 @@ def test_observed_file_scope_does_not_change_command_working_directory(tmp_path,
         interaction=_approving_interaction(),
         permission_manager=permissions,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout=f"{tmp_path}\n"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout=f"{tmp_path}\n",
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
 
@@ -5153,11 +5203,15 @@ def test_standalone_command_refuses_unmanaged_scratch(tmp_path):
     backend = Mock()
     service = CommandExecutionService(backend, Mock())
     registry = ToolRegistry(
-        [run_command], permission_manager=permissions, execution_service=service
+        [run_command],
+        permission_manager=permissions,
+        execution_service=service,
     )
     try:
         output = registry.call(
-            "run_command", json.dumps({"command": ":"}), instructions_manager=instructions
+            "run_command",
+            json.dumps({"command": ":"}),
+            instructions_manager=instructions,
         )
         assert json.loads(output)["problem"]["code"] == "command_job.unavailable"
         backend.run.assert_not_called()
@@ -5171,7 +5225,7 @@ def test_command_workspace_prefix_selects_the_workspace_root(tmp_path, monkeypat
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     (tmp_path / "scratch").mkdir(mode=0o700)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     interaction = Mock(spec=Interaction, supports_fresh_host_approval=True)
     interaction.prompt.return_value = "approve"
@@ -5189,12 +5243,15 @@ def test_command_workspace_prefix_selects_the_workspace_root(tmp_path, monkeypat
         interaction=_approving_interaction(),
         permission_manager=permissions,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout=f"{tmp_path}\n"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout=f"{tmp_path}\n",
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
 
@@ -5218,7 +5275,7 @@ def test_command_virtual_workspace_read_roots_do_not_expand_authority(tmp_path, 
     nested.mkdir()
     (tmp_path / "scratch").mkdir(mode=0o700)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     interaction = Mock(spec=Interaction, supports_fresh_host_approval=True)
     permissions = PermissionManager(tmp_path, interaction=interaction)
@@ -5228,12 +5285,16 @@ def test_command_virtual_workspace_read_roots_do_not_expand_authority(tmp_path, 
         interaction=interaction,
         permission_manager=permissions,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kwargs: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kwargs: True,
+        raising=False,
     )
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
@@ -5246,7 +5307,7 @@ def test_command_virtual_workspace_read_roots_do_not_expand_authority(tmp_path, 
                 "command": "cd $WORKSPACE_ROOT && git diff --cached --stat",
                 "cwd": "$WORKSPACE_ROOT",
                 "read_roots": ["$WORKSPACE_ROOT", "$WORKSPACE_ROOT/src"],
-            }
+            },
         ),
         instructions_manager=instructions,
     )
@@ -5271,12 +5332,16 @@ def test_denied_command_virtualizes_offer_and_preserves_cached_output(tmp_path, 
         interaction=interaction,
         permission_manager=permissions,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kwargs: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kwargs: True,
+        raising=False,
     )
     backend.run.return_value = CommandProcessResult(
         SandboxOutcome.DENIED,
@@ -5309,7 +5374,7 @@ def test_command_accepts_virtual_workspace_cwd(tmp_path, monkeypatch):
     nested.mkdir()
     (tmp_path / "scratch").mkdir(mode=0o700)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     permissions = PermissionManager(tmp_path)
     registry = ToolRegistry(
@@ -5317,7 +5382,8 @@ def test_command_accepts_virtual_workspace_cwd(tmp_path, monkeypatch):
         interaction=_approving_interaction(),
         permission_manager=permissions,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
@@ -5337,14 +5403,15 @@ def test_command_output_and_failure_details_preserve_workspace_paths(tmp_path, m
     """Failed command streams preserve physical paths in captured text."""
     (tmp_path / "scratch").mkdir(mode=0o700)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     registry = ToolRegistry(
         [run_command],
         interaction=_approving_interaction(),
         permission_manager=PermissionManager(tmp_path),
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
@@ -5372,19 +5439,21 @@ def test_command_sandbox_failure_preserves_workspace_paths(tmp_path, monkeypatch
     """Sandbox failures retain usable workspace paths without exposing environment secrets."""
     (tmp_path / "scratch").mkdir(mode=0o700)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     registry = ToolRegistry(
         [run_command],
         interaction=_approving_interaction(),
         permission_manager=PermissionManager(tmp_path),
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.UNAVAILABLE, detail=f"failed to inspect {tmp_path}/source.py"
+        SandboxOutcome.UNAVAILABLE,
+        detail=f"failed to inspect {tmp_path}/source.py",
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
 
@@ -5417,7 +5486,8 @@ def test_command_preserves_source_and_binds_concrete_roots(tmp_path, monkeypatch
         interaction=_approving_interaction(),
         permission_manager=permissions,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     observed = []
@@ -5438,7 +5508,10 @@ def test_command_preserves_source_and_binds_concrete_roots(tmp_path, monkeypatch
 
     backend = Mock()
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kwargs: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kwargs: True,
+        raising=False,
     )
     backend.run.side_effect = execute
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
@@ -5460,14 +5533,15 @@ def test_command_ignores_virtual_root_substrings(tmp_path, monkeypatch):
     """A path-like substring cannot require an alias for an unrelated root."""
     (tmp_path / "scratch").mkdir(mode=0o700)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     registry = ToolRegistry(
         [run_command],
         interaction=_approving_interaction(),
         permission_manager=PermissionManager(tmp_path),
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
@@ -5490,7 +5564,7 @@ def test_command_host_retry_preserves_source(tmp_path, monkeypatch):
     """One-off host retry retains the exact approved source and process paths."""
     (tmp_path / "scratch").mkdir(mode=0o700)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     interaction = Mock(spec=Interaction, supports_fresh_host_approval=True)
     interaction.prompt.return_value = "approve"
@@ -5502,15 +5576,20 @@ def test_command_host_retry_preserves_source(tmp_path, monkeypatch):
         interaction=_approving_interaction(),
         permission_manager=permissions,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     backend = Mock()
     monkeypatch.setattr(
-        type(backend), "trusted_system_path", lambda *_args, **_kwargs: True, raising=False
+        type(backend),
+        "trusted_system_path",
+        lambda *_args, **_kwargs: True,
+        raising=False,
     )
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.UNAVAILABLE, detail="profile unavailable"
+        SandboxOutcome.UNAVAILABLE,
+        detail="profile unavailable",
     )
     host = Mock()
 
@@ -5557,7 +5636,7 @@ def test_delete_path_accepts_a_virtual_workspace_path(tmp_path):
     target = tmp_path / "obsolete.txt"
     target.write_text("obsolete", encoding="utf-8")
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     registry = ToolRegistry([delete_path], permission_manager=PermissionManager(tmp_path))
 
@@ -5577,7 +5656,7 @@ def test_delete_path_returns_the_canonical_workspace_path(tmp_path):
     target = tmp_path / "obsolete.txt"
     target.write_text("obsolete", encoding="utf-8")
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "temporary")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "temporary"),
     )
     registry = ToolRegistry([delete_path], permission_manager=PermissionManager(tmp_path))
 
@@ -5596,11 +5675,13 @@ def test_delete_path_returns_the_canonical_workspace_path(tmp_path):
 def test_model_result_returns_non_json_output_unchanged(tmp_path):
     """Non-JSON plain text tool results return unchanged without raising decode errors."""
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "scratch"),
     )
     raw_output = "Plain text output with path /tmp/dir {"
     output = ToolRegistry._model_result(
-        raw_output, instructions, Tool(lambda: None, result_path_fields=(("result", "path"),))
+        raw_output,
+        instructions,
+        Tool(lambda: None, result_path_fields=(("result", "path"),)),
     )
     assert output == raw_output
 
@@ -5648,11 +5729,12 @@ def test_execution_capability_rejects_an_unbound_plan(tmp_path):
                 actions=frozenset({Action.PROCESS_EXECUTE}),
                 operation_planner=host_plan,
                 execution_authorization=True,
-            )
+            ),
         ],
         permission_manager=permissions,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
 
@@ -5676,8 +5758,8 @@ def test_execution_capability_validates_registration():
                     actions=frozenset({Action.PROCESS_EXECUTE}),
                     operation_planner=lambda args: OperationPlan(arguments=args),
                     execution_authorization=True,
-                )
-            ]
+                ),
+            ],
         )
 
 
@@ -5735,7 +5817,7 @@ def test_execution_capability_guards_renamed_and_second_tools(tmp_path, second_t
     output = registry.call(
         name,
         json.dumps(
-            {"command": "pwd", "cwd": str(tmp_path)} if not second_tool else {"command": "pwd"}
+            {"command": "pwd", "cwd": str(tmp_path)} if not second_tool else {"command": "pwd"},
         ),
     )
 
@@ -5805,7 +5887,7 @@ def test_cancelled_async_callback_settles_nested_work(kind):
                 return work
 
         task = asyncio.create_task(
-            registry.call_async("calculate", "{}", execution_started=execution_started)
+            registry.call_async("calculate", "{}", execution_started=execution_started),
         )
         await started.wait()
         task.cancel()
@@ -5863,7 +5945,7 @@ def test_cancelled_returned_callback_task_settles_nested_owned_work():
             return OwnedToolTask(outer())
 
         task = asyncio.create_task(
-            registry.call_async("calculate", "{}", execution_started=execution_started)
+            registry.call_async("calculate", "{}", execution_started=execution_started),
         )
         await started.wait()
         task.cancel()
@@ -5906,7 +5988,7 @@ def test_async_callback_awaits_all_nested_tasks_before_admission():
             return asyncio.create_task(outer())
 
         task = asyncio.create_task(
-            registry.call_async("calculate", "{}", execution_started=execution_started)
+            registry.call_async("calculate", "{}", execution_started=execution_started),
         )
         await deliver_callbacks()
         assert events == []
@@ -6058,7 +6140,7 @@ def test_foreign_owned_task_is_neither_driven_nor_cancelled(callback):
         if callback:
             with pytest.raises(ProblemException) as caught:
                 asyncio.run(
-                    registry.call_async("calculate", "{}", execution_started=execution_started)
+                    registry.call_async("calculate", "{}", execution_started=execution_started),
                 )
             assert caught.value.problem.code == "tool.loop_mismatch"
         else:
@@ -6101,7 +6183,7 @@ def test_async_callback_resolves_custom_awaitable_before_tool_execution():
     registry = ToolRegistry([calculate])
     try:
         output = asyncio.run(
-            registry.call_async("calculate", "{}", execution_started=execution_started)
+            registry.call_async("calculate", "{}", execution_started=execution_started),
         )
         assert result_value(output) == "done"
         assert events == ["callback", "tool"]
@@ -6142,7 +6224,7 @@ def test_cancelled_custom_callback_cannot_admit_tool():
         registry = ToolRegistry([calculate])
         try:
             task = asyncio.create_task(
-                registry.call_async("calculate", "{}", execution_started=execution_started)
+                registry.call_async("calculate", "{}", execution_started=execution_started),
             )
             await started.wait()
             task.cancel()
@@ -6182,7 +6264,7 @@ def test_cancelled_custom_callback_preserves_borrowed_future():
         registry = ToolRegistry([calculate])
         try:
             task = asyncio.create_task(
-                registry.call_async("calculate", "{}", execution_started=CallbackResult)
+                registry.call_async("calculate", "{}", execution_started=CallbackResult),
             )
             await started.wait()
             task.cancel()
@@ -6235,8 +6317,10 @@ def test_cancelled_worker_does_not_close_returned_borrowed_awaitable(callback):
         try:
             task = asyncio.create_task(
                 registry.call_async(
-                    "calculate", "{}", execution_started=worker if callback else None
-                )
+                    "calculate",
+                    "{}",
+                    execution_started=worker if callback else None,
+                ),
             )
             assert await asyncio.to_thread(started.wait, 5)
             task.cancel()
@@ -6285,7 +6369,7 @@ def test_cancelled_callback_does_not_close_nested_borrowed_awaitable():
         registry = ToolRegistry([calculate])
         try:
             task = asyncio.create_task(
-                registry.call_async("calculate", "{}", execution_started=before)
+                registry.call_async("calculate", "{}", execution_started=before),
             )
             await started.wait()
             task.cancel()
@@ -6335,8 +6419,10 @@ def test_cancelled_custom_wrapper_does_not_start_work(callback, monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(
                 registry.call_async(
-                    "calculate", "{}", execution_started=CustomResult if callback else None
-                )
+                    "calculate",
+                    "{}",
+                    execution_started=CustomResult if callback else None,
+                ),
             )
         assert effects == []
     finally:
@@ -6740,7 +6826,7 @@ def test_cancelled_async_start_callback_preserves_signal_and_reports_failure(out
                     "{}",
                     execution_started=execution_started,
                     cancellation_event=signal,
-                )
+                ),
             )
             await started.wait()
             task.cancel()
@@ -6808,7 +6894,7 @@ def test_cancelled_callback_settles_nested_future_outcomes(outcome, caplog):
         registry = ToolRegistry([calculate])
         try:
             task = asyncio.create_task(
-                registry.call_async("calculate", "{}", execution_started=execution_started)
+                registry.call_async("calculate", "{}", execution_started=execution_started),
             )
             await started.wait()
             task.cancel()
@@ -6866,7 +6952,7 @@ def test_cancelled_callback_worker_preserves_foreign_owned_task():
         """Cancel dispatch while the callback worker is still active."""
         registry = ToolRegistry([calculate])
         task = asyncio.create_task(
-            registry.call_async("calculate", "{}", execution_started=execution_started)
+            registry.call_async("calculate", "{}", execution_started=execution_started),
         )
         try:
             await asyncio.to_thread(entered.wait)
@@ -6912,7 +6998,7 @@ def test_sync_start_callback_returning_coroutine_is_awaited():
     registry = ToolRegistry([calculate])
     try:
         output = asyncio.run(
-            registry.call_async("calculate", "{}", execution_started=execution_started)
+            registry.call_async("calculate", "{}", execution_started=execution_started),
         )
         assert result_value(output) == "done"
         assert events == ["callback", "tool"]
@@ -6957,7 +7043,7 @@ def test_cancelled_callback_worker_settles_owned_work(started):
 
         registry = ToolRegistry([calculate])
         task = asyncio.create_task(
-            registry.call_async("calculate", "{}", execution_started=execution_started)
+            registry.call_async("calculate", "{}", execution_started=execution_started),
         )
         try:
             await asyncio.to_thread(entered.wait)

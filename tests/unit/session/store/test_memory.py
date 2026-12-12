@@ -114,7 +114,7 @@ def test_store_rejects_a_session_handle_rebound_to_different_content():
             "size_bytes": 6,
             "included_bytes": 6,
             "version": second_digest,
-        }
+        },
     )
 
     store.save(Session(messages=[Message(role="user", content="first", context=(first,))]))
@@ -196,8 +196,8 @@ def test_store_rejects_invalid_or_missing_reference_artifacts():
                         truncated=True,
                     ),
                 ),
-            )
-        ]
+            ),
+        ],
     )
     with pytest.raises(ValueError, match="artifact identity"):
         store.save(incomplete)
@@ -232,8 +232,8 @@ def test_store_rejects_contentless_reference_metadata_that_disagrees_with_an_art
                 messages=[
                     Message(role="user", content="capture", context=(source,)),
                     Message(role="user", content="reuse", context=(corrupted,)),
-                ]
-            )
+                ],
+            ),
         )
 
 
@@ -274,7 +274,7 @@ def test_store_load_externalizes_session_owned_legacy_artifacts():
             "handle": None,
             "next_cursor": None,
             "snapshot_content": None,
-        }
+        },
     ]
     legacy = Session.deserialize(json.dumps(payload))
     store._sessions.append(
@@ -287,7 +287,7 @@ def test_store_load_externalizes_session_owned_legacy_artifacts():
             "message_count": 1,
             "session": json.dumps(payload),
             "revision": 1,
-        }
+        },
     )
 
     restored = store.load(legacy.id)

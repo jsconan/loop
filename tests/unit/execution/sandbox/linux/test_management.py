@@ -109,7 +109,7 @@ def boot_recovery(installation, monkeypatch, tmp_path):
                 "ActiveState": "active",
                 "SubState": "active",
                 "ControlGroup": "/" + config.slice_unit.path.name,
-            }
+            },
         ),
     )
 
@@ -184,7 +184,10 @@ def test_boot_recovery_refuses_changed_receipt_before_publishing_units(boot_reco
     ],
 )
 def test_uninstall_checks_unactivated_boot_fragments_before_retiring(
-    installation, monkeypatch, tmp_path, change
+    installation,
+    monkeypatch,
+    tmp_path,
+    change,
 ):
     """Orphaned exact files can be retired only after proving idle kernel and manager state."""
     record, arguments = installation
@@ -244,7 +247,9 @@ def test_uninstall_checks_unactivated_boot_fragments_before_retiring(
     monkeypatch.setattr(linux_management, "_recursive_idle", Mock())
     monkeypatch.setattr(linux_management, "_remove_boot_unit", Mock())
     monkeypatch.setattr(
-        linux_management, "_manager", Mock(return_value="job" if change == "jobs" else "")
+        linux_management,
+        "_manager",
+        Mock(return_value="job" if change == "jobs" else ""),
     )
     monkeypatch.setattr(
         linux_management,
@@ -259,7 +264,7 @@ def test_uninstall_checks_unactivated_boot_fragments_before_retiring(
                 "ActiveState": "active" if change == "tracking" else "inactive",
                 "SubState": "dead",
                 "ControlGroup": "",
-            }
+            },
         ),
     )
     stop = Mock()
@@ -273,7 +278,9 @@ def test_uninstall_checks_unactivated_boot_fragments_before_retiring(
         )
         if change == "removed_units":
             linux_management._manager.assert_called_once_with(
-                linux_host.bind_host_file(tool), ["daemon-reload"], float("inf")
+                linux_host.bind_host_file(tool),
+                ["daemon-reload"],
+                float("inf"),
             )
     else:
         expected = (
@@ -367,7 +374,9 @@ def test_boot_recovery_refuses_drift_before_starting_admission(boot_recovery, mo
         policy.return_value = (303, 404)
     else:
         monkeypatch.setattr(
-            linux_management, "protected_path", lambda path, **kwargs: path / "alias"
+            linux_management,
+            "protected_path",
+            lambda path, **kwargs: path / "alias",
         )
     with pytest.raises(ValueError, match="incomplete|receipt|policy|bindings|aliases"):
         linux_management.recover_boot_generation(record, 50)
@@ -614,7 +623,10 @@ def test_absent_record_refuses_remaining_authority(tmp_path, monkeypatch, case):
     ],
 )
 def test_unrecorded_stage_is_cleaned_from_reviewed_bytes(
-    tmp_path, monkeypatch, logical_admission_sources, case
+    tmp_path,
+    monkeypatch,
+    logical_admission_sources,
+    case,
 ):
     """A pre-record failure removes only exact reviewed stage files and its reservation."""
     from contextlib import nullcontext
@@ -627,7 +639,7 @@ def test_unrecorded_stage_is_cleaned_from_reviewed_bytes(
     reservation = reservations / generation
     reservation.write_text(
         f"{generation}\n{linux_installation._GENERATION_PROFILES}\n"
-        f"{linux_installation._GENERATION_BYTES}\n"
+        f"{linux_installation._GENERATION_BYTES}\n",
     )
     reservation.chmod(0o444)
     for name, data in linux_management.NATIVE_LOCK_SEEDS.items():
@@ -769,7 +781,7 @@ def test_unrecorded_stage_is_cleaned_from_reviewed_bytes(
         (root / ".loop-file-pending").write_bytes(b"hel")
         (root / ".receipt-pending").write_bytes(b"partial")
         (units / f".loop-unit-{generation}-pending").write_bytes(
-            next(iter(config.unit_sources().values())).encode()[:12]
+            next(iter(config.unit_sources().values())).encode()[:12],
         )
         for pending in (*root.glob(".*-pending"), *units.glob(".*-pending")):
             pending.chmod(0o600)
@@ -1033,7 +1045,7 @@ def test_unrecorded_stage_is_cleaned_from_reviewed_bytes(
         entry = policy / "profiles" / "0"
         entry.mkdir()
         (entry / "name").write_text(
-            linux_management.NATIVE_UNIT_PREFIX + "native_" + "b" * 32 + "\n"
+            linux_management.NATIVE_UNIT_PREFIX + "native_" + "b" * 32 + "\n",
         )
         monkeypatch.setattr(linux_management, "_policy_directory", Mock())
     elif case == "current_manager_record":
@@ -1182,7 +1194,9 @@ def test_changed_or_incomplete_authority_never_reconstructed(installation, monke
     ["existing-symlink", "missing-policy", "oversize", "changed-publication", "external-locks"],
 )
 def test_record_publication_refuses_unbound_state_and_supports_external_shared_locks(
-    installation, monkeypatch, change
+    installation,
+    monkeypatch,
+    change,
 ):
     """Use only original policy/catalog authority and refuse ambiguous publication results."""
     record, original = installation
@@ -1251,7 +1265,7 @@ def test_record_publication_refuses_unbound_state_and_supports_external_shared_l
         lambda value: value["artifacts"].update({"/outside": value["artifacts"].pop("helper")}),
         lambda value: value["artifacts"].update({"../helper": value["artifacts"].pop("helper")}),
         lambda value: value["artifacts"].update(
-            {"management.json": value["artifacts"].pop("helper")}
+            {"management.json": value["artifacts"].pop("helper")},
         ),
         lambda value: value["artifacts"].update({"other": value["artifacts"].pop("helper")}),
     ],
@@ -1318,8 +1332,8 @@ def test_record_location_size_ambiguity_and_export_authority(installation, chang
                         "path": str(bound.path),
                         "identity": list(bound.identity),
                         "sha256": bound.digest,
-                    }
-                }
+                    },
+                },
             ),
         )
     with pytest.raises(ValueError):
@@ -1405,7 +1419,10 @@ def test_installation_status_reports_verified_absence_concisely(monkeypatch, tmp
     ],
 )
 def test_installation_status_routes_uncertain_state_to_diagnostics(
-    monkeypatch, tmp_path, generation_error, absence_error
+    monkeypatch,
+    tmp_path,
+    generation_error,
+    absence_error,
 ):
     """Changed authority or unverifiable absence requests details without dumping them."""
     record = tmp_path / "management.json"
@@ -1430,7 +1447,10 @@ def test_installation_status_routes_uncertain_state_to_diagnostics(
 
 @pytest.mark.parametrize("mode", ["enforce", "complain", "unknown-mode"])
 def test_installation_status_lists_bound_files_and_native_settings(
-    installation, monkeypatch, tmp_path, mode
+    installation,
+    monkeypatch,
+    tmp_path,
+    mode,
 ):
     """Status reports the installed generation's files and observed systemd and AppArmor state."""
     record, _ = installation
@@ -1492,7 +1512,7 @@ def test_installation_status_lists_bound_files_and_native_settings(
     (child_profile / "name").write_text("payload_child\n")
     (child_profile / "mode").write_text("enforce\n")
     assert "AppArmor profile inner/payload_child: current" in linux_management.installation_status(
-        details=True
+        details=True,
     )
     (child_profile / "name").write_text("changed/name\n")
     changed = linux_management.installation_status(details=True)
@@ -1566,7 +1586,9 @@ def test_installation_status_uses_retained_partial_generation(tmp_path, monkeypa
         lambda path, **kwargs: path.parent if case == "alias" and path == reservations else path,
     )
     monkeypatch.setattr(
-        linux_management, "generation_status", Mock(side_effect=ValueError("partial"))
+        linux_management,
+        "generation_status",
+        Mock(side_effect=ValueError("partial")),
     )
     monkeypatch.setattr(
         linux_management,
@@ -1681,7 +1703,10 @@ def test_installation_status_reports_unverifiable_paths(monkeypatch, tmp_path, f
     ],
 )
 def test_installation_status_handles_partial_record_inventory(
-    installation, monkeypatch, tmp_path, change
+    installation,
+    monkeypatch,
+    tmp_path,
+    change,
 ):
     """Status reports current paths without trusting malformed record metadata as authority."""
     record, _ = installation
@@ -1724,7 +1749,9 @@ def test_installation_status_handles_partial_record_inventory(
 
 
 def test_installation_status_handles_unavailable_native_settings(
-    installation, monkeypatch, tmp_path
+    installation,
+    monkeypatch,
+    tmp_path,
 ):
     """Settings remain unknown when systemd or AppArmor inspection cannot verify them."""
     record, _ = installation
@@ -1776,7 +1803,7 @@ def composition(installation, monkeypatch, tmp_path):
             "loop_boot.py": b"boot",
             "loop-python": b"reviewed launcher",
             "loop/execution/sandbox/linux/bootstrap.py": b"code",
-        }
+        },
     )
     executables = {"helper", "receiver", "loop_uninstall.py"}
     calls = []
@@ -1791,7 +1818,9 @@ def composition(installation, monkeypatch, tmp_path):
 
         stub = Mock(side_effect=invoke)
         monkeypatch.setattr(
-            linux_installation if name == "retire_generation" else linux_management, name, stub
+            linux_installation if name == "retire_generation" else linux_management,
+            name,
+            stub,
         )
         return stub
 
@@ -1853,7 +1882,7 @@ def composition(installation, monkeypatch, tmp_path):
                     {"": {"bootstrap": b"bootstrap"}, "inner": {"bootstrap": b"inner"}},
                     compiled,
                 )
-            )
+            ),
         ),
     )
     return inputs, calls, authority, stage_mock, publish_mock, activate_mock
@@ -1932,7 +1961,8 @@ def test_boot_state_refuses_untrusted_or_ambiguous_input(composition, change):
         "unknown": "ActiveState=other\nSubState=dead\nJob=\n",
     }
     linux_management._manager.return_value = outputs.get(
-        change, "ActiveState=active\nSubState=exited\nJob=\n"
+        change,
+        "ActiveState=active\nSubState=exited\nJob=\n",
     )
     with pytest.raises(ValueError, match="Boot|boot"):
         linux_management.boot_activation_state(inputs[0].receiver.parent, 50)
@@ -2065,7 +2095,9 @@ def test_uninstall_retires_boot_activation(composition, monkeypatch, tmp_path, c
     (policy / "namespaces" / config.generation).mkdir(parents=True)
     monkeypatch.setattr(linux_management, "_policy_root", lambda: (policy, 1))
     monkeypatch.setattr(
-        linux_management, "read_generation", Mock(return_value=(installed, authority))
+        linux_management,
+        "read_generation",
+        Mock(return_value=(installed, authority)),
     )
     if change in {"bad_unit", "bad_link", "bad_wants", "bad_directory"}:
         with pytest.raises(ValueError, match="Boot"):
@@ -2112,7 +2144,9 @@ def test_composed_installation_incomplete_catalog_refuses_before_native_work(com
     ],
 )
 def test_composed_installation_failure_never_runs_dependent_owner(
-    composition, monkeypatch, boundary
+    composition,
+    monkeypatch,
+    boundary,
 ):
     """Stop on lifecycle failure without cleanup or early admission."""
     inputs, calls, *_ = composition
@@ -2153,7 +2187,9 @@ def test_composed_installation_shared_authority_is_not_cleanup_artifact(composit
 
 @pytest.mark.parametrize("closure_fails", [False, True])
 def test_composed_installation_late_record_loss_closes_admission(
-    composition, monkeypatch, closure_fails
+    composition,
+    monkeypatch,
+    closure_fails,
 ):
     """Late record integrity failure closes admission and preserves both errors if closure fails."""
     inputs, _calls, authority, _stage, _publication, activation = composition
@@ -2174,7 +2210,8 @@ def test_composed_installation_late_record_loss_closes_admission(
     monkeypatch.setattr(linux_management, "drained_generation", drain)
     if closure_fails:
         with pytest.raises(
-            ExceptionGroup, match="validation and admission closure failed"
+            ExceptionGroup,
+            match="validation and admission closure failed",
         ) as caught:
             linux_management.install_generation(*inputs)
         assert isinstance(caught.value.exceptions[0], FileNotFoundError)

@@ -106,7 +106,11 @@ def _read_output_page(
 
 
 def _poll_until_complete(
-    registry: ToolRegistry, interaction: Mock, handle: str, *, wait_seconds: float = 5
+    registry: ToolRegistry,
+    interaction: Mock,
+    handle: str,
+    *,
+    wait_seconds: float = 5,
 ) -> dict:
     """Wait for job completion without coupling the wait to output arrival."""
     for _ in range(10):
@@ -124,7 +128,11 @@ def _poll_until_complete(
 
 
 def _read_complete_output(
-    registry: ToolRegistry, interaction: Mock, handle: str, *, stream: str = "stdout"
+    registry: ToolRegistry,
+    interaction: Mock,
+    handle: str,
+    *,
+    stream: str = "stdout",
 ) -> str:
     """Read the completed stream in byte-cursor pages without a live ring."""
     cursor = None
@@ -226,7 +234,7 @@ def test_native_command_continuation_retains_output_and_session_ownership(native
                 json.dumps({"handle": handle, "stream": "stdout"}),
                 interaction=interaction,
                 instructions_manager=switched,
-            )
+            ),
         )
         assert denied["problem"]["code"] == "command_job.unavailable"
         assert _call(registry, interaction, "inspect_command_jobs")["result"]["jobs"]
@@ -371,10 +379,10 @@ def test_native_async_public_dispatch_retains_job_owner(native_workspace):
                         "command": "printf async; sleep 0.3; printf done",
                         "cwd": str(native_workspace),
                         "wait_seconds": 0,
-                    }
+                    },
                 ),
                 interaction=interaction,
-            )
+            ),
         )
         assert started["ok"], started
         handle = started["result"]["handle"]
@@ -384,7 +392,7 @@ def test_native_async_public_dispatch_retains_job_owner(native_workspace):
                     "poll_command_job",
                     json.dumps({"handle": handle, "wait_seconds": 5}),
                     interaction=interaction,
-                )
+                ),
             )
             assert page["ok"], page
             if page["result"]["status"] == "complete":
@@ -412,7 +420,7 @@ def test_native_terminal_job_accepts_input_and_inner_pty(native_workspace):
             "print('INNER', os.isatty(slave), os.ttyname(slave)); "
             "os.close(master); os.close(slave); print('READY', flush=True); "
             "print('INPUT', input(), flush=True); "
-            "size = os.get_terminal_size(0); print('SIZE', size.lines, size.columns)"
+            "size = os.get_terminal_size(0); print('SIZE', size.lines, size.columns)",
         )
     )
     try:
@@ -797,7 +805,8 @@ def test_native_terminal_keeps_host_signals_files_and_descriptors_separate(nativ
 
 
 def test_native_terminal_host_peer_can_transfer_owned_pty_descriptor(
-    native_workspace, local_socket_parent
+    native_workspace,
+    local_socket_parent,
 ):
     """An unsandboxed host peer can deliberately delegate its owned PTY descriptor."""
     registry, interaction, _sessions = _registry(native_workspace, terminal=True)

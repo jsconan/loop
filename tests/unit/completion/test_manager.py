@@ -131,7 +131,7 @@ def test_manager_alphabetizes_browsing_and_equally_relevant_matches():
                 CompletionMatch("a", "a", "/"),
                 (CompletionValue("zebra"), CompletionValue("alpha")),
             ),
-        )
+        ),
     )
 
     assert [result.text for result in complete(browsing)] == ["/alpha", "/Beta", "/zebra"]
@@ -157,7 +157,7 @@ def test_manager_isolates_inactive_and_failed_adapters_and_filters_nonmatches():
             StaticAdapter(None),
             StaticAdapter(None, error=RuntimeError("unavailable")),
             StaticAdapter(match, (CompletionValue("miss"), CompletionValue("hit"))),
-        )
+        ),
     )
 
     assert [result.text for result in complete(manager)] == ["hit"]

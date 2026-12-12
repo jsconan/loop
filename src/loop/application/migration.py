@@ -67,7 +67,8 @@ class ApplicationMigration:
             return
 
         SQLiteSessionStore(
-            self._workspace_paths.sessions, workspace_id=self._workspace.id
+            self._workspace_paths.sessions,
+            workspace_id=self._workspace.id,
         ).import_legacy(sources[0])
         self._copy_policy()
         telemetry_source = self._legacy_root / constants.TELEMETRY_DATABASE_FILENAME

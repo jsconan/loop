@@ -92,7 +92,12 @@ def test_loader_authenticates_and_removes_import_snapshot(reviewed):
     """Load only authenticated runtime modules and remove temporary imports."""
     assert module.main() == 0
     reviewed[3].assert_called_once_with(
-        "install", "generation", 1000, 1000, "", {"nested/file.py": b"code"}
+        "install",
+        "generation",
+        1000,
+        1000,
+        "",
+        {"nested/file.py": b"code"},
     )
     assert not Path(module.sys.path[0]).exists()
 
@@ -134,7 +139,10 @@ def test_loader_authenticates_receiver_python_as_data(reviewed, change, capsys):
 
 @pytest.mark.parametrize("refused", [False, True])
 def test_loader_applies_fixed_modes_only_to_the_reviewed_operation(
-    reviewed, tmp_path, capsys, refused
+    reviewed,
+    tmp_path,
+    capsys,
+    refused,
 ):
     """Keep imports private, publish traversable policy and restore the caller's mask on exit."""
 

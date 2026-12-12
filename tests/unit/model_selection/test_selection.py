@@ -86,8 +86,8 @@ def test_selection_does_not_reuse_capacity_after_a_failed_model_lookup():
             side_effect=[
                 8192,
                 BackendConnectionError("lookup failed", provider="test", operation="list_models"),
-            ]
-        )
+            ],
+        ),
     )
     selection = ModelSelection(active_backend, SessionManager())
     assert selection.context_window == 8192
@@ -190,8 +190,8 @@ def test_selection_does_not_cache_empty_or_failed_model_catalogs():
                 [],
                 BackendConnectionError("offline", provider="test", operation="list"),
                 [],
-            ]
-        )
+            ],
+        ),
     )
     selection = ModelSelection(active_backend, SessionManager())
 
@@ -494,10 +494,11 @@ def test_async_fallback_retries_the_unavailable_choice_after_confirmation():
     assert result is True
     interaction.warning.assert_called_once_with(
         "Model 'unavailable' was already unavailable; the same failure is likely to re-occur "
-        "unless the backend is updated."
+        "unless the backend is updated.",
     )
     interaction.confirm_async.assert_awaited_once_with(
-        "Continue with this model, or select a different one?", default=True
+        "Continue with this model, or select a different one?",
+        default=True,
     )
     assert selection.selected == "unavailable"
 
@@ -562,7 +563,7 @@ def test_async_fallback_reprompts_when_the_user_declines_the_same_model():
     """Declining the unavailable model keeps the recovery loop open for another choice."""
     active_backend = backend(
         get_models_async=AsyncMock(
-            return_value=[ModelInfo(id="unavailable"), ModelInfo(id="replacement")]
+            return_value=[ModelInfo(id="unavailable"), ModelInfo(id="replacement")],
         ),
         get_context_window_async=AsyncMock(return_value=2048),
     )
@@ -576,7 +577,8 @@ def test_async_fallback_reprompts_when_the_user_declines_the_same_model():
     assert result is True
     assert interaction.prompt_async.await_count == 2
     interaction.confirm_async.assert_awaited_once_with(
-        "Continue with this model, or select a different one?", default=True
+        "Continue with this model, or select a different one?",
+        default=True,
     )
     assert selection.selected == "replacement"
 
@@ -602,13 +604,14 @@ def test_async_fallback_handles_cancel_empty_and_listing_failure():
     interaction = MagicMock(spec=ConsoleInteraction)
     interaction.prompt_async = AsyncMock(return_value=False)
     empty_selection = ModelSelection(
-        backend(get_models_async=AsyncMock(return_value=[])), SessionManager()
+        backend(get_models_async=AsyncMock(return_value=[])),
+        SessionManager(),
     )
     failed_selection = ModelSelection(
         backend(
             get_models_async=AsyncMock(
-                side_effect=BackendConnectionError("offline", provider="test", operation="list")
-            )
+                side_effect=BackendConnectionError("offline", provider="test", operation="list"),
+            ),
         ),
         SessionManager(),
     )

@@ -39,7 +39,10 @@ class WatcherExit(BaseException):
     ],
 )
 def test_disconnect_guard_exits_receiver_on_hangup_or_ambiguous_event(
-    monkeypatch, events, status, control_connection
+    monkeypatch,
+    events,
+    status,
+    control_connection,
 ):
     """A disconnected or ambiguous client ends the systemd-owned receiver."""
     poller = Mock()
@@ -71,7 +74,8 @@ def test_disconnect_guard_exits_receiver_on_hangup_or_ambiguous_event(
 
 
 @pytest.mark.parametrize(
-    "error", [OSError("poll failed"), ValueError("bad socket"), RuntimeError("watcher failed")]
+    "error",
+    [OSError("poll failed"), ValueError("bad socket"), RuntimeError("watcher failed")],
 )
 def test_disconnect_guard_exits_on_watcher_failure(monkeypatch, error, control_connection):
     """Losing the disconnect observer cannot leave the receiver running unguarded."""
@@ -91,7 +95,8 @@ def test_disconnect_guard_exits_on_watcher_failure(monkeypatch, error, control_c
 
 
 def test_disconnect_guard_wakes_without_consuming_the_client_socket(
-    monkeypatch, control_connection
+    monkeypatch,
+    control_connection,
 ):
     """A local teardown notice stops polling without triggering receiver termination."""
     poller = Mock()
@@ -232,7 +237,10 @@ def test_disconnect_guard_leaves_control_after_spawn_handoff(monkeypatch, contro
 @pytest.mark.parametrize("with_data", [False, True])
 @pytest.mark.parametrize("spawn_returned", [False, True])
 def test_disconnect_guard_distinguishes_half_close_from_queued_control(
-    monkeypatch, with_data, spawn_returned, control_connection
+    monkeypatch,
+    with_data,
+    spawn_returned,
+    control_connection,
 ):
     """An empty half-close is benign; queued bytes retain the stalled-spawn grace."""
     half_close = getattr(select, "POLLRDHUP", 0x2000)
@@ -437,7 +445,9 @@ def test_supervise_payload_bounds_even_a_nonconforming_kernel_stream(scope, monk
 
 @pytest.mark.parametrize("event", ["idle", "disconnect", "error", "value", "live", "empty", "wake"])
 def test_supervise_payload_watches_full_disconnect_and_refuses_observation_loss(
-    scope, monkeypatch, event
+    scope,
+    monkeypatch,
+    event,
 ):
     """A full socket hangup cancels only the owned launcher; watcher failures refuse success."""
     target = []
@@ -464,7 +474,7 @@ def test_supervise_payload_watches_full_disconnect_and_refuses_observation_loss(
         scope.supervise.side_effect = lambda *args, **kwargs: ProcessCapture(
             ProcessCaptureStatus.CANCELLED
             if kwargs["cancel_event"].is_set()
-            else ProcessCaptureStatus.COMPLETED
+            else ProcessCaptureStatus.COMPLETED,
         )
     if event != "idle":
         if event == "empty":
@@ -512,7 +522,7 @@ def test_supervise_payload_cancels_on_bound_control_and_confirms_cleanup(scope, 
     scope.supervise.side_effect = lambda *args, **kwargs: ProcessCapture(
         ProcessCaptureStatus.CANCELLED
         if kwargs["cancel_event"].is_set()
-        else ProcessCaptureStatus.COMPLETED
+        else ProcessCaptureStatus.COMPLETED,
     )
 
     result = linux_supervision.supervise_payload(scope.process, scope.config, 50, connection=0)
@@ -524,11 +534,14 @@ def test_supervise_payload_cancels_on_bound_control_and_confirms_cleanup(scope, 
 
 @pytest.mark.parametrize("status", [ProcessCaptureStatus.COMPLETED, ProcessCaptureStatus.TIMED_OUT])
 def test_supervise_payload_preserves_result_when_cancellation_arrives_after_capture(
-    scope, monkeypatch, status
+    scope,
+    monkeypatch,
+    status,
 ):
     """A control arriving after capture cannot replace the already determined outcome."""
     scope.capture = ProcessCapture(
-        status, exit_code=17 if status is ProcessCaptureStatus.COMPLETED else None
+        status,
+        exit_code=17 if status is ProcessCaptureStatus.COMPLETED else None,
     )
     thread = Mock()
     thread.is_alive.return_value = False
@@ -558,7 +571,7 @@ def test_supervise_payload_treats_request_half_close_as_normal(scope, monkeypatc
                 stopped,
                 Mock(is_set=Mock(return_value=False)),
                 Mock(is_set=Mock(return_value=False)),
-            ]
+            ],
         ),
     )
 
@@ -642,7 +655,11 @@ def test_supervise_payload_applies_bounded_terminal_frames(scope, monkeypatch):
     monkeypatch.setattr(linux_supervision.threading, "Thread", create)
     assert (
         linux_supervision.supervise_payload(
-            scope.process, scope.config, 50, connection=0, terminal_master=9
+            scope.process,
+            scope.config,
+            50,
+            connection=0,
+            terminal_master=9,
         )
         is scope.capture
     )
@@ -652,7 +669,9 @@ def test_supervise_payload_applies_bounded_terminal_frames(scope, monkeypatch):
         (9, b"\x03"),
     ]
     resize.assert_called_once_with(
-        9, linux_supervision.termios.TIOCSWINSZ, b"%\x00[\x00\x00\x00\x00\x00"
+        9,
+        linux_supervision.termios.TIOCSWINSZ,
+        b"%\x00[\x00\x00\x00\x00\x00",
     )
     assert callable(scope.supervise.call_args.kwargs["reader"])
 
@@ -742,12 +761,20 @@ def test_terminal_input_bounds_progress_and_backpressure(scope, monkeypatch, mod
     if mode in {"zero", "timeout"}:
         with pytest.raises(OSError, match="cancellation authority"):
             linux_supervision.supervise_payload(
-                scope.process, scope.config, 50, connection=0, terminal_master=9
+                scope.process,
+                scope.config,
+                50,
+                connection=0,
+                terminal_master=9,
             )
     else:
         assert (
             linux_supervision.supervise_payload(
-                scope.process, scope.config, 50, connection=0, terminal_master=9
+                scope.process,
+                scope.config,
+                50,
+                connection=0,
+                terminal_master=9,
             )
             is scope.capture
         )
@@ -828,7 +855,11 @@ def test_supervise_payload_mediates_exact_control_frames(scope, monkeypatch, con
     else:
         with pytest.raises(OSError, match="cancellation authority"):
             linux_supervision.supervise_payload(
-                scope.process, scope.config, 50, connection=0, mediator=mediator
+                scope.process,
+                scope.config,
+                50,
+                connection=0,
+                mediator=mediator,
             )
         if control == b"R":
             written.assert_called_once_with(0, b"A" + revision + b"0")
@@ -858,14 +889,22 @@ def test_supervise_payload_expires_missing_mediator_authority(scope, monkeypatch
     if confirmed:
         assert (
             linux_supervision.supervise_payload(
-                scope.process, scope.config, 50, connection=0, mediator=mediator
+                scope.process,
+                scope.config,
+                50,
+                connection=0,
+                mediator=mediator,
             )
             is scope.capture
         )
     else:
         with pytest.raises(OSError, match="cancellation authority"):
             linux_supervision.supervise_payload(
-                scope.process, scope.config, 50, connection=0, mediator=mediator
+                scope.process,
+                scope.config,
+                50,
+                connection=0,
+                mediator=mediator,
             )
     mediator.close.assert_called_once()
     poller.poll.assert_not_called()

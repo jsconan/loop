@@ -6,18 +6,26 @@ Use Python 3.14 or later to develop Loop and run its tests. Install the locked d
 uv sync --locked --no-install-project
 ```
 
-Run the test suite and linters:
+Run the test suites:
 
 ```bash
 make test
 make test-integration
 make test-native
-UV_NO_SYNC=1 make check
 ```
 
 `make test` runs architecture checks and the portable unit suite. `make test-unit` runs the unit suite on its own. Both require 100% unit statement and branch coverage. Ordinary integration skips cases when their platform or optional prerequisites are unavailable. `make test-native` requires the selected native workflows to run and pass on a prepared host. `make test-all` runs the strict portable checks and ordinary integration. Use the isolated launcher for focused runs and pass pytest options as command-line arguments. See [test organization, execution and isolation](../tests/README.md#running-tests).
 
-`make check` runs Ruff lint and formatting checks and checks diff whitespace. Run `UV_NO_SYNC=1 make format` to apply Ruff formatting using the prepared test environment.
+## Formatting and linting
+
+Use the prepared test environment to format and check the checkout:
+
+```bash
+UV_NO_SYNC=1 make format
+UV_NO_SYNC=1 make check
+```
+
+`make format` applies Ruff's trailing-comma fixes between formatting passes so multiline Python signatures and calls use the configured layout in source and tests. `make check` runs Ruff lint and formatting checks and checks diff whitespace.
 
 ## macOS native integration
 

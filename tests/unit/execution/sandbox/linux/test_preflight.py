@@ -144,7 +144,8 @@ def test_attest_units_rejects_invalid_expectations(preflight, change):
 
 
 @pytest.mark.parametrize(
-    "output", ["garbage", "Id=loop.socket\nId=loop.socket", "LoadState=not-found"]
+    "output",
+    ["garbage", "Id=loop.socket\nId=loop.socket", "LoadState=not-found"],
 )
 def test_attest_units_rejects_ambiguous_or_drifted_manager_output(preflight, output):
     """Missing, duplicate and malformed manager properties fail closed."""
@@ -195,7 +196,8 @@ def test_attest_units_reports_only_fixed_mismatched_property_names(preflight, ex
 
 
 @pytest.mark.parametrize(
-    "change", ["status", "exit", "stderr", "stdout_discarded", "stderr_discarded"]
+    "change",
+    ["status", "exit", "stderr", "stdout_discarded", "stderr_discarded"],
 )
 def test_attest_units_refuses_failed_or_unbounded_manager_operation(preflight, change):
     """Manager failure, timeout, diagnostics and truncated output cannot attest loaded authority."""

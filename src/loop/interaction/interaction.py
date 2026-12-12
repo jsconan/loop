@@ -491,7 +491,7 @@ def require_async_interaction(
                     f"The {operation} operation requires an interaction with asynchronous input."
                 ),
                 operation=operation,
-            )
+            ),
         )
     return cast(AsyncInteractionInput, interaction)
 
@@ -573,6 +573,9 @@ async def prompt_recovery_async(
     """
     choices, index = _recovery_options(continue_label, reset_label)
     choice = await require_async_interaction(interaction, operation).prompt_async(
-        question, exit_commands=(), choices=choices, index=index
+        question,
+        exit_commands=(),
+        choices=choices,
+        index=index,
     )
     return _recovery_choice(choice, choices)

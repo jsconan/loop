@@ -91,7 +91,8 @@ def test_missing_policy_allows_tools_and_preserves_existing_backups(tmp_path, ba
     if backup:
         paths.user_permissions.parent.mkdir(parents=True)
         paths.user_permissions.with_name(paths.user_permissions.name + ".bak").write_text(
-            "version: 1\nrules: []\n", encoding="utf-8"
+            "version: 1\nrules: []\n",
+            encoding="utf-8",
         )
     manager = PermissionManager(
         root,
@@ -113,14 +114,14 @@ def test_missing_policy_allows_tools_and_preserves_existing_backups(tmp_path, ba
             registry.call(
                 "list_folder",
                 json.dumps({"path": str(root), "entry_type": "folders", "recursive": False}),
-            )
+            ),
         )
         assert result["ok"] is True
         assert paths.user_permissions.is_file()
         assert paths.for_workspace(workspace.id, root).permissions.is_file()
         if backup:
             assert paths.user_permissions.with_name(
-                paths.user_permissions.name + ".bak"
+                paths.user_permissions.name + ".bak",
             ).read_text() == ("version: 1\nrules: []\n")
     finally:
         registry.close()
@@ -177,7 +178,7 @@ def test_marked_previous_policy_migrates_before_public_tool_dispatch(tmp_path, v
             registry.call(
                 "list_folder",
                 json.dumps({"path": str(root), "entry_type": "folders", "recursive": False}),
-            )
+            ),
         )
         assert result["ok"] is True
         saved = load_yaml(policy_path.read_text(encoding="utf-8"))
@@ -189,7 +190,7 @@ def test_marked_previous_policy_migrates_before_public_tool_dispatch(tmp_path, v
         )
         assert (
             policy_path.with_name(
-                f"{policy_path.name}.{generation}.schema-v{version}.bak"
+                f"{policy_path.name}.{generation}.schema-v{version}.bak",
             ).read_bytes()
             == original
         )

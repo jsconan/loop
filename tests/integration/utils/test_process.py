@@ -94,7 +94,7 @@ def detached_pipe_processes():
             cleanup.enter_context(process.stderr)
         write_pipe.close()
         process.stdout = cleanup.enter_context(
-            io.TextIOWrapper(io.BufferedReader(read_pipe), encoding="utf-8")
+            io.TextIOWrapper(io.BufferedReader(read_pipe), encoding="utf-8"),
         )
         yield process, writer, wake_write
 
@@ -141,7 +141,10 @@ def test_supervise_process_streams_after_native_capture_limit(process_clock):
     observed = []
 
     capture = supervise_process(
-        process, 110.0, stdout_limit=3, output_observer=lambda stream, chunk: observed.append(chunk)
+        process,
+        110.0,
+        stdout_limit=3,
+        output_observer=lambda stream, chunk: observed.append(chunk),
     )
 
     assert capture.status is ProcessCaptureStatus.COMPLETED

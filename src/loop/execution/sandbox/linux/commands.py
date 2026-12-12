@@ -19,7 +19,7 @@ def _failure_lines(error: Exception) -> tuple[str, ...]:
     """Return each distinct owner failure as one bounded line."""
     if isinstance(error, ExceptionGroup):
         return tuple(
-            dict.fromkeys(line for cause in error.exceptions for line in _failure_lines(cause))
+            dict.fromkeys(line for cause in error.exceptions for line in _failure_lines(cause)),
         )
     lines = str(error).splitlines()
     return ((lines[0].strip()[:160] if lines else "") or "Native management failed.",)
@@ -69,10 +69,11 @@ class LinuxSandboxCommands:
                         "status": CommandCompletion(
                             values=(
                                 CompletionValue(
-                                    "details=true", "Show the full installation diagnostics."
+                                    "details=true",
+                                    "Show the full installation diagnostics.",
                                 ),
-                            )
-                        )
+                            ),
+                        ),
                     },
                 ),
             ),
@@ -130,7 +131,9 @@ class LinuxSandboxCommands:
             )
             setup_approved = setup_approved or approved is True
             telemetry_audit(
-                "sandbox.management.decided", action=operation, approved=approved is True
+                "sandbox.management.decided",
+                action=operation,
+                approved=approved is True,
             )
             return approved is True
 
@@ -164,7 +167,8 @@ class LinuxSandboxCommands:
                     for operation in ("uninstall", "install"):
                         try:
                             completed = manage(
-                                operation, replacement if operation == "install" else None
+                                operation,
+                                replacement if operation == "install" else None,
                             )
                         except (ValueError, OSError, ExceptionGroup) as error:
                             outcomes.extend(
@@ -175,13 +179,15 @@ class LinuxSandboxCommands:
                             completed = False
                             break
                         outcomes.append(
-                            f"{operation.capitalize()}: {'completed' if completed else 'declined'}"
+                            f"{operation.capitalize()}: {'completed' if completed else 'declined'}",
                         )
                         if not completed:
                             break
                     if failure is not None and not completed:
                         telemetry_audit(
-                            "sandbox.management.finished", action="reinstall", success=False
+                            "sandbox.management.finished",
+                            action="reinstall",
+                            success=False,
                         )
                         raise ProblemException(
                             Problem(
@@ -190,7 +196,7 @@ class LinuxSandboxCommands:
                                 detail="\n".join((*outcomes, installation_status())),
                                 severity="error",
                                 operation="sandbox.reinstall",
-                            )
+                            ),
                         ) from failure
                     if not completed:
                         context.interaction.info("\n".join((*outcomes, installation_status())))
@@ -214,11 +220,11 @@ class LinuxSandboxCommands:
                                 for reason in _failure_lines(error)
                             ),
                             installation_status(),
-                        )
+                        ),
                     ),
                     severity="error",
                     operation=f"sandbox.{action}",
-                )
+                ),
             ) from error
         if completed:
             telemetry_audit("sandbox.management.finished", action=action, success=True)

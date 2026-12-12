@@ -43,7 +43,9 @@ def _receive_request(entry: Path):
 
 
 def _execute_request(
-    payload: bytes, connection: socket.socket, generation: object
+    payload: bytes,
+    connection: socket.socket,
+    generation: object,
 ) -> tuple[object, object]:
     """Restore an admitted request and retain its authenticated timeout result."""
     from loop.execution.sandbox.contracts import (

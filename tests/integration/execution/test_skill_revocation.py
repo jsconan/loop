@@ -87,11 +87,14 @@ def test_skill_changes_during_command_approval(tmp_path, asynchronous, change):
                     arguments,
                     interaction=interaction,
                     instructions_manager=instructions,
-                )
+                ),
             )
         else:
             output = registry.call(
-                "run_command", arguments, interaction=interaction, instructions_manager=instructions
+                "run_command",
+                arguments,
+                interaction=interaction,
+                instructions_manager=instructions,
             )
         result = json.loads(output)
         assert "Allow this command?" in prompt_messages, result
@@ -111,7 +114,10 @@ def test_skill_changes_during_command_approval(tmp_path, asynchronous, change):
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("changed_body", [False, True])
 def test_discovered_skill_refresh_during_command_approval(
-    tmp_path, monkeypatch, asynchronous, changed_body
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+    changed_body,
 ):
     """Approval survives an unchanged refresh but rejects changed skill instructions."""
     workspace = tmp_path / "workspace"
@@ -126,14 +132,15 @@ def test_discovered_skill_refresh_during_command_approval(
     location.write_text(original)
     (skill_root / "data").write_text("fixture")
     monkeypatch.setattr(
-        "loop.instructions.skill_manager.get_skill_directories", lambda *_args: [catalog]
+        "loop.instructions.skill_manager.get_skill_directories",
+        lambda *_args: [catalog],
     )
     sessions = SessionManager()
     permissions = PermissionManager(workspace)
     permissions.bind_temporary_directory(sessions.temporary_directory)
     instructions = InstructionsManager.discover(workspace)
     instructions.set_runtime_environment(
-        RuntimeEnvironment(workspace, sessions.temporary_directory)
+        RuntimeEnvironment(workspace, sessions.temporary_directory),
     )
     instructions.activate_skill("guide")
     initial_manager = instructions.skill_manager
@@ -178,11 +185,14 @@ def test_discovered_skill_refresh_during_command_approval(
                     arguments,
                     interaction=interaction,
                     instructions_manager=instructions,
-                )
+                ),
             )
         else:
             output = registry.call(
-                "run_command", arguments, interaction=interaction, instructions_manager=instructions
+                "run_command",
+                arguments,
+                interaction=interaction,
+                instructions_manager=instructions,
             )
         result = json.loads(output)
         assert "Allow this command?" in prompts, result

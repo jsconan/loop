@@ -133,7 +133,8 @@ def test_host_runtime_signature_rejects_replaced_bound_directories(tmp_path, kin
 
 
 @pytest.mark.parametrize(
-    "scope", ["workspace", "cwd", "read", "write", "path", "read_alias_parent"]
+    "scope",
+    ["workspace", "cwd", "read", "write", "path", "read_alias_parent"],
 )
 def test_host_runtime_signature_binds_authorized_directory_identity(tmp_path, scope):
     """An authorized directory remains bound to its original identity."""

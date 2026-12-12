@@ -39,7 +39,10 @@ def make_backend(run):
 @pytest.mark.parametrize("shared", ["service", "permissions", "instructions"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_shared_authority_prevents_recomposition_until_job_settles(
-    tmp_path, monkeypatch, shared, asynchronous
+    tmp_path,
+    monkeypatch,
+    shared,
+    asynchronous,
 ):
     """Shared objects stay bound while a sync or async detached job owns them."""
     entered, release, settled = Event(), Event(), Event()
@@ -63,7 +66,7 @@ def test_shared_authority_prevents_recomposition_until_job_settles(
     first_permissions = PermissionManager(tmp_path, yolo=True)
     first_permissions.bind_temporary_directory(first_session.temporary_directory)
     first_instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, first_session.temporary_directory)
+        runtime_environment=RuntimeEnvironment(tmp_path, first_session.temporary_directory),
     )
     first_service = CommandExecutionService(make_backend(run), Mock())
     first = ToolRegistry(
@@ -90,12 +93,12 @@ def test_shared_authority_prevents_recomposition_until_job_settles(
         if asynchronous:
             result = json.loads(
                 asyncio.run(
-                    first.call_async("run_command", args, instructions_manager=first_instructions)
-                )
+                    first.call_async("run_command", args, instructions_manager=first_instructions),
+                ),
             )
         else:
             result = json.loads(
-                first.call("run_command", args, instructions_manager=first_instructions)
+                first.call("run_command", args, instructions_manager=first_instructions),
             )
         assert result["ok"], result
         assert entered.wait(5)
@@ -104,7 +107,7 @@ def test_shared_authority_prevents_recomposition_until_job_settles(
                 "cancel_command_job",
                 json.dumps({"handle": result["result"]["handle"]}),
                 instructions_manager=first_instructions,
-            )
+            ),
         )
         assert cancelled["ok"] and cancelled["result"]["cancel_requested"]
         assert not settled.is_set()
@@ -154,7 +157,7 @@ def test_command_keeps_planned_roots_when_working_directory_changes(tmp_path, as
     permissions = PermissionManager(workspace, yolo=True)
     permissions.bind_temporary_directory(sessions.temporary_directory)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(workspace, sessions.temporary_directory)
+        runtime_environment=RuntimeEnvironment(workspace, sessions.temporary_directory),
     )
     seen = []
 
@@ -189,8 +192,8 @@ def test_command_keeps_planned_roots_when_working_directory_changes(tmp_path, as
                         args,
                         instructions_manager=instructions,
                         execution_started=change_directory_async,
-                    )
-                )
+                    ),
+                ),
             )
         else:
             result = json.loads(
@@ -199,7 +202,7 @@ def test_command_keeps_planned_roots_when_working_directory_changes(tmp_path, as
                     args,
                     instructions_manager=instructions,
                     execution_started=change_directory,
-                )
+                ),
             )
         assert result["ok"], result
         assert len(seen) == 1
@@ -218,7 +221,7 @@ def test_stale_permission_scratch_rejects_command_before_native_launch(tmp_path,
     permissions = PermissionManager(tmp_path, yolo=True)
     permissions.bind_temporary_directory(first.temporary_directory)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, first.temporary_directory)
+        runtime_environment=RuntimeEnvironment(tmp_path, first.temporary_directory),
     )
     backend = make_backend(lambda _request, **_kwargs: None)
     registry = ToolRegistry(
@@ -233,12 +236,12 @@ def test_stale_permission_scratch_rejects_command_before_native_launch(tmp_path,
         if asynchronous:
             result = json.loads(
                 asyncio.run(
-                    registry.call_async("run_command", args, instructions_manager=instructions)
-                )
+                    registry.call_async("run_command", args, instructions_manager=instructions),
+                ),
             )
         else:
             result = json.loads(
-                registry.call("run_command", args, instructions_manager=instructions)
+                registry.call("run_command", args, instructions_manager=instructions),
             )
         assert not result["ok"]
         assert result["problem"]["code"] == "command_job.unavailable"

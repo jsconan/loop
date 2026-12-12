@@ -47,10 +47,13 @@ def test_watchdog_ignores_disabled_empty_and_already_reported_patterns():
 
 
 @pytest.mark.parametrize(
-    ("answer", "reasoning", "expected"), [("ok", "think", None), ("yes", "", 8)]
+    ("answer", "reasoning", "expected"),
+    [("ok", "think", None), ("yes", "", 8)],
 )
 def test_watchdog_counts_terminal_text_without_double_counting_streamed_deltas(
-    answer, reasoning, expected
+    answer,
+    reasoning,
+    expected,
 ):
     """Count a final answer alongside streamed reasoning while charging each channel once."""
     watchdog = GenerationWatchdog(None, 7, 0, 0, 3)

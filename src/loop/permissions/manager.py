@@ -197,7 +197,7 @@ _TRUSTED_POLICY_ERRORS = frozenset(
         "Policy document must not be empty.",
         "Marked policy fields are incomplete.",
         "Marked policy limits or provenance are incomplete.",
-    }
+    },
 )
 _ASYNC_POLICY_ATTEMPTS = 3
 _POLICY_LOCK_POLL_SECONDS = 0.01
@@ -222,7 +222,7 @@ def _retain_cancellation(
         return later
     if not owned_failure:
         current.add_note(
-            f"An additional cancellation was observed during permission {interruption}."
+            f"An additional cancellation was observed during permission {interruption}.",
         )
         return current
     notes = getattr(later, "__notes__", ())
@@ -489,7 +489,7 @@ class PermissionManager:
                 raise ValueError("Artifact staging must be beneath protected application storage.")
         with ExitStack() as storage:
             self._temporary_directory = tempfile.TemporaryDirectory(
-                prefix=constants.TEMPORARY_DIRECTORY_PREFIX
+                prefix=constants.TEMPORARY_DIRECTORY_PREFIX,
             )
             storage.callback(self._temporary_directory.cleanup)
             self._temporary_path = Path(self._temporary_directory.name).resolve()
@@ -539,7 +539,7 @@ class PermissionManager:
             ):
                 raise ValueError(
                     "Durable policy namespaces require workspace and user paths and identities, "
-                    "without an injected configuration."
+                    "without an injected configuration.",
                 )
             self._audit_store = (
                 SQLitePermissionAudit(audit_path) if audit_path is not None else None
@@ -582,7 +582,7 @@ class PermissionManager:
                 self._load_configuration()
             elif self._configuration_path is not None:
                 self._workspace_storage_revision = self._read_storage_revision(
-                    self._configuration_path
+                    self._configuration_path,
                 )
             self._user_configuration = UserPermissionConfiguration()
             self._load_user_configuration()
@@ -844,7 +844,9 @@ class PermissionManager:
                     self._yolo_generation += 1
                     self._policy_revision += 1
                     telemetry_audit(
-                        "permission.yolo_changed", enabled=False, source="rollback_uncertain"
+                        "permission.yolo_changed",
+                        enabled=False,
+                        source="rollback_uncertain",
                     )
 
         with self._policy_lock:
@@ -907,7 +909,7 @@ class PermissionManager:
             previous = self._managed_policy
             if previous is not None and current is None:
                 raise ManagedPolicyError(
-                    "Administrator policy installation disappeared during this process."
+                    "Administrator policy installation disappeared during this process.",
                 )
             if (
                 previous is not None
@@ -919,7 +921,7 @@ class PermissionManager:
                 )
             ):
                 raise ManagedPolicyError(
-                    "Administrator policy replacement needs a higher revision."
+                    "Administrator policy replacement needs a higher revision.",
                 )
             self._managed_policy = current
             self._managed_error = None
@@ -999,7 +1001,8 @@ class PermissionManager:
             if outer:
                 self._egress_updating = True
                 pauses = _settle_egress_leases(
-                    tuple(self._egress_revokers), lambda lease: lease.pause()
+                    tuple(self._egress_revokers),
+                    lambda lease: lease.pause(),
                 )
                 if not all(pauses):
                     self._revoke_egress_leases(self._policy_revision + 1)
@@ -1021,7 +1024,8 @@ class PermissionManager:
                         confirmations = self._revoke_egress_leases(self._policy_revision)
                     else:
                         confirmations = _settle_egress_leases(
-                            tuple(self._egress_revokers), lambda lease: lease.resume()
+                            tuple(self._egress_revokers),
+                            lambda lease: lease.resume(),
                         )
                     if not all(confirmations):
                         raise OSError("Mediated egress policy transition is uncertain.")
@@ -1029,7 +1033,8 @@ class PermissionManager:
                 self._policy_update_depth -= 1
                 if outer:
                     self._cancel_tightened_sandbox_attempts(
-                        prior_path_rules, prior_option_revisions
+                        prior_path_rules,
+                        prior_option_revisions,
                     )
                     self._egress_updating = False
 
@@ -1084,7 +1089,7 @@ class PermissionManager:
             {
                 path: SandboxPathAccess.DENY if access is None else access
                 for path, access in changes.items()
-            }
+            },
         )
         with self.policy_update():
             layer = self._sandbox_path_layer(scope)
@@ -1100,7 +1105,7 @@ class PermissionManager:
                             self._workspace_root is None
                             or not file.is_relative_to(self._workspace_root)
                             or self.protected_sandbox_paths().protects_write_file(
-                                file.relative_to(self._workspace_root)
+                                file.relative_to(self._workspace_root),
                             )
                             or self._is_protected_path(path, mutation=True)
                         ):
@@ -1118,13 +1123,14 @@ class PermissionManager:
                             )
                         ):
                             raise ValueError(
-                                "A sandbox path grant requires a public real directory."
+                                "A sandbox path grant requires a public real directory.",
                             )
                     updated[path] = access
             if updated == previous:
                 return False
             candidate = layer.model_copy(
-                update={"sandbox_paths": validator.validate_python(updated)}, deep=True
+                update={"sandbox_paths": validator.validate_python(updated)},
+                deep=True,
             )
             if isinstance(candidate, PermissionConfiguration):
                 self._replace_configuration(candidate)
@@ -1153,10 +1159,12 @@ class PermissionManager:
             if self._configuration.workspace_command_writes == enabled:
                 return
             self._replace_configuration(
-                self._configuration.model_copy(update={"workspace_command_writes": enabled})
+                self._configuration.model_copy(update={"workspace_command_writes": enabled}),
             )
         self._audit_policy_change(
-            "permission.workspace_command_writes_changed", PolicyScope.WORKSPACE, enabled=enabled
+            "permission.workspace_command_writes_changed",
+            PolicyScope.WORKSPACE,
+            enabled=enabled,
         )
 
     def set_sandbox_option(self, name: str, enabled: bool) -> None:
@@ -1195,8 +1203,8 @@ class PermissionManager:
                         "backend_options": tuple(sorted(options)),
                         "command_backend_options": bindings,
                         "backend_option_revisions": revisions,
-                    }
-                )
+                    },
+                ),
             )
         self._audit_policy_change(
             "permission.sandbox_option_changed",
@@ -1320,7 +1328,8 @@ class PermissionManager:
             or name in self._configuration.backend_options
             or name
             in self._configuration.command_backend_options.get(
-                self._command_option_key(request), ()
+                self._command_option_key(request),
+                (),
             )
         )
 
@@ -1396,13 +1405,13 @@ class PermissionManager:
             ):
                 if explicit and not saved:
                     raise ValueError(
-                        "The requested command access needs a current workspace policy."
+                        "The requested command access needs a current workspace policy.",
                     )
                 return request
             if explicit and not saved:
                 if not set(explicit).issubset(supported):
                     raise ValueError(
-                        "A requested command capability is unavailable on this backend."
+                        "A requested command capability is unavailable on this backend.",
                     )
                 request = replace(request, reviewed_backend_options=explicit)
                 if limit := self.sandbox_scope_limit(request):
@@ -1412,7 +1421,8 @@ class PermissionManager:
                 ()
                 if saved
                 else self._configuration.command_backend_options.get(
-                    self._command_option_key(request), ()
+                    self._command_option_key(request),
+                    (),
                 )
             )
             enrolled = self._configuration.backend_options if project and not saved else ()
@@ -1561,12 +1571,14 @@ class PermissionManager:
                 prepared_access or request.backend_options
             ) and not self._sandbox_command_findings(request, scratch_roots):
                 original, _ = self._sandbox_policy_snapshot(
-                    self._sandbox_operations(request, tool_id, ())
+                    self._sandbox_operations(request, tool_id, ()),
                 )
                 if original.decision is not Decision.ASK:
                     return request
             candidate = replace(
-                request, write_roots=(request.workspace,), permission_revision=self._policy_revision
+                request,
+                write_roots=(request.workspace,),
+                permission_revision=self._policy_revision,
             )
             if self.sandbox_write_root_limit(candidate.workspace, candidate.write_roots):
                 return request
@@ -1624,7 +1636,7 @@ class PermissionManager:
                                     tool_id=tool_id,
                                     action=action,
                                     target=FileTarget(path=str(path), recursive=True),
-                                )
+                                ),
                             ).decision
                             is Decision.ALLOW
                             for action in _READ_ACTIONS
@@ -1671,8 +1683,8 @@ class PermissionManager:
                         for configured in self._hard_path_designations()
                         for path in (Path(configured), Path(configured).resolve())
                     ),
-                )
-            )
+                ),
+            ),
         )
 
     def _hard_path_designations(self) -> tuple[str, ...]:
@@ -1765,7 +1777,8 @@ class PermissionManager:
                 )
                 or bool(withdrawn_files.intersection(request.write_files))
                 or self._intersects_read_only_path(
-                    (*request.write_paths, *self._sandbox_scratch_roots(request)), added_read_only
+                    (*request.write_paths, *self._sandbox_scratch_roots(request)),
+                    added_read_only,
                 )
                 or any(
                     not any(path.is_relative_to(previous) for previous in request.hard_denied_paths)
@@ -1877,8 +1890,8 @@ class PermissionManager:
                         if name in limit_updates
                         or name in self._session_overrides.limit_classifications
                     },
-                }
-            }
+                },
+            },
         )
         return self._configuration.model_copy(
             update={
@@ -2168,7 +2181,8 @@ class PermissionManager:
             return review_time_left is not None and review_time_left() <= 0
 
         policy, fresh_file_review = self._authorization_policy(
-            operations, protected_instruction_names
+            operations,
+            protected_instruction_names,
         )
         active_interaction = interaction if interaction is not None else self._interaction
         prompt = None
@@ -2231,7 +2245,8 @@ class PermissionManager:
             return review_time_left is not None and review_time_left() <= 0
 
         policy, fresh_file_review = await self._authorization_policy_async(
-            operations, protected_instruction_names
+            operations,
+            protected_instruction_names,
         )
         active_interaction = interaction if interaction is not None else self._interaction
         prompt = None
@@ -2313,7 +2328,7 @@ class PermissionManager:
                 if cancellation is None:
                     raise
                 cancellation.add_note(
-                    f"Permission recorder also stopped with {type(error).__name__}."
+                    f"Permission recorder also stopped with {type(error).__name__}.",
                 )
                 recorder_error = error
         if cancellation is not None:
@@ -2330,7 +2345,8 @@ class PermissionManager:
         """Evaluate policy and impose a fresh prompt for protected file changes."""
         policy = self.evaluate(operations)
         file_review = self._requires_fresh_file_review(
-            operations, self.protected_instruction_names(protected_instruction_names)
+            operations,
+            self.protected_instruction_names(protected_instruction_names),
         )
         managed_fresh = any(source.startswith("managed:human:") for source in policy.sources)
         if file_review and policy.decision is not Decision.DENY:
@@ -2413,7 +2429,9 @@ class PermissionManager:
         if approval_scope is not None:
             try:
                 installed_rule_ids = self._remember_approval(
-                    operations, scope=approval_scope, expired=expired
+                    operations,
+                    scope=approval_scope,
+                    expired=expired,
                 )
             except OSError as exc:
                 decision = Decision.DENY
@@ -2664,7 +2682,7 @@ class PermissionManager:
         ):
             operations = tuple(
                 operation.model_copy(
-                    update={"target": target.model_copy(update={"url": target.origin})}
+                    update={"target": target.model_copy(update={"url": target.origin})},
                 )
                 if isinstance(target := operation.target, NetworkTarget)
                 and target.display_origin_only
@@ -2678,9 +2696,9 @@ class PermissionManager:
                 "prompt": None,
                 "reason": "Host process authorization decision.",
                 "policy": result.policy.model_copy(
-                    update={"reason": "Host process policy decision."}
+                    update={"reason": "Host process policy decision."},
                 ),
-            }
+            },
         )
 
     def _requires_fresh_file_review(
@@ -2911,7 +2929,10 @@ class PermissionManager:
             request.workspace == self._workspace_root
             and request.source == request.execution_source
             and self._trusted_host_signature(
-                request.source, request.cwd, tool_id, ApprovalChoice.SESSION
+                request.source,
+                request.cwd,
+                tool_id,
+                ApprovalChoice.SESSION,
             )
             is not None
         )
@@ -3002,7 +3023,7 @@ class PermissionManager:
         with self._policy_lock:
             egress_limited = bool(
                 request.egress_origins
-                and self.sandbox_egress_limit(tool_id, request.egress_origins)
+                and self.sandbox_egress_limit(tool_id, request.egress_origins),
             )
             network_limited = bool(request.network and self.sandbox_network_limit(tool_id))
             operations = self._sandbox_operations(request, tool_id, runtime_read_roots)
@@ -3126,7 +3147,7 @@ class PermissionManager:
             current_revision = revision == self._policy_revision
             egress_limited = bool(
                 request.egress_origins
-                and self.sandbox_egress_limit(tool_id, request.egress_origins)
+                and self.sandbox_egress_limit(tool_id, request.egress_origins),
             )
             network_limited = bool(request.network and self.sandbox_network_limit(tool_id))
         finally:
@@ -3138,7 +3159,8 @@ class PermissionManager:
             self._audit_sandbox_denial(request, source="egress_rule_limit")
             return False
         scope_limit, cancellation = await self._run_blocking_settled_async(
-            self.sandbox_scope_limit, request
+            self.sandbox_scope_limit,
+            request,
         )
         if cancellation is not None:
             raise cancellation
@@ -3163,7 +3185,9 @@ class PermissionManager:
         findings = self._sandbox_command_findings(request, scratch_roots)
         fresh_review = any(finding.status is CommandReviewStatus.FRESH for finding in findings)
         _, cancellation = await self._run_blocking_settled_async(
-            self._audit_sandbox_scope, request, findings
+            self._audit_sandbox_scope,
+            request,
+            findings,
         )
         if cancellation is not None:
             raise cancellation
@@ -3343,7 +3367,8 @@ class PermissionManager:
             ProblemException: If native asynchronous input is unavailable.
         """
         revision, cancellation = await self._run_blocking_settled_async(
-            self._legacy_sandbox_read_review_revision, request
+            self._legacy_sandbox_read_review_revision,
+            request,
         )
         if cancellation is not None:
             raise cancellation
@@ -3367,7 +3392,8 @@ class PermissionManager:
         if selected != "review":
             return False
         approved, cancellation = await self._run_blocking_settled_async(
-            self._complete_legacy_sandbox_read_review, revision
+            self._complete_legacy_sandbox_read_review,
+            revision,
         )
         if cancellation is not None:
             raise cancellation
@@ -3383,7 +3409,7 @@ class PermissionManager:
                 or "readable_roots" in self._session_overrides.limit_classifications
                 or self._namespace_recovery_decision() is not None
                 or not (self.sandbox_scope_limit(request) or "").startswith(
-                    "The effective readable_roots limit is hard"
+                    "The effective readable_roots limit is hard",
                 )
             ):
                 return None
@@ -3414,7 +3440,7 @@ class PermissionManager:
                 continue
             common = Path(os.path.commonpath((workspace, root)))
             if workspace.is_relative_to(root) or is_protected_external_read(
-                root.relative_to(common)
+                root.relative_to(common),
             ):
                 return "An external write root intersects the workspace or private host data."
             if any(
@@ -3521,7 +3547,10 @@ class PermissionManager:
         return None
 
     def sandbox_origin_review_policy(
-        self, tool_id: str, origin: str, revision: int
+        self,
+        tool_id: str,
+        origin: str,
+        revision: int,
     ) -> PolicyDecision:
         """Evaluate one exact destination without granting or recording permission.
 
@@ -3697,7 +3726,9 @@ class PermissionManager:
         reason = self.sandbox_egress_limit(operation.tool_id, (operation.resource,))
         if reason is not None:
             return PolicyDecision(
-                decision=Decision.DENY, reason=reason, sources=("boundary:mediated_egress",)
+                decision=Decision.DENY,
+                reason=reason,
+                sources=("boundary:mediated_egress",),
             )
         decision, _ = self._sandbox_policy_snapshot((operation,))
         if decision.decision is Decision.ASK and self.yolo:
@@ -4031,7 +4062,7 @@ class PermissionManager:
                     raise OSError("Mediated egress revocation closure is uncertain.") from None
                 raise
             if self._policy_revision != previous and not all(
-                self._revoke_egress_leases(self._policy_revision)
+                self._revoke_egress_leases(self._policy_revision),
             ):
                 raise OSError("Mediated egress policy transition is uncertain.")
             if current and approved_revision is not None:
@@ -4046,7 +4077,8 @@ class PermissionManager:
         """Recheck and settle any changed egress authority outside the owner event loop."""
         while True:
             current, cancellation = await self._run_blocking_settled_async(
-                self._sandbox_policy_revision_unless_busy, revision
+                self._sandbox_policy_revision_unless_busy,
+                revision,
             )
             if cancellation is not None:
                 raise cancellation
@@ -4187,7 +4219,7 @@ class PermissionManager:
                     full_scope=True,
                 )
                 if full_scope
-                else message
+                else message,
             )
         if selected not in choices or selected == "deny":
             return False
@@ -4253,7 +4285,7 @@ class PermissionManager:
                     full_scope=True,
                 )
                 if full_scope
-                else message
+                else message,
             )
         if selected not in choices or selected == "deny":
             return False
@@ -4270,7 +4302,7 @@ class PermissionManager:
                 revision=revision,
                 selected=selected,
                 approved_revision=approved_revision,
-            )
+            ),
         )
         if cancellation is not None:
             raise cancellation
@@ -4330,7 +4362,7 @@ class PermissionManager:
             {
                 SANDBOX_OPTIONS[name]["label"]: SANDBOX_OPTIONS[name]["notice"]
                 for name in request.backend_options
-            }
+            },
         )
         if request.ingress_port is not None:
             scope["ingress"] = {
@@ -4403,7 +4435,7 @@ class PermissionManager:
             "git_create": request.git_create,
             "scratch_root": str(request.scratch_root) if request.scratch_root is not None else None,
             "temporary_directory": request.shell_environment().get(
-                VirtualPath.TEMPORARY.removeprefix("$")
+                VirtualPath.TEMPORARY.removeprefix("$"),
             ),
             "scratch_data": request.scratch_data,
         }
@@ -4464,7 +4496,7 @@ class PermissionManager:
             reasons.append(
                 "change Git metadata"
                 if all(".git" in root.parts for root in extra_writes)
-                else "write to the declared directories"
+                else "write to the declared directories",
             )
         if any(
             path not in file_grants and not any(path.is_relative_to(root) for root in grants)
@@ -4585,7 +4617,7 @@ class PermissionManager:
                     workspace,
                     self._configuration.namespace_generation,
                     tuple((name, revisions.get(name)) for name in request.backend_options),
-                )
+                ),
             )
         with self._policy_lock:
             protected_request = self._bind_sandbox_protection(
@@ -4689,8 +4721,9 @@ class PermissionManager:
                     if len(current_workspace) != len(stored_workspace):
                         self._replace_configuration(
                             self._configuration.model_copy(
-                                update={"sandboxed_command_rules": current_workspace}, deep=True
-                            )
+                                update={"sandboxed_command_rules": current_workspace},
+                                deep=True,
+                            ),
                         )
                 stored_user = self._user_configuration.sandboxed_command_rules
                 current_user = [
@@ -4821,7 +4854,10 @@ class PermissionManager:
             ):
                 if rule.scope not in signatures:
                     signatures[rule.scope] = self._trusted_host_signature(
-                        source, cwd, tool_id, rule.scope
+                        source,
+                        cwd,
+                        tool_id,
+                        rule.scope,
                     )
                 if rule.authorization_version == 2 and rule.signature == signatures[rule.scope]:
                     return rule.model_copy(deep=True)
@@ -4856,7 +4892,10 @@ class PermissionManager:
             if self._workspace_root is None:
                 raise ValueError("A current workspace is required for a trusted host grant.")
             signature = self._trusted_host_signature(
-                source, self._workspace_root, _HOST_COMMAND_TOOL_ID, scope
+                source,
+                self._workspace_root,
+                _HOST_COMMAND_TOOL_ID,
+                scope,
             )
             if signature is None:
                 raise ValueError("The workspace identity is unavailable.")
@@ -4914,7 +4953,10 @@ class PermissionManager:
             ):
                 return None
             signature = self._trusted_host_signature(
-                request.source, request.cwd, _HOST_COMMAND_TOOL_ID, scope
+                request.source,
+                request.cwd,
+                _HOST_COMMAND_TOOL_ID,
+                scope,
             )
             if signature is None:
                 return None
@@ -5220,12 +5262,19 @@ class PermissionManager:
             intro = self._operation_review(prompt, fresh_only, full)
             if callable(scoped_prompt):
                 selected = scoped_prompt(
-                    "Proceed?", choices=choices, index=index, expired=expired, intro=intro
+                    "Proceed?",
+                    choices=choices,
+                    index=index,
+                    expired=expired,
+                    intro=intro,
                 )
             else:
                 active_interaction.info(intro)
                 selected = active_interaction.prompt(
-                    "Proceed?", exit_commands=None, choices=choices, index=index
+                    "Proceed?",
+                    exit_commands=None,
+                    choices=choices,
+                    index=index,
                 )
             if selected != "details":
                 return (
@@ -5266,7 +5315,10 @@ class PermissionManager:
             choices, index = self.permission_choices(fresh_only=fresh_only, full=full)
             active_interaction.info(self._operation_review(prompt, fresh_only, full))
             selected = await async_interaction.prompt_async(
-                "Proceed?", exit_commands=None, choices=choices, index=index
+                "Proceed?",
+                exit_commands=None,
+                choices=choices,
+                index=index,
             )
             if selected != "details":
                 return (
@@ -5289,7 +5341,10 @@ class PermissionManager:
         return prompt
 
     def permission_choices(
-        self, *, fresh_only: bool, full: bool = False
+        self,
+        *,
+        fresh_only: bool,
+        full: bool = False,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build the eligible approval lifetimes and disclosure control.
 
@@ -5328,7 +5383,9 @@ class PermissionManager:
                 return ()
             if scope is ApprovalChoice.SESSION:
                 additions = self._approval_additions(
-                    operations, self._session_overrides.rules, scope
+                    operations,
+                    self._session_overrides.rules,
+                    scope,
                 )
                 self._session_overrides.rules.extend(additions)
                 if additions:
@@ -5364,7 +5421,9 @@ class PermissionManager:
             await self._acquire_policy_lock_async()
             try:
                 return RememberedApproval(
-                    self._remember_approval(operations, scope=scope, expired=expired), None, True
+                    self._remember_approval(operations, scope=scope, expired=expired),
+                    None,
+                    True,
                 )
             finally:
                 self._policy_lock.release()
@@ -5385,7 +5444,10 @@ class PermissionManager:
                 if not owned:
                     await asyncio.sleep(0.01)
             return await self._remember_persistent_approval_async(
-                operations, scope=scope, path=path, expired=expired
+                operations,
+                scope=scope,
+                path=path,
+                expired=expired,
             )
         finally:
             if owned:
@@ -5462,7 +5524,7 @@ class PermissionManager:
                     action=operation.action,
                     target=target,
                     description=f"Approved interactively for this {scope.value}.",
-                )
+                ),
             )
         return additions
 
@@ -5503,7 +5565,7 @@ class PermissionManager:
         pending = asyncio.ensure_future(
             self._async_blocking_runner(function, *args)
             if self._async_blocking_runner is not None
-            else run_in_worker_async(function, *args)
+            else run_in_worker_async(function, *args),
         )
         cancellation = None
         try:
@@ -5523,7 +5585,7 @@ class PermissionManager:
                 if _owned_failures is not None:
                     _owned_failures.append((cancellation, error))
                 cancellation.add_note(
-                    f"The blocking permission operation also stopped with {type(error).__name__}."
+                    f"The blocking permission operation also stopped with {type(error).__name__}.",
                 )
                 raise cancellation from error
             raise
@@ -5640,7 +5702,7 @@ class PermissionManager:
             or managed_present
         ):
             namespace, cancellation = await self._run_blocking_settled_async(
-                self._namespace_recovery_decision
+                self._namespace_recovery_decision,
             )
             if cancellation is not None:
                 raise cancellation
@@ -5655,7 +5717,7 @@ class PermissionManager:
                 continue
             boundary = await self._boundary_decision_async(operation)
             decisions.append(
-                boundary if boundary is not None else self._evaluate_operation_policy(operation)
+                boundary if boundary is not None else self._evaluate_operation_policy(operation),
             )
         return self._compose_policy_decisions(operations, tuple(decisions))
 
@@ -5874,7 +5936,10 @@ class PermissionManager:
                 self._session_overrides.rules.append(rule)
                 self._policy_revision += 1
         self._audit_policy_change(
-            "permission.rule_added", scope, rule_id=rule.id, decision=rule.decision.value
+            "permission.rule_added",
+            scope,
+            rule_id=rule.id,
+            decision=rule.decision.value,
         )
 
     def remove_rule(
@@ -5896,7 +5961,8 @@ class PermissionManager:
             with self.policy_update():
                 rules = self._session_overrides.rules
                 removed = next(
-                    (index for index, rule in enumerate(rules) if rule.id == rule_id), None
+                    (index for index, rule in enumerate(rules) if rule.id == rule_id),
+                    None,
                 )
                 if removed is not None:
                     rules.pop(removed)
@@ -5910,17 +5976,18 @@ class PermissionManager:
                 )
                 rules = list(configuration.rules)
                 removed = next(
-                    (index for index, rule in enumerate(rules) if rule.id == rule_id), None
+                    (index for index, rule in enumerate(rules) if rule.id == rule_id),
+                    None,
                 )
                 if removed is not None:
                     rules.pop(removed)
                     if scope is ApprovalChoice.USER:
                         self._replace_user_configuration(
-                            self._user_configuration.model_copy(update={"rules": rules}, deep=True)
+                            self._user_configuration.model_copy(update={"rules": rules}, deep=True),
                         )
                     else:
                         self._replace_configuration(
-                            self._configuration.model_copy(update={"rules": rules}, deep=True)
+                            self._configuration.model_copy(update={"rules": rules}, deep=True),
                         )
         if removed is not None:
             self._audit_policy_change("permission.rule_removed", scope, rule_id=rule_id)
@@ -6010,14 +6077,15 @@ class PermissionManager:
         collision = next((rule.id for rule in replacement if rule.id in other_identifiers), None)
         if collision is not None:
             raise ValueError(
-                f"Permission rule '{collision}' already exists in {other_scope.value}."
+                f"Permission rule '{collision}' already exists in {other_scope.value}.",
             )
         if preview.scope is PolicyScope.WORKSPACE:
             with self.policy_update():
                 if preview.scope_revision != self._scope_revision(preview.scope):
                     raise ValueError("Permission preset preview is stale; generate a new preview.")
                 updated = self._configuration.model_copy(
-                    update={"defaults": preview.installed_defaults, "rules": replacement}, deep=True
+                    update={"defaults": preview.installed_defaults, "rules": replacement},
+                    deep=True,
                 )
                 self._replace_configuration(updated)
         else:
@@ -6058,7 +6126,7 @@ class PermissionManager:
         else:
             with self.policy_update():
                 self._session_overrides.limits = self._session_overrides.limits.model_copy(
-                    update={name: value}
+                    update={name: value},
                 )
                 self._policy_revision += 1
         self._audit_policy_change("permission.limit_set", scope, limit=name, enabled=value)
@@ -6125,7 +6193,7 @@ class PermissionManager:
                     update={
                         name: LimitClassification.HARD,
                         "sources": {**updated.limit_classifications.sources, name: "user"},
-                    }
+                    },
                 )
                 self._replace_configuration(updated)
         else:
@@ -6137,7 +6205,7 @@ class PermissionManager:
                 if values is None:
                     return False
                 self._session_overrides.limits = self._session_overrides.limits.model_copy(
-                    update={name: values}
+                    update={name: values},
                 )
                 self._session_overrides.limit_classifications[name] = LimitClassification.HARD
                 self._policy_revision += 1
@@ -6176,14 +6244,17 @@ class PermissionManager:
                     update={
                         name: selected,
                         "sources": {**updated.limit_classifications.sources, name: "user"},
-                    }
+                    },
                 )
                 self._replace_configuration(updated)
             else:
                 self._session_overrides.limit_classifications[name] = selected
                 self._policy_revision += 1
         self._audit_policy_change(
-            "permission.limit_classified", scope, limit=name, classification=selected.value
+            "permission.limit_classified",
+            scope,
+            limit=name,
+            classification=selected.value,
         )
 
     def reset_limit(self, name: str, *, scope: PolicyScope = PolicyScope.SESSION) -> bool:
@@ -6206,7 +6277,7 @@ class PermissionManager:
                 if getattr(self._session_overrides.limits, name) is None:
                     return False
                 self._session_overrides.limits = self._session_overrides.limits.model_copy(
-                    update={name: None}
+                    update={name: None},
                 )
                 self._policy_revision += 1
             self._audit_policy_change("permission.limit_reset", scope, limit=name)
@@ -6403,11 +6474,11 @@ class PermissionManager:
                         raise
                 configuration = (
                     PermissionConfiguration(
-                        namespace_generation=self._configuration.namespace_generation
+                        namespace_generation=self._configuration.namespace_generation,
                     )
                     if scope == "workspace"
                     else UserPermissionConfiguration(
-                        namespace_generation=self._user_configuration.namespace_generation
+                        namespace_generation=self._user_configuration.namespace_generation,
                     )
                 )
                 saved_revision = self._persist_configuration(path, configuration)
@@ -6472,7 +6543,7 @@ class PermissionManager:
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS policy_namespaces ("
                     "scope TEXT NOT NULL, identity TEXT NOT NULL, generation TEXT NOT NULL, "
-                    "status TEXT NOT NULL, legacy_hash TEXT, PRIMARY KEY(scope, identity))"
+                    "status TEXT NOT NULL, legacy_hash TEXT, PRIMARY KEY(scope, identity))",
                 )
                 existing = connection.execute(
                     "SELECT status FROM policy_namespaces WHERE scope=? AND identity=?",
@@ -6485,7 +6556,8 @@ class PermissionManager:
                     )
                 if scope == "user" and identity != str(catalog.parent):
                     raise PermissionNamespaceError(
-                        path, "User identity does not match the independent registry."
+                        path,
+                        "User identity does not match the independent registry.",
                     )
                 active = connection.execute(
                     "SELECT canonical_path FROM workspace_locations WHERE workspace_id=? "
@@ -6498,7 +6570,8 @@ class PermissionManager:
                     or active[0][0] != str(self._workspace_root)
                 ):
                     raise PermissionNamespaceError(
-                        path, "Workspace identity does not match the independent registry."
+                        path,
+                        "Workspace identity does not match the independent registry.",
                     )
                 connection.execute(
                     "INSERT INTO policy_namespaces(scope,identity,generation,status,legacy_hash) "
@@ -6672,7 +6745,8 @@ class PermissionManager:
                 )
         except OSError as error:
             raise PermissionNamespaceError(
-                path, "Policy backup evidence cannot be inspected."
+                path,
+                "Policy backup evidence cannot be inspected.",
             ) from error
 
     @staticmethod
@@ -6694,11 +6768,13 @@ class PermissionManager:
                         or stream.read() != revision
                     ):
                         raise PermissionNamespaceError(
-                            path, f"{label} policy backup generation does not match."
+                            path,
+                            f"{label} policy backup generation does not match.",
                         ) from None
             except OSError as error:
                 raise PermissionNamespaceError(
-                    path, f"{label} policy backup provenance is invalid."
+                    path,
+                    f"{label} policy backup provenance is invalid.",
                 ) from error
         else:
             with os.fdopen(descriptor, "wb") as stream:
@@ -6761,7 +6837,7 @@ class PermissionManager:
                 try:
                     with (
                         closing(
-                            sqlite3.connect(self._namespace_catalog_path, timeout=5)
+                            sqlite3.connect(self._namespace_catalog_path, timeout=5),
                         ) as database,
                         database,
                     ):
@@ -6769,7 +6845,7 @@ class PermissionManager:
                             "CREATE TABLE IF NOT EXISTS policy_namespaces ("
                             "scope TEXT NOT NULL, identity TEXT NOT NULL, "
                             "generation TEXT NOT NULL, status TEXT NOT NULL, legacy_hash TEXT, "
-                            "PRIMARY KEY(scope, identity))"
+                            "PRIMARY KEY(scope, identity))",
                         )
                         database.execute(
                             "INSERT OR REPLACE INTO policy_namespaces "
@@ -6778,7 +6854,8 @@ class PermissionManager:
                         )
                 except sqlite3.Error as error:
                     raise PermissionNamespaceError(
-                        path, "Could not save the policy registry. Retry or use temporary defaults."
+                        path,
+                        "Could not save the policy registry. Retry or use temporary defaults.",
                     ) from error
                 marker.unlink(missing_ok=True)
                 del self._recovery_defaults[path]
@@ -6909,7 +6986,7 @@ class PermissionManager:
             with self._host_rules_lock:
                 host_rules = tuple(self._session_overrides.host_command_rules)
             snapshot = self._session_overrides.model_copy(
-                update={"host_command_rules": list(host_rules)}
+                update={"host_command_rules": list(host_rules)},
             )
             payload = snapshot.model_dump(mode="json")
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -6949,7 +7026,7 @@ class PermissionManager:
                     update={
                         "deny_local_networks": self._sandbox_local_network_denied(effective.limits),
                         "hard_denied_paths": tuple(dict.fromkeys(self._hard_path_designations())),
-                    }
+                    },
                 )
             managed_rules = (
                 tuple(
@@ -7023,7 +7100,9 @@ class PermissionManager:
             return None if retain_on_missing else PermissionConfiguration()
         if self._namespace_catalog_path is not None:
             return self._read_namespaced_configuration(
-                self._configuration_path, "workspace", self._workspace_id
+                self._configuration_path,
+                "workspace",
+                self._workspace_id,
             )
         try:
             revision = self._read_optional_policy(self._configuration_path)
@@ -7033,7 +7112,7 @@ class PermissionManager:
             payload = load_yaml(revision.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError(  # noqa: TRY004 - invalid document content, not a caller type.
-                    "Policy document must be a mapping."
+                    "Policy document must be a mapping.",
                 )
             if not payload:
                 raise ValueError("Policy document must not be empty.")
@@ -7256,7 +7335,7 @@ class PermissionManager:
                 if self._interaction is not None and self._recovery_defaults[path] == "continue":
                     self._interaction.warning(
                         f"Using temporary defaults for {path}; the original is unchanged "
-                        "until you explicitly save or reset this policy."
+                        "until you explicitly save or reset this policy.",
                     )
                 return configuration
             try:
@@ -7280,7 +7359,7 @@ class PermissionManager:
                     payload.setdefault("workspace_command_writes", False)
                     payload.setdefault("sandboxed_command_rules", [])
                     if payload.get("namespace_generation") is None or payload.get(
-                        "version"
+                        "version",
                     ) in range(1, 8):
                         payload["backend_options"] = ()
                         payload["command_backend_options"] = {}
@@ -7297,13 +7376,13 @@ class PermissionManager:
                         payload.setdefault("sandbox_paths", {})
                     if payload.get("version") == 1:
                         if scope == "user" and set(payload) == fields - {
-                            "trusted_host_command_rules"
+                            "trusted_host_command_rules",
                         }:
                             payload["trusted_host_command_rules"] = []
                         elif scope == "workspace" and set(payload) == fields:
                             limits = payload.get("limits")
                             if isinstance(limits, dict) and set(limits) == set(
-                                PolicyLimits.model_fields
+                                PolicyLimits.model_fields,
                             ) - {"deny_local_networks"}:
                                 limits["deny_local_networks"] = True
                     if set(payload) != fields:
@@ -7368,11 +7447,12 @@ class PermissionManager:
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS policy_namespaces ("
                     "scope TEXT NOT NULL, identity TEXT NOT NULL, generation TEXT NOT NULL, "
-                    "status TEXT NOT NULL, legacy_hash TEXT, PRIMARY KEY(scope, identity))"
+                    "status TEXT NOT NULL, legacy_hash TEXT, PRIMARY KEY(scope, identity))",
                 )
                 if scope == "user" and identity != str(catalog.parent):
                     raise PermissionNamespaceError(
-                        path, "User policy identity does not match the data registry."
+                        path,
+                        "User policy identity does not match the data registry.",
                     )
                 try:
                     active = connection.execute(
@@ -7382,7 +7462,8 @@ class PermissionManager:
                     ).fetchall()
                 except sqlite3.Error as error:
                     raise PermissionNamespaceError(
-                        path, "Independent workspace registry is invalid."
+                        path,
+                        "Independent workspace registry is invalid.",
                     ) from error
                 if (
                     len(active) != 1
@@ -7390,7 +7471,8 @@ class PermissionManager:
                     or active[0][0] != str(self._workspace_root)
                 ):
                     raise PermissionNamespaceError(
-                        path, "Workspace policy identity does not match the registry."
+                        path,
+                        "Workspace policy identity does not match the registry.",
                     )
                 row = connection.execute(
                     "SELECT generation,status,legacy_hash FROM policy_namespaces "
@@ -7400,7 +7482,7 @@ class PermissionManager:
                 if row is None:
                     if revision is None:
                         if not self._bootstrap_pristine_policy or os.path.lexists(
-                            path.with_name(path.name + _RESET_PENDING_SUFFIX)
+                            path.with_name(path.name + _RESET_PENDING_SUFFIX),
                         ):
                             raise PermissionNamespaceError(
                                 path,
@@ -7417,7 +7499,8 @@ class PermissionManager:
                         row = (reserved_generation, "reserved_new", None)
                     elif generation is not None:
                         raise PermissionNamespaceError(
-                            path, "Policy marker has no independent registry anchor."
+                            path,
+                            "Policy marker has no independent registry anchor.",
                         )
                     else:
                         reserved_generation = uuid4().hex
@@ -7441,17 +7524,19 @@ class PermissionManager:
                     generation = recorded_generation
                     if self._interaction is not None:
                         self._interaction.warning(
-                            f"Missing permission policy: created defaults at {path}."
+                            f"Missing permission policy: created defaults at {path}.",
                         )
                     telemetry_audit("permission.missing_policy_created", scope=scope)
                 if configuration is None or generation != recorded_generation:
                     raise PermissionNamespaceError(
-                        path, "Initialized policy is missing or has a mismatched generation."
+                        path,
+                        "Initialized policy is missing or has a mismatched generation.",
                     )
                 if configuration.version < PERMISSION_POLICY_VERSION:
                     if self._read_namespaced_file(path)[0] != revision:
                         raise PermissionNamespaceError(
-                            path, "Policy changed during schema migration."
+                            path,
+                            "Policy changed during schema migration.",
                         )
                     self._archive_policy_revision(
                         path,
@@ -7461,7 +7546,8 @@ class PermissionManager:
                     )
                     if self._read_namespaced_file(path)[0] != revision:
                         raise PermissionNamespaceError(
-                            path, "Policy changed during schema migration."
+                            path,
+                            "Policy changed during schema migration.",
                         )
                     configuration.version = PERMISSION_POLICY_VERSION
                     revision = self._persist_configuration(path, configuration)
@@ -7478,7 +7564,8 @@ class PermissionManager:
                 if configuration is None:
                     if not self._bootstrap_pristine_policy and self._policy_backup_exists(path):
                         raise PermissionNamespaceError(
-                            path, "Reserved new policy has backup evidence requiring recovery."
+                            path,
+                            "Reserved new policy has backup evidence requiring recovery.",
                         )
                     configuration = model(namespace_generation=recorded_generation)
                     revision = self._persist_configuration(path, configuration)
@@ -7487,7 +7574,8 @@ class PermissionManager:
                     telemetry_audit("permission.missing_policy_created", scope=scope)
                 elif generation != recorded_generation:
                     raise PermissionNamespaceError(
-                        path, "Reserved new policy generation does not match."
+                        path,
+                        "Reserved new policy generation does not match.",
                     )
                 with closing(sqlite3.connect(catalog, timeout=5)) as connection, connection:
                     connection.execute(
@@ -7500,7 +7588,10 @@ class PermissionManager:
                     raise PermissionNamespaceError(path, "Reserved legacy policy is missing.")
                 if generation is None and sha256_digest(revision) == legacy_hash:
                     self._archive_policy_revision(
-                        path, revision, f"{recorded_generation}.legacy", "Legacy"
+                        path,
+                        revision,
+                        f"{recorded_generation}.legacy",
+                        "Legacy",
                     )
                     if scope == "workspace":
                         configuration.limit_classifications = PolicyLimitClassifications(
@@ -7518,11 +7609,12 @@ class PermissionManager:
                             **configuration.model_dump(exclude={"backend_option_revisions"}),
                             "namespace_generation": recorded_generation,
                             "version": PERMISSION_POLICY_VERSION,
-                        }
+                        },
                     )
                     if self._read_storage_revision(path) != revision:
                         raise PermissionNamespaceError(
-                            path, "Legacy policy changed during migration."
+                            path,
+                            "Legacy policy changed during migration.",
                         )
                     revision = self._persist_configuration(path, configuration)
                     telemetry_audit(
@@ -7536,7 +7628,8 @@ class PermissionManager:
                     )
                 elif generation != recorded_generation:
                     raise PermissionNamespaceError(
-                        path, "Reserved policy generation or legacy content does not match."
+                        path,
+                        "Reserved policy generation or legacy content does not match.",
                     )
                 with closing(sqlite3.connect(catalog, timeout=5)) as connection, connection:
                     connection.execute(
@@ -7562,7 +7655,8 @@ class PermissionManager:
             parent_details = catalog.parent.lstat()
         except OSError as error:
             raise PermissionNamespaceError(
-                path, "Independent policy registry is missing."
+                path,
+                "Independent policy registry is missing.",
             ) from error
         if (
             not stat.S_ISREG(catalog_details.st_mode)
@@ -7589,14 +7683,17 @@ class PermissionManager:
         except OSError as exc:
             raise PermissionConfigurationError(path, str(exc)) from exc
         raise PermissionNamespaceError(
-            path, "A policy reset is pending; inspect and recover the policy before retrying."
+            path,
+            "A policy reset is pending; inspect and recover the policy before retrying.",
         )
 
     def _read_user_configuration(self) -> UserPermissionConfiguration | None:
         """Read and validate the user-wide approval policy without changing active state."""
         if self._namespace_catalog_path is not None and self._user_configuration_path is not None:
             return self._read_namespaced_configuration(
-                self._user_configuration_path, "user", self._user_namespace_identity
+                self._user_configuration_path,
+                "user",
+                self._user_namespace_identity,
             )
         if self._user_configuration_path is None:
             self._user_storage_revision = None
@@ -7615,7 +7712,7 @@ class PermissionManager:
             payload = load_yaml(revision.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError(  # noqa: TRY004 - invalid document content, not a caller type.
-                    "Policy document must be a mapping."
+                    "Policy document must be a mapping.",
                 )
             if not payload:
                 raise ValueError("Policy document must not be empty.")
@@ -7675,7 +7772,7 @@ class PermissionManager:
                         reset_failure = error
                     else:
                         active_interaction.info(
-                            f"Reset user approvals; archived the policy at {backup}."
+                            f"Reset user approvals; archived the policy at {backup}.",
                         )
                         return False
             if reset_failure is not None:
@@ -7695,11 +7792,11 @@ class PermissionManager:
                         rule
                         for rule in self._user_configuration.rules
                         if rule.decision is not Decision.ALLOW
-                    ]
+                    ],
                 )
                 self._policy_revision += 1
             active_interaction.warning(
-                "Permission operations remain blocked until the policy is repaired."
+                "Permission operations remain blocked until the policy is repaired.",
             )
             return True
 
@@ -7736,7 +7833,7 @@ class PermissionManager:
                         rule
                         for rule in self._user_configuration.rules
                         if rule.decision is not Decision.ALLOW
-                    ]
+                    ],
                 )
             else:
                 self._namespace_errors.pop("user", None)
@@ -7801,7 +7898,7 @@ class PermissionManager:
                         == set(PolicyLimits().readable_roots)
                     ):
                         configuration.limit_classifications = classifications.model_copy(
-                            update={"readable_roots": LimitClassification.APPROVAL}
+                            update={"readable_roots": LimitClassification.APPROVAL},
                         )
                     self._namespace_errors.pop("workspace", None)
                     with self.policy_update():
@@ -7863,7 +7960,7 @@ class PermissionManager:
             else:
                 interaction.info(
                     "Reset permission policy to supervised defaults; "
-                    f"archived invalid file at {backup_path}."
+                    f"archived invalid file at {backup_path}.",
                 )
                 return PermissionLoadResult.DEFAULTED
         choice = self._recover_reset_failure(interaction, reset_error, self._configuration_path)
@@ -7910,7 +8007,7 @@ class PermissionManager:
         """Apply a still-current policy recovery decision."""
         if retain_on_failure:
             interaction.warning(
-                "Permission operations remain blocked until the policy is repaired."
+                "Permission operations remain blocked until the policy is repaired.",
             )
             return PermissionLoadResult.BLOCKED
         with self.policy_update():
@@ -7932,7 +8029,7 @@ class PermissionManager:
         if self._interaction is not None:
             self._interaction.report(problem)
             self._interaction.warning(
-                "Permission operations are blocked until the policy is repaired."
+                "Permission operations are blocked until the policy is repaired.",
             )
         else:
             _LOGGER.warning("Invalid permission policy; permission operations are blocked")
@@ -7983,7 +8080,7 @@ class PermissionManager:
                         title="Invalid permission preset",
                         detail=f"{failure.path}: {failure.message}",
                         operation="startup",
-                    )
+                    ),
                 )
             choice = await prompt_recovery_async(
                 interaction,
@@ -8007,7 +8104,7 @@ class PermissionManager:
                 "use temporary defaults without changing it, or archive it and save defaults. "
                 "Built-in hard denials and administrator policy remain enforced."
                 if allow_defaults
-                else "Protected administrator policy requires repair by its owner before retrying."
+                else "Protected administrator policy requires repair by its owner before retrying.",
             )
             choice = await prompt_recovery_async(
                 interaction,
@@ -8163,7 +8260,8 @@ class PermissionManager:
                 )
         session_decision = self._session_overrides.defaults.get(operation.action)
         decision = session_decision or self._configuration.defaults.get(
-            operation.action, Decision.DENY
+            operation.action,
+            Decision.DENY,
         )
         scope = PolicyScope.SESSION if session_decision is not None else PolicyScope.WORKSPACE
         return PolicyDecision(
@@ -8220,13 +8318,15 @@ class PermissionManager:
                             if (root := self._root_path(configured)) is not None and root.is_dir()
                         )
                         aliases = inspect_hardlink_aliases(
-                            admitted, monotonic() + constants.COMMAND_PREPARATION_SECONDS
+                            admitted,
+                            monotonic() + constants.COMMAND_PREPARATION_SECONDS,
                         ).get(Path(target.path).resolve(), ())
                     except OSError, ValueError:
                         return self._boundary_denial("incomplete_file_aliases")
                     if not aliases or any(
                         self._is_protected_path(
-                            str(alias), mutation=operation.action in _WRITE_ACTIONS
+                            str(alias),
+                            mutation=operation.action in _WRITE_ACTIONS,
                         )
                         for alias in aliases
                     ):
@@ -8479,7 +8579,10 @@ class PermissionManager:
                 if (details.st_ctime_ns, details.st_nlink) != expected[2:]:
                     raise OSError("Selected file changed before opening.")
                 denial = self._file_read_denial(
-                    selected, tool_id, Action.FILESYSTEM_READ, approved_root
+                    selected,
+                    tool_id,
+                    Action.FILESYSTEM_READ,
+                    approved_root,
                 )
                 if denial is not None:
                     raise PermissionError(denial.reason)
@@ -8640,7 +8743,7 @@ class PermissionManager:
             )
         if denial is not None:
             raise ProblemException(
-                Problem(code="tool.denied", title="Tool denied", detail=denial.reason)
+                Problem(code="tool.denied", title="Tool denied", detail=denial.reason),
             )
 
     async def check_boundaries_async(self, operations: Operations) -> PolicyDecision | None:
@@ -8741,7 +8844,7 @@ class PermissionManager:
     @staticmethod
     def _is_private_network(target: NetworkTarget | NetworkOriginTarget) -> bool:
         hostname = urlsplit(
-            target.url if isinstance(target, NetworkTarget) else target.origin
+            target.url if isinstance(target, NetworkTarget) else target.origin,
         ).hostname
         if hostname is None or hostname.casefold() == "localhost":
             return True
@@ -8762,7 +8865,7 @@ class PermissionManager:
             reason = f" — {operation.reason}" if operation.reason else ""
             lines.append(
                 f"{operation.action.icon} {operation.tool_id}: "
-                f"{operation.action.value}{target}{reason}"
+                f"{operation.action.value}{target}{reason}",
             )
         return "\n".join(lines)
 
@@ -8833,7 +8936,7 @@ class PermissionManager:
         pending = asyncio.ensure_future(
             self._async_blocking_runner(self._audit, result)
             if self._async_blocking_runner is not None
-            else run_in_worker_async(self._audit, result)
+            else run_in_worker_async(self._audit, result),
         )
         cancellation = None
         try:

@@ -249,10 +249,11 @@ _MAX_INDIRECT_PATH_ENTRIES = 1024
 _MAX_INTERPRETER_LINE_BYTES = 4096
 _MAX_RETURNED_DENIAL_CANDIDATES = 4
 _WRITE_DENIAL_OPERATIONS = frozenset(
-    {"file-write-create", "file-write-data", "file-write-unlink", "unlink"}
+    {"file-write-create", "file-write-data", "file-write-unlink", "unlink"},
 )
 _PERMISSION_FAILURE = re.compile(
-    r"\b(?:permission denied|operation not permitted|read-only file system)\b", re.IGNORECASE
+    r"\b(?:permission denied|operation not permitted|read-only file system)\b",
+    re.IGNORECASE,
 )
 _SERIAL_FALLBACK = re.compile(
     r"\b(?:fall(?:ing)? back to serial|(?:operate|run|execute|continue)\w* in serial mode)\b",
@@ -295,11 +296,11 @@ _LITERAL_FORWARDING_EXEC = re.compile(
     + _LITERAL_SHELL_WORD
     + rb"(?:[ \t]+"
     + _LITERAL_SHELL_WORD
-    + rb""")*)([ \t]+"\$(?:@|\{@\})")?"""
+    + rb""")*)([ \t]+"\$(?:@|\{@\})")?""",
 )
 _ENV_SHEBANG = re.compile(
     rb"[ \t]*/usr/bin/env[ \t]+(?:([A-Za-z0-9_./][A-Za-z0-9_./+-]*)"
-    rb"|-S[ \t]+([A-Za-z0-9_./][A-Za-z0-9_./+-]*)(?:[ \t]+[A-Za-z0-9_./+=:-]+)*)"
+    rb"|-S[ \t]+([A-Za-z0-9_./][A-Za-z0-9_./+-]*)(?:[ \t]+[A-Za-z0-9_./+=:-]+)*)",
 )
 
 
@@ -511,7 +512,10 @@ def _automatic_executable_identities(
 
 
 def _indirect_approved_executable_names(
-    path_value: str, cwd: Path, roots: tuple[Path, ...], system_roots: tuple[Path, ...]
+    path_value: str,
+    cwd: Path,
+    roots: tuple[Path, ...],
+    system_roots: tuple[Path, ...],
 ) -> tuple[str, ...]:
     """Find bounded PATH symlinks whose executable targets are already requested."""
     if not roots:
@@ -588,7 +592,7 @@ def _workspace_script_interpreters(
                 details = match[1].stat()
                 if stat.S_ISREG(details.st_mode) and details.st_nlink == 1:
                     workspace_links.append(
-                        WorkspaceExecutableLink(name, *match, details.st_dev, details.st_ino)
+                        WorkspaceExecutableLink(name, *match, details.st_dev, details.st_ino),
                     )
             _, script = match
             if not script.is_relative_to(workspace) or not may_read(script):
@@ -622,7 +626,7 @@ def _workspace_script_interpreters(
                 ):
                     forwarding_shell = (
                         _SAFE_FORWARDING_SHELL_ARGUMENT.fullmatch(
-                            line[len(_FORWARDING_SHELL_PATH) :]
+                            line[len(_FORWARDING_SHELL_PATH) :],
                         )
                         is not None
                     )
@@ -642,7 +646,7 @@ def _workspace_script_interpreters(
                     try:
                         shell = _selected_executable(selected_interpreter, path_value, cwd)
                         forwarding_shell = bool(
-                            shell and shell[1] == Path(constants.SHELL_COMMAND_PATH).resolve()
+                            shell and shell[1] == Path(constants.SHELL_COMMAND_PATH).resolve(),
                         )
                     except OSError, RuntimeError, ValueError:
                         pass
@@ -710,7 +714,9 @@ def _workspace_script_interpreters(
         except OSError, RuntimeError, ValueError:
             continue
     return WorkspaceScriptInterpreters(
-        tuple(dict.fromkeys(interpreters)), followed_argument, tuple(workspace_links)
+        tuple(dict.fromkeys(interpreters)),
+        followed_argument,
+        tuple(workspace_links),
     )
 
 
@@ -796,7 +802,10 @@ def _approved_executable_aliases(
     for link, target, _ in _executable_directory_links(names, path_value, cwd, roots):
         try:
             if any(target.is_relative_to(root) for root in roots) and _external_directory_alias(
-                link, roots, workspace, system_roots
+                link,
+                roots,
+                workspace,
+                system_roots,
             ):
                 aliases.append(link)
         except OSError, RuntimeError, ValueError:
@@ -816,7 +825,11 @@ def _interpreter_runtime_roots(
     candidates = {}
     home = None
     for link, target, executable in _executable_directory_links(
-        names, path_value, cwd, excluded_roots=covered_roots, workspace=workspace
+        names,
+        path_value,
+        cwd,
+        excluded_roots=covered_roots,
+        workspace=workspace,
     ):
         if (
             not executable.is_relative_to(target)
@@ -870,7 +883,8 @@ def _backend_method(backend: SandboxBackend, name: str) -> Callable | None:
 def _sandbox_search_path(context: ToolContext) -> str:
     """Use the same effective search path for lookup and command binding."""
     path = context.settings.sandbox_environment.get(
-        PATH_ENVIRONMENT_VARIABLE, os.environ.get(PATH_ENVIRONMENT_VARIABLE, MINIMAL_SYSTEM_PATH)
+        PATH_ENVIRONMENT_VARIABLE,
+        os.environ.get(PATH_ENVIRONMENT_VARIABLE, MINIMAL_SYSTEM_PATH),
     )
     if isinstance(path, str):
         return path
@@ -957,7 +971,7 @@ class CommandExecutionService:
         with self._backend_lock:
             if self._closing or self._active_backend_uses or self._jobs.has_active():
                 raise RuntimeError(
-                    "Cannot refresh the native sandbox while command execution is active."
+                    "Cannot refresh the native sandbox while command execution is active.",
                 )
             replacement = select_sandbox_backend()
             previous = self._backend
@@ -1070,7 +1084,7 @@ class CommandExecutionService:
                 workspace is not None and not lookup_cwd.is_relative_to(workspace)
             ):
                 raise ValueError(
-                    "Executable lookup working directory must be inside the workspace."
+                    "Executable lookup working directory must be inside the workspace.",
                 )
             if isinstance(name, list):
                 if (
@@ -1080,12 +1094,12 @@ class CommandExecutionService:
                 ):
                     raise ValueError(
                         "Executable lookup requires between 1 and "
-                        f"{constants.MAX_COMMAND_PATH_COUNT} names."
+                        f"{constants.MAX_COMMAND_PATH_COUNT} names.",
                     )
                 for item in name:
                     resolve_host_executable(item, path_value, lookup_cwd)
                 return {
-                    "executables": [self.resolve_executable(context, item, cwd) for item in name]
+                    "executables": [self.resolve_executable(context, item, cwd) for item in name],
                 }
             result, grant = self._discover_executable(
                 context,
@@ -1262,7 +1276,7 @@ class CommandExecutionService:
             try:
                 alias_details = alias.lstat()
                 if (alias_details.st_dev, alias_details.st_ino) != (device, inode) or alias.resolve(
-                    strict=True
+                    strict=True,
                 ) != target:
                     raise ValueError("Executable alias changed; look up the tool again.")
             except OSError as exc:
@@ -1368,7 +1382,7 @@ class CommandExecutionService:
             raise ValueError("Session scratch identity is unavailable.")
         path = Path(root).resolve(strict=True)
         if context.session_manager is not None and path != Path(
-            context.session_manager.temporary_directory
+            context.session_manager.temporary_directory,
         ).resolve(strict=True):
             raise ValueError("Session scratch identity differs from its owner.")
         details = path.stat()
@@ -1514,14 +1528,14 @@ class CommandExecutionService:
                             "detail": "This handle identifies cached command output. "
                             "Use next_tool_call to continue at the same offset.",
                             "metadata": {"next_tool_call": continuation["next_tool_call"]},
-                        }
+                        },
                     )
             return job.model_copy(
                 update={
                     "operation": context.tool_name,
                     "detail": job.detail + " For cached output from a completed command, "
                     "use the exact next_tool_call from the stream result.",
-                }
+                },
             )
         try:
             return {
@@ -1985,7 +1999,7 @@ class CommandExecutionService:
             },
             "lifecycle": {
                 "cancel_requested": bool(
-                    context.cancellation_event and context.cancellation_event.is_set()
+                    context.cancellation_event and context.cancellation_event.is_set(),
                 ),
                 "main_process": "exited"
                 if result.outcome is SandboxOutcome.COMPLETED
@@ -2042,7 +2056,7 @@ class CommandExecutionService:
                     item.get("operation") in _WRITE_DENIAL_OPERATIONS
                     and item["classification"] == "unclassified"
                     and item.get("target", "").startswith(
-                        (f"{VirtualPath.WORKSPACE}/", f"{VirtualPath.TEMPORARY}/", "<protected>")
+                        (f"{VirtualPath.WORKSPACE}/", f"{VirtualPath.TEMPORARY}/", "<protected>"),
                     )
                     for item in denial_candidates
                 )
@@ -2195,7 +2209,11 @@ class CommandExecutionService:
         )
 
     def request_host_command(
-        self, context: ToolContext, command: str, cwd: str, reason: str
+        self,
+        context: ToolContext,
+        command: str,
+        cwd: str,
+        reason: str,
     ) -> dict | Problem:
         """Request one explicitly authorized unrestricted command without a sandbox attempt.
 
@@ -2245,11 +2263,13 @@ class CommandExecutionService:
                 )
             )
             scratch = dict(paths.command_roots()).get(
-                VirtualPath.TEMPORARY, context.permission_manager.temporary_directory
+                VirtualPath.TEMPORARY,
+                context.permission_manager.temporary_directory,
             )
             environment = {
                 PATH_ENVIRONMENT_VARIABLE: os.environ.get(
-                    PATH_ENVIRONMENT_VARIABLE, MINIMAL_SYSTEM_PATH
+                    PATH_ENVIRONMENT_VARIABLE,
+                    MINIMAL_SYSTEM_PATH,
                 ),
                 LANG_ENVIRONMENT_VARIABLE: SYSTEM_LOCALE,
                 WORKSPACE_ROOT_ENVIRONMENT_VARIABLE: str(workspace),
@@ -2279,7 +2299,10 @@ class CommandExecutionService:
                 operation=context.tool_name,
             )
         coordinator = CommandExecutionCoordinator(
-            self._backend, self._host_executor, context.permission_manager, context.interaction
+            self._backend,
+            self._host_executor,
+            context.permission_manager,
+            context.interaction,
         )
         output_spools: dict[str, _ContentSpool] = {}
         observed = {"stdout": False, "stderr": False}
@@ -2665,11 +2688,11 @@ class CommandExecutionService:
                         context = replace(context, command_paths=_command_paths(context))
                     owner = self._job_owner(context)
                     if manager is not None and Path(permissions.temporary_directory).resolve(
-                        strict=True
+                        strict=True,
                     ) != Path(manager.temporary_directory).resolve(strict=True):
                         raise ValueError("Permission scratch identity differs from its session.")
                     if manager is None and Path(lease).resolve(strict=True) != Path(
-                        owner.rsplit(":", 2)[0]
+                        owner.rsplit(":", 2)[0],
                     ):
                         raise ValueError("Standalone scratch identity differs from its owner.")
 
@@ -2687,7 +2710,7 @@ class CommandExecutionService:
                                     context,
                                     settings=runtime_settings,
                                     cancellation_event=owned.cancellation_signal(
-                                        context.cancellation_event
+                                        context.cancellation_event,
                                     ),
                                 ),
                                 command,
@@ -2733,8 +2756,10 @@ class CommandExecutionService:
                             **(
                                 {
                                     "review_origin": partial(
-                                        _review_command_origin, context, context.tool_name
-                                    )
+                                        _review_command_origin,
+                                        context,
+                                        context.tool_name,
+                                    ),
                                 }
                                 if live_origin_reviews
                                 else {}
@@ -2807,7 +2832,8 @@ class CommandExecutionService:
             )
         if egress_origins and (
             egress_limit := context.permission_manager.sandbox_egress_limit(
-                context.tool_name, tuple(egress_origins)
+                context.tool_name,
+                tuple(egress_origins),
             )
         ):
             return Problem(
@@ -2874,7 +2900,8 @@ class CommandExecutionService:
             absolute_path = all(Path(entry).is_absolute() for entry in path_value.split(os.pathsep))
             scratch = (
                 dict(_command_paths(context).command_roots()).get(
-                    VirtualPath.TEMPORARY, context.permission_manager.temporary_directory
+                    VirtualPath.TEMPORARY,
+                    context.permission_manager.temporary_directory,
                 )
                 if context.instructions_manager is not None
                 else context.permission_manager.temporary_directory
@@ -2936,7 +2963,7 @@ class CommandExecutionService:
                     name
                     for name, cwd_unchanged in discovery_analysis.inherited_path_executables
                     if cwd_unchanged or absolute_path
-                )
+                ),
             )
             if scratch_analysis is not None:
                 combined = tuple(
@@ -2948,8 +2975,8 @@ class CommandExecutionService:
                                 for name, unchanged in scratch_analysis.inherited_path_executables
                                 if unchanged or absolute_path
                             ),
-                        )
-                    )
+                        ),
+                    ),
                 )
                 if len(combined) <= constants.MAX_COMMAND_PATH_COUNT:
                     eligible_executables = combined
@@ -3010,8 +3037,8 @@ class CommandExecutionService:
                             if child_analysis is not None
                             else ()
                         ),
-                    )
-                )
+                    ),
+                ),
             )
             if len(indirect_names) > constants.MAX_COMMAND_PATH_COUNT:
                 indirect_names = ()
@@ -3055,7 +3082,7 @@ class CommandExecutionService:
                 manual_writes = tuple(
                     dict.fromkeys(
                         directory_spelling(root).resolve(strict=True) for root in write_roots
-                    )
+                    ),
                 )
             else:
                 manual_writes = ()
@@ -3063,7 +3090,7 @@ class CommandExecutionService:
                 dict.fromkeys(
                     workspace / name.removeprefix(f"{VirtualPath.WORKSPACE}/")
                     for name in write_files or ()
-                )
+                ),
             )
             if context.sandbox_output_only and any(
                 workspace.is_relative_to(root)
@@ -3072,10 +3099,11 @@ class CommandExecutionService:
             ):
                 raise ValueError(
                     "Saved verification tasks require scratch, exact files or bounded output "
-                    "directories. Review the task with /verify show before changing its scope."
+                    "directories. Review the task with /verify show before changing its scope.",
                 )
             if write_limit := context.permission_manager.sandbox_write_root_limit(
-                workspace, (*manual_writes, *exact_writes)
+                workspace,
+                (*manual_writes, *exact_writes),
             ):
                 raise ValueError(write_limit)
             system_make_names = []
@@ -3093,7 +3121,9 @@ class CommandExecutionService:
                         if trusted:
                             candidate = Path(name).name if "/" in name else name
                             path_selection = _selected_executable(
-                                candidate, path_value, command_cwd
+                                candidate,
+                                path_value,
+                                command_cwd,
                             )
                             same_spelling = "/" not in name or (
                                 path_selection is not None
@@ -3113,11 +3143,14 @@ class CommandExecutionService:
                                 system_make_names.append(candidate)
                             elif "/" in name:
                                 checker = _backend_method(
-                                    self._backend, "system_executable_requires_alias"
+                                    self._backend,
+                                    "system_executable_requires_alias",
                                 )
                                 try:
                                     requires_alias = checker is not None and checker(
-                                        *selection, workspace, manual_reads
+                                        *selection,
+                                        workspace,
+                                        manual_reads,
                                     )
                                 except OSError, ValueError:
                                     requires_alias = True
@@ -3200,20 +3233,23 @@ class CommandExecutionService:
                             and grant.managed_package
                         ),
                         *indirect_grants,
-                    )
-                )
+                    ),
+                ),
             )
             grant_reads = tuple(
                 dict.fromkeys(
                     root
                     for grant in grants
                     for root in self._executable_read_roots(
-                        grant, workspace, path_value, command_cwd
+                        grant,
+                        workspace,
+                        path_value,
+                        command_cwd,
                     )
-                )
+                ),
             )
             read_aliases = tuple(
-                dict.fromkeys(alias[0] for grant in grants for alias in grant.opt_aliases)
+                dict.fromkeys(alias[0] for grant in grants for alias in grant.opt_aliases),
             )
             trusted_owners = getattr(self._backend, "trusted_file_owner_ids", None)
             if not isinstance(trusted_owners, tuple):
@@ -3237,11 +3273,13 @@ class CommandExecutionService:
                             command_cwd,
                             trusted_owners=trusted_owners,
                         ),
-                    )
-                )
+                    ),
+                ),
             )
             selected_workspace = selected_workspace_executable(
-                discovery_source, discovery_analysis, workspace
+                discovery_source,
+                discovery_analysis,
+                workspace,
             )
             direct_names = (
                 (selected_workspace,)
@@ -3285,7 +3323,7 @@ class CommandExecutionService:
                     and item.first_executable_initial
                     and item.first_executable_literal
                     and item.first_path_inherited
-                )
+                ),
             )
             if recipe_names:
                 recipe_script = _workspace_script_interpreters(
@@ -3297,13 +3335,15 @@ class CommandExecutionService:
                 )
                 script_discovery = WorkspaceScriptInterpreters(
                     tuple(
-                        dict.fromkeys((*script_discovery.interpreters, *recipe_script.interpreters))
+                        dict.fromkeys(
+                            (*script_discovery.interpreters, *recipe_script.interpreters),
+                        ),
                     ),
                     script_discovery.followed_argument,
                     tuple(
                         dict.fromkeys(
-                            (*script_discovery.workspace_links, *recipe_script.workspace_links)
-                        )
+                            (*script_discovery.workspace_links, *recipe_script.workspace_links),
+                        ),
                     ),
                 )
             workspace_links = script_discovery.workspace_links
@@ -3399,7 +3439,10 @@ class CommandExecutionService:
                             if path.is_symlink()
                             and path.parent.resolve(strict=True) == path.parent
                             and _external_directory_alias(
-                                path, manual_reads, workspace, system_roots
+                                path,
+                                manual_reads,
+                                workspace,
+                                system_roots,
                             )
                         ),
                         *_approved_executable_aliases(
@@ -3436,7 +3479,10 @@ class CommandExecutionService:
                         ),
                         *_approved_executable_aliases(
                             _indirect_approved_executable_names(
-                                path_value, command_cwd, alias_roots, system_roots
+                                path_value,
+                                command_cwd,
+                                alias_roots,
+                                system_roots,
                             ),
                             path_value,
                             command_cwd,
@@ -3444,8 +3490,8 @@ class CommandExecutionService:
                             workspace,
                             system_roots,
                         ),
-                    )
-                )
+                    ),
+                ),
             )
             used_skills = tuple(
                 (name, root)
@@ -3465,7 +3511,7 @@ class CommandExecutionService:
                     tuple(
                         (name.removeprefix(f"{VirtualPath.SKILLS}/"), root)
                         for name, root in used_skills
-                    )
+                    ),
                 )
                 if skill_snapshot is None:
                     raise ValueError("Command skill roots changed before execution.")
@@ -3479,7 +3525,7 @@ class CommandExecutionService:
                         *runtime_reads,
                         *identified_reads,
                         *skill_reads,
-                    )
+                    ),
                 )
                 if not root.is_relative_to(workspace)
                 and not any(root.is_relative_to(path) for path in policy_reads)
@@ -3547,7 +3593,8 @@ class CommandExecutionService:
                 if any(identity.resolved.is_relative_to(root) for root in extra_reads)
             )
             scratch = dict(paths.command_roots()).get(
-                VirtualPath.TEMPORARY, context.permission_manager.temporary_directory
+                VirtualPath.TEMPORARY,
+                context.permission_manager.temporary_directory,
             )
             environment = {
                 PATH_ENVIRONMENT_VARIABLE: path_value,
@@ -3659,7 +3706,7 @@ class CommandExecutionService:
                         SandboxCapability.LOCAL_IPC not in self.requestable_backend_capabilities
                         and SandboxCapability.LOCAL_NETWORK in self.backend_capabilities
                         and context.permission_manager.sandbox_local_network_enabled(
-                            context.tool_name
+                            context.tool_name,
                         )
                     ),
                     environment=environment,
@@ -3676,15 +3723,15 @@ class CommandExecutionService:
                     ),
                     read_aliases=tuple(dict.fromkeys((*read_aliases, *tool_aliases))),
                     executable_identities=tuple(
-                        dict.fromkeys((*executable_identities, *program_ids))
+                        dict.fromkeys((*executable_identities, *program_ids)),
                     ),
                     workspace_executable_identities=tuple(
-                        dict.fromkeys((*selected_identities, *tools))
+                        dict.fromkeys((*selected_identities, *tools)),
                     ),
                     protected_instruction_names=context.permission_manager.protected_sandbox_paths(
                         context.instructions_manager.agents_filenames
                         if context.instructions_manager is not None
-                        else ()
+                        else (),
                     ).instruction_names,
                     generated_environment=generated_environment,
                     file_creation_mask=file_creation_mask,
@@ -3741,7 +3788,10 @@ class CommandExecutionService:
                         workspace,
                         system_roots,
                         lambda path, directory: context.permission_manager.can_inspect_command_path(
-                            context.tool_name, workspace, path, directory=directory
+                            context.tool_name,
+                            workspace,
+                            path,
+                            directory=directory,
                         ),
                         launchers=None if project else frozenset(launchers),
                     )
@@ -3785,7 +3835,8 @@ class CommandExecutionService:
                         continue
                     if (
                         context.permission_manager.sandbox_access_for_review(
-                            candidate, context.tool_name
+                            candidate,
+                            context.tool_name,
                         )
                         and candidate.paths_are_current()
                     ):
@@ -3852,7 +3903,8 @@ class CommandExecutionService:
                 scope_limit
                 and context.interaction is not None
                 and context.permission_manager.review_legacy_sandbox_read_limit(
-                    request, context.interaction
+                    request,
+                    context.interaction,
                 )
             ):
                 scope_limit = context.permission_manager.sandbox_scope_limit(request)

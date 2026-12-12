@@ -35,7 +35,7 @@ def application_command(native_directory, request, monkeypatch):
     """Own real durable storage and public tools with ordinary ask policy and host disabled."""
     if not _NATIVE_ENABLED:
         pytest.skip(
-            f"Set LOOP_NATIVE_{_NATIVE_PLATFORM}_TEST={_NATIVE_MODE} for native qualification"
+            f"Set LOOP_NATIVE_{_NATIVE_PLATFORM}_TEST={_NATIVE_MODE} for native qualification",
         )
     root = native_directory("/private/tmp" if sys.platform == "darwin" else "/tmp")
     if sys.platform == "darwin":
@@ -48,11 +48,13 @@ def application_command(native_directory, request, monkeypatch):
     data = root / "Library/Application Support/loop"
     paths = ApplicationPaths(data, data, data)
     workspace = WorkspaceRepository(paths.workspace_catalog).initialize(
-        Workspace.discover(checkout)
+        Workspace.discover(checkout),
     )
     storage = paths.for_workspace(workspace.id, checkout)
     store = SQLiteSessionStore(
-        storage.sessions, workspace_id=workspace.id, scratch_roots=storage.scratch_roots
+        storage.sessions,
+        workspace_id=workspace.id,
+        scratch_roots=storage.scratch_roots,
     )
     sessions = SessionManager(session_store=store, workspace_id=workspace.id)
     interaction = Mock(spec=Interaction)
@@ -80,7 +82,7 @@ def application_command(native_directory, request, monkeypatch):
         else lambda: False,
     )
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(checkout, sessions.temporary_directory)
+        runtime_environment=RuntimeEnvironment(checkout, sessions.temporary_directory),
     )
     backend = MacOSSeatbeltBackend() if sys.platform == "darwin" else select_sandbox_backend()
     # Scope assertions in this fixture use only owned installations.
@@ -101,8 +103,11 @@ def application_command(native_directory, request, monkeypatch):
             tokens = tuple(f"{key}={json.dumps(value)}" for key, value in arguments.items())
             return json.loads(
                 registry.command(
-                    name, tokens, interaction=interaction, instructions_manager=instructions
-                ).output
+                    name,
+                    tokens,
+                    interaction=interaction,
+                    instructions_manager=instructions,
+                ).output,
             )
         return json.loads(
             registry.call(
@@ -110,7 +115,7 @@ def application_command(native_directory, request, monkeypatch):
                 json.dumps(arguments),
                 interaction=interaction,
                 instructions_manager=instructions,
-            )
+            ),
         )
 
     try:
@@ -190,7 +195,7 @@ def test_native_session_scratch_is_writable_but_control_state_is_not(application
         assert result["result"]["stdout"]["content"] == "remembered-ok", result
     assert interaction.prompt.call_count == 1
     assert {"approve", "session", "workspace", "user"} <= set(
-        interaction.prompt.call_args.kwargs["choices"]
+        interaction.prompt.call_args.kwargs["choices"],
     )
     interaction.prompt.return_value = "approve"
     result = call(
@@ -298,7 +303,7 @@ def test_native_write_path_approval_is_reusable_without_implicit_writes(applicat
     assert interaction.prompt.call_args.kwargs["index"]["workspace"] == "W"
     assert not manager.sandbox_path_rules(ApprovalChoice.WORKSPACE)
     assert [rule.source for rule in manager.sandboxed_command_rules(ApprovalChoice.WORKSPACE)] == [
-        command
+        command,
     ]
     interaction.prompt.return_value = "approve"
     result = call("run_command", command=f"cat {filename}", read_roots=[str(output)])
@@ -365,7 +370,7 @@ if __name__ == '__main__':
         worker.join(5)
         assert worker.exitcode == 0
     print('attempt-private')
-"""
+""",
     )
     try:
         for mode in ("create", "reopen"):
@@ -378,7 +383,8 @@ if __name__ == '__main__':
 
 
 def test_native_path_policy_supports_wrappers_and_preserves_hard_denials(
-    application_command, monkeypatch
+    application_command,
+    monkeypatch,
 ):
     """Stored read scopes admit indirect tools and their aliases under the private-data guard."""
     paths, manager, interaction, call = application_command

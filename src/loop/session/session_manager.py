@@ -232,7 +232,7 @@ class SessionManager:
             ensure_private_directory(root, create=existing is None or existing.retired)
         except OSError as error:
             raise ValueError(
-                "Session working storage recovery failed: namespace unavailable."
+                "Session working storage recovery failed: namespace unavailable.",
             ) from error
         locks = root / ".locks"
         ensure_private_directory(locks)
@@ -285,7 +285,7 @@ class SessionManager:
                     break
                 else:
                     raise ValueError(
-                        "Session working storage recovery failed: no private namespace available."
+                        "Session working storage recovery failed: no private namespace available.",
                     )
                 directory = root / new_uuid().hex / "files"
             else:
@@ -312,12 +312,16 @@ class SessionManager:
                 ensure_private_directory(root, create=False)
             except OSError as error:
                 raise ValueError(
-                    "Session working storage recovery failed: namespace unavailable."
+                    "Session working storage recovery failed: namespace unavailable.",
                 ) from error
         descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             return self._working_directory(
-                session_id, directory, (root, descriptor), existing, adopted
+                session_id,
+                directory,
+                (root, descriptor),
+                existing,
+                adopted,
             )
         finally:
             os.close(descriptor)
@@ -342,7 +346,7 @@ class SessionManager:
                     raise ValueError("Session working storage recovery failed: identity changed.")
             except OSError as error:
                 raise ValueError(
-                    "Session working storage recovery failed: root unavailable."
+                    "Session working storage recovery failed: root unavailable.",
                 ) from error
             return directory
         if not adopted:
@@ -355,7 +359,7 @@ class SessionManager:
                 str(
                     directory
                     if root in self._session_store.scratch_roots
-                    else directory.relative_to(root)
+                    else directory.relative_to(root),
                 ),
                 details.st_dev,
                 details.st_ino,
@@ -388,7 +392,8 @@ class SessionManager:
             with self._session_directory(self._session.id) as directory:
                 binding = self._session_store.working_binding(self._session.id)
                 self._session_store.bind_working_directory(
-                    self._session.id, replace(binding, retired=True)
+                    self._session.id,
+                    replace(binding, retired=True),
                 )
                 telemetry_audit("session.working_directory.retired", session_id=self._session.id)
                 replacement = self._bound_directory(self._session.id, root, identity)
@@ -610,7 +615,7 @@ class SessionManager:
                     _ = self.temporary_directory
                     root = self._session_store.temporary_root
                     identity = sha256_digest(
-                        self._session.id.encode("utf-8", errors="surrogatepass")
+                        self._session.id.encode("utf-8", errors="surrogatepass"),
                     )
                     resources.enter_context(private_directory_lock(root / ".locks", identity))
                     selected = self._bound_directory(self._session.id, root, identity)
@@ -898,17 +903,17 @@ class SessionManager:
             for reference in item.context:
                 if reference.handle is None:
                     raise ValueError(
-                        f"Referenced snapshot '{reference.path}' has no artifact handle."
+                        f"Referenced snapshot '{reference.path}' has no artifact handle.",
                     )
                 if reference.version is None:
                     raise ValueError(
-                        f"Referenced snapshot '{reference.path}' has no artifact identity."
+                        f"Referenced snapshot '{reference.path}' has no artifact identity.",
                     )
                 try:
                     validate_content_handle(reference.handle)
                 except ValueError as error:
                     raise ValueError(
-                        f"Referenced snapshot '{reference.path}' has an invalid artifact handle."
+                        f"Referenced snapshot '{reference.path}' has an invalid artifact handle.",
                     ) from error
                 stored = session_store.load_reference(reference.version)
                 if stored is None:
@@ -917,7 +922,7 @@ class SessionManager:
                 content = stored
                 if digest != reference.version or reference.size_bytes != len(content):
                     raise ValueError(
-                        f"Referenced snapshot '{reference.path}' failed integrity validation."
+                        f"Referenced snapshot '{reference.path}' failed integrity validation.",
                     )
                 previously_supplied = supplied_bytes.get(digest, 0)
                 payload_start = min(previously_supplied, reference.included_bytes)
@@ -933,7 +938,7 @@ class SessionManager:
                         hydrated_content = included
                     else:
                         raise ValueError(
-                            f"Referenced snapshot '{reference.path}' has an invalid UTF-8 boundary."
+                            f"Referenced snapshot '{reference.path}' has an invalid UTF-8 boundary.",
                         ) from error
                 references.append(
                     reference.model_copy(
@@ -941,8 +946,8 @@ class SessionManager:
                             "content": hydrated_content,
                             "payload_start_bytes": payload_start,
                             "reused": reused,
-                        }
-                    )
+                        },
+                    ),
                 )
             hydrated.append(item.model_copy(update={"context": tuple(references)}))
         return hydrated
@@ -1312,7 +1317,7 @@ class SessionManager:
             await self._commit_async(rewind)
             if result is not None:
                 telemetry_audit(
-                    "session.turn.recalled" if replacement is None else "session.turn.edited"
+                    "session.turn.recalled" if replacement is None else "session.turn.edited",
                 )
         return result
 
@@ -1381,7 +1386,10 @@ class SessionManager:
         )
 
     async def record_interaction_settled_async(
-        self, request_id: str, outcome: str, selection: str | None = None
+        self,
+        request_id: str,
+        outcome: str,
+        selection: str | None = None,
     ) -> None:
         """Close a durable UI request with a safe selected label, never reusable authority.
 
@@ -1486,7 +1494,7 @@ class SessionManager:
                             "an explicit provider switch before continuing this session."
                         ),
                         operation="prepare_model_context",
-                    )
+                    ),
                 )
 
     def commit_model_window(
@@ -1522,7 +1530,7 @@ class SessionManager:
                 window,
                 dispatch,
                 checkpoint,
-            )
+            ),
         )
 
     async def commit_model_window_async(
@@ -1593,7 +1601,7 @@ class SessionManager:
             previous_checkpoint,
         ):
             raise ModelWindowConflictError(
-                "The session context changed before its model window was saved."
+                "The session context changed before its model window was saved.",
             )
         if checkpoint is not None:
             if (window.checkpoint_id, window.model) != (checkpoint.id, checkpoint.model):
@@ -1672,7 +1680,7 @@ class SessionManager:
                         if reference.handle is None or reference.version is None:
                             raise ValueError(
                                 f"Referenced snapshot '{reference.path}' has an incomplete "
-                                "artifact identity."
+                                "artifact identity.",
                             )
                         stored = self._session_store.load_reference(reference.version)
                         if (
@@ -1687,7 +1695,7 @@ class SessionManager:
                             ):
                                 raise ValueError(
                                     f"Referenced snapshot '{reference.path}' failed integrity "
-                                    "validation."
+                                    "validation.",
                                 )
                             self._session_store.store_reference(
                                 content,
@@ -1697,13 +1705,13 @@ class SessionManager:
                             stored = content
                         if stored is None:
                             raise ValueError(
-                                f"Referenced snapshot '{reference.path}' is unavailable."
+                                f"Referenced snapshot '{reference.path}' is unavailable.",
                             )
                         digest = content_digest(stored)
                         if digest != reference.version or len(stored) != reference.size_bytes:
                             raise ValueError(
                                 f"Referenced snapshot '{reference.path}' "
-                                "failed integrity validation."
+                                "failed integrity validation.",
                             )
                         cached = cached_path(reference.handle)
                         cache_valid = cached is not None and cached[0].is_file()
@@ -1776,7 +1784,7 @@ class SessionManager:
         }:
             raise SessionWorkspaceMismatchError(
                 f"Session '{session.id}' belongs to workspace '{session.workspace_id}', "
-                f"not '{self._workspace_id}'."
+                f"not '{self._workspace_id}'.",
             )
 
     def new_session(self) -> None:
@@ -1863,7 +1871,7 @@ class SessionManager:
                         context,
                         name,
                         require_initial_name=require_initial_name,
-                    )
+                    ),
                 )
             if self._session.id == context.session_id:
                 self._interaction.info(f"Session name: {self._session.name}")
@@ -1938,7 +1946,7 @@ class SessionManager:
                         context,
                         name,
                         require_initial_name=require_initial_name,
-                    )
+                    ),
                 )
             if self._session.id == context.session_id:
                 self._interaction.info(f"Session name: {self._session.name}")
@@ -2203,7 +2211,7 @@ class SessionManager:
         for reference in context:
             if (reference.handle is None) != (reference.version is None):
                 raise ValueError(
-                    "Reference handle and artifact identity must be provided together."
+                    "Reference handle and artifact identity must be provided together.",
                 )
             if reference.handle is None:
                 complete = get_binary(reference.content)
@@ -2217,8 +2225,8 @@ class SessionManager:
                         encode_content_cursor(reference.handle, reference.included_bytes)
                         if reference.truncated
                         else None
-                    )
-                }
+                    ),
+                },
             )
             for reference in captured
         )
@@ -2233,30 +2241,30 @@ class SessionManager:
                 validate_content_handle(reference.handle)
             except ValueError as error:
                 raise ValueError(
-                    f"Referenced snapshot '{reference.path}' has an invalid artifact handle."
+                    f"Referenced snapshot '{reference.path}' has an invalid artifact handle.",
                 ) from error
             existing = handle_versions.setdefault(reference.handle, reference.version)
             if existing != reference.version:
                 raise ValueError(
                     f"Referenced snapshot '{reference.path}' reuses an artifact handle for "
-                    "different content."
+                    "different content.",
                 )
             complete = get_binary(reference.content)
             if len(complete) != reference.size_bytes:
                 raise ValueError(
-                    f"Referenced snapshot '{reference.path}' size does not match its content."
+                    f"Referenced snapshot '{reference.path}' size does not match its content.",
                 )
             if not 0 <= reference.included_bytes <= reference.size_bytes:
                 raise ValueError(
-                    f"Referenced snapshot '{reference.path}' has invalid included bytes."
+                    f"Referenced snapshot '{reference.path}' has invalid included bytes.",
                 )
             if reference.truncated != (reference.included_bytes < reference.size_bytes):
                 raise ValueError(
-                    f"Referenced snapshot '{reference.path}' has inconsistent truncation metadata."
+                    f"Referenced snapshot '{reference.path}' has inconsistent truncation metadata.",
                 )
             if content_digest(complete) != reference.version:
                 raise ValueError(
-                    f"Referenced snapshot '{reference.path}' failed integrity validation."
+                    f"Referenced snapshot '{reference.path}' failed integrity validation.",
                 )
         for reference in captured:
             store_content(
@@ -2293,7 +2301,7 @@ class SessionManager:
         output, handle = bound_tool_result(output, f"tool result {call_id}")
         if handle is not None:
             self._interaction.info(
-                f"Tool result '{call_id}' exceeded the context limit and was cached as '{handle}'."
+                f"Tool result '{call_id}' exceeded the context limit and was cached as '{handle}'.",
             )
         result = ToolResult(
             call_id=call_id,
@@ -2314,7 +2322,7 @@ class SessionManager:
                         call_id=call_id,
                         succeeded=succeeded,
                         duration_seconds=duration_seconds,
-                    )
+                    ),
                 )
 
         self._commit(apply)
@@ -2350,7 +2358,7 @@ class SessionManager:
         output, handle = bound_tool_result(output, f"tool result {call_id}")
         if handle is not None:
             self._interaction.info(
-                f"Tool result '{call_id}' exceeded the context limit and was cached as '{handle}'."
+                f"Tool result '{call_id}' exceeded the context limit and was cached as '{handle}'.",
             )
         result = ToolResult(
             call_id=call_id,
@@ -2371,7 +2379,7 @@ class SessionManager:
                         call_id=call_id,
                         succeeded=succeeded,
                         duration_seconds=duration_seconds,
-                    )
+                    ),
                 )
 
         await self._commit_async(apply)
@@ -2420,7 +2428,7 @@ class SessionManager:
         ):
             raise ValueError(f"Unknown tool call '{call_id}'.")
         self._persist_event(
-            ToolExecutionStartedEvent(id=str(new_uuid()), created_at=utc_now(), call_id=call_id)
+            ToolExecutionStartedEvent(id=str(new_uuid()), created_at=utc_now(), call_id=call_id),
         )
 
     async def record_tool_execution_started_async(self, call_id: str) -> None:
@@ -2439,7 +2447,7 @@ class SessionManager:
         ):
             raise ValueError(f"Unknown tool call '{call_id}'.")
         await self._persist_event_async(
-            ToolExecutionStartedEvent(id=str(new_uuid()), created_at=utc_now(), call_id=call_id)
+            ToolExecutionStartedEvent(id=str(new_uuid()), created_at=utc_now(), call_id=call_id),
         )
 
     @staticmethod
@@ -2483,7 +2491,7 @@ class SessionManager:
         identities = tuple(active_skills)
         try:
             self._commit(
-                lambda session: session.update_instruction_state(working_directory, identities)
+                lambda session: session.update_instruction_state(working_directory, identities),
             )
         except (OSError, ValueError, sqlite3.Error) as error:
             raise ProblemException(
@@ -2493,7 +2501,7 @@ class SessionManager:
                     title="Could not save skill changes",
                     detail="The previous skill state is still active. Retry the skill command.",
                     operation="save_skill_state",
-                )
+                ),
             ) from error
 
     def add_response(self, response: Response) -> None:
@@ -2688,7 +2696,7 @@ class SessionManager:
                     snapshot,
                     guard,
                     preserve_updated_at,
-                )
+                ),
             )
             while not pending.done():
                 try:
@@ -2709,7 +2717,8 @@ class SessionManager:
                 telemetry_activity("session.persistence.started", component="session_manager")
                 try:
                     await persist_async(
-                        candidate, validate_checkpoint if cancel_checkpoint else validate
+                        candidate,
+                        validate_checkpoint if cancel_checkpoint else validate,
                     )
                 except BaseException as error:
                     if not isinstance(error, ModelWindowConflictError):
@@ -2720,7 +2729,7 @@ class SessionManager:
                         )
                     if cancellation is not None:
                         cancellation.add_note(
-                            f"Session persistence also stopped with {type(error).__name__}."
+                            f"Session persistence also stopped with {type(error).__name__}.",
                         )
                         raise cancellation  # pylint: disable=raise-missing-from
                     raise
@@ -2733,7 +2742,7 @@ class SessionManager:
                         await persist_async(previous)
                     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
                         cancellation.add_note(
-                            f"Restoring the previous checkpoint failed with {type(error).__name__}."
+                            f"Restoring the previous checkpoint failed with {type(error).__name__}.",
                         )
                         telemetry_error(
                             "session.persistence.failed",
@@ -2748,7 +2757,7 @@ class SessionManager:
                     if cancellation is not None:
                         raise cancellation
                     raise RuntimeError(
-                        "The active session changed while its snapshot was being saved."
+                        "The active session changed while its snapshot was being saved.",
                     )
                 for session_field in fields(Session):
                     setattr(
@@ -2770,7 +2779,7 @@ class SessionManager:
         pending = asyncio.ensure_future(
             self._async_blocking_runner(self._commit_lock.acquire)
             if self._async_blocking_runner is not None
-            else run_in_worker_async(self._commit_lock.acquire)
+            else run_in_worker_async(self._commit_lock.acquire),
         )
         cancellation = None
         try:
@@ -2788,7 +2797,7 @@ class SessionManager:
         except BaseException as error:
             if cancellation is not None:
                 cancellation.add_note(
-                    f"Session commit lock acquisition also failed with {type(error).__name__}."
+                    f"Session commit lock acquisition also failed with {type(error).__name__}.",
                 )
                 raise cancellation  # pylint: disable=raise-missing-from
             raise
@@ -2817,7 +2826,7 @@ class SessionManager:
         pending = asyncio.ensure_future(
             self._async_blocking_runner(function, *args)
             if self._async_blocking_runner is not None
-            else run_in_worker_async(function, *args)
+            else run_in_worker_async(function, *args),
         )
         cancellation = None
         try:
@@ -2834,7 +2843,7 @@ class SessionManager:
         except BaseException as error:
             if cancellation is not None:
                 cancellation.add_note(
-                    f"The blocking operation also stopped with {type(error).__name__}."
+                    f"The blocking operation also stopped with {type(error).__name__}.",
                 )
                 raise cancellation  # pylint: disable=raise-missing-from
             raise

@@ -57,7 +57,11 @@ def test_masked_native_prompt_cannot_read_or_write_chat_history(tmp_path):
             """Use the same native prompt session for masked and ordinary input."""
             assert (
                 await submit_prompt(
-                    prompt, pipe, interaction, "\x1b[Afixture-secret\n", secret=True
+                    prompt,
+                    pipe,
+                    interaction,
+                    "\x1b[Afixture-secret\n",
+                    secret=True,
                 )
                 == "fixture-secret"
             )
@@ -159,7 +163,11 @@ def test_native_restoration_respects_disabled_history():
     ],
 )
 def test_native_choice_keeps_the_full_menu_when_an_index_matches(
-    choices, indexes, labels, edits, selected
+    choices,
+    indexes,
+    labels,
+    edits,
+    selected,
 ):
     """Exact indexes focus their rows, and arrows can select another row before Enter."""
     with create_pipe_input() as pipe:
@@ -212,7 +220,7 @@ def test_native_choice_accepts_an_arrow_without_waiting_for_a_redraw():
                     "y\x1b[A\n",
                     choices={"deny": "Deny", "approve": "Allow once"},
                     index=("N", "Y"),
-                )
+                ),
             )
             == "deny"
         )
@@ -247,7 +255,8 @@ def test_sandbox_prompt_displays_details_only_when_requested(tmp_path):
             """Toggle details twice, then deny through the same prompt session."""
             pipe.send_text("F\nR\nN\n")
             return await asyncio.wait_for(
-                manager.authorize_sandboxed_command_async(request, tool_id="run_command"), 5
+                manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
+                5,
             )
 
         assert not asyncio.run(scenario())

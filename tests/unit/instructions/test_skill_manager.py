@@ -45,7 +45,8 @@ def test_discovery_and_fingerprints_use_the_bound_workspace_for_linked_skills(tm
 
 
 def test_linked_user_skills_keep_explicit_trust_without_exposing_private_project_targets(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Keep installed user skills available while filtering private project aliases."""
     home = tmp_path / "home"
@@ -65,7 +66,8 @@ def test_linked_user_skills_keep_explicit_trust_without_exposing_private_project
 
 
 def test_unresolvable_skill_candidate_is_skipped_during_discovery_and_fingerprinting(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Skip an unavailable definition without preventing other skills from being discovered."""
     directory = tmp_path / ".agents/skills"
@@ -107,7 +109,8 @@ def test_command_skill_snapshot_requires_matching_current_activation(tmp_path):
     assert not manager.admit_command_skills((("missing", tmp_path, "invalid"),), callback)
     assert not manager.admit_command_skills((("first", tmp_path, "invalid"),), callback)
     assert not manager.admit_command_skills(
-        (("first", first.location.parent, "invalid"),), callback
+        (("first", first.location.parent, "invalid"),),
+        callback,
     )
     manager.deactivate("other")
     assert manager.admit_command_skills(snapshot, callback)
@@ -230,7 +233,7 @@ def test_refresh_transfers_only_still_active_matching_skill_tokens(tmp_path):
             Skill("late", "Late", late_path),
             Skill("old-only", "Old only", old_only_path),
             Skill("failed", "Failed", failed_path),
-        ]
+        ],
     )
     refreshed = SkillManager(
         [
@@ -240,7 +243,7 @@ def test_refresh_transfers_only_still_active_matching_skill_tokens(tmp_path):
             Skill("revoked", "Revoked", revoked_path),
             Skill("late", "Late", late_path),
             Skill("failed", "Failed", failed_path),
-        ]
+        ],
     )
     for manager, names in (
         (old, ("same", "moved", "old-only", "failed")),
@@ -312,7 +315,7 @@ def test_skills_and_names_resolve_precedence_and_return_sorted_snapshots(tmp_pat
             zebra,
             winning_alpha,
             Skill("alpha", "Shadowed alpha skill.", tmp_path / "second" / "SKILL.md"),
-        ]
+        ],
     )
 
     names = manager.names
@@ -327,7 +330,8 @@ def test_skills_and_names_resolve_precedence_and_return_sorted_snapshots(tmp_pat
 
 
 def test_discovery_reads_metadata_and_activation_lazily_loads_and_caches_body(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Discovery omits the body while activation reads complete instructions only once."""
     location = write_skill(
@@ -359,7 +363,8 @@ def test_discovery_reads_metadata_and_activation_lazily_loads_and_caches_body(
 
 
 def test_prepared_skill_instructions_can_be_applied_without_a_second_file_read(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Prepared instruction bodies can be applied once while preserving lazy loading."""
     location = write_skill(tmp_path / "skills" / "review", "review", "Review skill.")
@@ -484,7 +489,7 @@ def test_restore_owns_identity_matching_and_lifecycle_diagnostics(tmp_path):
             ("review", str(tmp_path / "stale" / "SKILL.md")),
             ("missing", str(tmp_path / "missing" / "SKILL.md")),
             ("review", str(location.resolve())),
-        ]
+        ],
     )
 
     assert [result["name"] for result in results] == ["review"]
@@ -600,7 +605,11 @@ def test_text_resource_automatically_completes_small_utf8_page(tmp_path):
     assert first["requested_max_bytes"] == 1
     assert first["effective_max_bytes"] == len("€".encode())
     resumed = manager.read_resource(
-        "safe", "assets/text.txt", start_byte=first["next_start_byte"], start_line=None, max_bytes=1
+        "safe",
+        "assets/text.txt",
+        start_byte=first["next_start_byte"],
+        start_line=None,
+        max_bytes=1,
     )
     assert resumed["content"] == "z"
 
@@ -613,7 +622,8 @@ def test_text_resource_follows_section_and_keeps_continuations_inside_it(tmp_pat
     guide = skill_root / "references" / "reference docs" / "user guide.md"
     guide.parent.mkdir(parents=True)
     guide.write_text(
-        "## Before\nFirst.\n\n## Résumé\nSelected.\n\n## After\nLast.\n", encoding="utf-8"
+        "## Before\nFirst.\n\n## Résumé\nSelected.\n\n## After\nLast.\n",
+        encoding="utf-8",
     )
     manager = SkillManager.discover(tmp_path, [tmp_path / "skills"])
     manager.activate("example")
@@ -672,7 +682,8 @@ def test_resource_sections_cannot_follow_escaped_roots_or_fall_back_to_binary(tm
         "skill.invalid_resource"
     )
     assert manager.read_resource(
-        "example", "references/linked-directory/outside.md#setup"
+        "example",
+        "references/linked-directory/outside.md#setup",
     ).code == ("skill.invalid_resource")
     with pytest.raises(ValueError, match="binary"):
         manager.read_resource("example", "references/binary.md#setup")
@@ -745,7 +756,8 @@ def test_discovery_reports_each_invalid_frontmatter_shape(tmp_path, content, mes
 
 
 def test_default_discovery_prefers_the_closest_project_scope_then_user_skills(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Default discovery gives closer project scopes precedence over broader and user scopes."""
     project = tmp_path / "project"
@@ -758,7 +770,9 @@ def test_default_discovery_prefers_the_closest_project_scope_then_user_skills(
     write_skill(home / ".agents" / "skills" / "user", "user", "User skill.")
     write_skill(project / ".agents" / "skills" / "shared", "shared", "Root definition.")
     winner = write_skill(
-        working_directory / ".agents" / "skills" / "shared", "shared", "Local definition."
+        working_directory / ".agents" / "skills" / "shared",
+        "shared",
+        "Local definition.",
     )
     shadowed = write_skill(home / ".agents" / "skills" / "shared", "shared", "User definition.")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
@@ -874,7 +888,7 @@ def test_catalog_preserves_the_source_order_of_referenced_skills(tmp_path):
         [
             Skill("zebra", "Follow zebra body.", tmp_path / "zebra" / "SKILL.md"),
             Skill("alpha", "Follow alpha body.", tmp_path / "alpha" / "SKILL.md"),
-        ]
+        ],
     )
 
     catalog = manager.catalog(preferred_names=("zebra", "alpha"))

@@ -32,15 +32,20 @@ def bound(monkeypatch, tmp_path):
     scratch = tmp_path / "scratch"
     scratch.mkdir(mode=0o700)
     monkeypatch.setattr(
-        "loop.execution.sandbox.contracts.tempfile.gettempdir", lambda: str(tmp_path)
+        "loop.execution.sandbox.contracts.tempfile.gettempdir",
+        lambda: str(tmp_path),
     )
     monkeypatch.setattr(linux_paths, "NATIVE_SCRATCH_PATH", _TEST_NATIVE_SCRATCH)
     monkeypatch.setattr(linux_policy, "NATIVE_SCRATCH_PATH", _TEST_NATIVE_SCRATCH)
     monkeypatch.setattr(
-        linux_paths, "NATIVE_CONVENTIONAL_TMP_PATH", Path("/unit-conventional-temp")
+        linux_paths,
+        "NATIVE_CONVENTIONAL_TMP_PATH",
+        Path("/unit-conventional-temp"),
     )
     monkeypatch.setattr(
-        linux_policy, "NATIVE_CONVENTIONAL_TMP_PATH", Path("/unit-conventional-temp")
+        linux_policy,
+        "NATIVE_CONVENTIONAL_TMP_PATH",
+        Path("/unit-conventional-temp"),
     )
     monkeypatch.setattr(
         linux_policy,
@@ -71,7 +76,9 @@ def bound(monkeypatch, tmp_path):
 def render(request, scratch, **changes):
     """Render a complete policy with a fixed trusted cache-lock binding."""
     return payload_policy(
-        request, scratch, **{"cache_lock": Path("/run/cache.lock"), "profile": "payload", **changes}
+        request,
+        scratch,
+        **{"cache_lock": Path("/run/cache.lock"), "profile": "payload", **changes},
     )
 
 
@@ -118,7 +125,11 @@ def test_working_view_keeps_raw_workspace_guards_on_the_filesystem_worker(bound)
     assert f'deny "{lock}" rwklmx' in command
     for role in (OutputRole.WORKER, OutputRole.COMMAND):
         assert payload_profile(
-            request, scratch, Path("/run/cache.lock"), (Path("/usr"),), output_role=role
+            request,
+            scratch,
+            Path("/run/cache.lock"),
+            (Path("/usr"),),
+            output_role=role,
         )
 
 
@@ -158,7 +169,8 @@ def test_explicit_conventional_path_keeps_private_name_guards(bound, monkeypatch
     monkeypatch.setattr(linux_paths, "NATIVE_CONVENTIONAL_TMP_PATH", destination)
     monkeypatch.setattr(linux_policy, "NATIVE_CONVENTIONAL_TMP_PATH", destination)
     policy = render(
-        create(scratch_root=scratch, scratch_data=True, read_roots=(destination,)), scratch
+        create(scratch_root=scratch, scratch_data=True, read_roots=(destination,)),
+        scratch,
     )
 
     assert any(
@@ -218,7 +230,8 @@ def test_payload_policy_deduplicates_only_exact_authorized_roots(bound):
     """Repeated roots do not widen authority or change the resulting policy bytes."""
     create, workspace, scratch = bound
     assert render(create(), scratch) == render(
-        create(read_roots=(workspace,), write_roots=(workspace, workspace)), scratch
+        create(read_roots=(workspace,), write_roots=(workspace, workspace)),
+        scratch,
     )
 
 
@@ -240,7 +253,11 @@ def test_payload_profile_reuses_only_identical_policy_across_fresh_scratch(bound
 
     assert first_profile == second_profile
     assert payload_policy(
-        first, scratch, cache, first_profile, runtime_roots=runtime_roots
+        first,
+        scratch,
+        cache,
+        first_profile,
+        runtime_roots=runtime_roots,
     ) == payload_policy(second, second_scratch, cache, second_profile, runtime_roots=runtime_roots)
 
     extra = workspace.parent / "extra-read"
@@ -290,7 +307,10 @@ def test_payload_profile_reuses_selected_workspace_with_fresh_private_backing(bo
         selected = scratch / "selected"
         selected.mkdir()
         request = create(
-            cwd=selected, workspace=selected, write_roots=(), environment={"TMPDIR": str(scratch)}
+            cwd=selected,
+            workspace=selected,
+            write_roots=(),
+            environment={"TMPDIR": str(scratch)},
         )
         profiles.append(payload_profile(request, scratch, Path("/run/cache.lock"), (Path("/usr"),)))
         assert _literal(str(selected)) not in render(request, scratch)
@@ -539,7 +559,8 @@ def test_payload_policy_accepts_bound_runtime_aliases_without_duplicates(bound):
 
 
 @pytest.mark.parametrize(
-    "roots", [(), (Path("/"),), (Path("relative"),), (Path("/usr/../home"),), (Path("/home/.ssh"),)]
+    "roots",
+    [(), (Path("/"),), (Path("relative"),), (Path("/usr/../home"),), (Path("/home/.ssh"),)],
 )
 def test_payload_policy_rejects_invalid_runtime_roots(bound, roots):
     """Malformed, whole-host and protected-private runtime grants cannot be rendered."""
@@ -622,7 +643,9 @@ def test_payload_hard_policy_refuses_runtime_overlap_and_denies_scratch_aliases(
 @pytest.mark.parametrize("agent_data", [False, True])
 @pytest.mark.parametrize("placement", ["parent", "scratch", "child"])
 def test_application_protection_keeps_control_state_outside_agent_scratch(
-    bound, agent_data, placement
+    bound,
+    agent_data,
+    placement,
 ):
     """Physical application parents stay denied while only fresh scratch gets its own mount."""
     create, _, scratch = bound
@@ -664,7 +687,9 @@ def test_environment_policy_compaction_retains_the_native_source_bound(bound, tm
     assert 'deny "/{' in source
     assert 'deny "{/' not in source
     single = render(
-        create(scratch_root=scratch, scratch_data=True), scratch, runtime_roots=(workspace,)
+        create(scratch_root=scratch, scratch_data=True),
+        scratch,
+        runtime_roots=(workspace,),
     )
     assert f'deny "{_literal(str(workspace))}/{{,**/}}{{.[eE][nN][vV],' in single
 

@@ -208,13 +208,7 @@ These guards apply to trusted test code; they are not an operating-system sandbo
 
 Coverage measures both statements and branches with a 100% threshold. Keep security, trust-boundary and error-path assertions active; do not lower thresholds or add exclusions to hide missing coverage.
 
-After changing tests, run the affected modules, the complete unit suite with coverage, and applicable integration suites. Check formatting and whitespace.
-
-```sh
-uv --no-cache run --no-sync ruff check tests
-uv --no-cache run --no-sync ruff format --check tests
-git diff --check
-```
+After changing tests, run the affected modules, the complete unit suite with coverage, and applicable integration suites. Use the [project formatting and lint workflow](../docs/development.md#formatting-and-linting).
 
 Sandbox setup tests live beside their owners in `unit/execution/sandbox/linux/test_setup.py`, `unit/execution/sandbox/test_commands.py` and `linux/resources/test_setup.py`. They cover fixed lifecycle composition, original refresh authority, terminal-only fresh consent, reviewed whole-input authentication before privileged imports, bounded regular input, private snapshot cleanup and sanitized failures. Mocked unit collaborators do not prove native enforcement.
 

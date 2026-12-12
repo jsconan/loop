@@ -35,7 +35,11 @@ def test_native_directory_permits_owned_output_and_refuses_unowned_sibling(nativ
     ],
 )
 def test_launcher_uses_private_environment_and_report(
-    tmp_path, arguments, native_opt_in, worker, scratch
+    tmp_path,
+    arguments,
+    native_opt_in,
+    worker,
+    scratch,
 ):
     """Preserve isolated inputs, scratch, and reports across native and ordinary runs."""
     project = tmp_path / "source"

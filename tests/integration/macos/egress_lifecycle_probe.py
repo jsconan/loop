@@ -68,7 +68,7 @@ def main() -> None:
     }
     with ThreadPoolExecutor(max_workers=1) as executor:
         running = executor.submit(
-            lambda: json.loads(registry.call("run_command", json.dumps(request)))
+            lambda: json.loads(registry.call("run_command", json.dumps(request))),
         )
         stream = workspace / "stream"
         deadline = time.monotonic() + 10

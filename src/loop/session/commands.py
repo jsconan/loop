@@ -256,7 +256,7 @@ class SessionCommands:
         destination: Annotated[
             str | None,
             Field(
-                description="Destination path, or omit to generate a name in the current directory."
+                description="Destination path, or omit to generate a name in the current directory.",
             ),
         ] = None,
         format: Annotated[
@@ -384,7 +384,7 @@ class SessionCommands:
         if action == "export":
             if name is not None:
                 raise CommandArgumentError(
-                    "The export operation accepts a destination, not a name."
+                    "The export operation accepts a destination, not a name.",
                 )
             self.export(context, destination=destination, format=format)
             return
@@ -466,7 +466,7 @@ class SessionCommands:
                 raise CommandArgumentError("The export operation requires a session ID.")
             if name is not None:
                 raise CommandArgumentError(
-                    "The export operation accepts a destination, not a name."
+                    "The export operation accepts a destination, not a name.",
                 )
             try:
                 session = self._session_manager.load_persisted_session(session_id)

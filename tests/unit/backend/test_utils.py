@@ -51,7 +51,7 @@ def test_projection_excludes_local_snapshots_and_artifacts_without_losing_contin
         == "opaque"
     )
     assert project_context(CompactionContextItem(data={"content": "checkpoint"}))["data"] == {
-        "content": "checkpoint"
+        "content": "checkpoint",
     }
     with pytest.raises(TypeError, match="Unsupported conversation item"):
         project_context({})
@@ -60,7 +60,10 @@ def test_projection_excludes_local_snapshots_and_artifacts_without_losing_contin
 def test_portable_projection_omits_provider_replay_state_but_keeps_semantics():
     """Portable summaries keep semantic checkpoints without opaque protocol state."""
     reasoning = Reasoning(
-        content="decision", summary="summary", encrypted_content="cipher", id="provider-id"
+        content="decision",
+        summary="summary",
+        encrypted_content="cipher",
+        id="provider-id",
     )
     assert project_portable_context(reasoning) == {
         "content": "decision",
@@ -103,13 +106,13 @@ def test_portable_context_omits_model_only_updates_and_opaque_binary_attachment(
     assert estimate_context([reasoning]) == estimate_context([Reasoning(content="Working")])
     assert (
         estimate_context(
-            [message.model_copy(update={"context": (ref.model_copy(update={"content": ""}),)})]
+            [message.model_copy(update={"context": (ref.model_copy(update={"content": ""}),)})],
         )
         >= 1024
     )
     assert (
         estimate_context(
-            [message.model_copy(update={"context": (ref.model_copy(update={"reused": True}),)})]
+            [message.model_copy(update={"context": (ref.model_copy(update={"reused": True}),)})],
         )
         < 1024
     )
@@ -129,7 +132,7 @@ def test_estimate_budgets_hydrated_text_or_its_recorded_prefix():
     )
     hydrated = Message(role="user", content="Read this", context=(reference,))
     unhydrated = hydrated.model_copy(
-        update={"context": (reference.model_copy(update={"content": None}),)}
+        update={"context": (reference.model_copy(update={"content": None}),)},
     )
 
     assert estimate_context([hydrated]) < 300 <= estimate_context([unhydrated])

@@ -52,7 +52,9 @@ def test_workspace_write_review_recognizes_only_literal_reads_and_scratch(source
     """Opaque invocations and checkout redirects need scope preparation before approval."""
     assert (
         CommandInspection().uses_only_scratch_writes(
-            source, temporary_roots=(), read_only_program=lambda argv: argv[0] == "cat"
+            source,
+            temporary_roots=(),
+            read_only_program=lambda argv: argv[0] == "cat",
         )
         is read_only
     )
@@ -75,7 +77,7 @@ def test_command_analysis_retains_literal_path_arguments_without_granting_author
     """Literal path hints exclude redirects and paths requiring shell expansion."""
     analysis = CommandInspection().analyze(
         "./launcher task './tools/job with space' $WORKSPACE_ROOT/dynamic ./glob* ~/dynamic "
-        "--option=./value > ./output; sh -c 'other ../nested/task'"
+        "--option=./value > ./output; sh -c 'other ../nested/task'",
     )
 
     assert analysis.executables == ("./launcher", "sh", "other")
@@ -446,7 +448,8 @@ def test_temporary_exemption_rejects_escape_or_dynamic_destinations(tmp_path, su
     """Traversal, symlinks outside scratch and runtime destinations retain output review."""
     (tmp_path / "link").symlink_to(tmp_path.parent, target_is_directory=True)
     assert CommandInspection().inspect(
-        f"printf text >{tmp_path}/{suffix}", temporary_roots=(tmp_path,)
+        f"printf text >{tmp_path}/{suffix}",
+        temporary_roots=(tmp_path,),
     )
 
 
@@ -480,7 +483,7 @@ def test_command_inspection_keeps_the_first_finding_from_repeated_nested_effects
 def test_analysis_carries_git_reads_and_tool_names_from_nested_commands():
     """One inspection supplies linked Git reads and candidates across shell segments."""
     analysis = CommandInspection().analyze(
-        "env FOO=1 git -C repo status --short && sh -c 'git log -1 --format=%s; rg x'"
+        "env FOO=1 git -C repo status --short && sh -c 'git log -1 --format=%s; rg x'",
     )
 
     assert analysis.git_read

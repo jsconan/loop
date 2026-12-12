@@ -40,7 +40,7 @@ def test_session_commands_list_resume_rename_and_reset_sessions():
             name="Second topic",
             name_source="user",
             messages=[Message(role="user", content="Second question")],
-        )
+        ),
     )
     sessions = SessionManager(session_store=store)
     manager = CommandManager(interaction=interaction)
@@ -88,7 +88,7 @@ def test_resume_completion_excludes_the_active_session(command):
     manager = CommandManager(interaction=interaction)
     manager.register_provider(provider)
     completer = CompletionManager(
-        (CommandCompletionAdapter(lambda: manager.commands, providers=(provider,)),)
+        (CommandCompletionAdapter(lambda: manager.commands, providers=(provider,)),),
     )
 
     manager.call("rename", '"A draft name"')
@@ -125,7 +125,7 @@ def test_resume_completion_browses_and_filters_the_full_saved_history(command):
                 name="Design review",
                 name_source="user",
                 messages=[Message(role="user", content="Review the design")],
-            )
+            ),
         )
     sessions = SessionManager(session="review-025", session_store=store)
     manager = CommandManager(interaction=interaction)
@@ -225,7 +225,7 @@ def test_sessions_export_completes_persisted_ids_after_the_export_action():
     manager = CommandManager(interaction=interaction)
     manager.register_provider(provider)
     completer = CompletionManager(
-        (CommandCompletionAdapter(lambda: manager.commands, providers=(provider,)),)
+        (CommandCompletionAdapter(lambda: manager.commands, providers=(provider,)),),
     )
 
     completions = list(completer.get_completions(Document("/sessions export saved"), Mock()))
@@ -235,23 +235,23 @@ def test_sessions_export_completes_persisted_ids_after_the_export_action():
     sessions_actions = list(completer.get_completions(Document("/sessions ex"), Mock()))
     session_parameters = list(completer.get_completions(Document("/session export "), Mock()))
     session_positional_formats = list(
-        completer.get_completions(Document("/session export output.md "), Mock())
+        completer.get_completions(Document("/session export output.md "), Mock()),
     )
     session_formats = list(completer.get_completions(Document("/session export format="), Mock()))
     export_session_ids = list(completer.get_completions(Document("/export "), Mock()))
     export_parameters = list(completer.get_completions(Document("/export saved-session "), Mock()))
     export_formats = list(
-        completer.get_completions(Document("/export saved-session format="), Mock())
+        completer.get_completions(Document("/export saved-session format="), Mock()),
     )
     sessions_start = list(completer.get_completions(Document("/sessions export "), Mock()))
     sessions_parameters = list(
-        completer.get_completions(Document("/sessions export saved-session "), Mock())
+        completer.get_completions(Document("/sessions export saved-session "), Mock()),
     )
     sessions_positional_formats = list(
-        completer.get_completions(Document("/sessions export saved-session output.md "), Mock())
+        completer.get_completions(Document("/sessions export saved-session output.md "), Mock()),
     )
     sessions_formats = list(
-        completer.get_completions(Document("/sessions export saved-session format="), Mock())
+        completer.get_completions(Document("/sessions export saved-session format="), Mock()),
     )
 
     assert [completion.text for completion in completions] == ["saved-session"]
@@ -469,7 +469,7 @@ def test_export_command_writes_a_markdown_transcript_for_the_active_session(tmp_
 
     assert "Export this conversation." in target.read_text(encoding="utf-8")
     interaction.info.assert_called_once_with(
-        f"Exported session 'Current session' to {target.resolve()}."
+        f"Exported session 'Current session' to {target.resolve()}.",
     )
     interaction.prompt.assert_not_called()
 
@@ -514,7 +514,7 @@ def test_export_alias_writes_the_current_session_transcript(tmp_path):
 
     assert "Export this conversation." in target.read_text(encoding="utf-8")
     interaction.info.assert_called_once_with(
-        f"Exported session 'Current session' to {target.resolve()}."
+        f"Exported session 'Current session' to {target.resolve()}.",
     )
 
 
@@ -557,7 +557,7 @@ def test_export_command_keeps_generated_filename_safe_for_unusual_session_ids(
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(interaction=interaction)
     manager.register_provider(
-        SessionCommands(SessionManager(session=Session(id=session_id)), Mock())
+        SessionCommands(SessionManager(session=Session(id=session_id)), Mock()),
     )
     monkeypatch.chdir(tmp_path)
 
@@ -631,7 +631,7 @@ def test_sessions_export_writes_a_saved_session_to_a_quoted_destination(tmp_path
             name="Saved",
             name_source="user",
             messages=[Message(role="user", content="Export the saved session.")],
-        )
+        ),
     )
     sessions = SessionManager(session=active, session_store=store)
     manager = CommandManager(interaction=interaction)
@@ -646,7 +646,8 @@ def test_sessions_export_writes_a_saved_session_to_a_quoted_destination(tmp_path
 
 @pytest.mark.parametrize("response", [False, object()])
 def test_export_command_preserves_existing_destination_when_replacement_is_declined(
-    tmp_path, response
+    tmp_path,
+    response,
 ):
     """Only an explicit approval permits replacing an existing export."""
     interaction = Mock(spec=ConsoleInteraction)
@@ -692,8 +693,10 @@ def test_async_export_dispatch_keeps_file_work_off_the_event_loop(tmp_path, monk
         owner_thread = get_ident()
         pending = asyncio.create_task(
             manager.call_async(
-                "session", f"export {shlex.quote(str(target))}", interaction=interaction
-            )
+                "session",
+                f"export {shlex.quote(str(target))}",
+                interaction=interaction,
+            ),
         )
         try:
             assert await asyncio.to_thread(started.wait, 5)
@@ -729,7 +732,7 @@ def test_export_command_replaces_existing_destination_after_confirmation(tmp_pat
         default=False,
     )
     interaction.info.assert_called_once_with(
-        f"Exported session 'Replace session' to {target.resolve()}."
+        f"Exported session 'Replace session' to {target.resolve()}.",
     )
 
 
@@ -861,7 +864,9 @@ def test_rename_without_a_name_generates_a_session_name():
     manager.call("rename")
 
     generator.generate.assert_called_once_with(
-        "Describe this repository", "It is a conversation loop.", None
+        "Describe this repository",
+        "It is a conversation loop.",
+        None,
     )
     assert sessions.session.name == "Generated topic"
     assert sessions.session.name_source == "generated"

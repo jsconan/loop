@@ -136,7 +136,7 @@ def portable_batches(
         group_cost = estimate_context(group)
         if group_cost > budget:
             raise CompactionLimitError(
-                "A historical tool round or message exceeds the summary limit."
+                "A historical tool round or message exceeds the summary limit.",
             )
         if batch and cost + group_cost > budget:
             yield batch

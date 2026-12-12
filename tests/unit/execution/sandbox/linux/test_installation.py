@@ -100,12 +100,16 @@ def installation_owner(bound_owner):
     pool.mkdir(mode=0o755)
     state.config.reservation.path.rename(pool / state.config.generation)
     state.config = replace(
-        state.config, reservation=linux_host.bind_host_file(pool / state.config.generation)
+        state.config,
+        reservation=linux_host.bind_host_file(pool / state.config.generation),
     )
     state.lock = moved["management.lock"]
     state.compiler_lock = moved["compiler.lock"]
     fixture.owner = replace(
-        fixture.owner, config=state.config, lock=state.lock, compiler_lock=state.compiler_lock
+        fixture.owner,
+        config=state.config,
+        lock=state.lock,
+        compiler_lock=state.compiler_lock,
     )
     return fixture
 
@@ -136,7 +140,10 @@ def recovery_manager(fixture, monkeypatch):
             if not bound.path.exists() and reloaded:
                 fields = dict(line.split("=", 1) for line in result.stdout.splitlines())
                 fields.update(
-                    FragmentPath="", ActiveState="inactive", SubState="dead", ControlGroup=""
+                    FragmentPath="",
+                    ActiveState="inactive",
+                    SubState="dead",
+                    ControlGroup="",
                 )
                 if argv[-1].endswith(".socket"):
                     fields.update(LoadState="not-found", Accept="no", RemoveOnStop="no")
@@ -333,7 +340,9 @@ def test_installation_binds_a_separately_bounded_receiver_python(tmp_path, monke
     ],
 )
 def test_runtime_staging_refuses_existing_drift_before_deploying_missing_files(
-    runtime_staging, monkeypatch, change
+    runtime_staging,
+    monkeypatch,
+    change,
 ):
     """Unknown, changed, aliased or mounted existing state prevents additional publication."""
     directory, lock, contents = runtime_staging
@@ -409,7 +418,8 @@ def test_runtime_staging_rejects_escaped_mount_under_spaced_root(runtime_staging
 
 
 def test_runtime_staging_retains_completed_partial_files_for_exact_retry(
-    runtime_staging, monkeypatch
+    runtime_staging,
+    monkeypatch,
 ):
     """A failed no-replace publication keeps complete immutable files and never overwrites them."""
     directory, _, _ = runtime_staging
@@ -481,7 +491,9 @@ def reserve(installation, generation="generation"):
 
 @pytest.mark.parametrize("identity", ["uid", "mapping", "writable_lock"])
 def test_reservation_requires_initial_administrator_and_readonly_lock(
-    installation, monkeypatch, identity
+    installation,
+    monkeypatch,
+    identity,
 ):
     """Mapped root, ordinary callers and writable locks cannot change installation capacity."""
     directory, lock = installation
@@ -518,7 +530,9 @@ def test_reservation_rejects_invalid_inputs(installation, generation):
 def test_reservation_does_not_wait_on_contention(installation, monkeypatch):
     """Busy management fails immediately without filesystem mutation."""
     monkeypatch.setattr(
-        linux_installation.fcntl, "flock", Mock(side_effect=BlockingIOError(errno.EAGAIN, "busy"))
+        linux_installation.fcntl,
+        "flock",
+        Mock(side_effect=BlockingIOError(errno.EAGAIN, "busy")),
     )
     with pytest.raises(BlockingIOError):
         reserve(installation)
@@ -526,7 +540,8 @@ def test_reservation_does_not_wait_on_contention(installation, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "change", ["name", "directory", "writable", "empty", "changed", "extra", "alias"]
+    "change",
+    ["name", "directory", "writable", "empty", "changed", "extra", "alias"],
 )
 def test_reservation_rejects_corrupt_inventory(installation, change):
     """Corrupt retained records refuse admission without eviction or repair-by-deletion."""
@@ -568,7 +583,8 @@ def test_generation_limits_refuses_changed_authority(installation, monkeypatch, 
         monkeypatch.setattr(linux_installation.os, "pread", changed_read)
     with pytest.raises(ValueError, match="authority"):
         linux_installation.generation_limits(
-            bound, "bad/name" if change == "name" else "generation"
+            bound,
+            "bad/name" if change == "name" else "generation",
         )
 
 
@@ -627,7 +643,9 @@ def test_provision_receipt_authenticates_roles_and_never_replaces(artifacts):
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_provision_receipt_syncs_publication_and_retains_authority_on_failure(
-    artifacts, monkeypatch, failure
+    artifacts,
+    monkeypatch,
+    failure,
 ):
     """Sync the final directory name or fail with immutable authority intact."""
     receipt, files, lock = artifacts
@@ -673,7 +691,9 @@ def test_provision_receipt_validates_before_publication(artifacts, monkeypatch, 
         receipt = receipt.parent / ".." / "receipt.json"
     elif change == "alias":
         monkeypatch.setattr(
-            linux_installation, "protected_path", lambda *args, **kw: Path("/other")
+            linux_installation,
+            "protected_path",
+            lambda *args, **kw: Path("/other"),
         )
     elif change == "missing":
         del files["helper"]
@@ -762,7 +782,10 @@ def test_boot_unit_recovery_requires_exact_saved_slice(publication, monkeypatch,
     def recover():
         """Recreate unit fragments under the already-held administration gate."""
         return linux_installation._provision_generation_units(
-            config, lock, nullcontext(), boot_recovery=True
+            config,
+            lock,
+            nullcontext(),
+            boot_recovery=True,
         )
 
     if change is None:
@@ -799,7 +822,9 @@ def test_generation_publication_checks_logical_receiver_syntax(publication):
     ],
 )
 def test_generation_publication_refuses_unsafe_inputs_before_writes(
-    publication, monkeypatch, change
+    publication,
+    monkeypatch,
+    change,
 ):
     """Unsafe authority and partial drift retain capacity without creating other fragments."""
     from dataclasses import replace
@@ -839,7 +864,7 @@ def test_generation_publication_refuses_unsafe_inputs_before_writes(
             path.write_text(
                 "wrong"
                 if change in {"unknown", "existing_source"}
-                else config.unit_sources()[path.name]
+                else config.unit_sources()[path.name],
             )
             path.chmod(0o644 if change == "existing_mode" else 0o444)
     before = set(runtime.iterdir())
@@ -854,17 +879,23 @@ def test_generation_publication_refuses_unsafe_inputs_before_writes(
 
 @pytest.mark.parametrize("failure", ["sync", "link", "late_input", "contention"])
 def test_generation_publication_failure_retains_complete_partial_authority(
-    publication, monkeypatch, failure
+    publication,
+    monkeypatch,
+    failure,
 ):
     """Publication never frees capacity or overwrites a racing file after interrupted setup."""
     config, lock, runtime = publication
     if failure == "contention":
         monkeypatch.setattr(
-            linux_installation.fcntl, "flock", Mock(side_effect=BlockingIOError("busy"))
+            linux_installation.fcntl,
+            "flock",
+            Mock(side_effect=BlockingIOError("busy")),
         )
     elif failure == "sync":
         monkeypatch.setattr(
-            linux_installation.os, "fsync", Mock(side_effect=[None, OSError("sync failed")])
+            linux_installation.os,
+            "fsync",
+            Mock(side_effect=[None, OSError("sync failed")]),
         )
     else:
         real_link = os.link
@@ -904,7 +935,8 @@ def drain(installation, monkeypatch, logical_admission_sources):
     def sources_for_logical_receiver(config, service):
         """Retain the real current and saved digest checks for the fixture's logical path."""
         return retirement_digests(
-            replace(config, receiver=logical_admission_sources(config.receiver)), service
+            replace(config, receiver=logical_admission_sources(config.receiver)),
+            service,
         )
 
     monkeypatch.setattr(linux_installation, "retirement_unit_digests", sources_for_logical_receiver)
@@ -1043,7 +1075,9 @@ def drain(installation, monkeypatch, logical_admission_sources):
         ),
     )
     monkeypatch.setattr(
-        linux_installation.os, "close", lambda fd: None if fd == 9999 else real_close(fd)
+        linux_installation.os,
+        "close",
+        lambda fd: None if fd == 9999 else real_close(fd),
     )
     monkeypatch.setattr(linux_installation.os, "read", lambda fd, size: state.events)
     real_bytes = Path.read_bytes
@@ -1149,7 +1183,9 @@ def test_drain_refuses_unverified_absent_tracking(drain, monkeypatch):
     """A failed whole-root cgroup absence proof never activates tracking."""
     drain.change = "idle"
     monkeypatch.setattr(
-        linux_installation, "_recursive_idle", Mock(side_effect=ValueError("unverified cgroup"))
+        linux_installation,
+        "_recursive_idle",
+        Mock(side_effect=ValueError("unverified cgroup")),
     )
     with pytest.raises(ValueError, match="unverified cgroup"):
         enter_drain(drain)
@@ -1167,7 +1203,7 @@ def test_drain_rechecks_restored_tracking_before_retirement(drain, monkeypatch, 
     def manager(tool, args, deadline):
         """Expose one conflicting manager record only after the tracking start."""
         if drain.slice_started and args[0] == {"jobs": "list-jobs", "instances": "list-units"}.get(
-            change
+            change,
         ):
             return "unexpected\n"
         return original_manager(tool, args, deadline)
@@ -1220,7 +1256,8 @@ def test_drain_uses_the_recorded_generation_across_template_versions(drain, monk
         service = replace(service, path=directory / "another@.service")
     elif drift == "mode":
         service = replace(
-            service, identity=(*service.identity[:2], 0o100644, *service.identity[3:])
+            service,
+            identity=(*service.identity[:2], 0o100644, *service.identity[3:]),
         )
     drain.config = replace(
         drain.config,
@@ -1325,7 +1362,8 @@ def test_drain_refuses_live_or_ambiguous_recursive_population(drain, data):
 
 
 @pytest.mark.parametrize(
-    "change", ["ids", "duplicate", "short", "separator", "root", "filesystem", "submount"]
+    "change",
+    ["ids", "duplicate", "short", "separator", "root", "filesystem", "submount"],
 )
 def test_drain_requires_authoritative_kernel_hierarchy(drain, change):
     """Missing or ambiguous mounts and submounts cannot masquerade as recursive kernel evidence."""
@@ -1466,10 +1504,14 @@ def policy_removal(drain, tmp_path, monkeypatch):
 
     real_protected = linux_installation.protected_path
     monkeypatch.setattr(
-        Path, "open", lambda path, *args, **kw: real_open(mapped(path), *args, **kw)
+        Path,
+        "open",
+        lambda path, *args, **kw: real_open(mapped(path), *args, **kw),
     )
     monkeypatch.setattr(
-        Path, "iterdir", lambda path: (path / p.name for p in real_iter(mapped(path)))
+        Path,
+        "iterdir",
+        lambda path: (path / p.name for p in real_iter(mapped(path))),
     )
     monkeypatch.setattr(Path, "exists", lambda path: real_exists(mapped(path)))
     monkeypatch.setattr(Path, "is_symlink", lambda path: real_link(mapped(path)))
@@ -1488,7 +1530,7 @@ def policy_removal(drain, tmp_path, monkeypatch):
             Path(
                 "other:[1]"
                 if drain.policy_change == "link_target"
-                else f"apparmorfs:[{real_stat(mapped(policy)).st_ino}]"
+                else f"apparmorfs:[{real_stat(mapped(policy)).st_ino}]",
             )
             if path == policy
             else real_readlink(path)
@@ -1526,7 +1568,12 @@ def policy_removal(drain, tmp_path, monkeypatch):
 def remove_policy(state):
     """Exercise checked policy removal through its public owner."""
     linux_installation.remove_generation_policy(
-        state.config, state.files, state.lock, state.namespace_identity, state.policies, 20
+        state.config,
+        state.files,
+        state.lock,
+        state.namespace_identity,
+        state.policies,
+        20,
     )
 
 
@@ -1541,7 +1588,9 @@ def test_policy_removal_validates_exact_tree_and_keeps_capacity(policy_removal):
 
 @pytest.mark.parametrize("change", ["identity", "bytes", "child"])
 def test_policy_removal_continues_only_exact_remaining_outer_tree(
-    policy_removal, monkeypatch, change
+    policy_removal,
+    monkeypatch,
+    change,
 ):
     """Require exact remaining inventory and outer authority during partial removal."""
     state = policy_removal
@@ -1694,7 +1743,7 @@ def test_policy_removal_preserves_capacity_on_drift_or_failure(policy_removal, m
     elif change == "level":
         (state.backing / "apparmor/.ns_level").write_bytes(b"1\n")
     elif change in ("alias", "remove_failure", "remains") or change.startswith(
-        ("link_", "target_", "directory_")
+        ("link_", "target_", "directory_"),
     ):
         state.policy_change = change
     elif change == "identity":
@@ -1824,7 +1873,7 @@ def attachment_removal(policy_removal, monkeypatch, logical_admission_sources):
     state.compile_attachment = Mock(
         side_effect=lambda source, deadline, **kwargs: (
             b"loopgen_generation\n" if kwargs.get("names") else b"compiled attachment"
-        )
+        ),
     )
     monkeypatch.setattr(linux_installation, "compile_policy_source", state.compile_attachment)
     state.attachment_entry = state.backing / "apparmor/policy/profiles/owned"
@@ -1889,7 +1938,8 @@ def remove_attachment(state):
 
 
 def test_attachment_removal_withdraws_helper_before_exact_unload_and_retains_capacity(
-    attachment_removal, monkeypatch
+    attachment_removal,
+    monkeypatch,
 ):
     """Only the authenticated attachment is removed, with future helper execution denied first."""
     state = attachment_removal
@@ -1914,7 +1964,8 @@ def test_attachment_removal_withdraws_helper_before_exact_unload_and_retains_cap
 
 
 def test_attachment_removal_accepts_verified_absent_pre_activation_tracking(
-    attachment_removal, monkeypatch
+    attachment_removal,
+    monkeypatch,
 ):
     """Pre-record removal rechecks an absent cgroup after withdrawing its helper."""
     from contextlib import nullcontext
@@ -1962,10 +2013,13 @@ def test_attachment_removal_rejects_invalid_fixed_authority(attachment_removal, 
 
 
 @pytest.mark.parametrize(
-    "change", ["namespace", "missing", "mode", "attach", "bytes", "hats", "duplicate", "inventory"]
+    "change",
+    ["namespace", "missing", "mode", "attach", "bytes", "hats", "duplicate", "inventory"],
 )
 def test_attachment_removal_retains_confinement_on_unsafe_policy_authority(
-    attachment_removal, monkeypatch, change
+    attachment_removal,
+    monkeypatch,
+    change,
 ):
     """Remaining namespaces, drift and ambiguous or excessive global inventories refuse mutation."""
 
@@ -1981,7 +2035,7 @@ def test_attachment_removal_retains_confinement_on_unsafe_policy_authority(
         other = entry.parent / "other"
         other.mkdir()
         (other / "name").write_bytes(
-            b"loopgen_generation\n" if change == "duplicate" else b"other\n"
+            b"loopgen_generation\n" if change == "duplicate" else b"other\n",
         )
         if change == "inventory":
             monkeypatch.setattr(linux_installation, "_MAX_GLOBAL_POLICY_INVENTORY_ENTRIES", 2)
@@ -2018,7 +2072,9 @@ def test_attachment_removal_retains_confinement_on_unsafe_policy_authority(
     ],
 )
 def test_attachment_removal_preserves_withdrawal_and_capacity_after_partial_failure(
-    attachment_removal, monkeypatch, change
+    attachment_removal,
+    monkeypatch,
+    change,
 ):
     """Withdrawal or kernel-removal failure cannot restore helper execution or free reservations."""
     from dataclasses import replace
@@ -2067,7 +2123,8 @@ def test_attachment_removal_refuses_live_members_before_helper_withdrawal(attach
 
 
 def test_attachment_removal_reauthenticates_protected_helper_before_policy_access(
-    attachment_removal, monkeypatch
+    attachment_removal,
+    monkeypatch,
 ):
     """Changed host trust authority refuses removal before execute permissions are revoked."""
     from dataclasses import replace
@@ -2206,7 +2263,9 @@ def policy_loading(attachment_removal, monkeypatch):
         entry = path / "profiles" / ("entry" + str(len(state.loaded)))
         entry.mkdir()
         (entry / "name").write_bytes(
-            b"loopgen_generation\n" if path == state.backing / "apparmor/policy" else b"bootstrap\n"
+            b"loopgen_generation\n"
+            if path == state.backing / "apparmor/policy"
+            else b"bootstrap\n",
         )
         (entry / "mode").write_bytes(b"enforce\n")
         (entry / "raw_data").write_bytes(data)
@@ -2279,7 +2338,9 @@ def test_policy_loading_compiles_all_inputs_and_attests_exact_new_exports(policy
     ],
 )
 def test_policy_loading_refuses_unsafe_inputs_and_retains_partial_authority(
-    policy_loading, monkeypatch, change
+    policy_loading,
+    monkeypatch,
+    change,
 ):
     """No unsafe or incomplete loading opens admission or frees reserved capacity."""
     state = policy_loading
@@ -2385,7 +2446,7 @@ def activation(attachment_removal, monkeypatch):
             if state.attempted and state.activation_change == "cleanup_error":
                 raise OSError("cleanup stop failed")
             state.listener_open = bool(
-                state.attempted and state.activation_change == "cleanup_remains"
+                state.attempted and state.activation_change == "cleanup_remains",
             )
         if "cat" in argv:
             output = (
@@ -2403,7 +2464,8 @@ def activation(attachment_removal, monkeypatch):
             output = result.stdout
             if "show" in argv and argv[-1].endswith(".slice") and not state.slice_active:
                 output = output.replace("ActiveState=active", "ActiveState=inactive").replace(
-                    "ControlGroup=/loopgen_generation.slice", "ControlGroup="
+                    "ControlGroup=/loopgen_generation.slice",
+                    "ControlGroup=",
                 )
             if (
                 state.attempted
@@ -2502,7 +2564,7 @@ def test_activation_publishes_attests_and_opens_only_idle_tracking(activation, i
     assert state.config.reservation.path.exists() and not state.commands and not state.removed
     starts = [call[-1] for call in state.calls if "start" in call]
     assert starts == (["loopgen_generation.slice"] if inactive else []) + [
-        "loopgen_generation.socket"
+        "loopgen_generation.socket",
     ]
     assert activate(state) == (config, files)
 
@@ -2540,7 +2602,8 @@ def test_activation_refuses_active_instances_before_kernel_idle_check(activation
 
     monkeypatch.setattr(linux_installation, "supervise_process", capture)
     with pytest.raises(
-        ValueError, match=r"^Retired service authority differs; capacity retained\.$"
+        ValueError,
+        match=r"^Retired service authority differs; capacity retained\.$",
     ):
         activate(state)
     assert not state.listener_open and not state.attempted and state.stop_count == 1
@@ -2549,7 +2612,8 @@ def test_activation_refuses_active_instances_before_kernel_idle_check(activation
 
 
 @pytest.mark.parametrize(
-    "change", ["helper", "compile", "template", "pending", "tracking", "live", "closure"]
+    "change",
+    ["helper", "compile", "template", "pending", "tracking", "live", "closure"],
 )
 def test_activation_refuses_before_listener_start_and_preserves_policy(activation, change):
     """No invalid, live or pending generation opens admission or releases capacity."""
@@ -2566,7 +2630,8 @@ def test_activation_refuses_before_listener_start_and_preserves_policy(activatio
     else:
         state.change = {"tracking": "missinggroup"}.get(change, change)
     with pytest.raises(
-        (ValueError, OSError), match="immutable|compilation|template|Pending|tracking|live|closure"
+        (ValueError, OSError),
+        match="immutable|compilation|template|Pending|tracking|live|closure",
     ):
         activate(state)
     assert not state.attempted and not state.removed and not state.commands
@@ -2600,7 +2665,8 @@ def test_activation_failure_closes_only_listener_and_retains_confinement(activat
 
 @pytest.mark.parametrize("change", ["cleanup_error", "cleanup_remains"])
 def test_activation_reports_failed_listener_cleanup_together_with_original_error(
-    activation, change
+    activation,
+    change,
 ):
     """A failed close is explicit and never reported as a successful activation."""
     state = activation
@@ -2651,7 +2717,8 @@ def reclamation(attachment_removal, monkeypatch):
         path.write_text(data)
         path.chmod(0o444)
     state.config = replace(
-        state.config, slice_unit=linux_host.bind_host_file(state.config.slice_unit.path)
+        state.config,
+        slice_unit=linux_host.bind_host_file(state.config.slice_unit.path),
     )
     state.files["socket_unit"] = linux_host.bind_host_file(state.files["socket_unit"].path)
     state.files["service_unit"] = linux_host.bind_host_file(state.files["service_unit"].path)
@@ -2761,7 +2828,13 @@ def reclamation(attachment_removal, monkeypatch):
 def reclaim(state, **kwargs):
     """Exercise exact artifact reclamation through its public trusted-management owner."""
     linux_installation.reclaim_generation(
-        state.config, state.files, state.lock, state.compiler_lock, state.artifacts, 20, **kwargs
+        state.config,
+        state.files,
+        state.lock,
+        state.compiler_lock,
+        state.artifacts,
+        20,
+        **kwargs,
     )
 
 
@@ -2784,7 +2857,9 @@ def test_reclamation_releases_capacity_only_after_exact_owned_cleanup(reclamatio
         )
     )
     replacement = linux_installation.reserve_generation(
-        state.config.reservation.path.parent, state.lock, "next"
+        state.config.reservation.path.parent,
+        state.lock,
+        "next",
     )
     assert linux_installation.generation_limits(replacement, "next") == (29, 14680064)
 
@@ -2892,7 +2967,9 @@ def test_reclamation_continues_explicit_known_removed_helper(reclamation, compos
         )
     else:
         reclaim(
-            state, recovery=linux_installation.RetirementState.HELPER_REMOVED, removed_helper=helper
+            state,
+            recovery=linux_installation.RetirementState.HELPER_REMOVED,
+            removed_helper=helper,
         )
     assert not list(state.root.iterdir()) and not state.config.reservation.path.exists()
 
@@ -2943,7 +3020,9 @@ def test_reclamation_refuses_invalid_known_removed_helper(reclamation, change):
         state.artifacts["helper"] = helper
     with pytest.raises(ValueError, match="Invalid known removed helper authority"):
         reclaim(
-            state, recovery=linux_installation.RetirementState.HELPER_REMOVED, removed_helper=helper
+            state,
+            recovery=linux_installation.RetirementState.HELPER_REMOVED,
+            removed_helper=helper,
         )
     assert state.config.receiver.exists() and state.config.reservation.path.exists()
     assert not state.stopped and state.closed
@@ -2989,14 +3068,18 @@ def test_removed_helper_continuation_requires_intact_drain_authority(reclamation
     )
     with pytest.raises(exception, match="No such file|tracking is missing|live or ambiguous"):
         reclaim(
-            state, recovery=linux_installation.RetirementState.HELPER_REMOVED, removed_helper=helper
+            state,
+            recovery=linux_installation.RetirementState.HELPER_REMOVED,
+            removed_helper=helper,
         )
     assert state.config.reservation.path.exists() and not state.stopped
 
 
 @pytest.mark.parametrize("symlink", [False, True])
 def test_removed_helper_continuation_refuses_late_helper_reappearance(
-    reclamation, monkeypatch, symlink
+    reclamation,
+    monkeypatch,
+    symlink,
 ):
     """A helper recreated during final manager verification cannot release capacity."""
     state = reclamation
@@ -3018,7 +3101,9 @@ def test_removed_helper_continuation_refuses_late_helper_reappearance(
     monkeypatch.setattr(linux_installation, "supervise_process", capture)
     with pytest.raises(ValueError, match="Retired generation authority remains"):
         reclaim(
-            state, recovery=linux_installation.RetirementState.HELPER_REMOVED, removed_helper=helper
+            state,
+            recovery=linux_installation.RetirementState.HELPER_REMOVED,
+            removed_helper=helper,
         )
     assert linux_host.bind_host_file(state.config.reservation.path) == state.config.reservation
 
@@ -3037,7 +3122,9 @@ def test_reclamation_continues_known_removed_receiver(reclamation, composed, emp
         (state.root / "cache").rmdir()
     with pytest.raises(ValueError if empty else FileNotFoundError):
         reclaim(
-            state, recovery=linux_installation.RetirementState.HELPER_REMOVED, removed_helper=helper
+            state,
+            recovery=linux_installation.RetirementState.HELPER_REMOVED,
+            removed_helper=helper,
         )
     if composed:
         linux_installation.retire_generation(
@@ -3131,7 +3218,9 @@ def test_removed_receiver_requires_original_binding_and_exact_remaining_state(re
 
 @pytest.mark.parametrize("change", ["namespace", "global", "unit", "tracking", "live", "compiler"])
 def test_removed_receiver_preserves_policy_unit_tracking_and_serialization_gates(
-    retirement, monkeypatch, change
+    retirement,
+    monkeypatch,
+    change,
 ):
     """Require enforcing policy, authenticated units, idle proof and locks after receiver loss."""
     state = retirement
@@ -3201,7 +3290,8 @@ def test_removed_receiver_reappearance_never_releases_capacity(reclamation, monk
 
     monkeypatch.setattr(linux_installation, "supervise_process", capture)
     with pytest.raises(
-        ValueError, match="removed receiver authority|Retired generation authority remains"
+        ValueError,
+        match="removed receiver authority|Retired generation authority remains",
     ):
         reclaim(
             state,
@@ -3319,7 +3409,9 @@ def test_retirement_finishes_explicit_stopped_tracking(stopped_tracking, compose
     ],
 )
 def test_stopped_tracking_refuses_ambiguous_or_remaining_authority(
-    stopped_tracking, monkeypatch, change
+    stopped_tracking,
+    monkeypatch,
+    change,
 ):
     """Keep kernel and original authority checks mandatory after tracking stops."""
     state = stopped_tracking
@@ -3431,7 +3523,9 @@ def test_stopped_tracking_requires_actual_policy_absence(retirement, remaining):
 
 @pytest.mark.parametrize("late", ["before_fragments", "final"])
 def test_stopped_tracking_rechecks_kernel_absence_before_fragment_deletion(
-    stopped_tracking, monkeypatch, late
+    stopped_tracking,
+    monkeypatch,
+    late,
 ):
     """Tracking recreation before fragment deletion or final release retains capacity."""
     state = stopped_tracking
@@ -3487,11 +3581,13 @@ def removed_slice(stopped_tracking, monkeypatch):
         result = previous(process, *args, **kwargs)
         if "show" in process.argv and process.argv[-1].endswith(".slice"):
             result.stdout = result.stdout.replace(
-                "FragmentPath=" + str(state.config.slice_unit.path), "FragmentPath="
+                "FragmentPath=" + str(state.config.slice_unit.path),
+                "FragmentPath=",
             )
             if state.cleanup_change == "slice_fragment":
                 result.stdout = result.stdout.replace(
-                    "FragmentPath=\n", "FragmentPath=" + str(state.config.slice_unit.path) + "\n"
+                    "FragmentPath=\n",
+                    "FragmentPath=" + str(state.config.slice_unit.path) + "\n",
                 )
             if state.cleanup_change == "slice_not_found":
                 result.stdout = result.stdout.replace("LoadState=loaded", "LoadState=not-found")
@@ -3562,7 +3658,9 @@ def test_retirement_continues_known_first_slice_fragment_deletion(removed_slice,
     ],
 )
 def test_known_removed_slice_refuses_drift_and_incomplete_authority(
-    removed_slice, monkeypatch, change
+    removed_slice,
+    monkeypatch,
+    change,
 ):
     """Require original authority, inventory and locks despite missing-state claims."""
     from dataclasses import replace
@@ -3570,7 +3668,8 @@ def test_known_removed_slice_refuses_drift_and_incomplete_authority(
     state = removed_slice
     if change == "source":
         state.config = replace(
-            state.config, slice_unit=replace(state.config.slice_unit, digest="a" * 64)
+            state.config,
+            slice_unit=replace(state.config.slice_unit, digest="a" * 64),
         )
     elif change == "identity":
         unit = state.config.slice_unit
@@ -3773,7 +3872,9 @@ def test_retirement_continues_known_second_socket_fragment_deletion(removed_sock
     ],
 )
 def test_known_removed_socket_refuses_drift_and_incomplete_authority(
-    removed_socket, monkeypatch, change
+    removed_socket,
+    monkeypatch,
+    change,
 ):
     """Require original source and manager inventory when the socket is lost."""
     from dataclasses import replace
@@ -3784,7 +3885,8 @@ def test_known_removed_socket_refuses_drift_and_incomplete_authority(
         state.files["socket_unit"] = replace(socket, digest="0" * 64)
     elif change == "identity":
         state.files["socket_unit"] = replace(
-            socket, identity=(socket.identity[0] + 1, *socket.identity[1:])
+            socket,
+            identity=(socket.identity[0] + 1, *socket.identity[1:]),
         )
     elif change == "path":
         state.files["socket_unit"] = replace(socket, path=socket.path.with_name("other.socket"))
@@ -3956,7 +4058,9 @@ def test_retirement_finishes_known_final_template_deletion(removed_template, com
     ],
 )
 def test_known_removed_template_refuses_drift_and_remaining_authority(
-    removed_template, monkeypatch, change
+    removed_template,
+    monkeypatch,
+    change,
 ):
     """Do not reconstruct authority or release capacity from a final-state claim."""
     from dataclasses import replace
@@ -3967,11 +4071,13 @@ def test_known_removed_template_refuses_drift_and_remaining_authority(
         state.files["service_unit"] = replace(template, digest="0" * 64)
     elif change == "identity":
         state.files["service_unit"] = replace(
-            template, identity=(template.identity[0] + 1, *template.identity[1:])
+            template,
+            identity=(template.identity[0] + 1, *template.identity[1:]),
         )
     elif change == "path":
         state.files["service_unit"] = replace(
-            template, path=template.path.with_name("other@.service")
+            template,
+            path=template.path.with_name("other@.service"),
         )
     elif change == "binding":
         state.files.pop("service_unit")
@@ -4184,7 +4290,9 @@ def test_reclamation_refuses_invalid_empty_directory_authority(reclamation, monk
 
 @pytest.mark.parametrize("change", ["pin", "alias", "replacement", "deadline"])
 def test_reclamation_refuses_directory_drift_and_deadline_before_anchor_removal(
-    reclamation, monkeypatch, change
+    reclamation,
+    monkeypatch,
+    change,
 ):
     """Directory pinning, identity and budget checks precede helper and receiver removal."""
     from types import SimpleNamespace
@@ -4237,7 +4345,8 @@ def test_reclamation_refuses_directory_drift_and_deadline_before_anchor_removal(
 
         monkeypatch.setattr(linux_installation.time, "monotonic", clock)
     with pytest.raises(
-        TimeoutError if change == "deadline" else ValueError, match="directory.*(changed|deadline)"
+        TimeoutError if change == "deadline" else ValueError,
+        match="directory.*(changed|deadline)",
     ):
         reclaim(state)
     assert state.config.receiver.exists() and state.artifacts["helper"].path.exists()
@@ -4272,7 +4381,9 @@ def test_reclamation_refuses_directory_drift_and_deadline_before_anchor_removal(
     ],
 )
 def test_reclamation_refuses_unsafe_fixed_inventory_before_deletion(
-    reclamation, monkeypatch, change
+    reclamation,
+    monkeypatch,
+    change,
 ):
     """Incomplete, unsafe or unexpected authority leaves every artifact and full budget retained."""
     from dataclasses import replace
@@ -4299,7 +4410,8 @@ def test_reclamation_refuses_unsafe_fixed_inventory_before_deletion(
         state.config = replace(
             state.config,
             reservation=replace(
-                state.config.reservation, path=state.config.reservation.path.with_name("other")
+                state.config.reservation,
+                path=state.config.reservation.path.with_name("other"),
             ),
         )
     elif change == "namespace":
@@ -4336,7 +4448,8 @@ def test_reclamation_refuses_unsafe_fixed_inventory_before_deletion(
     elif change == "writable":
         bound = state.artifacts["helper"]
         state.artifacts["helper"] = replace(
-            bound, identity=(*bound.identity[:2], 0o100644, *bound.identity[3:])
+            bound,
+            identity=(*bound.identity[:2], 0o100644, *bound.identity[3:]),
         )
     elif change == "missing_helper":
         del state.artifacts["helper"]
@@ -4389,7 +4502,8 @@ def test_reclamation_authenticates_inactive_instances_before_deletion(reclamatio
 
 
 @pytest.mark.parametrize(
-    "change", ["slice_active", "slice_substate", "slice_group", "remaining_units", "remaining_jobs"]
+    "change",
+    ["slice_active", "slice_substate", "slice_group", "remaining_units", "remaining_jobs"],
 )
 def test_reclamation_retains_budget_after_partial_tracking_cleanup(reclamation, change):
     """Partial owned cleanup never frees capacity when final tracking or manager proof fails."""
@@ -4453,7 +4567,9 @@ def test_reclamation_restores_reservation_when_release_sync_fails(reclamation, m
     ],
 )
 def test_reclamation_retains_capacity_on_late_integrity_and_budget_failures(
-    reclamation, monkeypatch, change
+    reclamation,
+    monkeypatch,
+    change,
 ):
     """Changed artifacts, unsafe directories and expired stages cannot reclaim a reservation."""
     from dataclasses import replace
@@ -4550,7 +4666,9 @@ def test_reclamation_retains_capacity_on_late_integrity_and_budget_failures(
     ],
 )
 def test_reclamation_requires_all_retired_authority_absent_before_release(
-    reclamation, monkeypatch, change
+    reclamation,
+    monkeypatch,
+    change,
 ):
     """Residual kernel, listener or filesystem authority keeps the complete reservation."""
     state = reclamation
@@ -4637,7 +4755,9 @@ def test_reclamation_requires_final_record_at_its_original_path(reclamation):
 
 @pytest.mark.parametrize("change", ["unchanged", "symlink"])
 def test_reclamation_reports_incomplete_reservation_unlink_without_overwriting_it(
-    reclamation, monkeypatch, change
+    reclamation,
+    monkeypatch,
+    change,
 ):
     """A surviving or aliased capacity record is never overwritten or reported released."""
     state = reclamation
@@ -4659,7 +4779,8 @@ def test_reclamation_reports_incomplete_reservation_unlink_without_overwriting_i
 
 
 @pytest.mark.parametrize(
-    "record", ["slice", "socket", "service", "pid", "loaded", "duplicate", "blank"]
+    "record",
+    ["slice", "socket", "service", "pid", "loaded", "duplicate", "blank"],
 )
 def test_reclamation_accepts_only_known_inert_manager_records(reclamation, monkeypatch, record):
     """Cached not-found unit identities are harmless only when every authority field is empty."""
@@ -4669,7 +4790,8 @@ def test_reclamation_accepts_only_known_inert_manager_records(reclamation, monke
     original_capture = linux_installation.supervise_process
     final = []
     name = {"slice": "loopgen_generation.slice", "socket": "loopgen_generation.socket"}.get(
-        record, "loopgen_generation@0.service"
+        record,
+        "loopgen_generation@0.service",
     )
 
     def capture(process, *args, **kwargs):
@@ -4875,7 +4997,9 @@ def absent_tracking_cleanup(bound_owner, monkeypatch):
         },
     )
     monkeypatch.setattr(
-        linux_installation, "attest_idle_generation_instances", lambda *args, **kwargs: []
+        linux_installation,
+        "attest_idle_generation_instances",
+        lambda *args, **kwargs: [],
     )
     monkeypatch.setattr(linux_installation, "_recursive_idle", lambda *args, **kwargs: None)
     return fixture
@@ -5086,7 +5210,7 @@ def test_observed_retirement_recovers_absent_policy_and_tracking(untracked_retir
     assert not state.config.receiver.exists() and not state.helper_path.exists()
     assert all(not bound.path.exists() for bound in state.files.values())
     assert state.recovery_events.index(("cgroup", True)) < state.recovery_events.index(
-        ("chmod", 0o444)
+        ("chmod", 0o444),
     )
     assert not any("stop" in call or "daemon-reload" in call for call in state.native_calls)
 
@@ -5100,7 +5224,10 @@ def test_observed_retirement_recovers_absent_policy_and_tracking(untracked_retir
     ],
 )
 def test_untracked_retirement_refuses_live_or_ambiguous_authority(
-    untracked_retirement, failure, error, message
+    untracked_retirement,
+    failure,
+    error,
+    message,
 ):
     """Do not withdraw an executable helper until every tracking absence is authenticated."""
     fixture = untracked_retirement
@@ -5167,7 +5294,8 @@ def test_missing_tracking_recovery_requires_original_helper(absent_tracking_clea
 
 
 def test_missing_tracking_recovery_obeys_deadline_before_helper_withdrawal(
-    absent_tracking_cleanup, monkeypatch
+    absent_tracking_cleanup,
+    monkeypatch,
 ):
     """An expired transaction leaves the still-executable helper and capacity untouched."""
     fixture = absent_tracking_cleanup
@@ -5182,7 +5310,8 @@ def test_missing_tracking_recovery_obeys_deadline_before_helper_withdrawal(
 
 
 def test_missing_tracking_recovery_revalidates_helper_before_withdrawal(
-    absent_tracking_cleanup, monkeypatch
+    absent_tracking_cleanup,
+    monkeypatch,
 ):
     """A helper rebind mismatch refuses before any mode change or artifact deletion."""
     fixture = absent_tracking_cleanup
@@ -5217,7 +5346,8 @@ def test_missing_tracking_recovery_rejects_unsafe_helper_mode(absent_tracking_cl
 
 
 def test_missing_tracking_recovery_accepts_already_withdrawn_helper(
-    absent_tracking_cleanup, monkeypatch
+    absent_tracking_cleanup,
+    monkeypatch,
 ):
     """An interrupted safe withdrawal can retry from the exact already-inert helper inode."""
     fixture = absent_tracking_cleanup
@@ -5246,7 +5376,8 @@ def test_missing_tracking_recovery_accepts_already_withdrawn_helper(
 
 
 def test_missing_tracking_recovery_revalidates_withdrawn_helper(
-    absent_tracking_cleanup, monkeypatch
+    absent_tracking_cleanup,
+    monkeypatch,
 ):
     """A changed helper digest after mode withdrawal retains capacity for authenticated retry."""
     fixture = absent_tracking_cleanup
@@ -5386,7 +5517,9 @@ def externally_cleaned_owner(bound_owner, monkeypatch):
 @pytest.mark.parametrize("already_withdrawn", [False, True])
 @pytest.mark.parametrize("retained_raw", [False, True])
 def test_observed_retirement_recovers_exact_empty_external_cleanup(
-    externally_cleaned_owner, already_withdrawn, retained_raw
+    externally_cleaned_owner,
+    already_withdrawn,
+    retained_raw,
 ):
     """After drain, an empty original namespace and withdrawn helper continue checked removal."""
     fixture, namespace, continuation = externally_cleaned_owner
@@ -5427,7 +5560,9 @@ def test_observed_retirement_recovers_exact_empty_external_cleanup(
     ],
 )
 def test_external_policy_cleanup_preserves_ambiguous_authority(
-    externally_cleaned_owner, monkeypatch, change
+    externally_cleaned_owner,
+    monkeypatch,
+    change,
 ):
     """Unknown, live, changed or interrupted state cannot remove an authenticated namespace."""
     fixture, namespace, continuation = externally_cleaned_owner
@@ -5497,10 +5632,12 @@ def test_external_policy_cleanup_preserves_ambiguous_authority(
         monkeypatch.setattr(Path, "lstat", lstat)
     else:
         monkeypatch.setattr(
-            linux_installation, "drained_generation", Mock(side_effect=OSError("live"))
+            linux_installation,
+            "drained_generation",
+            Mock(side_effect=OSError("live")),
         )
     with pytest.raises(
-        TimeoutError if change == "deadline" else OSError if change == "live" else ValueError
+        TimeoutError if change == "deadline" else OSError if change == "live" else ValueError,
     ):
         owner.retire(fixture.record, 20)
     assert namespace.exists() and fixture.record.path.exists()
@@ -5526,10 +5663,13 @@ def test_external_policy_cleanup_refuses_missing_artifact(bound_owner):
 
 
 @pytest.mark.parametrize(
-    "change", ["child_removed", "helper_removed", "receiver_unbound", "artifacts_unbound"]
+    "change",
+    ["child_removed", "helper_removed", "receiver_unbound", "artifacts_unbound"],
 )
 def test_observed_retirement_derives_only_ordered_remaining_authority(
-    bound_owner, monkeypatch, change
+    bound_owner,
+    monkeypatch,
+    change,
 ):
     """Retry derives its phase from original files and refuses malformed surviving ownership."""
     fixture = bound_owner
@@ -5636,7 +5776,9 @@ def test_observed_retirement_reloads_after_interrupted_unit_removal(retirement, 
 
 @pytest.mark.parametrize("inert_instance", [False, True])
 def test_observed_retirement_finishes_after_capacity_release(
-    installation_owner, monkeypatch, inert_instance
+    installation_owner,
+    monkeypatch,
+    inert_instance,
 ):
     """The original record can be removed after verified native and capacity absence."""
     fixture = installation_owner
@@ -5687,7 +5829,10 @@ def test_observed_retirement_finishes_after_capacity_release(
 
 @pytest.mark.parametrize("invalid", [False, True])
 def test_observed_retirement_retries_boot_marker_removal(
-    installation_owner, monkeypatch, tmp_path, invalid
+    installation_owner,
+    monkeypatch,
+    tmp_path,
+    invalid,
 ):
     """Retain the authenticated record until its boot marker can be removed successfully."""
     fixture = installation_owner
@@ -5830,7 +5975,9 @@ def test_retirement_holds_management_authority_across_all_removal_stages(retirem
     with pytest.raises(FileNotFoundError):
         retire(state)
     assert linux_installation.reserve_generation(
-        state.config.reservation.path.parent, state.lock, "next"
+        state.config.reservation.path.parent,
+        state.lock,
+        "next",
     )
 
 
@@ -5843,7 +5990,8 @@ def test_activation_accepts_only_exact_empty_native_socket_manager_group(activat
 
 
 def test_activation_native_socket_group_population_refuses_and_closes_listener(
-    activation, monkeypatch
+    activation,
+    monkeypatch,
 ):
     """A populated socket-manager group fails the repaired check and retains all policy/capacity."""
     state = activation
@@ -5894,7 +6042,9 @@ def test_retirement_stops_on_partial_failure_without_releasing_capacity(retireme
 
 @pytest.mark.parametrize("change", ["inode", "bytes", "mode"])
 def test_retirement_revalidates_withdrawn_helper_before_artifact_cleanup(
-    retirement, monkeypatch, change
+    retirement,
+    monkeypatch,
+    change,
 ):
     """Late helper drift cannot reach artifact deletion or capacity release after policy removal."""
     from dataclasses import replace
@@ -6099,7 +6249,8 @@ def test_generation_policy_cache_authenticates_add_only_payloads(retirement, mon
         assert result[""]["bootstrap"] == state.policies[""]["bootstrap"]
         if change == "flags":
             state.attachment_source = state.attachment_source.replace(
-                b'" {', b'" flags=(attach_disconnected) {'
+                b'" {',
+                b'" flags=(attach_disconnected) {',
             )
         linux_installation.retire_generation(
             state.config,

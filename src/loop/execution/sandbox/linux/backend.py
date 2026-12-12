@@ -149,7 +149,7 @@ class LinuxNativeBackend:
             SandboxCapability.INGRESS,
             SandboxCapability.INNER_SECCOMP,
             SandboxCapability.LOCAL_NETWORK,
-        }
+        },
     )
     qualification_capabilities = frozenset({SandboxCapability.LOCAL_NETWORK})
     backend_options: tuple[str, ...] = ()
@@ -199,7 +199,9 @@ class LinuxNativeBackend:
         return QualificationProbeLayout(root, parent)
 
     def qualification_failure(
-        self, result: CommandProcessResult | None, reason: str
+        self,
+        result: CommandProcessResult | None,
+        reason: str,
     ) -> CommandProcessResult:
         """Preserve unsupported native features and classify other probe failures as invalid.
 
@@ -326,7 +328,11 @@ class LinuxNativeBackend:
         return protected_path(path, directory=directory) == path.resolve(strict=True)
 
     def system_executable_requires_alias(
-        self, spelling: Path, resolved: Path, workspace: Path, requested_roots: tuple[Path, ...]
+        self,
+        spelling: Path,
+        resolved: Path,
+        workspace: Path,
+        requested_roots: tuple[Path, ...],
     ) -> bool:
         """Check whether a protected executable needs an unbound namespace path.
 
@@ -411,7 +417,8 @@ class LinuxNativeBackend:
                 strict = replace(
                     request,
                     deadline=min(
-                        request.deadline, time.monotonic() + constants.COMMAND_PREPARATION_SECONDS
+                        request.deadline,
+                        time.monotonic() + constants.COMMAND_PREPARATION_SECONDS,
                     ),
                 )
                 prepare_paths(
@@ -562,7 +569,8 @@ class LinuxNativeBackend:
             except FileNotFoundError:
                 if self._authority_seen:
                     return CommandProcessResult(
-                        SandboxOutcome.STALE, detail="Native Linux installation authority changed."
+                        SandboxOutcome.STALE,
+                        detail="Native Linux installation authority changed.",
                     )
 
                 # Completed uninstall retains only shared scaffolding. Any other inventory
@@ -602,7 +610,7 @@ class LinuxNativeBackend:
                     if NATIVE_RESERVATIONS_DIRECTORY_NAME in inventory:
                         reservations = directory / NATIVE_RESERVATIONS_DIRECTORY_NAME
                         if protected_path(reservations, directory=True) != reservations or any(
-                            reservations.iterdir()
+                            reservations.iterdir(),
                         ):
                             raise ValueError("Retained native reservation authority.")
 
@@ -693,7 +701,8 @@ class LinuxNativeBackend:
         """
         if not is_finite_deadline(request.deadline):
             return CommandProcessResult(
-                SandboxOutcome.INVALID, detail="Command deadline is invalid."
+                SandboxOutcome.INVALID,
+                detail="Command deadline is invalid.",
             )
         if time.monotonic() >= request.deadline:
             return CommandProcessResult(SandboxOutcome.TIMED_OUT)
@@ -739,7 +748,8 @@ class LinuxNativeBackend:
 
         if not request.paths_are_current():
             return CommandProcessResult(
-                SandboxOutcome.STALE, detail="Approved command paths changed."
+                SandboxOutcome.STALE,
+                detail="Approved command paths changed.",
             )
 
         try:
@@ -759,7 +769,8 @@ class LinuxNativeBackend:
                     )
                 ):
                     return CommandProcessResult(
-                        SandboxOutcome.UNSUPPORTED, detail="Shared dependency scope is unavailable."
+                        SandboxOutcome.UNSUPPORTED,
+                        detail="Shared dependency scope is unavailable.",
                     )
                 transport_request = replace(request, backend_options=())
             if review_origin is not None:
@@ -767,15 +778,15 @@ class LinuxNativeBackend:
             if request.scratch_root is not None:
                 environment = request.shell_environment()
                 environment[OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE] = str(
-                    request.output_directory(request.scratch_root)
+                    request.output_directory(request.scratch_root),
                 )
                 transport_request = replace(
                     transport_request,
                     environment=tuple(sorted(environment.items())),
                     generated_environment=tuple(
                         dict.fromkeys(
-                            (*request.generated_environment, OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE)
-                        )
+                            (*request.generated_environment, OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE),
+                        ),
                     ),
                 )
             payload = (
@@ -792,7 +803,8 @@ class LinuxNativeBackend:
             return CommandProcessResult(SandboxOutcome.TIMED_OUT)
         except OSError:
             return CommandProcessResult(
-                SandboxOutcome.INVALID, detail="Approved command request could not be inspected."
+                SandboxOutcome.INVALID,
+                detail="Approved command request could not be inspected.",
             )
         except KeyboardInterrupt:
             return CommandProcessResult(SandboxOutcome.CANCELLED)
@@ -966,7 +978,7 @@ class LinuxNativeBackend:
                         raise ValueError("Selected search input changed during snapshot.")
 
                     selected.append(
-                        (number, str(NATIVE_SCRATCH_PATH / SELECTED_DIRECTORY_NAME / str(number)))
+                        (number, str(NATIVE_SCRATCH_PATH / SELECTED_DIRECTORY_NAME / str(number))),
                     )
 
                 helper = bind_host_file(executable)
@@ -995,9 +1007,9 @@ class LinuxNativeBackend:
                                         *arguments[: -len(descriptors)],
                                         *(f"/dev/fd/{number}" for number in descriptors),
                                     ),
-                                }
+                                },
                             ),
-                        ]
+                        ],
                     )
                 )
                 request = SandboxRequest.create(

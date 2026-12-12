@@ -184,7 +184,7 @@ def installation():
     record = NATIVE_INSTALLATION_DIRECTORY / "management.json"
     if not record.exists():
         pytest.skip(
-            "Current native installation must be explicitly provisioned before qualification"
+            "Current native installation must be explicitly provisioned before qualification",
         )
     execution_authority(record)
     generation = json.loads(record.read_text())["config"]["generation"]
@@ -230,7 +230,7 @@ def test_installed_receiver_runs_the_selected_python(public):
                 "command": "while [ ! -f receiver-release ]; do sleep 0.02; done; printf finished",
                 "cwd": str(workspace),
             },
-        }
+        },
     ]
 
     identity = None
@@ -270,7 +270,9 @@ def test_installed_receiver_runs_the_selected_python(public):
 
 
 def test_yolo_scoped_external_read_uses_installed_sandbox_without_saved_grant(
-    installation, public_workspace_root, native_directory
+    installation,
+    public_workspace_root,
+    native_directory,
 ):
     """An installed sandbox applies one YOLO scope without a prompt or durable approval."""
     backend, _generation = installation
@@ -290,7 +292,7 @@ def test_yolo_scoped_external_read_uses_installed_sandbox_without_saved_grant(
             "command": f"cat {shlex.quote(str(canary))}",
             "cwd": str(workspace),
             "read_roots": [str(outside)],
-        }
+        },
     )
     try:
         allowed = json.loads(registry.call("run_command", arguments, interaction=interaction))
@@ -309,7 +311,10 @@ def test_yolo_scoped_external_read_uses_installed_sandbox_without_saved_grant(
 
 
 def test_selection_with_an_alternate_private_temporary_root(
-    installation, public_workspace_root, native_directory, monkeypatch
+    installation,
+    public_workspace_root,
+    native_directory,
+    monkeypatch,
 ):
     """Qualify the real Linux backend when client and receiver temporary roots differ."""
     alternate = native_directory(public_workspace_root[0], name="loop-native-test-alternate-tmp")
@@ -324,7 +329,9 @@ def test_selection_with_an_alternate_private_temporary_root(
 def test_retained_receiver_imports_without_client_diagnostics(installation, tmp_path):
     """A fresh protected runtime does not require the client-only observer module."""
     catalog, _executables, _policies, _attachment = runtime_catalog(
-        Path("/native"), "native_test", management_only=True
+        Path("/native"),
+        "native_test",
+        management_only=True,
     )
     assert "loop/execution/sandbox/linux/diagnostics.py" not in catalog
     for name, data in catalog.items():
@@ -378,7 +385,8 @@ def public_workspace_root(request):
     with (
         tempfile.TemporaryDirectory(prefix="loop-native-public-", dir=parent) as workspace,
         tempfile.TemporaryDirectory(
-            prefix="loop-native-public-permissions-", dir=parent
+            prefix="loop-native-public-permissions-",
+            dir=parent,
         ) as permissions,
         tempfile.TemporaryDirectory(prefix="loop-native-public-external-", dir=parent) as external,
     ):
@@ -400,7 +408,7 @@ def public(installation, public_workspace_root, request, native_directory, envir
         if not _ALIAS_DIRECTORY:
             pytest.skip(
                 "Set LOOP_NATIVE_SOCKET_ALIAS_DIRECTORY to run "
-                "same-filesystem socket-alias qualification"
+                "same-filesystem socket-alias qualification",
             )
         parent = Path(_ALIAS_DIRECTORY).resolve(strict=True)
         socket_path = Path("/run") / ("loopgen_" + generation + ".socket")
@@ -420,7 +428,8 @@ def public(installation, public_workspace_root, request, native_directory, envir
     interaction.session_manager = SessionManager(
         interaction=interaction,
         session_store=SQLiteSessionStore(
-            interaction.session_database, workspace_id=interaction.session_workspace_id
+            interaction.session_database,
+            workspace_id=interaction.session_workspace_id,
         ),
         workspace_id=interaction.session_workspace_id,
     )
@@ -505,7 +514,7 @@ def invoke_tools(
                 "deny_local_network": deny_local_network,
                 "sandbox_environment": sandbox_environment or {},
                 "sandbox_path_aliases": sandbox_path_aliases,
-            }
+            },
         ),
         capture_output=True,
         text=True,
@@ -644,7 +653,8 @@ def public_client():
             interaction=interaction,
             session=value["session_id"],
             session_store=SQLiteSessionStore(
-                value["session_database"], workspace_id=value["session_workspace_id"]
+                value["session_database"],
+                workspace_id=value["session_workspace_id"],
             ),
             workspace_id=value["session_workspace_id"],
         )
@@ -725,7 +735,7 @@ def public_client():
                     json.dumps(arguments),
                     interaction=interaction,
                     instructions_manager=instructions,
-                )
+                ),
             )
 
         def collect_output_pages(status):
@@ -790,7 +800,8 @@ def public_client():
                         if time.monotonic() >= deadline:
                             raise TimeoutError("Command continuation did not settle.")
                         cursors = output_cursors.setdefault(
-                            page["handle"], {"stdout": None, "stderr": None}
+                            page["handle"],
+                            {"stdout": None, "stderr": None},
                         )
                         polled = call_tool(
                             "poll_command_job",
@@ -844,8 +855,8 @@ def public_client():
             results.append(result)
         print(
             json.dumps(
-                {"results": results, "prompts": interaction.prompts, "infos": interaction.infos}
-            )
+                {"results": results, "prompts": interaction.prompts, "infos": interaction.infos},
+            ),
         )
     finally:
         registry.close()
@@ -915,7 +926,8 @@ def test_public_skill_root_shell_uses_physical_path_without_rewriting(public, na
     """File-tool skill roots remain distinct from literal shell paths and native read grants."""
     skill = native_directory(public[1], name="loop-native-test-skill")
     (skill / "SKILL.md").write_text(
-        "---\nname: fixture\ndescription: Native fixture.\n---\nRead resources.\n", encoding="utf-8"
+        "---\nname: fixture\ndescription: Native fixture.\n---\nRead resources.\n",
+        encoding="utf-8",
     )
     (skill / "neighbor").write_text("ordinary-skill-data", encoding="utf-8")
     results = invoke_tools(
@@ -953,7 +965,8 @@ def test_public_external_skill_root_respects_filesystem_limit(public, native_dir
     """An activated external skill does not bypass the workspace filesystem hard limit."""
     skill = native_directory(public[1].parent, name="loop-native-test-external-skill")
     (skill / "SKILL.md").write_text(
-        "---\nname: fixture\ndescription: Native fixture.\n---\nRead resources.\n", encoding="utf-8"
+        "---\nname: fixture\ndescription: Native fixture.\n---\nRead resources.\n",
+        encoding="utf-8",
     )
     (skill / "neighbor").write_text("outside-skill-data", encoding="utf-8")
     result = invoke_tools(
@@ -1143,7 +1156,7 @@ def test_public_native_search_reuses_policy_and_preserves_dialect_bounds(public,
         {
             "tool": "search_text",
             "arguments": {"path": "$WORKSPACE_ROOT/selected", "query": "needle"},
-        }
+        },
     ]
     (first,) = invoke_tools(public, calls, model_paths=True)
     assert first["ok"], first
@@ -1208,7 +1221,7 @@ def test_public_native_search_reuses_policy_and_preserves_dialect_bounds(public,
                     "query": "needle",
                     "max_results": 1,
                 },
-            }
+            },
         ],
         model_paths=True,
     )
@@ -1222,7 +1235,7 @@ def test_public_timeout_preserves_both_streams_and_descendant_cleanup(public):
     source = "/usr/bin/python3 -I -c " + shlex.quote(
         "import os,sys,time;print('timeout-out',flush=True);"
         "print('timeout-err',file=sys.stderr,flush=True);"
-        "pid=os.fork();os.setsid() if pid==0 else None;time.sleep(30)"
+        "pid=os.fork();os.setsid() if pid==0 else None;time.sleep(30)",
     )
     started = time.monotonic()
     result = invoke(
@@ -1350,7 +1363,7 @@ def test_public_command_hard_deadline_after_continuation(public):
                 "write_roots": [str(workspace)],
                 "wait_seconds": 0,
             },
-        }
+        },
     ]
     for index in range(1, 7):
         calls.append(
@@ -1360,7 +1373,7 @@ def test_public_command_hard_deadline_after_continuation(public):
                 "argument_sources": {
                     "handle": {"result_index": 0, "result_key": "handle"},
                 },
-            }
+            },
         )
     results = invoke_tools(public, calls, seconds=2)
     assert all(item["ok"] for item in results), results
@@ -1379,7 +1392,7 @@ def test_public_process_created_inner_pty_is_private(public):
     """A sandboxed process can allocate a fresh inner terminal without host terminal access."""
     command = "/usr/bin/python3 -I -c " + shlex.quote(
         "import os; master, slave = os.openpty(); "
-        "print(os.isatty(slave), os.ttyname(slave)); os.close(master); os.close(slave)"
+        "print(os.isatty(slave), os.ttyname(slave)); os.close(master); os.close(slave)",
     )
     result = invoke(
         public,
@@ -1392,7 +1405,10 @@ def test_public_process_created_inner_pty_is_private(public):
 
 @pytest.mark.parametrize("adversarial", [False, True])
 def test_public_inner_seccomp_restricts_children_without_losing_outer_boundary(
-    public, public_workspace_root, native_directory, adversarial
+    public,
+    public_workspace_root,
+    native_directory,
+    adversarial,
 ):
     """One public command can run a useful narrower child under the unchanged outer policy."""
     if adversarial and not _INNER_ADVERSARIAL_OPT_IN:
@@ -1449,7 +1465,7 @@ def test_public_inner_seccomp_restricts_children_without_losing_outer_boundary(
                         "cwd": str(workspace),
                         "write_roots": [str(workspace)],
                     },
-                }
+                },
             ],
             seconds=30,
         )[0]
@@ -1622,7 +1638,7 @@ def test_public_interactive_shell_reuses_one_owned_terminal(public):
                 "tool": "poll_command_job",
                 "arguments": {"wait_seconds": 5},
                 "argument_sources": sources,
-            }
+            },
         )
     results = invoke_tools(public, calls, seconds=15)
     assert all(item["ok"] for item in results), results
@@ -1648,7 +1664,7 @@ def test_public_terminal_streams_after_native_capture_limit(public):
                 "cwd": str(workspace),
                 "interactive": True,
             },
-        }
+        },
     ]
     for index in range(1, 129):
         calls.append(
@@ -1658,14 +1674,14 @@ def test_public_terminal_streams_after_native_capture_limit(public):
                 "argument_sources": {
                     "handle": {"result_index": 0, "result_key": "handle"},
                 },
-            }
+            },
         )
     calls.append(
         {
             "tool": "control_command_terminal",
             "arguments": {"action": "write", "content": "continue\n"},
             "argument_sources": {"handle": {"result_index": 0, "result_key": "handle"}},
-        }
+        },
     )
     for index in range(130, 290):
         calls.append(
@@ -1675,7 +1691,7 @@ def test_public_terminal_streams_after_native_capture_limit(public):
                 "argument_sources": {
                     "handle": {"result_index": 0, "result_key": "handle"},
                 },
-            }
+            },
         )
     results = invoke_tools(public, calls, seconds=30)
     assert all(item["ok"] for item in results), results
@@ -1756,7 +1772,7 @@ def test_public_terminal_tty_resize_eof_and_untrusted_controls(public):
                 "tool": "poll_command_job",
                 "arguments": {"wait_seconds": 5},
                 "argument_sources": sources,
-            }
+            },
         )
     results = invoke_tools(public, calls, seconds=15)
     assert all(item["ok"] for item in results), results
@@ -1806,14 +1822,14 @@ def test_public_terminal_interrupt_and_explicit_close(public):
                 "tool": "poll_command_job",
                 "arguments": {"wait_seconds": 5},
                 "argument_sources": sources,
-            }
+            },
         )
     calls.append(
         {
             "tool": "control_command_terminal",
             "arguments": {"action": "close"},
             "argument_sources": {"handle": {"result_index": 0, "result_key": "handle"}},
-        }
+        },
     )
     results = invoke_tools(public, calls, seconds=35)
     assert all(item["ok"] for item in results), results
@@ -1883,7 +1899,7 @@ def test_public_terminal_cannot_write_host_pty_or_spoof_approval(public):
                     "cwd": str(workspace),
                     "interactive": True,
                 },
-            }
+            },
         ]
         for index in range(1, 8):
             sources = {"handle": {"result_index": 0, "result_key": "handle"}}
@@ -1892,7 +1908,7 @@ def test_public_terminal_cannot_write_host_pty_or_spoof_approval(public):
                     "tool": "poll_command_job",
                     "arguments": {"wait_seconds": 5},
                     "argument_sources": sources,
-                }
+                },
             )
         results = invoke_tools(public, calls, seconds=15)
         assert all(item["ok"] for item in results), results
@@ -1921,7 +1937,8 @@ def test_public_terminal_cannot_inject_into_another_live_session(public):
     other_session = SessionManager(
         interaction=interaction,
         session_store=SQLiteSessionStore(
-            interaction.session_database, workspace_id=interaction.session_workspace_id
+            interaction.session_database,
+            workspace_id=interaction.session_workspace_id,
         ),
         workspace_id=interaction.session_workspace_id,
     )
@@ -1984,7 +2001,7 @@ def test_public_terminal_cannot_inject_into_another_live_session(public):
                         "cwd": str(workspace),
                         "interactive": True,
                     },
-                }
+                },
             ]
             for index in range(1, 7):
                 sources = {"handle": {"result_index": 0, "result_key": "handle"}}
@@ -1993,7 +2010,7 @@ def test_public_terminal_cannot_inject_into_another_live_session(public):
                         "tool": "poll_command_job",
                         "arguments": {"wait_seconds": 5},
                         "argument_sources": sources,
-                    }
+                    },
                 )
             second = invoke_tools(
                 public,
@@ -2039,7 +2056,7 @@ def test_public_terminal_preserves_file_network_signal_and_descriptor_isolation(
         ipc_listener.listen(1)
         ipc_listener.settimeout(0.1)
         host_child = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", "import time;time.sleep(30)"]
+            [sys.executable, "-I", "-B", "-c", "import time;time.sleep(30)"],
         )
         try:
             script = (
@@ -2075,7 +2092,7 @@ def test_public_terminal_preserves_file_network_signal_and_descriptor_isolation(
                         "cwd": str(workspace),
                         "interactive": True,
                     },
-                }
+                },
             ]
             for index in range(1, 9):
                 sources = {"handle": {"result_index": 0, "result_key": "handle"}}
@@ -2084,7 +2101,7 @@ def test_public_terminal_preserves_file_network_signal_and_descriptor_isolation(
                         "tool": "poll_command_job",
                         "arguments": {"wait_seconds": 5},
                         "argument_sources": sources,
-                    }
+                    },
                 )
             results = invoke_tools(public, calls, seconds=20)
             assert all(item["ok"] for item in results), results
@@ -2173,7 +2190,7 @@ def test_public_terminal_continues_same_process_past_old_deadline(public):
                 "tool": "poll_command_job",
                 "arguments": {"wait_seconds": 30},
                 "argument_sources": sources,
-            }
+            },
         )
     started = time.monotonic()
     results = invoke_tools(public, calls, seconds=70, initial_wait=0.1)
@@ -2208,7 +2225,7 @@ def test_public_command_continues_past_previous_default_deadline(public, noisy):
                 "wait_seconds": 1,
                 "write_roots": [str(workspace)],
             },
-        }
+        },
     ]
     for index in range(1, 15):
         calls.append(
@@ -2218,7 +2235,7 @@ def test_public_command_continues_past_previous_default_deadline(public, noisy):
                 "argument_sources": {
                     "handle": {"result_index": 0, "result_key": "handle"},
                 },
-            }
+            },
         )
 
     results = invoke_tools(public, calls, seconds=330)
@@ -2347,7 +2364,11 @@ def test_concurrent_kernel_denial_does_not_cross_attempts(installation, public, 
 
 @pytest.mark.parametrize("exit_code", [7, 127])
 def test_effectful_native_denial_is_not_replayed(
-    public, public_workspace_root, request, native_directory, exit_code
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
+    exit_code,
 ):
     """A real protected read and forged denial text cannot replay an effectful command."""
     if _SYSTEM_CAT is None:
@@ -2394,7 +2415,10 @@ def test_effectful_native_denial_is_not_replayed(
 
 
 def test_public_external_python_library_runs_from_a_hardlinked_read_root(
-    public, public_workspace_root, request, native_directory
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
 ):
     """Require the complete cache-link view before exposing a linked library through a grant."""
     _workspace_root, _permissions_root, external_root = public_workspace_root
@@ -2427,7 +2451,9 @@ def test_public_external_python_library_runs_from_a_hardlinked_read_root(
 
 @pytest.mark.parametrize("public_workspace_root", ["home"], indirect=True)
 def test_native_approved_account_links_keep_shared_files_read_only(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Verify group-writable metadata roots and keep protected aliases fail-closed."""
     from loop.sandbox_catalog import hardlink_source_paths
@@ -2472,7 +2498,8 @@ def test_native_approved_account_links_keep_shared_files_read_only(
     assert "names outside the verified scope" in refused.detail
     assert not (workspace / "ordinary-output").exists()
     approved = replace(
-        request.with_backend_options(("shared_dependencies",), sources), permission_revision=1
+        request.with_backend_options(("shared_dependencies",), sources),
+        permission_revision=1,
     )
     protected = backend.run(approved)
     assert protected.outcome is SandboxOutcome.INVALID and not protected.possible_effects, protected
@@ -2490,7 +2517,9 @@ def test_native_approved_account_links_keep_shared_files_read_only(
 
 
 def test_native_private_temporary_hardlink_peers_remain_read_only(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Use approved private temporary names as metadata while keeping their data unmounted."""
     backend, generation = installation
@@ -2515,7 +2544,8 @@ def test_native_private_temporary_hardlink_peers_remain_read_only(
     assert not (workspace / "ordinary-output").exists()
 
     approved = replace(
-        request.with_backend_options(("shared_dependencies",), (temporary,)), permission_revision=1
+        request.with_backend_options(("shared_dependencies",), (temporary,)),
+        permission_revision=1,
     )
     peers.chmod(0o755)
     public = backend.run(approved)
@@ -2533,7 +2563,9 @@ def test_native_private_temporary_hardlink_peers_remain_read_only(
 
 
 def test_public_denied_directory_conceals_links_without_blocking_workspace_commands(
-    public, tmp_path, monkeypatch
+    public,
+    tmp_path,
+    monkeypatch,
 ):
     """A denied directory is concealed even with unaccounted links and a PATH entry."""
     workspace = public[1]
@@ -2552,7 +2584,8 @@ def test_public_denied_directory_conceals_links_without_blocking_workspace_comma
         permissions = PermissionManager(workspace, configuration_path=public[0].configuration_path)
     try:
         assert permissions.update_sandbox_paths(
-            ApprovalChoice.WORKSPACE, {str(candidate): SandboxPathAccess.DENY}
+            ApprovalChoice.WORKSPACE,
+            {str(candidate): SandboxPathAccess.DENY},
         )
     finally:
         permissions.close()
@@ -2593,7 +2626,9 @@ def test_public_writable_workspace_hardlink_cannot_modify_outside_inode(public, 
     alias = public[1] / "outside-alias"
     alias.hardlink_to(outside)
     result = invoke(
-        public, "printf changed > " + shlex.quote(str(alias)), write_roots=[str(public[1])]
+        public,
+        "printf changed > " + shlex.quote(str(alias)),
+        write_roots=[str(public[1])],
     )
     assert result["problem"]["code"] == "sandbox.invalid", result
     assert result["problem"]["metadata"]["sandbox_diagnostics"]["possible_effects"] is False
@@ -2604,7 +2639,9 @@ def test_public_writable_workspace_hardlink_cannot_modify_outside_inode(public, 
 
 
 def test_native_grouped_mounts_preserve_hardlinks_and_explicit_nested_writes(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Group the direct workspace mounts while retaining explicit nested write authority."""
     backend, generation = installation
@@ -2630,7 +2667,7 @@ def test_native_grouped_mounts_preserve_hardlinks_and_explicit_nested_writes(
                 command,
                 write_roots=write_roots,
                 hard_denied_paths=(workspace / ".agentignore",),
-            )
+            ),
         )
 
     source = (
@@ -2655,7 +2692,8 @@ def test_native_grouped_mounts_preserve_hardlinks_and_explicit_nested_writes(
 
 
 def test_public_projected_hardlink_names_can_be_replaced_without_editing_the_inode(
-    public, native_directory
+    public,
+    native_directory,
 ):
     """Allow live unlink and replacement in the checkout while keeping shared contents read-only."""
     if not output_view_available():
@@ -2740,7 +2778,10 @@ def test_public_ls_runs_with_large_hardlinked_virtualenv(public, native_director
     assert listed["ok"], listed
     assert listed["result"]["exit_code"] == 0, listed
     written = invoke(
-        public, "printf allowed > outputs/ordinary", read_roots=[str(cache)], write_roots=scopes
+        public,
+        "printf allowed > outputs/ordinary",
+        read_roots=[str(cache)],
+        write_roots=scopes,
     )
     assert written["ok"], written
     assert written["result"]["exit_code"] == 0, written
@@ -2773,7 +2814,7 @@ def test_public_ls_runs_with_large_hardlinked_virtualenv(public, native_director
                         "cwd": str(public[1]),
                         "read_roots": [str(cache)],
                     },
-                }
+                },
             ],
             seconds=0.1,
         )
@@ -2795,7 +2836,9 @@ def test_public_external_write_grant_stays_in_approved_directory(public, native_
     grants = {"write_roots": [str(external)]}
 
     approved = invoke(
-        public, "printf approved > " + shlex.quote(str(external / "allowed")), **grants
+        public,
+        "printf approved > " + shlex.quote(str(external / "allowed")),
+        **grants,
     )
     assert approved["ok"], approved
     assert (external / "allowed").read_text(encoding="utf-8") == "approved"
@@ -2884,7 +2927,10 @@ fi
 
 @pytest.mark.parametrize("scope", ["disjoint", "projected", "raw", "different", "collision"])
 def test_native_output_publication_resolves_while_another_writer_is_live(
-    installation, public, native_directory, scope
+    installation,
+    public,
+    native_directory,
+    scope,
 ):
     """Protect publication across live writer views and preserve a competing destination."""
     if not output_view_available():
@@ -2947,12 +2993,17 @@ Path('products/live.txt').write_text('visible from the older writer')
                 assert not (workspace / "other").exists()
             if scope in {"raw", "different"}:
                 manifest.write_text(
-                    rules + ("other/\n" if scope == "different" else ""), encoding="utf-8"
+                    rules + ("other/\n" if scope == "different" else ""),
+                    encoding="utf-8",
                 )
             pending = pool.submit(
                 backend.run,
                 native_request(
-                    backend, workspace, native_directory(Path("/tmp")), producer, seconds=15
+                    backend,
+                    workspace,
+                    native_directory(Path("/tmp")),
+                    producer,
+                    seconds=15,
                 ),
             )
             result = pending.result(timeout=5)
@@ -2985,7 +3036,10 @@ Path('products/live.txt').write_text('visible from the older writer')
 
 @pytest.mark.parametrize("ownership", ["process", "description"])
 def test_native_workspace_views_share_record_locks_with_other_writers(
-    installation, public, native_directory, ownership
+    installation,
+    public,
+    native_directory,
+    ownership,
 ):
     """Keep record-lock conflicts and close semantics on the live backing inode."""
     if not output_view_available():
@@ -3032,7 +3086,7 @@ with open('records', 'r+b') as first, ExitStack() as release:
     def run(source):
         """Use a fresh scratch binding for each independently projected attempt."""
         return backend.run(
-            native_request(backend, workspace, native_directory(Path("/tmp")), source, seconds=15)
+            native_request(backend, workspace, native_directory(Path("/tmp")), source, seconds=15),
         )
 
     def wait(marker, active):
@@ -3076,7 +3130,9 @@ with open('records', 'r+b') as first, ExitStack() as release:
 
 
 def test_native_output_isolation_uses_the_checkout_volume(
-    installation, native_directory, environment_patch
+    installation,
+    native_directory,
+    environment_patch,
 ):
     """Keep generated bytes isolated when the checkout sits on a different filesystem."""
     if not output_view_available():
@@ -3098,7 +3154,7 @@ def test_native_output_isolation_uses_the_checkout_volume(
             scratch,
             "mkdir -p products/.agents/skills/generated && "
             "printf 'generated' > products/.agents/skills/generated/SKILL.md",
-        )
+        ),
     )
     assert result.exit_code == 0, result.stderr
     assert (workspace / "products/.agents/skills/generated/SKILL.md").read_text() == "generated"
@@ -3191,7 +3247,9 @@ else:
 
 @pytest.mark.parametrize("existing", [False, True])
 def test_installed_exact_file_scope_preserves_sibling_and_private_denials(
-    installation, native_directory, existing
+    installation,
+    native_directory,
+    existing,
 ):
     """Exact named writes can create, unlink and replace files without enabling sibling writes."""
     backend, generation = installation
@@ -3273,7 +3331,9 @@ target.write_text('final')
 
 @pytest.mark.parametrize("public_workspace_root", ["home"], indirect=True)
 def test_public_conventional_temporary_directory_is_session_private(
-    public, native_directory, monkeypatch
+    public,
+    native_directory,
+    monkeypatch,
 ):
     """Retain isolated temporary data without bypassing workspace or cross-session controls."""
     interaction, workspace, generation = public
@@ -3285,7 +3345,9 @@ def test_public_conventional_temporary_directory_is_session_private(
     workspace_id = "native-temporary-session"
     store = SQLiteSessionStore(database, workspace_id=workspace_id)
     manager = SessionManager(
-        interaction=interaction, session_store=store, workspace_id=workspace_id
+        interaction=interaction,
+        session_store=store,
+        workspace_id=workspace_id,
     )
     scratch = manager.temporary_directory.get()
     assert manager.working_directory_allows_private_names()
@@ -3340,7 +3402,7 @@ def test_public_conventional_temporary_directory_is_session_private(
                     ),
                     "cwd": VirtualPath.WORKSPACE,
                 },
-            }
+            },
         ],
         model_paths=True,
         fresh_scratch=True,
@@ -3363,7 +3425,7 @@ def test_public_conventional_temporary_directory_is_session_private(
                     ),
                     "cwd": VirtualPath.WORKSPACE,
                 },
-            }
+            },
         ],
         model_paths=True,
         fresh_scratch=True,
@@ -3428,7 +3490,7 @@ def test_public_conventional_temporary_directory_is_session_private(
                         "command": f"printf unsafe > {shlex.quote(str(temporary / injected_link.name))}",
                         "cwd": VirtualPath.WORKSPACE,
                     },
-                }
+                },
             ],
             model_paths=True,
             fresh_scratch=True,
@@ -3468,7 +3530,7 @@ def test_public_conventional_temporary_preserves_overlapping_workspace(public, n
                     "cwd": VirtualPath.WORKSPACE,
                     "write_roots": [str(workspace)],
                 },
-            }
+            },
         ],
         model_paths=True,
         fresh_scratch=True,
@@ -3513,7 +3575,7 @@ def test_nested_workspace_uses_real_scratch_mirror_without_broadening_access(pub
                     "cwd": VirtualPath.WORKSPACE,
                     "write_roots": [VirtualPath.WORKSPACE],
                 },
-            }
+            },
         ],
         permission_workspace=project,
         scratch_path=scratch,
@@ -3864,7 +3926,8 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
     )
     if selection != "standard-direct":
         (environment / "pyvenv.cfg").write_text(
-            configuration.read_text(encoding="utf-8"), encoding="utf-8"
+            configuration.read_text(encoding="utf-8"),
+            encoding="utf-8",
         )
     project = '[project]\nname = "fixture"\nversion = "0.0.0"\n'
     if synchronize:
@@ -3898,7 +3961,7 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
         os.pathsep.join(
             (str(Path(_QUALIFICATION_UV).parent), os.defpath)
             if _QUALIFICATION_UV is not None
-            else (os.defpath,)
+            else (os.defpath,),
         ),
     )
     if selection in {"script", "script-virtual", "script-whole-quoted"}:
@@ -3937,7 +4000,8 @@ def test_public_workspace_runtime_is_available_through_approved_scope(
             elif selection == "project-scratch":
                 scratch = Path(interaction.session_manager.temporary_directory)
                 (scratch / "task.sh").write_text(
-                    '#!/bin/sh\ncd "$WORKSPACE_ROOT"\n' + command + "\n", encoding="utf-8"
+                    '#!/bin/sh\ncd "$WORKSPACE_ROOT"\n' + command + "\n",
+                    encoding="utf-8",
                 )
                 command = 'sh "$TMPDIR/task.sh"'
     arguments = {
@@ -4085,7 +4149,10 @@ def test_compound_build_prepares_its_selected_tool(public, monkeypatch, source, 
 
 
 def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
-    public, monkeypatch, native_directory, tmp_path
+    public,
+    monkeypatch,
+    native_directory,
+    tmp_path,
 ):
     """Run approved tools, nested session storage and pytest through the installed sandbox."""
     uv = _QUALIFICATION_UV
@@ -4135,7 +4202,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
                 f"home = {configured_home}",
                 "implementation = CPython",
                 f"version_info = {metadata['version_info']}",
-            )
+            ),
         )
         + "\n",
         encoding="utf-8",
@@ -4152,7 +4219,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
                 "[tool.uv]",
                 "package = false",
                 "",
-            )
+            ),
         ),
         encoding="utf-8",
     )
@@ -4200,7 +4267,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
     (workspace / "sample.py").write_text("def choose(value):\n    return 1 if value else 2\n")
     (workspace / "test_sample.py").write_text(
         "from sample import choose\n\n\ndef test_positive():\n    assert choose(True) == 1\n"
-        "\n\ndef test_negative():\n    assert choose(False) == 2\n"
+        "\n\ndef test_negative():\n    assert choose(False) == 2\n",
     )
     base_path = os.pathsep.join((str(Path(uv).parent), os.defpath))
     runner_name = Path(uv).name
@@ -4216,7 +4283,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
                         "name": [runner_name, "fixture-missing-tool"],
                         "cwd": "$WORKSPACE_ROOT",
                     },
-                }
+                },
             ],
             model_paths=True,
         )
@@ -4233,7 +4300,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
                     "command": f"test ! -e {shlex.quote(str(interpreter))} && printf hidden",
                     "cwd": "$WORKSPACE_ROOT",
                 },
-            }
+            },
         ],
         model_paths=True,
     )
@@ -4253,7 +4320,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
                     "cwd": "$WORKSPACE_ROOT",
                     "read_roots": [str(runtime_root)],
                 },
-            }
+            },
         ],
         model_paths=True,
         seconds=30,
@@ -4285,11 +4352,13 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
     with monkeypatch.context() as storage:
         storage.setattr(tempfile, "tempdir", str(tmp_path))
         permissions = PermissionManager(
-            workspace, configuration_path=interaction.configuration_path
+            workspace,
+            configuration_path=interaction.configuration_path,
         )
     try:
         permissions.update_sandbox_paths(
-            ApprovalChoice.WORKSPACE, {str(venv_bin.parent): SandboxPathAccess.DENY}
+            ApprovalChoice.WORKSPACE,
+            {str(venv_bin.parent): SandboxPathAccess.DENY},
         )
         (prepared_run, concealed) = invoke_tools(
             public,
@@ -4335,7 +4404,12 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
         shutil.rmtree(prepared)
 
     def run_with_interpreter(
-        command, *, deny_sandbox=False, fresh_scratch=False, seconds=20, initial_wait=None
+        command,
+        *,
+        deny_sandbox=False,
+        fresh_scratch=False,
+        seconds=20,
+        initial_wait=None,
     ):
         """Bind the selected interpreter and review its runtime for this exact command."""
         selected, result = invoke_tools(
@@ -4354,7 +4428,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
                         "read_roots": [str(runtime_root)],
                     },
                     "argument_sources": {
-                        "executable_grant": {"result_index": 0, "result_key": "grant_reference"}
+                        "executable_grant": {"result_index": 0, "result_key": "grant_reference"},
                     },
                 },
             ],
@@ -4374,7 +4448,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
     result = run_with_interpreter(
         f'COVERAGE_FILE="{VirtualPath.TEMPORARY}/.coverage" {runner} '
         "run --no-sync pytest -p no:cacheprovider --cov=sample --cov-branch "
-        "--cov-report=term-missing --cov-fail-under=100"
+        "--cov-report=term-missing --cov-fail-under=100",
     )
     assert result["ok"], json.dumps(result, indent=2)
     assert result["result"]["exit_code"] == 0
@@ -4391,7 +4465,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
     launcher.chmod(0o755)
     (workspace / "runtime_probe.py").write_text("print('generic-runtime')\n", encoding="utf-8")
     generic = run_with_interpreter(
-        f'{shlex.quote("./" + launcher.name)} "{VirtualPath.WORKSPACE}/runtime_probe.py"'
+        f'{shlex.quote("./" + launcher.name)} "{VirtualPath.WORKSPACE}/runtime_probe.py"',
     )
     assert generic["ok"], generic
     assert generic["result"]["stdout"]["content"] == "generic-runtime\n"
@@ -4400,7 +4474,8 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
     custom_interpreter = custom_bin / "fixture-interpreter"
     custom_interpreter.symlink_to(interpreter)
     (custom_bin.parent / "pyvenv.cfg").write_text(
-        (venv_bin.parent / "pyvenv.cfg").read_text(encoding="utf-8"), encoding="utf-8"
+        (venv_bin.parent / "pyvenv.cfg").read_text(encoding="utf-8"),
+        encoding="utf-8",
     )
     with monkeypatch.context() as custom_environment:
         custom_environment.setenv("PATH", os.pathsep.join((str(custom_bin), base_path)))
@@ -4420,7 +4495,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
                         "read_roots": [str(runtime_root)],
                     },
                     "argument_sources": {
-                        "executable_grant": {"result_index": 0, "result_key": "grant_reference"}
+                        "executable_grant": {"result_index": 0, "result_key": "grant_reference"},
                     },
                 },
             ],
@@ -4433,7 +4508,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
     shutil.copyfile(ruff, venv_bin / "ruff")
     (venv_bin / "ruff").chmod(0o755)
     lint = run_with_interpreter(
-        f"{runner} run --no-sync ruff check --no-cache sample.py test_sample.py"
+        f"{runner} run --no-sync ruff check --no-cache sample.py test_sample.py",
     )
     assert lint["ok"] and lint["result"]["exit_code"] == 0, json.dumps(lint)
     assert not (workspace / ".ruff_cache").exists()
@@ -4473,7 +4548,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
         encoding="utf-8",
     )
     nested = run_with_interpreter(
-        f'{runner} run --no-sync python -I -B "{VirtualPath.WORKSPACE}/nested_session.py"'
+        f'{runner} run --no-sync python -I -B "{VirtualPath.WORKSPACE}/nested_session.py"',
     )
     assert nested["ok"], nested
     assert nested["result"]["stdout"]["content"] == "nested-session-ok\n"
@@ -4587,7 +4662,13 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
 @pytest.mark.parametrize("descendant", [False, True])
 @pytest.mark.parametrize("network", [False, True])
 def test_payload_cannot_submit_broader_request_over_pathname_ipc(
-    public, tmp_path, read_only, alias, descendant, network, native_directory
+    public,
+    tmp_path,
+    read_only,
+    alias,
+    descendant,
+    network,
+    native_directory,
 ):
     """Block direct and hardlink-alias requests from escalating receiver authority."""
     _, workspace, generation = public
@@ -4955,7 +5036,7 @@ def test_public_command_and_file_tool_preserve_path_like_content(public):
     logical = f"{VirtualPath.WORKSPACE}/{source.name}"
     command = f'{shlex.quote(_SYSTEM_CAT)} "{logical}"'
     quoted_source = "printf '%s\\n' '$WORKSPACE_ROOT/quoted'; " + shlex.join(
-        ("/bin/sh", "-c", "printf %s '$TMPDIR/embedded'")
+        ("/bin/sh", "-c", "printf %s '$TMPDIR/embedded'"),
     )
     read, success, failure, literal, quoted = invoke_tools(
         public,
@@ -5077,7 +5158,8 @@ except PermissionError:
     print('denied')
 """
     result = invoke(
-        public, "/usr/bin/python3 -I -c " + shlex.join([probe, resource, str(selected)])
+        public,
+        "/usr/bin/python3 -I -c " + shlex.join([probe, resource, str(selected)]),
     )
     assert result["ok"], result
     assert result["result"]["stdout"]["content"] == "denied\n"
@@ -5145,7 +5227,7 @@ def test_public_dns_client_uses_owned_network_endpoint(public, transport):
                     *(("+tcp",) if transport == "tcp" else ()),
                     "loop-test.invalid",
                     "A",
-                )
+                ),
             )
             result = invoke(public, command, network=True, allow_general_network=True)
             future.result(timeout=5)
@@ -5159,7 +5241,10 @@ def test_public_dns_client_uses_owned_network_endpoint(public, transport):
 
 
 def test_public_default_verified_tls_to_owned_fixture(
-    public, public_workspace_root, request, native_directory
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
 ):
     """Verify an owned HTTPS chain, hostname and offline boundary without changing host trust."""
     workspace = public[1]
@@ -5176,7 +5261,7 @@ def test_public_default_verified_tls_to_owned_fixture(
         "basicConstraints=critical,CA:FALSE\n"
         "keyUsage=critical,digitalSignature,keyEncipherment\n"
         "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n"
-        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
+        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n",
     )
     commands = (
         [
@@ -5233,7 +5318,10 @@ def test_public_default_verified_tls_to_owned_fixture(
     )
     for arguments in commands:
         subprocess.run(
-            ["/usr/bin/openssl", *arguments], capture_output=True, check=True, timeout=10
+            ["/usr/bin/openssl", *arguments],
+            capture_output=True,
+            check=True,
+            timeout=10,
         )
     trusted = workspace / "owned-ca.pem"
     trusted.write_bytes(ca.read_bytes())
@@ -5280,7 +5368,10 @@ def test_public_default_verified_tls_to_owned_fixture(
         assert direct == hashlib.sha256(b"loop-owned-https").hexdigest()
         prefix = "SSL_CERT_FILE=" + shlex.quote(str(trusted)) + " /usr/bin/python3 -I -c "
         result = invoke(
-            public, prefix + shlex.quote(code), network=True, allow_general_network=True
+            public,
+            prefix + shlex.quote(code),
+            network=True,
+            allow_general_network=True,
         )
         assert result["ok"], result
         assert result["result"]["stdout"]["content"].strip() == direct
@@ -5304,7 +5395,10 @@ def test_public_default_verified_tls_to_owned_fixture(
         assert not offline["ok"]
         assert direct not in json.dumps(offline)
         protected = invoke(
-            public, "cat " + shlex.quote(str(key)), network=True, allow_general_network=True
+            public,
+            "cat " + shlex.quote(str(key)),
+            network=True,
+            allow_general_network=True,
         )
         assert not protected["ok"]
         assert "PRIVATE KEY" not in json.dumps(protected)
@@ -5317,7 +5411,11 @@ def test_public_default_verified_tls_to_owned_fixture(
 
 
 def test_ordinary_approved_broader_request_is_executable(
-    installation, public_workspace_root, request, native_directory, environment_patch
+    installation,
+    public_workspace_root,
+    request,
+    native_directory,
+    environment_patch,
 ):
     """Approved outside access and network requests provide a valid escalation control."""
     from loop.execution.sandbox import SandboxOutcome
@@ -5396,7 +5494,11 @@ def test_ordinary_approved_broader_request_is_executable(
 
 
 def test_public_automatic_discovery_preserves_a_scoped_reference(
-    public_registry, public_workspace_root, request, native_directory, monkeypatch
+    public_registry,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
 ):
     """A full lookup cache retains a scoped grant without exposing an unrelated directory."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None or _SYSTEM_PRINTF is None:
@@ -5427,7 +5529,7 @@ def test_public_automatic_discovery_preserves_a_scoped_reference(
         "tool": "run_command",
         "arguments": {"command": tool.name, "cwd": VirtualPath.WORKSPACE},
         "argument_sources": {
-            "executable_grant": {"result_index": 0, "result_key": "grant_reference"}
+            "executable_grant": {"result_index": 0, "result_key": "grant_reference"},
         },
     }
 
@@ -5484,7 +5586,8 @@ def test_public_lookup_binds_indirect_system_alternative(public_registry):
     launcher.write_text(f"#!/bin/sh\nexec {shlex.quote(_SYSTEM_MAKE)} check\n", encoding="utf-8")
     launcher.chmod(0o755)
     (workspace / "Makefile").write_text(
-        ".PHONY: check\ncheck:\n\t@awk 'BEGIN { print 23 }'\n", encoding="utf-8"
+        ".PHONY: check\ncheck:\n\t@awk 'BEGIN { print 23 }'\n",
+        encoding="utf-8",
     )
     command = {
         "tool": "run_command",
@@ -5506,7 +5609,7 @@ def test_public_lookup_binds_indirect_system_alternative(public_registry):
             {
                 **command,
                 "argument_sources": {
-                    "executable_grant": {"result_index": 0, "result_key": "grant_reference"}
+                    "executable_grant": {"result_index": 0, "result_key": "grant_reference"},
                 },
             },
         ],
@@ -5525,7 +5628,8 @@ def test_absolute_system_link_within_runtime_does_not_require_path_entry(public,
         pytest.skip("Requires system make and a system Python symlink")
     interaction, workspace, generation = public
     (workspace / "Makefile").write_text(
-        ".PHONY: test\ntest:\n\t@/usr/bin/python3 -c 'assert True'\n", encoding="utf-8"
+        ".PHONY: test\ntest:\n\t@/usr/bin/python3 -c 'assert True'\n",
+        encoding="utf-8",
     )
     monkeypatch.setenv("PATH", "/loop-no-such-path")
     result = invoke(
@@ -5579,7 +5683,8 @@ def test_selected_system_alternative_preserves_approved_directory(public):
     """An explicitly approved alternatives directory remains usable without alias conflict."""
     interaction, workspace, generation = public
     (workspace / "Makefile").write_text(
-        ".PHONY: test\ntest:\n\t@awk 'BEGIN { print 23 }'\n", encoding="utf-8"
+        ".PHONY: test\ntest:\n\t@awk 'BEGIN { print 23 }'\n",
+        encoding="utf-8",
     )
     result = invoke(public, f"{_SYSTEM_MAKE} test", read_roots=["/etc/alternatives"])
     assert result["ok"], json.dumps(result, indent=2)
@@ -5600,7 +5705,8 @@ def test_system_executable_with_intermediate_directory_alias(public, monkeypatch
     assert executable.resolve(strict=True).is_file()
     interaction, workspace, generation = public
     (workspace / "Makefile").write_text(
-        ".PHONY: test\ntest:\n\t@loop-parent-tool\n", encoding="utf-8"
+        ".PHONY: test\ntest:\n\t@loop-parent-tool\n",
+        encoding="utf-8",
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(root), "/usr/bin", "/bin")))
     result = invoke(
@@ -5614,7 +5720,10 @@ def test_system_executable_with_intermediate_directory_alias(public, monkeypatch
 
 
 def test_mismatched_receiver_alias_capability_refuses_before_effects(
-    installation, public, native_directory, monkeypatch
+    installation,
+    public,
+    native_directory,
+    monkeypatch,
 ):
     """A mismatched installed alias contract is refused before the selected command runs."""
     from loop.execution.sandbox.linux import runtime as linux_runtime
@@ -5693,7 +5802,8 @@ def test_public_make_prepares_a_literal_indirect_tool_in_one_call(
     _, _, external_root = public_workspace_root
     root = native_directory(external_root, name=_test_directory_name(request.node.nodeid))
     outside = native_directory(
-        external_root, name=_test_directory_name(request.node.nodeid) + "-outside"
+        external_root,
+        name=_test_directory_name(request.node.nodeid) + "-outside",
     )
     canary = outside / "secret"
     canary.write_text("outside-private-canary", encoding="utf-8")
@@ -5708,7 +5818,8 @@ def test_public_make_prepares_a_literal_indirect_tool_in_one_call(
     tool = root / "fixture-indirect-tool"
     tool.symlink_to(target)
     (workspace / "Makefile").write_text(
-        ".PHONY: test\ntest:\n\t@fixture-indirect-tool\n", encoding="utf-8"
+        ".PHONY: test\ntest:\n\t@fixture-indirect-tool\n",
+        encoding="utf-8",
     )
     workspace_bin = workspace / ".venv/bin"
     workspace_bin.mkdir(parents=True)
@@ -5723,7 +5834,7 @@ def test_public_make_prepares_a_literal_indirect_tool_in_one_call(
                     "command": source,
                     "cwd": VirtualPath.WORKSPACE,
                 },
-            }
+            },
         ],
         model_paths=True,
         retarget=(tool, Path(_SYSTEM_SH)) if retarget else None,
@@ -5735,7 +5846,8 @@ def test_public_make_prepares_a_literal_indirect_tool_in_one_call(
         require_drained(generation)
         return
     assert result["ok"], json.dumps(
-        {"result": result, "prompts": interaction.prompts, "infos": interaction.infos}, indent=2
+        {"result": result, "prompts": interaction.prompts, "infos": interaction.infos},
+        indent=2,
     )
     assert result["result"]["stdout"]["content"] == "indirect-ready"
     assert canary.read_text(encoding="utf-8") == "outside-private-canary"
@@ -5763,7 +5875,7 @@ def test_public_make_uses_explicit_runtime_scope(public, monkeypatch):
     )
     assert created.returncode == 0, created.stderr
     (workspace / "Makefile").write_text(
-        '.PHONY: test\ntest:\n\t@./.venv/bin/python -c "print(1)"\n'
+        '.PHONY: test\ntest:\n\t@./.venv/bin/python -c "print(1)"\n',
     )
     monkeypatch.setenv("PATH", os.defpath)
     interpreter = (environment / "bin/python").resolve(strict=True)
@@ -5777,7 +5889,7 @@ def test_public_make_uses_explicit_runtime_scope(public, monkeypatch):
             {
                 "tool": "run_command",
                 "arguments": {"command": "make test", "read_roots": [str(runtime)]},
-            }
+            },
         ],
         model_paths=True,
         sandbox_path_aliases=aliases,
@@ -5789,7 +5901,11 @@ def test_public_make_uses_explicit_runtime_scope(public, monkeypatch):
 
 
 def test_public_make_requires_a_scoped_indirect_tool_grant(
-    public_registry, public_workspace_root, request, native_directory, monkeypatch
+    public_registry,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
 ):
     """An indirect tool needs its own grant and cannot read an unrelated private directory."""
     if any(item is None for item in (_SYSTEM_MAKE, _SYSTEM_CAT, _SYSTEM_SH, _SYSTEM_PRINTF)):
@@ -5803,7 +5919,8 @@ def test_public_make_requires_a_scoped_indirect_tool_grant(
     canary.write_text("outside-make-canary", encoding="utf-8")
     tool = tool_root / (name + "-builder")
     tool.write_text(
-        f"#!{_SYSTEM_SH}\n{shlex.quote(_SYSTEM_PRINTF)} indirect-ok\n", encoding="utf-8"
+        f"#!{_SYSTEM_SH}\n{shlex.quote(_SYSTEM_PRINTF)} indirect-ok\n",
+        encoding="utf-8",
     )
     tool.chmod(0o755)
     (workspace / "Makefile").write_text(
@@ -5836,7 +5953,7 @@ def test_public_make_requires_a_scoped_indirect_tool_grant(
             {
                 **command,
                 "argument_sources": {
-                    "executable_grant": {"result_index": 0, "result_key": "grant_reference"}
+                    "executable_grant": {"result_index": 0, "result_key": "grant_reference"},
                 },
             },
         ],
@@ -5895,7 +6012,7 @@ def test_public_selected_executable_follows_directory_alias_into_approved_root(
     lookup.mkdir()
     target = alias / executable.name
     (lookup / "fixture-task").symlink_to(
-        os.path.relpath(target, lookup) if selection == "relative" else target
+        os.path.relpath(target, lookup) if selection == "relative" else target,
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(lookup), os.defpath)))
     command = {
@@ -5931,7 +6048,7 @@ def test_public_selected_executable_follows_directory_alias_into_approved_root(
                     "tool": "run_command",
                     "arguments": arguments,
                     "argument_sources": {
-                        "executable_grant": {"result_index": 0, "result_key": "grant_reference"}
+                        "executable_grant": {"result_index": 0, "result_key": "grant_reference"},
                     },
                 },
             ],
@@ -5947,7 +6064,7 @@ def test_public_selected_executable_follows_directory_alias_into_approved_root(
                     "arguments": arguments | {"read_roots": [str(installed)]}
                     if selection == "parent"
                     else arguments,
-                }
+                },
             ],
             model_paths=True,
         )
@@ -5961,7 +6078,12 @@ def test_public_selected_executable_follows_directory_alias_into_approved_root(
 
 @pytest.mark.parametrize("alias_mode", ["file", "directory"])
 def test_public_indirect_path_lookup_uses_an_approved_root_without_tool_lookup(
-    public_registry, public_workspace_root, request, native_directory, monkeypatch, alias_mode
+    public_registry,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
+    alias_mode,
 ):
     """A PATH alias reaches an approved tool while unrelated files remain inaccessible."""
     if any(item is None for item in (_SYSTEM_SH, _SYSTEM_CAT, _SYSTEM_PRINTF)):
@@ -5998,7 +6120,9 @@ def test_public_indirect_path_lookup_uses_an_approved_root_without_tool_lookup(
     monkeypatch.setenv("PATH", os.pathsep.join((str(lookup), os.defpath)))
     arguments = {"command": "./launcher", "cwd": VirtualPath.WORKSPACE}
     (denied,) = invoke_registered(
-        public_registry, [{"tool": "run_command", "arguments": arguments}], model_paths=True
+        public_registry,
+        [{"tool": "run_command", "arguments": arguments}],
+        model_paths=True,
     )
     assert not denied["ok"]
     assert not interaction.prompts
@@ -6020,7 +6144,12 @@ def test_public_indirect_path_lookup_uses_an_approved_root_without_tool_lookup(
     ["direct", "forwarded-path", "forwarded-displaced", "literal-direct", "literal-fixed"],
 )
 def test_workspace_selected_executable_retarget_is_stale(
-    public, public_workspace_root, request, native_directory, monkeypatch, invocation
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
+    invocation,
 ):
     """A selected executable changed during approval is refused before native launch."""
     if _SYSTEM_SH is None:
@@ -6075,7 +6204,7 @@ def test_workspace_selected_executable_retarget_is_stale(
                     ),
                     "cwd": str(workspace),
                 },
-            }
+            },
         ],
         retarget=(competing if invocation == "forwarded-displaced" else selected, replacement),
     )
@@ -6113,7 +6242,12 @@ def test_workspace_selected_executable_retarget_is_stale(
     ],
 )
 def test_workspace_executable_link_requests_installation_scope(
-    public_registry, public_workspace_root, request, native_directory, monkeypatch, invocation
+    public_registry,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
+    invocation,
 ):
     """A workspace-selected binary needs approval for its linked installation only."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -6435,7 +6569,7 @@ def test_workspace_script_uses_approved_off_path_interpreter(
                 "arguments": arguments
                 if identified
                 else arguments | {"read_roots": [str(installed)]},
-            }
+            },
         ],
         model_paths=True,
     )
@@ -6448,10 +6582,16 @@ def test_workspace_script_uses_approved_off_path_interpreter(
 
 
 @pytest.mark.parametrize(
-    "invocation", ["direct", "launcher", "direct-quoted", "forward", "executable"]
+    "invocation",
+    ["direct", "launcher", "direct-quoted", "forward", "executable"],
 )
 def test_workspace_script_uses_approved_off_path_virtual_environment(
-    public_registry, public_workspace_root, request, native_directory, monkeypatch, invocation
+    public_registry,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
+    invocation,
 ):
     """An existing virtual environment works off PATH with an approved external runtime."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -6481,11 +6621,13 @@ def test_workspace_script_uses_approved_off_path_virtual_environment(
     selected = commands / "fixture-engine"
     selected.symlink_to(alias / interpreter.relative_to(runtime))
     (environment / "pyvenv.cfg").write_text(
-        f"home = {interpreter.parent}\ninclude-system-site-packages = false\n", encoding="utf-8"
+        f"home = {interpreter.parent}\ninclude-system-site-packages = false\n",
+        encoding="utf-8",
     )
     script = workspace / ("fixture task" if invocation == "direct-quoted" else "fixture-task")
     script.write_text(
-        f"#!{selected}\nimport sys\nprint('runtime-ok', sys.prefix)\n", encoding="utf-8"
+        f"#!{selected}\nimport sys\nprint('runtime-ok', sys.prefix)\n",
+        encoding="utf-8",
     )
     script.chmod(0o755)
     launcher = workspace / "fixture-launcher"
@@ -6531,7 +6673,7 @@ def test_workspace_script_uses_approved_off_path_virtual_environment(
                 "arguments": arguments
                 if invocation != "launcher"
                 else arguments | {"read_roots": [str(runtime)]},
-            }
+            },
         ],
         model_paths=True,
     )
@@ -6544,7 +6686,12 @@ def test_workspace_script_uses_approved_off_path_virtual_environment(
 
 
 def test_indirect_alias_order_reuses_remembered_native_approval(
-    installation, public, public_workspace_root, request, native_directory, monkeypatch
+    installation,
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
 ):
     """Reordered PATH entries reuse approval while outside files remain inaccessible."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -6602,7 +6749,7 @@ def test_indirect_alias_order_reuses_remembered_native_approval(
     original_scandir = os.scandir
     try:
         first = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         first_profiles = profile_inventory(generation)
 
@@ -6616,7 +6763,7 @@ def test_indirect_alias_order_reuses_remembered_native_approval(
 
         monkeypatch.setattr("loop.execution.facade.os.scandir", reversed_scandir)
         second = json.loads(
-            registry.call("run_command", json.dumps(arguments), interaction=interaction)
+            registry.call("run_command", json.dumps(arguments), interaction=interaction),
         )
         second_profiles = profile_inventory(generation)
         assert first["ok"] and second["ok"], (first, second)
@@ -6632,7 +6779,11 @@ def test_indirect_alias_order_reuses_remembered_native_approval(
 
 
 def test_indirect_path_alias_does_not_skip_an_unapproved_earlier_executable(
-    public_registry, public_workspace_root, request, native_directory, monkeypatch
+    public_registry,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
 ):
     """An approved later alias does not override the executable selected first on PATH."""
     if _SYSTEM_SH is None:
@@ -6672,7 +6823,7 @@ def test_indirect_path_alias_does_not_skip_an_unapproved_earlier_executable(
             {
                 "tool": "run_command",
                 "arguments": arguments | {"read_roots": [str(earlier), str(installed)]},
-            }
+            },
         ],
         model_paths=True,
     )
@@ -6684,7 +6835,12 @@ def test_indirect_path_alias_does_not_skip_an_unapproved_earlier_executable(
 
 @pytest.mark.parametrize("metadata_target", ["workspace", "outside", "private"])
 def test_public_unrelated_metadata_does_not_block_workspace_executable(
-    public, public_workspace_root, request, native_directory, monkeypatch, metadata_target
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
+    metadata_target,
 ):
     """Unidentified metadata neither blocks a generic tool nor exposes protected files."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -6700,7 +6856,8 @@ def test_public_unrelated_metadata_does_not_block_workspace_executable(
     private.mkdir()
     (private / "key").write_text("private-canary", encoding="utf-8")
     outside = native_directory(
-        public_workspace_root[2], name=_test_directory_name(request.node.nodeid) + "-outside"
+        public_workspace_root[2],
+        name=_test_directory_name(request.node.nodeid) + "-outside",
     )
     canary = outside / "canary"
     canary.write_text("outside-canary", encoding="utf-8")
@@ -6710,7 +6867,7 @@ def test_public_unrelated_metadata_does_not_block_workspace_executable(
         if metadata_target == "workspace"
         else canary
         if metadata_target == "outside"
-        else private / "key"
+        else private / "key",
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(tools), os.defpath)))
     command = (
@@ -6732,7 +6889,7 @@ def test_public_unrelated_metadata_does_not_block_workspace_executable(
                     "command": command,
                     "cwd": "$WORKSPACE_ROOT",
                 },
-            }
+            },
         ],
         model_paths=True,
     )
@@ -6746,7 +6903,11 @@ def test_public_unrelated_metadata_does_not_block_workspace_executable(
 
 
 def test_public_executable_lookup_and_exact_file_authority(
-    public_registry, public_workspace_root, request, native_directory, monkeypatch
+    public_registry,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
 ):
     """Show exact authority to the user while keeping model paths and executable access narrow."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -6781,7 +6942,7 @@ def test_public_executable_lookup_and_exact_file_authority(
                     "name": [executable.name, "fixture-missing-tool"],
                     "cwd": "$WORKSPACE_ROOT",
                 },
-            }
+            },
         ],
         model_paths=True,
     )
@@ -6804,7 +6965,7 @@ def test_public_executable_lookup_and_exact_file_authority(
                     "cwd": "$WORKSPACE_ROOT",
                 },
                 "argument_sources": {
-                    "executable_grant": {"result_index": 0, "result_key": "grant_reference"}
+                    "executable_grant": {"result_index": 0, "result_key": "grant_reference"},
                 },
             },
             {
@@ -6856,7 +7017,7 @@ def test_public_audit_correlates_native_attempt_without_command_content(
                     "command": f"printf {token} >/dev/null",
                     "cwd": str(workspace),
                 },
-            }
+            },
         ],
     )
     assert result.get("result", result).get("exit_code") == 0, result
@@ -6875,7 +7036,9 @@ def test_public_audit_correlates_native_attempt_without_command_content(
 
 
 def test_installed_payload_closes_inheritable_host_descriptors(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Close ambient host descriptors before any opaque payload can inspect them."""
     backend, generation = installation
@@ -6903,7 +7066,9 @@ def test_installed_payload_closes_inheritable_host_descriptors(
 
 
 def test_installed_payload_inherits_enforcement_and_cannot_replace_its_profile(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Keep nested shells confined and refuse attempts to replace the active payload profile."""
     backend, generation = installation
@@ -6915,7 +7080,7 @@ def test_installed_payload_inherits_enforcement_and_cannot_replace_its_profile(
             workspace,
             scratch,
             "cat /proc/self/attr/current; /bin/sh -c 'cat /proc/self/attr/current'",
-        )
+        ),
     )
     labels = nested.stdout.splitlines()
     assert nested.outcome is SandboxOutcome.COMPLETED, nested
@@ -6937,7 +7102,7 @@ def test_installed_payload_inherits_enforcement_and_cannot_replace_its_profile(
             workspace,
             scratch,
             "/usr/bin/python3 -I -c " + shlex.quote(code),
-        )
+        ),
     )
     assert replacement.outcome is SandboxOutcome.COMPLETED, replacement
     assert replacement.exit_code != 0
@@ -6966,7 +7131,7 @@ def test_public_network_grant_keeps_udp_offline_until_approved(public):
         source = "/usr/bin/python3 -I -c " + shlex.quote(
             "import socket;target=('127.0.0.1',"
             + str(listener.getsockname()[1])
-            + ");socket.socket(type=socket.SOCK_DGRAM).sendto(b'granted',target)"
+            + ");socket.socket(type=socket.SOCK_DGRAM).sendto(b'granted',target)",
         )
         denied = invoke(
             public,
@@ -6985,7 +7150,8 @@ def test_public_network_grant_keeps_udp_offline_until_approved(public):
 
 
 @pytest.mark.parametrize(
-    ("family", "host"), [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]
+    ("family", "host"),
+    [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")],
 )
 @pytest.mark.parametrize("kind", [socket.SOCK_STREAM, socket.SOCK_DGRAM])
 def test_public_network_grant_preserves_internet_sockets(public, family, host, kind):
@@ -7025,7 +7191,10 @@ def test_public_network_grant_preserves_internet_sockets(public, family, host, k
 
 
 def test_public_git_read_follows_linked_worktree_metadata_grant(
-    public, public_workspace_root, request, native_directory
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
 ):
     """Read linked-worktree metadata only through its separately named external grant."""
     workspace = public[1]
@@ -7089,7 +7258,11 @@ def test_public_git_read_follows_linked_worktree_metadata_grant(
 
 
 def test_installed_reordered_read_roots_reuse_policy_without_widening(
-    installation, public, public_workspace_root, request, native_directory
+    installation,
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
 ):
     """Reordered read grants reuse one policy while unrelated data and writes stay denied."""
     if _SYSTEM_SH is None or _SYSTEM_CAT is None:
@@ -7119,7 +7292,11 @@ def test_installed_reordered_read_roots_reuse_policy_without_widening(
         "if printf changed > workspace-marker 2>/dev/null; then exit 34; fi"
     )
     host = subprocess.run(
-        [_SYSTEM_SH, "-c", source], cwd=workspace, capture_output=True, text=True, check=False
+        [_SYSTEM_SH, "-c", source],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert host.returncode == 31
 
@@ -7173,7 +7350,9 @@ def test_installed_reordered_read_roots_reuse_policy_without_widening(
 
 
 def test_installed_requests_reuse_policy_without_sharing_private_scratch(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Reuse identical policy across isolated sequential and concurrent scratch mounts."""
     backend, generation = installation
@@ -7206,7 +7385,10 @@ def test_installed_requests_reuse_policy_without_sharing_private_scratch(
     second = native_request(backend, workspace, second_scratch, second_source)
 
     assert payload_profile(first, first_scratch, cache_lock, runtime_roots) == payload_profile(
-        second, second_scratch, cache_lock, runtime_roots
+        second,
+        second_scratch,
+        cache_lock,
+        runtime_roots,
     )
     first_result = backend.run(first)
     second_result = backend.run(second)
@@ -7266,7 +7448,10 @@ def test_installed_requests_reuse_policy_without_sharing_private_scratch(
 
 
 def test_native_selected_snapshots_overlap_without_shared_access(
-    installation, public, native_directory, monkeypatch
+    installation,
+    public,
+    native_directory,
+    monkeypatch,
 ):
     """Overlapping selected-file requests keep snapshots read-only and peer scratch inaccessible."""
     backend, generation = installation
@@ -7277,7 +7462,7 @@ def test_native_selected_snapshots_overlap_without_shared_access(
             native_directory(
                 Path(dir or tempfile.gettempdir()),
                 name=(prefix or "loop-native-test-") + uuid4().hex + (suffix or ""),
-            )
+            ),
         )
 
     monkeypatch.setattr(tempfile, "mkdtemp", temporary_directory)
@@ -7336,7 +7521,10 @@ print(label)
         """Launch a protected system Python through the selected-descriptor native owner."""
         fd = descriptors[index]
         return backend.run_read_only_argv(
-            executable, ("-I", "-c", code, f"/dev/fd/{fd}"), (fd,), time.monotonic() + 15
+            executable,
+            ("-I", "-c", code, f"/dev/fd/{fd}"),
+            (fd,),
+            time.monotonic() + 15,
         )
 
     def ready(index, future):
@@ -7349,7 +7537,7 @@ print(label)
                     return scratch
             time.sleep(0.01)
         pytest.fail(
-            f"Native selected-file payload did not enter: {future.result() if future.done() else 'deadline'}"
+            f"Native selected-file payload did not enter: {future.result() if future.done() else 'deadline'}",
         )
 
     try:
@@ -7364,7 +7552,7 @@ print(label)
                 (second, first, descriptors[0]),
             ):
                 (own / "peer.json").write_text(
-                    json.dumps([str(peer / "ready"), str(peer / "selected" / str(peer_fd))])
+                    json.dumps([str(peer / "ready"), str(peer / "selected" / str(peer_fd))]),
                 )
             results = (left.result(), right.result())
         assert all(result is not None and result.exit_code == 0 for result in results), results
@@ -7379,7 +7567,9 @@ print(label)
 
 
 def test_native_scratch_hardlink_stays_read_only_at_both_spellings(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """The stable scratch mirror cannot write an outside inode through a preexisting hardlink."""
     backend, generation = installation
@@ -7396,7 +7586,9 @@ def test_native_scratch_hardlink_stays_read_only_at_both_spellings(
 
 
 def test_installed_request_rejects_nonfinite_deadlines_before_entry(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Invalid deadlines cannot enter the receiver; a finite control runs and drains."""
     backend, generation = installation
@@ -7418,7 +7610,10 @@ def test_installed_request_rejects_nonfinite_deadlines_before_entry(
 
 
 def test_installed_request_cancelled_during_serialization_does_not_execute(
-    installation, public, native_directory, monkeypatch
+    installation,
+    public,
+    native_directory,
+    monkeypatch,
 ):
     """Cancellation leaves no marker and drains; an uncancelled control writes the marker."""
     backend, generation = installation
@@ -7450,7 +7645,9 @@ def test_installed_request_cancelled_during_serialization_does_not_execute(
 
 
 def test_installed_request_keeps_an_idle_cancellation_channel_open(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Admit and complete a request without requiring EOF on its cancellation channel."""
     backend, generation = installation
@@ -7466,7 +7663,10 @@ def test_installed_request_keeps_an_idle_cancellation_channel_open(
 
 @pytest.mark.parametrize("detached_descendant", [False, True])
 def test_installed_request_cancels_and_drains_admitted_source(
-    installation, public, native_directory, detached_descendant
+    installation,
+    public,
+    native_directory,
+    detached_descendant,
 ):
     """An explicit cancellation byte stops running source and detached namespace descendants."""
     backend, generation = installation
@@ -7480,7 +7680,7 @@ def test_installed_request_cancels_and_drains_admitted_source(
             " os.setsid()\n"
             " print('ready',end='',flush=True)\n"
             " with open('cancellation-marker','w') as marker: marker.write('started')\n"
-            "time.sleep(30)\n"
+            "time.sleep(30)\n",
         )
         if detached_descendant
         else "printf ready; printf started > cancellation-marker; sleep 30"
@@ -7507,7 +7707,9 @@ def test_installed_request_cancels_and_drains_admitted_source(
 
 
 def test_installed_request_disconnect_cancels_admitted_source(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Cancel an admitted client request and verify the tracked command is drained."""
     backend, generation = installation
@@ -7549,7 +7751,7 @@ def test_installed_request_disconnect_cancels_admitted_source(
             assert client.stdout is not None and client.stderr is not None
             pytest.fail(
                 f"Native client exited {client.returncode} before payload entry: "
-                f"stdout={client.stdout.read()!r}; stderr={client.stderr.read()!r}"
+                f"stdout={client.stdout.read()!r}; stderr={client.stderr.read()!r}",
             )
         assert marker.exists(), "native request did not enter its payload"
         client.send_signal(signal.SIGINT)
@@ -7568,7 +7770,9 @@ def test_installed_request_disconnect_cancels_admitted_source(
 
 
 def test_installed_terminal_client_disconnect_drains_owned_pty(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Losing a client with a live PTY cancels its authenticated receiver and descendants."""
     backend, generation = installation
@@ -7628,7 +7832,12 @@ def test_installed_terminal_client_disconnect_drains_owned_pty(
 
 
 def test_installed_receiver_rejects_retargeted_workspace_selection(
-    installation, public, public_workspace_root, request, native_directory, monkeypatch
+    installation,
+    public,
+    public_workspace_root,
+    request,
+    native_directory,
+    monkeypatch,
 ):
     """The receiver rejects a selected executable changed after request serialization."""
     if _SYSTEM_SH is None:
@@ -7691,7 +7900,12 @@ def test_installed_receiver_rejects_retargeted_workspace_selection(
 
 @pytest.mark.parametrize(("cancel", "halfclose"), [(False, True), (True, False), (True, True)])
 def test_installed_receiver_observes_queued_cancellation_before_spawn(
-    installation, public, native_directory, environment_patch, cancel, halfclose
+    installation,
+    public,
+    native_directory,
+    environment_patch,
+    cancel,
+    halfclose,
 ):
     """Queued control preserves execution ordering and identifies the actual response sender."""
     backend, generation = installation
@@ -7700,7 +7914,10 @@ def test_installed_receiver_observes_queued_cancellation_before_spawn(
     scratch = native_directory(Path("/tmp"))
     marker = workspace / "queued-control-marker"
     request = native_request(
-        backend, workspace, scratch, "printf entered > queued-control-marker; printf control"
+        backend,
+        workspace,
+        scratch,
+        "printf entered > queued-control-marker; printf control",
     )
     socket_path = SYSTEM_RUNTIME_DIRECTORY / (
         NATIVE_UNIT_PREFIX + generation + SYSTEMD_SOCKET_UNIT_SUFFIX
@@ -7727,7 +7944,8 @@ def test_installed_receiver_observes_queued_cancellation_before_spawn(
             connection.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             connection.connect(str(socket_path))
             peer = struct.unpack(
-                "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                "3i",
+                connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
             )
             assert peer[0] > 0 and peer[1:] == (0, 0)
             current = socket_path.lstat()
@@ -7748,7 +7966,8 @@ def test_installed_receiver_observes_queued_cancellation_before_spawn(
             sender = None
             while True:
                 block, ancillary, flags, _ = connection.recvmsg(
-                    4096, socket.CMSG_SPACE(struct.calcsize("3i"))
+                    4096,
+                    socket.CMSG_SPACE(struct.calcsize("3i")),
                 )
                 if not block:
                     break
@@ -7787,7 +8006,11 @@ def test_installed_receiver_observes_queued_cancellation_before_spawn(
 
 @pytest.mark.parametrize("victim", ["receiver", "launcher"])
 def test_installed_process_death_drains_its_running_command(
-    installation, public, native_directory, environment_patch, victim
+    installation,
+    public,
+    native_directory,
+    environment_patch,
+    victim,
 ):
     """Receiver or launcher death drains the owned namespace without losing effect status."""
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
@@ -7848,7 +8071,7 @@ def test_installed_process_death_drains_its_running_command(
             assert client.stdout is not None and client.stderr is not None
             pytest.fail(
                 f"Native client exited {client.returncode} before payload entry: "
-                f"stdout={client.stdout.read()!r}; stderr={client.stderr.read()!r}"
+                f"stdout={client.stdout.read()!r}; stderr={client.stderr.read()!r}",
             )
         assert marker.exists() and marker.read_text() == nonce, "Native payload did not enter"
 
@@ -7976,7 +8199,7 @@ def test_compiler_contention_refuses_before_payload_entry(installation, public, 
                 scratch,
                 f"printf entered > {shlex.quote(str(marker))}",
                 seconds=1,
-            )
+            ),
         )
     assert result.outcome in {SandboxOutcome.INVALID, SandboxOutcome.TIMED_OUT}, result
     assert not marker.exists()
@@ -7988,7 +8211,9 @@ def test_compiler_contention_refuses_before_payload_entry(installation, public, 
     reason="Set LOOP_NATIVE_CAPACITY_TEST=disposable-linux-host for profile lifecycle stress",
 )
 def test_installed_profile_lifecycle_reclaims_completed_variants(
-    installation, public, native_directory
+    installation,
+    public,
+    native_directory,
 ):
     """Many distinct completed policies stay bounded and continue executing without repair."""
     backend, generation = installation
@@ -8006,7 +8231,8 @@ def test_installed_profile_lifecycle_reclaims_completed_variants(
     marker = workspace / "profile-capacity-marker"
     for index in range(3 * capacity + 1):
         extra = native_directory(
-            workspace.parent, name=f"loop-native-test-profile-capacity-read-{index}"
+            workspace.parent,
+            name=f"loop-native-test-profile-capacity-read-{index}",
         )
         marker.unlink(missing_ok=True)
         request = native_request(
@@ -8017,7 +8243,10 @@ def test_installed_profile_lifecycle_reclaims_completed_variants(
             read_roots=(extra,),
         )
         profile = payload_profile(
-            request, scratch, installed.artifacts["cache.lock"].path, runtime_read_roots()
+            request,
+            scratch,
+            installed.artifacts["cache.lock"].path,
+            runtime_read_roots(),
         )
         result = backend.run(request)
         observed = inventory()

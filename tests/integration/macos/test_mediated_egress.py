@@ -106,7 +106,8 @@ def owned_dns_fixture(routed_egress_fixture):
 def _owned_dns_queries() -> bytes:
     """Read only the disposable fixture's DNS observation file over its checked route."""
     with build_opener(ProxyHandler({})).open(
-        "http://11.0.0.2:18080/dns-queries.log", timeout=2
+        "http://11.0.0.2:18080/dns-queries.log",
+        timeout=2,
     ) as response:
         return response.read()
 
@@ -210,12 +211,14 @@ def test_macos_ca_bundle_read_does_not_open_other_ssl_files(live_egress_clock):
     origin = "https://11.0.0.2:18443"
     for path in ("/private/etc/ssl/cert.pem", "/private/etc/ssl/openssl.cnf"):
         required = live_egress_clock.call(
-            f"/usr/bin/head -c 1 {path} >/dev/null", egress_origins=[origin]
+            f"/usr/bin/head -c 1 {path} >/dev/null",
+            egress_origins=[origin],
         )
         assert required["ok"], json.dumps(required)
     for path in ("/private/etc/ssl/x509v3.cnf", "/etc/ssl/x509v3.cnf"):
         other = live_egress_clock.call(
-            f"/usr/bin/head -c 1 {path} >/dev/null 2>&1", egress_origins=[origin]
+            f"/usr/bin/head -c 1 {path} >/dev/null 2>&1",
+            egress_origins=[origin],
         )
         assert not other["ok"], json.dumps(other)
         assert other["problem"]["code"] == "process.nonzero_exit"
@@ -236,7 +239,9 @@ def test_public_general_network_resolves_owned_unicast_name(live_egress_clock, t
     keyword, value = port_line.split()
     assert keyword == "port" and value.isdecimal() and 1024 <= int(value) <= 65535
     live_egress_clock.registry.permission_manager.set_limit(
-        "deny_private_networks", False, scope=PolicyScope.SESSION
+        "deny_private_networks",
+        False,
+        scope=PolicyScope.SESSION,
     )
     log = tmp_path / "dns-queries.log"
     control = f"control-{secrets.token_hex(8)}.{zone}"
@@ -254,7 +259,7 @@ def test_public_general_network_resolves_owned_unicast_name(live_egress_clock, t
                     f'my ($err, @results) = Socket::getaddrinfo("{name}.", undef, '
                     "{family => Socket::AF_INET(), socktype => Socket::SOCK_STREAM()}); "
                     "print $err ? qq(unresolved) : Socket::inet_ntoa("
-                    "(Socket::unpack_sockaddr_in($results[0]{addr}))[1])"
+                    "(Socket::unpack_sockaddr_in($results[0]{addr}))[1])",
                 )
                 result = live_egress_clock.call(source, **grants)
                 assert result["ok"], json.dumps(result)
@@ -270,21 +275,22 @@ def test_public_general_network_resolves_owned_unicast_name(live_egress_clock, t
 
 
 def test_public_macos_resolver_ipc_cannot_query_owned_dns_fixture(
-    live_egress_clock, owned_dns_fixture
+    live_egress_clock,
+    owned_dns_fixture,
 ):
     """Agent-origin libc and DNSService lookups emit no query to the owned resolver."""
     del owned_dns_fixture
     name = "sandbox-probe-" + secrets.token_hex(8) + ".loop-egress-owned.test"
     before = _owned_dns_queries()
     source = "/usr/bin/perl -MSocket -e " + shlex.quote(
-        f'print gethostbyname("{name}") ? qq(resolved) : qq(unresolved)'
+        f'print gethostbyname("{name}") ? qq(resolved) : qq(unresolved)',
     )
     result = live_egress_clock.call(source, egress_origins=["https://11.0.0.2:18443"])
     assert result["ok"], json.dumps(result)
     assert result["result"]["stdout"]["content"] == "unresolved"
     modern = "/usr/bin/perl -MSocket -e " + shlex.quote(
         f'my ($err,@addresses)=Socket::getaddrinfo("{name}", "80"); '
-        "print $err ? qq(unresolved) : qq(resolved)"
+        "print $err ? qq(unresolved) : qq(resolved)",
     )
     getaddrinfo = live_egress_clock.call(modern, egress_origins=["https://11.0.0.2:18443"])
     assert getaddrinfo["ok"], json.dumps(getaddrinfo)
@@ -304,7 +310,8 @@ def test_public_macos_curl_https(live_egress_clock, routed_egress_fixture):
     """Curl reuses the scoped Unix SOCKS path for owned HTTPS content."""
     origin = f"https://{routed_egress_fixture}:18443"
     curl = live_egress_clock.call(
-        f"/usr/bin/curl -kfsS --max-time 8 {origin}/", egress_origins=[origin]
+        f"/usr/bin/curl -kfsS --max-time 8 {origin}/",
+        egress_origins=[origin],
     )
     assert curl["ok"], json.dumps(curl)
     assert curl["result"]["stdout"]["content"] == "egress-https-ok\n"
@@ -341,7 +348,8 @@ def test_public_macos_yolo_uses_only_the_scoped_mediator(live_egress_clock, rout
     origin = f"http://{routed_egress_fixture}:18080"
     live_egress_clock.manager.set_yolo(True)
     result = live_egress_clock.call(
-        f"/usr/bin/curl -fsS --max-time 8 {origin}/", egress_origins=[origin]
+        f"/usr/bin/curl -fsS --max-time 8 {origin}/",
+        egress_origins=[origin],
     )
     assert result["ok"], json.dumps(result)
     assert result["result"]["stdout"]["content"] == "egress-fixture-ok\n"
@@ -350,7 +358,8 @@ def test_public_macos_yolo_uses_only_the_scoped_mediator(live_egress_clock, rout
 
 
 def test_public_macos_local_network_deny_retains_only_mediation(
-    live_egress_clock, routed_egress_fixture
+    live_egress_clock,
+    routed_egress_fixture,
 ):
     """A local-network hard deny removes Unix bind while preserving approved egress."""
     origin = f"http://{routed_egress_fixture}:18080"
@@ -359,7 +368,7 @@ def test_public_macos_local_network_deny_retains_only_mediation(
         "socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die $!; "
         "my $path = qq($ENV{TMPDIR}/denied.sock); "
         "bind($s, pack_sockaddr_un($path)) and die 'local-bind'; "
-        "print qq(local-denied\\n);"
+        "print qq(local-denied\\n);",
     )
     result = live_egress_clock.call(
         f"{probe}; /usr/bin/curl -fsS --max-time 8 {origin}/",
@@ -371,7 +380,8 @@ def test_public_macos_local_network_deny_retains_only_mediation(
 
 
 def test_public_macos_local_ipc_and_mediation_share_one_attempt(
-    live_egress_clock, routed_egress_fixture
+    live_egress_clock,
+    routed_egress_fixture,
 ):
     """Qualified attempt-local Unix exchange and scoped external egress coexist."""
     origin = f"http://{routed_egress_fixture}:18080"
@@ -382,7 +392,7 @@ def test_public_macos_local_ipc_and_mediation_share_one_attempt(
         "socket(my $c, PF_UNIX, SOCK_STREAM, 0) or die $!; "
         "connect($c, pack_sockaddr_un($path)) or die $!; "
         "defined accept(my $p, $s) or die $!; send($c, qq(local), 0) or die $!; "
-        "my $data = qq(); defined recv($p, $data, 5, 0) or die $!; print qq($data\\n);"
+        "my $data = qq(); defined recv($p, $data, 5, 0) or die $!; print qq($data\\n);",
     )
     result = live_egress_clock.call(
         f"{probe}; /usr/bin/curl -fsS --max-time 8 {origin}/",
@@ -395,7 +405,8 @@ def test_public_macos_local_ipc_and_mediation_share_one_attempt(
 
 
 def test_public_macos_different_origins_stay_scoped_in_parallel(
-    live_egress_clock, routed_egress_fixture
+    live_egress_clock,
+    routed_egress_fixture,
 ):
     """Concurrent HTTP and HTTPS grants keep separate attempt-owned destinations."""
     http = f"http://{routed_egress_fixture}:18080"
@@ -418,7 +429,10 @@ def test_public_macos_different_origins_stay_scoped_in_parallel(
 
 @pytest.mark.parametrize("managed_deny", ["network", "local"])
 def test_public_macos_managed_limits_reach_native_mediation(
-    live_egress_clock, native_workspace, routed_egress_fixture, managed_deny
+    live_egress_clock,
+    native_workspace,
+    routed_egress_fixture,
+    managed_deny,
 ):
     """A validated managed network deny blocks egress; local deny keeps only the broker."""
     parent = native_workspace.parent / "system-egress"
@@ -443,7 +457,7 @@ def test_public_macos_managed_limits_reach_native_mediation(
                     else []
                 ),
                 "deny_local_networks": managed_deny == "local",
-            }
+            },
         ),
         encoding="utf-8",
     )
@@ -452,14 +466,17 @@ def test_public_macos_managed_limits_reach_native_mediation(
     manager = PermissionManager(
         native_workspace,
         managed_policy_store=ManagedPolicyStore(
-            directory, trust_anchor=native_workspace.parent, owner_uid=os.getuid()
+            directory,
+            trust_anchor=native_workspace.parent,
+            owner_uid=os.getuid(),
         ),
     )
     registry = ToolRegistry(
         [run_command],
         permission_manager=manager,
         execution_service=CommandExecutionService(
-            live_egress_clock.backend, live_egress_clock.host
+            live_egress_clock.backend,
+            live_egress_clock.host,
         ),
     )
     origin = f"http://{routed_egress_fixture}:18080"
@@ -472,15 +489,16 @@ def test_public_macos_managed_limits_reach_native_mediation(
                         "command": f"/usr/bin/curl -fsS --max-time 8 {origin}/",
                         "cwd": "$WORKSPACE_ROOT",
                         "egress_origins": [origin],
-                    }
+                    },
                 ),
                 interaction=live_egress_clock.interaction,
                 instructions_manager=InstructionsManager(
                     runtime_environment=RuntimeEnvironment(
-                        native_workspace, manager.temporary_directory
-                    )
+                        native_workspace,
+                        manager.temporary_directory,
+                    ),
                 ),
-            )
+            ),
         )
         if managed_deny == "network":
             assert not result["ok"], json.dumps(result)
@@ -507,7 +525,10 @@ def test_public_macos_denies_ungranted_redirect(live_egress_clock, routed_egress
 
 @pytest.mark.parametrize("public_answer", [True, False])
 def test_public_macos_mediator_checks_each_resolved_address(
-    live_egress_clock, routed_egress_fixture, monkeypatch, public_answer
+    live_egress_clock,
+    routed_egress_fixture,
+    monkeypatch,
+    public_answer,
 ):
     """Mixed DNS chooses only a routed public address; private-only DNS is denied."""
     del routed_egress_fixture
@@ -528,7 +549,8 @@ def test_public_macos_mediator_checks_each_resolved_address(
     monkeypatch.setattr(egress.socket, "getaddrinfo", answers)
     origin = "http://loop-egress-mixed.invalid:18080"
     result = live_egress_clock.call(
-        f"/usr/bin/curl -fsS --max-time 8 {origin}/", egress_origins=[origin]
+        f"/usr/bin/curl -fsS --max-time 8 {origin}/",
+        egress_origins=[origin],
     )
     if public_answer:
         assert result["ok"], json.dumps(result)
@@ -539,7 +561,10 @@ def test_public_macos_mediator_checks_each_resolved_address(
 
 
 def test_public_macos_mediator_rechecks_dns_on_a_later_connection(
-    live_egress_clock, native_workspace, routed_egress_fixture, monkeypatch
+    live_egress_clock,
+    native_workspace,
+    routed_egress_fixture,
+    monkeypatch,
 ):
     """A forbidden rebinding cannot reuse authority from an earlier HTTP connection."""
     del routed_egress_fixture
@@ -584,7 +609,9 @@ def test_public_macos_mediator_rechecks_dns_on_a_later_connection(
 
 
 def test_public_macos_policy_change_closes_an_active_https_tunnel(
-    live_egress_clock, native_workspace, routed_egress_fixture
+    live_egress_clock,
+    native_workspace,
+    routed_egress_fixture,
 ):
     """A new exact policy revision closes the old scoped stream before acknowledgement."""
     origin = f"https://{routed_egress_fixture}:18443"
@@ -614,7 +641,10 @@ def test_public_macos_policy_change_closes_an_active_https_tunnel(
 
 
 def test_public_macos_missing_revision_ack_closes_tunnel_despite_healthy_heartbeats(
-    live_egress_clock, native_workspace, routed_egress_fixture, monkeypatch
+    live_egress_clock,
+    native_workspace,
+    routed_egress_fixture,
+    monkeypatch,
 ):
     """A healthy revision heartbeat cannot extend a withheld closure acknowledgement."""
     origin = f"https://{routed_egress_fixture}:18443"
@@ -659,7 +689,8 @@ def test_public_macos_missing_revision_ack_closes_tunnel_despite_healthy_heartbe
 
 
 def test_public_macos_parallel_load_keeps_unchanged_policy_tunnels(
-    live_egress_clock, routed_egress_fixture
+    live_egress_clock,
+    routed_egress_fixture,
 ):
     """Four healthy HTTPS streams survive one unchanged-policy admission pause."""
     origin = f"https://{routed_egress_fixture}:18443"
@@ -687,13 +718,19 @@ def test_public_macos_parallel_load_keeps_unchanged_policy_tunnels(
 
 
 def test_public_macos_other_manager_write_waits_for_reload(
-    live_egress_clock, native_workspace, routed_egress_fixture
+    live_egress_clock,
+    native_workspace,
+    routed_egress_fixture,
 ):
     """Another manager's persisted write affects a live tunnel only after reload."""
     origin = f"https://{routed_egress_fixture}:18443"
     with ThreadPoolExecutor(max_workers=1) as executor:
         first, stream = _start_slow_stream(
-            live_egress_clock, executor, native_workspace, origin, "other-manager-stream"
+            live_egress_clock,
+            executor,
+            native_workspace,
+            origin,
+            "other-manager-stream",
         )
         other = PermissionManager(native_workspace)
         other.set_default(Action.FILESYSTEM_READ, Decision.DENY)
@@ -702,7 +739,11 @@ def test_public_macos_other_manager_write_waits_for_reload(
         assert "finished" in stream.read_text()
         stream.unlink()
         second, stream = _start_slow_stream(
-            live_egress_clock, executor, native_workspace, origin, "other-manager-stream"
+            live_egress_clock,
+            executor,
+            native_workspace,
+            origin,
+            "other-manager-stream",
         )
         live_egress_clock.manager.reload()
         result = second.result(timeout=5)
@@ -711,24 +752,34 @@ def test_public_macos_other_manager_write_waits_for_reload(
 
 
 def test_public_macos_direct_policy_edit_waits_for_reload(
-    live_egress_clock, native_workspace, routed_egress_fixture
+    live_egress_clock,
+    native_workspace,
+    routed_egress_fixture,
 ):
     """A direct policy-file edit changes a live tunnel only after accepted reload."""
     origin = f"https://{routed_egress_fixture}:18443"
     live_egress_clock.manager.save()
     with ThreadPoolExecutor(max_workers=1) as executor:
         first, stream = _start_slow_stream(
-            live_egress_clock, executor, native_workspace, origin, "direct-edit-stream"
+            live_egress_clock,
+            executor,
+            native_workspace,
+            origin,
+            "direct-edit-stream",
         )
         policy = native_workspace / ".loop" / "permissions.yaml"
         policy.write_text(
-            policy.read_text().replace("filesystem.read: allow", "filesystem.read: deny")
+            policy.read_text().replace("filesystem.read: allow", "filesystem.read: deny"),
         )
         assert first.result(timeout=12)["ok"]
         assert "finished" in stream.read_text()
         stream.unlink()
         second, stream = _start_slow_stream(
-            live_egress_clock, executor, native_workspace, origin, "direct-edit-stream"
+            live_egress_clock,
+            executor,
+            native_workspace,
+            origin,
+            "direct-edit-stream",
         )
         live_egress_clock.manager.reload()
         result = second.result(timeout=5)
@@ -737,7 +788,8 @@ def test_public_macos_direct_policy_edit_waits_for_reload(
 
 
 def test_public_macos_supervisor_death_closes_owned_tunnel(
-    routed_egress_fixture, owned_lifecycle_probe
+    routed_egress_fixture,
+    owned_lifecycle_probe,
 ):
     """An external controller observes tunnel and broker closure after Loop SIGKILL."""
     del routed_egress_fixture
@@ -763,7 +815,9 @@ def test_public_macos_supervisor_death_closes_owned_tunnel(
 
 @pytest.mark.parametrize("pause_seconds", [0.4, 2.2])
 def test_public_macos_heartbeat_bound_survives_short_pause_and_expires_long_one(
-    routed_egress_fixture, owned_lifecycle_probe, pause_seconds
+    routed_egress_fixture,
+    owned_lifecycle_probe,
+    pause_seconds,
 ):
     """A runnable mediator renews after a short pause and closes after a spent lease."""
     del routed_egress_fixture
@@ -959,7 +1013,8 @@ def test_native_tls_verdict_checks_host_and_chain_without_fetching(owned_tls_cha
         frame = struct.pack("!HHHB", len(host), len(chain), len(anchors), 1) + host
         frame += b"".join(struct.pack("!I", len(der)) + der for der in (*chain, *anchors))
         return struct.unpack(
-            "!iI", trust.verify_tls_request(frame, hosts if approved is None else approved)
+            "!iI",
+            trust.verify_tls_request(frame, hosts if approved is None else approved),
         )[0]
 
     assert status("packages.example", (leaf, issuer), (root,)) == 0
@@ -972,7 +1027,10 @@ def test_native_tls_verdict_checks_host_and_chain_without_fetching(owned_tls_cha
 
 
 def test_macos_tls_inspection_returns_scoped_native_evidence(
-    apple_clang, live_egress_clock, native_workspace, owned_tls_chain
+    apple_clang,
+    live_egress_clock,
+    native_workspace,
+    owned_tls_chain,
 ):
     """Seatbelt callers inspect the scoped evaluated chain through the copy and legacy APIs."""
     source = Path(__file__).with_name("fixtures") / "trust_inspection.c"
@@ -1030,7 +1088,8 @@ def test_public_macos_mediator_does_not_open_direct_host_loopback(live_egress_cl
 
 
 def test_public_macos_mediator_does_not_open_direct_public_route(
-    live_egress_clock, routed_egress_fixture
+    live_egress_clock,
+    routed_egress_fixture,
 ):
     """A routed public fixture is reachable only through its approved mediator."""
     origin = f"http://{routed_egress_fixture}:18080"
@@ -1051,7 +1110,7 @@ def test_public_macos_mediator_denies_direct_udp_and_ipv6(live_egress_clock):
         "socket(my $v6, PF_INET6, SOCK_STREAM, 0) or die $!; "
         "connect($v6, Socket::pack_sockaddr_in6(443, "
         "Socket::inet_pton(AF_INET6, '2001:4860:4860::8888'))) "
-        "and die 'direct-ipv6'; print qq(ipv6=).(0+$!).qq(\\n);"
+        "and die 'direct-ipv6'; print qq(ipv6=).(0+$!).qq(\\n);",
     )
     result = live_egress_clock.call(source, egress_origins=["https://example.com"])
     assert result["ok"], json.dumps(result)
@@ -1070,7 +1129,7 @@ def test_public_macos_mediator_does_not_inherit_host_socket(live_egress_clock):
         source = "/usr/bin/perl -e " + shlex.quote(
             f"my $fd={descriptor}; "
             "if (open(my $s, '<&='.$fd)) { my @i=stat($s); "
-            "print qq($i[0]:$i[1]); } else { print qq(absent); }"
+            "print qq($i[0]:$i[1]); } else { print qq(absent); }",
         )
         result = live_egress_clock.call(source, egress_origins=["https://example.com"])
         assert result["ok"], json.dumps(result)
@@ -1111,7 +1170,10 @@ def test_public_macos_copied_proxy_path_cannot_cross_attempts(live_egress_clock,
 
 
 def test_public_macos_uv_unix_socks_client_is_unavailable(
-    live_egress_clock, native_workspace, routed_egress_fixture, monkeypatch
+    live_egress_clock,
+    native_workspace,
+    routed_egress_fixture,
+    monkeypatch,
 ):
     """An installed uv without pathname-SOCKS support fails against an owned endpoint."""
     if _QUALIFICATION_UV is None:
@@ -1132,7 +1194,7 @@ def test_public_macos_uv_unix_socks_client_is_unavailable(
             json.dumps({"name": [uv.name, python.name]}),
             interaction=live_egress_clock.interaction,
             instructions_manager=live_egress_clock.instructions,
-        )
+        ),
     )
     assert lookup["ok"], json.dumps(lookup)
     grants = [item["grant_reference"] for item in lookup["result"]["executables"]]
@@ -1171,7 +1233,7 @@ def _offline_uv_project(live_egress_clock, native_workspace, monkeypatch):
             json.dumps({"name": [uv.name, python.name]}),
             interaction=live_egress_clock.interaction,
             instructions_manager=live_egress_clock.instructions,
-        )
+        ),
     )
     assert lookup["ok"], json.dumps(lookup)
     grants = [item["grant_reference"] for item in lookup["result"]["executables"]]
@@ -1190,7 +1252,9 @@ def _offline_uv_project(live_egress_clock, native_workspace, monkeypatch):
 
 
 def test_public_macos_uv_syncs_an_owned_wheel_offline(
-    live_egress_clock, native_workspace, monkeypatch
+    live_egress_clock,
+    native_workspace,
+    monkeypatch,
 ):
     """A native sandbox installs a local wheel without general or mediated network access."""
     wheels, command, grants = _offline_uv_project(live_egress_clock, native_workspace, monkeypatch)
@@ -1211,7 +1275,12 @@ def test_public_macos_uv_syncs_an_owned_wheel_offline(
 
 @pytest.mark.parametrize("client", ["uv", "pip"])
 def test_public_macos_clients_install_a_cold_wheel_from_two_https_origins(
-    live_egress_clock, native_workspace, owned_tls_chain, owned_tls_directory, monkeypatch, client
+    live_egress_clock,
+    native_workspace,
+    owned_tls_chain,
+    owned_tls_directory,
+    monkeypatch,
+    client,
 ):
     """Verify normal TLS against an owned index and an independently approved artifact origin."""
     if client == "uv" and _QUALIFICATION_UV is None:
@@ -1297,7 +1366,7 @@ def test_public_macos_clients_install_a_cold_wheel_from_two_https_origins(
             roots, aliases = runtime
             spellings = {target: alias for alias, _device, _inode, target in aliases}
             read_roots = list(
-                dict.fromkeys((*read_roots, *(str(spellings.get(root, root)) for root in roots)))
+                dict.fromkeys((*read_roots, *(str(spellings.get(root, root)) for root in roots))),
             )
             shell = (
                 'PIP_CERT="$WORKSPACE_ROOT/fixture-ca.pem" '
@@ -1313,7 +1382,7 @@ def test_public_macos_clients_install_a_cold_wheel_from_two_https_origins(
                     json.dumps({"name": [uv.name]}),
                     interaction=live_egress_clock.interaction,
                     instructions_manager=live_egress_clock.instructions,
-                )
+                ),
             )
             assert lookup["ok"], lookup
             grants = [item["grant_reference"] for item in lookup["result"]["executables"]]
@@ -1352,7 +1421,10 @@ def test_public_macos_clients_install_a_cold_wheel_from_two_https_origins(
 
 
 def test_public_macos_curl_download_supports_offline_uv_sync(
-    live_egress_clock, native_workspace, routed_egress_fixture, monkeypatch
+    live_egress_clock,
+    native_workspace,
+    routed_egress_fixture,
+    monkeypatch,
 ):
     """An approved wheel download supports offline uv sync without a broad network grant."""
     wheels, command, grants = _offline_uv_project(live_egress_clock, native_workspace, monkeypatch)

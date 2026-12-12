@@ -48,7 +48,7 @@ def test_native_verification_finishes_owned_job_and_preserves_undeclared_outputs
     permissions.set_workspace_command_writes(True)
     permissions.set_limit("deny_local_networks", True)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(checkout, permissions.temporary_directory)
+        runtime_environment=RuntimeEnvironment(checkout, permissions.temporary_directory),
     )
     backend = select_sandbox_backend()
     assert not isinstance(backend, UnavailableSandboxBackend), backend.capability_failure()
@@ -82,7 +82,7 @@ def test_native_verification_finishes_owned_job_and_preserves_undeclared_outputs
         try:
             with ThreadPoolExecutor(max_workers=1) as worker:
                 worker.submit(commands.call, "verify", "run check wait_seconds=0").result(
-                    timeout=20
+                    timeout=20,
                 )
             first = json.loads(interaction.tool_result.call_args.args[0])
             assert first["ok"] and first["result"]["status"] == "running", first

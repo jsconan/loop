@@ -264,7 +264,7 @@ def _reclaim_profiles(
     ):
         raise ValueError("Generation tracking authority changed.")
     group_pattern = re.compile(
-        re.escape(constants.NATIVE_UNIT_PREFIX + namespace) + r"@[A-Za-z0-9_.:\\-]{1,128}\.service"
+        re.escape(constants.NATIVE_UNIT_PREFIX + namespace) + r"@[A-Za-z0-9_.:\\-]{1,128}\.service",
     )
     active = set()
     own_found = False
@@ -796,7 +796,7 @@ def execute_payload(
                 "all_proxy": proxy_url,
                 "NO_PROXY": loopback,
                 "no_proxy": loopback,
-            }
+            },
         )
     elif egress_descriptor is not None:
         raise ValueError("Unexpected mediated egress channel.")

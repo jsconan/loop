@@ -62,7 +62,7 @@ def test_tools_call_and_shortcut_forward_tokens_and_runtime_context():
     assert call_command.completion.next.schema_provider == "tool_arguments"
     values, schemas = provider.get_completion_providers()
     assert [(value.value, value.description) for value in values.provider()] == [
-        ("ping", "Ping a service")
+        ("ping", "Ping a service"),
     ]
     assert schemas.provider(()) is None
     assert schemas.provider(("ping",)) is arguments_model

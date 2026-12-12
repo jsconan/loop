@@ -43,7 +43,8 @@ def prepare_wheel(directory: Path) -> Path:
     simple = directory / "simple" / "loop-egress-fixture"
     simple.mkdir(parents=True, exist_ok=True)
     (simple / "index.html").write_text(
-        f'<a href="/wheels/{wheel_name}">{wheel_name}</a>\n', encoding="utf-8"
+        f'<a href="/wheels/{wheel_name}">{wheel_name}</a>\n',
+        encoding="utf-8",
     )
     redirect = directory / "redirect"
     redirect.mkdir(exist_ok=True)

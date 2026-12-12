@@ -95,7 +95,7 @@ def test_model_input_policy_limits_short_registered_secrets_to_credential_contex
 
     assert policy.apply(
         "The tiny-key adapter uses api_key='tiny-key', OPENAI_API_KEY=test, and "
-        "Authorization: Bearer tiny-key. password=test."
+        "Authorization: Bearer tiny-key. password=test.",
     ) == (
         "The tiny-key adapter uses api_key='<redacted:secret>', "
         "OPENAI_API_KEY=<redacted:secret>, and Authorization: Bearer <redacted:secret>. "
@@ -150,7 +150,7 @@ def test_model_input_policy_redacts_weak_secrets_before_url_delimiters():
 
     assert policy.apply(
         "https://example.test/?api_key=test&next=1; "
-        "api_key=test#fragment; api_key=test/path; api_key=test?next=1"
+        "api_key=test#fragment; api_key=test/path; api_key=test?next=1",
     ) == (
         "https://example.test/?api_key=<redacted:secret>&next=1; "
         "api_key=<redacted:secret>#fragment; api_key=<redacted:secret>/path; "
@@ -383,7 +383,7 @@ def test_operational_policy_minimizes_fields_and_sanitizes_lines():
             "component": "backend\nforged",
             "count": 2,
             "exception": RuntimeError("private"),
-        }
+        },
     )
 
     assert dict(attributes) == {
@@ -400,7 +400,7 @@ def test_freeze_and_thaw_support_models_dataclasses_and_nested_values():
             "model": Value(name="value"),
             "dataclass": DataclassValue(enabled=True),
             "items": [1, None],
-        }
+        },
     )
 
     assert thaw(frozen) == {

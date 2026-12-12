@@ -45,7 +45,8 @@ def _result(*, native=False):
         else Message(role="user", content="Middle summary")
     )
     return CompactionResult(
-        items=(item,), usage=Usage(input_tokens=100, output_tokens=10, total_tokens=110)
+        items=(item,),
+        usage=Usage(input_tokens=100, output_tokens=10, total_tokens=110),
     )
 
 
@@ -133,7 +134,8 @@ def test_skips_no_context_and_empty_middle_needs_no_summary(tmp_path):
 def test_empty_or_unsupported_middle_result_keeps_previous_window(tmp_path, asynchronous, outcome):
     """An unusable nonempty summary attempt leaves the source history and window eligible."""
     feature, owner, backend, interaction, *_ = _feature(
-        tmp_path, session=Session(messages=_history(), tokens=29000)
+        tmp_path,
+        session=Session(messages=_history(), tokens=29000),
     )
     method = backend.compact_async if asynchronous else backend.compact
     if outcome == "unsupported":
@@ -161,7 +163,8 @@ def test_retains_opening_and_recent_turns_around_middle(tmp_path, asynchronous):
     """The checkpoint replaces only the captured middle and estimates the whole generation."""
     messages = _history()
     feature, owner, backend, interaction, *_, context = _feature(
-        tmp_path, session=Session(messages=messages, tokens=29000)
+        tmp_path,
+        session=Session(messages=messages, tokens=29000),
     )
     method = backend.compact_async if asynchronous else backend.compact
     method.return_value = _result()
@@ -195,7 +198,9 @@ def test_retains_opening_and_recent_turns_around_middle(tmp_path, asynchronous):
     assert reconstructed[4:] == messages[7:]
     request = context.prepare(None)
     assert checkpoint.input_tokens_after == estimate_context(
-        request.input, instructions=request.instructions, tools=request.window.tools
+        request.input,
+        instructions=request.instructions,
+        tools=request.window.tools,
     )
     assert owner.messages == messages
     assert "estimated" in interaction.info.call_args.args[0]
@@ -204,7 +209,8 @@ def test_retains_opening_and_recent_turns_around_middle(tmp_path, asynchronous):
 def test_native_headroom_failure_uses_only_canonical_middle_for_portable_fallback(tmp_path):
     """An unmeasurable opaque block never becomes durable continuation data."""
     feature, owner, backend, *_, context = _feature(
-        tmp_path, session=Session(messages=_history(), tokens=30000)
+        tmp_path,
+        session=Session(messages=_history(), tokens=30000),
     )
     context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
     backend.compact.side_effect = [_result(native=True), _result()]
@@ -220,7 +226,8 @@ def test_native_headroom_failure_uses_only_canonical_middle_for_portable_fallbac
 def test_unfit_portable_candidate_keeps_original_context(tmp_path):
     """An oversized rebuilt request does not replace a usable prior prefix."""
     feature, owner, backend, interaction, *_ = _feature(
-        tmp_path, session=Session(messages=_history(), tokens=29000)
+        tmp_path,
+        session=Session(messages=_history(), tokens=29000),
     )
     backend.compact.return_value = _result()
     backend.count_generation = Mock(return_value=40000)
@@ -276,7 +283,8 @@ def test_over_budget_checkpoint_retries_with_one_fewer_complete_turn(tmp_path, a
 def test_rebuild_reserves_disclosure_headroom_without_sending_facts(tmp_path, layout, asynchronous):
     """Budget default disclosure while keeping the backend estimator's inputs stable."""
     feature, owner, backend, interaction, *_, context = _feature(
-        tmp_path, session=Session(messages=_history())
+        tmp_path,
+        session=Session(messages=_history()),
     )
     backend.instruction_layout = lambda model: layout
     backend.compact.return_value = backend.compact_async.return_value = _result()
@@ -306,7 +314,8 @@ def test_rebuild_reserves_disclosure_headroom_without_sending_facts(tmp_path, la
 def test_async_compaction_rechecks_headroom_after_disclosure_changes(tmp_path, native):
     """An update during async instruction validation affects the fit of the candidate."""
     feature, owner, backend, interaction, *_, context = _feature(
-        tmp_path, session=Session(messages=_history())
+        tmp_path,
+        session=Session(messages=_history()),
     )
     context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
     backend.compact.return_value = _result()
@@ -358,7 +367,8 @@ def test_async_compaction_rechecks_headroom_after_disclosure_changes(tmp_path, n
 def test_async_checkpoint_commit_rejects_a_stale_generation_budget(tmp_path, change):
     """Preserve the previous checkpoint when live input invalidates a counted candidate."""
     feature, owner, backend, interaction, _, agent, context = _feature(
-        tmp_path, session=Session(messages=_history())
+        tmp_path,
+        session=Session(messages=_history()),
     )
     context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
     backend.supports_reasoning_updates = lambda model: True
@@ -457,7 +467,8 @@ def test_appended_input_replays_once_after_captured_frontier(tmp_path):
     """A turn admitted while the provider summarizes is outside the checkpoint coverage."""
     messages = _history()
     feature, owner, backend, *_ = _feature(
-        tmp_path, session=Session(messages=messages, tokens=29000)
+        tmp_path,
+        session=Session(messages=messages, tokens=29000),
     )
     captured_end = len(messages)
 
@@ -478,7 +489,8 @@ def test_appended_input_replays_once_after_captured_frontier(tmp_path):
 def test_compaction_discards_a_result_when_the_active_session_was_replaced(tmp_path, asynchronous):
     """A stale rebuild leaves the prior checkpoint and the replacement session intact."""
     feature, owner, backend, interaction, *_ = _feature(
-        tmp_path, session=Session(messages=_history())
+        tmp_path,
+        session=Session(messages=_history()),
     )
     backend.compact.return_value = _result()
     assert feature.compact()
@@ -508,7 +520,8 @@ def test_compaction_discards_a_result_when_the_active_session_was_replaced(tmp_p
 def test_async_cancellation_keeps_checkpoint_and_effective_window(tmp_path):
     """Cancelling before provider completion leaves the committed prefix in place."""
     feature, owner, backend, *_ = _feature(
-        tmp_path, session=Session(messages=_history(), tokens=29000)
+        tmp_path,
+        session=Session(messages=_history(), tokens=29000),
     )
     backend.compact.return_value = _result()
     assert feature.compact()
@@ -588,7 +601,7 @@ def test_async_cancellation_at_sqlite_checkpoint_replacement(tmp_path, monkeypat
             await attempt
         if outcome == "restore_fails":
             assert error.value.__notes__ == [
-                "Restoring the previous checkpoint failed with OSError."
+                "Restoring the previous checkpoint failed with OSError.",
             ]
             return
         await owner.add_user_message_async("The writer can continue after cancellation")
@@ -644,7 +657,8 @@ def test_async_portable_rebuild_resumes_from_canonical_middle_when_native_count_
 ):
     """Async fallback estimates the portable rebuild before publishing the same capture."""
     feature, owner, backend, *_ = _feature(
-        tmp_path, session=Session(messages=_history(), tokens=30000)
+        tmp_path,
+        session=Session(messages=_history(), tokens=30000),
     )
     backend.compact_async.side_effect = [_result(native=True), _result()]
     backend.count_generation_async = AsyncMock(side_effect=[None, 1200])
@@ -658,7 +672,8 @@ def test_async_portable_rebuild_resumes_from_canonical_middle_when_native_count_
 def test_lower_capacity_abandons_unfit_pending_prefix(tmp_path, asynchronous):
     """An oversized instruction and tool prefix fails before any inference."""
     feature, owner, backend, interaction, *_ = _feature(
-        tmp_path, session=Session(messages=_history(), tokens=30000)
+        tmp_path,
+        session=Session(messages=_history(), tokens=30000),
     )
     owner.context_window = 16
     if asynchronous:
@@ -666,7 +681,7 @@ def test_lower_capacity_abandons_unfit_pending_prefix(tmp_path, asynchronous):
     else:
         assert not feature.compact()
     interaction.warning.assert_called_once_with(
-        "Instructions and tools exceed the available context limit."
+        "Instructions and tools exceed the available context limit.",
     )
     assert not owner.session.compactions
     backend.compact.assert_not_called()
@@ -676,7 +691,8 @@ def test_lower_capacity_abandons_unfit_pending_prefix(tmp_path, asynchronous):
 def test_repeated_compaction_reuses_eligible_coverage_once(tmp_path):
     """A later middle includes the previous checkpoint and each newly uncovered item once."""
     feature, owner, backend, *_ = _feature(
-        tmp_path, session=Session(messages=_history(), tokens=30000)
+        tmp_path,
+        session=Session(messages=_history(), tokens=30000),
     )
     backend.compact.return_value = _result()
     assert feature.compact()
@@ -735,7 +751,7 @@ def test_portable_batches_stop_before_reusing_an_oversized_summary(tmp_path, asy
     assert outcome is False
     assert method.call_count == 1
     interaction.warning.assert_called_once_with(
-        "The portable checkpoint exceeds the summary limit."
+        "The portable checkpoint exceeds the summary limit.",
     )
     assert not owner.session.compactions
 
@@ -759,7 +775,7 @@ def test_repeated_native_compaction_uses_measured_cost_instead_of_wire_size(tmp_
     """Opaque bytes do not disqualify a measured checkpoint from a repeated rebuild."""
     feature, owner, backend, *_ = _feature(tmp_path, session=Session(messages=_history()))
     native = CompactionContextItem(
-        data={"type": "compaction", "encrypted_content": "opaque" * 32000}
+        data={"type": "compaction", "encrypted_content": "opaque" * 32000},
     )
     backend.compact.return_value = CompactionResult(items=(native,))
     backend.count_generation = Mock(return_value=1000)
@@ -803,7 +819,8 @@ def test_rejected_prior_checkpoint_restarts_summarization_from_canonical_history
 def test_async_unfit_or_stale_attempt_never_commits(tmp_path):
     """Headroom and captured instruction checks both precede async persistence."""
     feature, owner, backend, interaction, instructions, agent, context = _feature(
-        tmp_path, session=Session(messages=_history())
+        tmp_path,
+        session=Session(messages=_history()),
     )
     backend.compact_async.return_value = _result()
     backend.count_generation_async = AsyncMock(return_value=99999)
@@ -828,7 +845,8 @@ def test_async_unfit_or_stale_attempt_never_commits(tmp_path):
 
 @pytest.mark.parametrize("eligible_before_planning", [False, True])
 def test_ineligible_earlier_coverage_is_not_used_to_compact_again(
-    tmp_path, eligible_before_planning
+    tmp_path,
+    eligible_before_planning,
 ):
     """Previously stored provider blocks are optional when the active route cannot replay them."""
     feature, owner, backend, *_ = _feature(tmp_path, session=Session(messages=_history()))
@@ -837,7 +855,7 @@ def test_ineligible_earlier_coverage_is_not_used_to_compact_again(
     owner.add_message(Message(role="assistant", content="finish earlier request"))
     owner.add_user_message("another request")
     backend.can_replay_checkpoint = Mock(
-        side_effect=[True, False, True] if eligible_before_planning else [False, True]
+        side_effect=[True, False, True] if eligible_before_planning else [False, True],
     )
     assert feature.compact()
     assert all(isinstance(item, Message) for item in backend.compact.call_args.args[0])

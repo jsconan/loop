@@ -24,7 +24,8 @@ def test_direct_tools_admit_benign_links_and_refuse_protected_or_incomplete_sets
     alias = tmp_path / "alias"
     alias.hardlink_to(source)
     registry = ToolRegistry(
-        BUILTIN_TOOLS, permission_manager=PermissionManager(tmp_path, yolo=True)
+        BUILTIN_TOOLS,
+        permission_manager=PermissionManager(tmp_path, yolo=True),
     )
     try:
         result = json.loads(registry.call("read_text_file", json.dumps({"path": str(alias)})))
@@ -162,7 +163,8 @@ def test_direct_mutation_refuses_a_concurrent_parent_swap(tmp_path, tool):
     outside.mkdir()
     (outside / "file").write_text("outside-canary", encoding="utf-8")
     registry = ToolRegistry(
-        BUILTIN_TOOLS, permission_manager=PermissionManager(tmp_path, yolo=True)
+        BUILTIN_TOOLS,
+        permission_manager=PermissionManager(tmp_path, yolo=True),
     )
 
     def swap_parent():

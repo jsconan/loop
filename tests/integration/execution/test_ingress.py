@@ -40,7 +40,7 @@ def publication(native_directory, native_mount_point, monkeypatch):
         value = token_hex(size)
         if size == 4:
             native_mount_point(
-                Path("/Volumes") / f"{constants.APP_DISPLAY_NAME}IPC-{os.getpid()}-{value}"
+                Path("/Volumes") / f"{constants.APP_DISPLAY_NAME}IPC-{os.getpid()}-{value}",
             )
         return value
 
@@ -66,11 +66,11 @@ def publication(native_directory, native_mount_point, monkeypatch):
             registry.call(
                 "run_command",
                 json.dumps(
-                    {"command": source, "ingress_port": port, "wait_seconds": 25, **arguments}
+                    {"command": source, "ingress_port": port, "wait_seconds": 25, **arguments},
                 ),
                 interaction=interaction,
                 instructions_manager=instructions,
-            )
+            ),
         )
 
     try:
@@ -266,10 +266,13 @@ def test_macos_ingress_waits_for_foreground_service(publication):
 
 @pytest.mark.parametrize("other_attempt", [False, True])
 @pytest.mark.skipif(
-    sys.platform != "darwin", reason="macOS authenticates foreground Unix service endpoints"
+    sys.platform != "darwin",
+    reason="macOS authenticates foreground Unix service endpoints",
 )
 def test_macos_payload_endpoint_swap_never_connects_unrelated_service(
-    publication, other_attempt, native_directory
+    publication,
+    other_attempt,
+    native_directory,
 ):
     """A payload-created symlink cannot turn approved ingress into a host or cross-attempt relay."""
     call, _, _, scratch, port, _registry = publication
@@ -373,7 +376,11 @@ def test_ingress_does_not_authorize_payload_connections_to_host_service(publicat
             )
             command = "/usr/bin/python3 -c " + shlex.quote(probe)
         control = subprocess.run(
-            shlex.split(command), check=False, capture_output=True, text=True, timeout=2
+            shlex.split(command),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
         )
         assert control.returncode != 0 and "host service reached" in control.stderr
         forbidden.accept()[0].close()

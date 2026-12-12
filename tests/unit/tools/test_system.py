@@ -136,7 +136,9 @@ class CountingHostCommandExecutor:
     def __init__(self):
         self._executor = MagicMock()
         self._executor.run_host_command.return_value = CommandProcessResult(
-            SandboxOutcome.COMPLETED, exit_code=0, stdout="startup-recovery"
+            SandboxOutcome.COMPLETED,
+            exit_code=0,
+            stdout="startup-recovery",
         )
         self.requests = []
 
@@ -196,13 +198,16 @@ def native_registry(*, permission_manager=None):
     if permission_manager is None:
         permission_manager = PermissionManager()
         permission_manager.set_default(
-            Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION
+            Action.PROCESS_EXECUTE,
+            Decision.ALLOW,
+            scope=PolicyScope.SESSION,
         )
     return ToolRegistry(
         BUILTIN_TOOLS,
         permission_manager=permission_manager,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
 
@@ -225,10 +230,10 @@ def call_host(registry, command, cwd=".", interaction=None):
         registry.call(
             "request_host_command",
             json.dumps(
-                {"command": command, "cwd": cwd, "reason": "Synthetic native incompatibility"}
+                {"command": command, "cwd": cwd, "reason": "Synthetic native incompatibility"},
             ),
             interaction=interaction or ApprovingHostInteraction(),
-        )
+        ),
     )
     return payload.get("result"), payload.get("problem")
 
@@ -238,7 +243,7 @@ def test_command_rejects_removed_background_argument():
     service = MagicMock()
     registry = ToolRegistry([run_command_tool], execution_service=service)
     result = json.loads(
-        registry.call("run_command", json.dumps({"command": ":", "background": True}))
+        registry.call("run_command", json.dumps({"command": ":", "background": True})),
     )
     assert not result["ok"]
     service.run_command.assert_not_called()
@@ -276,10 +281,18 @@ def test_command_job_tools_delegate_to_current_execution_service(cursor):
     assert read_command_output_tool(context, "a" * 32, "stdout", cursor, 2) == {"content": "page"}
     assert cancel_command_job_tool(context, "a" * 32) == {"cancel_requested": True}
     service.poll_command_job.assert_called_once_with(
-        context, "a" * 32, 3, cursor or None, cursor or None
+        context,
+        "a" * 32,
+        3,
+        cursor or None,
+        cursor or None,
     )
     service.read_command_output.assert_called_once_with(
-        context, "a" * 32, "stdout", cursor or None, 2
+        context,
+        "a" * 32,
+        "stdout",
+        cursor or None,
+        2,
     )
     service.cancel_command_job.assert_called_once_with(context, "a" * 32)
 
@@ -287,7 +300,9 @@ def test_command_job_tools_delegate_to_current_execution_service(cursor):
 def test_terminal_control_tool_requires_and_uses_the_bound_execution_service():
     """Only the bound execution service receives exact transient terminal controls."""
     missing = control_command_terminal_tool(
-        ToolContext(None, "control_command_terminal"), "a" * 32, "eof"
+        ToolContext(None, "control_command_terminal"),
+        "a" * 32,
+        "eof",
     )
     assert missing.code == "command_terminal.unavailable"
     service = MagicMock()
@@ -295,7 +310,12 @@ def test_terminal_control_tool_requires_and_uses_the_bound_execution_service():
     context = ToolContext(None, "control_command_terminal", execution_service=service)
     assert control_command_terminal_tool(context, "a" * 32, "write", "text") == {"terminal": True}
     service.control_command_terminal.assert_called_once_with(
-        context, "a" * 32, "write", "text", None, None
+        context,
+        "a" * 32,
+        "write",
+        "text",
+        None,
+        None,
     )
 
 
@@ -338,7 +358,9 @@ def test_explicit_host_tool_respects_selected_approval_lifetime(tmp_path, choice
     backend = MagicMock()
     host = MagicMock()
     host.run_host_command.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="host-output"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="host-output",
     )
     permissions = PermissionManager(tmp_path)
     permissions.set_direct_host_execution(True)
@@ -423,13 +445,17 @@ def test_explicit_host_tool_trusted_grant_bypasses_file_tool_deny_only_when_elig
     """An exact trusted host shell is independent of file-tool policy but obeys host denies."""
     host = MagicMock()
     host.run_host_command.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="synthetic-secret"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="synthetic-secret",
     )
     permissions = PermissionManager(tmp_path)
     permissions.set_direct_host_execution(True)
     permissions.add_rule(
         PermissionRule(
-            decision=Decision.DENY, tool="read_text_file", action=Action.FILESYSTEM_READ
+            decision=Decision.DENY,
+            tool="read_text_file",
+            action=Action.FILESYSTEM_READ,
         ),
         scope=PolicyScope.SESSION,
     )
@@ -454,7 +480,9 @@ def test_explicit_host_tool_trusted_grant_bypasses_file_tool_deny_only_when_elig
     host.run_host_command.assert_called_once()
     permissions.add_rule(
         PermissionRule(
-            decision=Decision.DENY, tool="request_host_command", action=Action.PROCESS_EXECUTE
+            decision=Decision.DENY,
+            tool="request_host_command",
+            action=Action.PROCESS_EXECUTE,
         ),
         scope=PolicyScope.SESSION,
     )
@@ -500,7 +528,9 @@ def test_explicit_host_tool_refuses_unapproved_launch(tmp_path, mode):
         permissions.set_direct_host_execution(True)
         if mode != "automatic":
             permissions.set_default(
-                Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION
+                Action.PROCESS_EXECUTE,
+                Decision.ALLOW,
+                scope=PolicyScope.SESSION,
             )
     registry = ToolRegistry(
         BUILTIN_TOOLS,
@@ -535,7 +565,7 @@ def test_explicit_host_gate_denial_is_durably_audited(tmp_path, asynchronous):
         execution_service=CommandExecutionService(MagicMock(), host),
     )
     payload = json.dumps(
-        {"command": "printf synthetic-secret", "cwd": str(tmp_path), "reason": "Needed"}
+        {"command": "printf synthetic-secret", "cwd": str(tmp_path), "reason": "Needed"},
     )
 
     raw = (
@@ -548,7 +578,7 @@ def test_explicit_host_gate_denial_is_durably_audited(tmp_path, asynchronous):
     host.run_host_command.assert_not_called()
     with closing(sqlite3.connect(audit_path)) as connection:
         rows = connection.execute(
-            "SELECT event_name, payload_json FROM permission_audit_records"
+            "SELECT event_name, payload_json FROM permission_audit_records",
         ).fetchall()
     assert len(rows) == 1
     assert rows[0][0] == "host_command.denied"
@@ -622,7 +652,7 @@ def test_explicit_host_tool_rejects_automatic_async_input_before_policy_prompt(t
     payload = json.dumps({"command": "printf host", "cwd": str(tmp_path), "reason": "Need host"})
 
     result = json.loads(
-        asyncio.run(registry.call_async("request_host_command", payload, interaction=interaction))
+        asyncio.run(registry.call_async("request_host_command", payload, interaction=interaction)),
     )
 
     assert result["problem"]["code"] == "host_command.denied"
@@ -637,7 +667,9 @@ def test_public_host_session_approval_reuses_across_fresh_scratch(tmp_path):
     backend.run.return_value = CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="probe")
     host = MagicMock()
     host.run_host_command.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="host\n"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="host\n",
     )
     permissions = PermissionManager(tmp_path)
     permissions.set_direct_host_execution(True)
@@ -649,13 +681,22 @@ def test_public_host_session_approval_reuses_across_fresh_scratch(tmp_path):
     interaction = RememberingHostInteraction()
 
     first, first_problem = call_host(
-        registry, "printf host", cwd=str(tmp_path), interaction=interaction
+        registry,
+        "printf host",
+        cwd=str(tmp_path),
+        interaction=interaction,
     )
     second, second_problem = call_host(
-        registry, "printf host", cwd=str(tmp_path), interaction=interaction
+        registry,
+        "printf host",
+        cwd=str(tmp_path),
+        interaction=interaction,
     )
     changed, changed_problem = call_host(
-        registry, "printf changed", cwd=str(tmp_path), interaction=interaction
+        registry,
+        "printf changed",
+        cwd=str(tmp_path),
+        interaction=interaction,
     )
 
     assert first_problem is None and second_problem is None
@@ -765,7 +806,9 @@ def test_resolve_executable_distinguishes_absent_and_invalid_names(tmp_path, mon
 
 
 def test_resolve_executable_skips_nonexecutables_and_preserves_path_order(
-    tmp_path, monkeypatch, registry
+    tmp_path,
+    monkeypatch,
+    registry,
 ):
     """Only the first executable regular file on PATH is reported."""
     first = tmp_path / "first"
@@ -810,7 +853,9 @@ def reviewed_system_tool(tmp_path, monkeypatch):
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(binaries))
     monkeypatch.setattr(
-        MacOSSeatbeltBackend, "system_read_roots", property(lambda self: (binaries,))
+        MacOSSeatbeltBackend,
+        "system_read_roots",
+        property(lambda self: (binaries,)),
     )
     return executable
 
@@ -827,7 +872,9 @@ def test_resolve_executable_reports_system_tool_as_default_read(registry, review
 
 
 def test_homebrew_lookup_binds_only_package_and_declared_support_roots(
-    tmp_path, monkeypatch, registry
+    tmp_path,
+    monkeypatch,
+    registry,
 ):
     """Installation metadata binds versioned dependencies and their exact opt aliases."""
     prefix, package, opt = homebrew_fixture(
@@ -846,7 +893,9 @@ def test_homebrew_lookup_binds_only_package_and_declared_support_roots(
 
 
 def test_homebrew_lookup_accepts_installed_package_without_opt_alias(
-    tmp_path, monkeypatch, registry
+    tmp_path,
+    monkeypatch,
+    registry,
 ):
     """A versioned package can use its canonical root without an optional opt link."""
     _, package, opt = homebrew_fixture(tmp_path, monkeypatch)
@@ -858,7 +907,9 @@ def test_homebrew_lookup_accepts_installed_package_without_opt_alias(
 
 
 def test_lookup_under_incomplete_cellar_layout_keeps_executable_directory(
-    tmp_path, monkeypatch, registry
+    tmp_path,
+    monkeypatch,
+    registry,
 ):
     """A path named Cellar without a version is treated as a plain installation."""
     cellar = tmp_path / "Cellar"
@@ -883,7 +934,10 @@ def test_lookup_under_incomplete_cellar_layout_keeps_executable_directory(
     ],
 )
 def test_homebrew_lookup_rejects_unsafe_or_unusable_dependency_metadata(
-    tmp_path, monkeypatch, registry, receipt
+    tmp_path,
+    monkeypatch,
+    registry,
+    receipt,
 ):
     """An invalid package receipt never widens a sandboxed grant."""
     homebrew_fixture(tmp_path, monkeypatch, receipt)
@@ -906,7 +960,9 @@ def test_homebrew_lookup_rejects_dependency_outside_its_package(tmp_path, monkey
 
 
 def test_lookup_cannot_issue_a_grant_for_an_uninspectable_installation(
-    tmp_path, monkeypatch, registry
+    tmp_path,
+    monkeypatch,
+    registry,
 ):
     """A root identity failure leaves an installed tool without a usable grant."""
     _, package, _ = homebrew_fixture(tmp_path, monkeypatch)
@@ -938,7 +994,7 @@ def test_homebrew_alias_change_invalidates_bound_reference(tmp_path, monkeypatch
             "run_command",
             json.dumps({"command": "sampletool", "executable_grant": reference}),
             interaction=ApprovingInteraction(),
-        )
+        ),
     )
     assert output["problem"]["code"] == "sandbox.unavailable"
     (opt / "sample").unlink()
@@ -947,7 +1003,7 @@ def test_homebrew_alias_change_invalidates_bound_reference(tmp_path, monkeypatch
             "run_command",
             json.dumps({"command": "sampletool", "executable_grant": reference}),
             interaction=ApprovingInteraction(),
-        )
+        ),
     )
     assert missing["problem"]["code"] == "sandbox.unavailable"
 
@@ -964,7 +1020,7 @@ def test_lookup_reference_requires_unchanged_path_and_live_target(tmp_path, monk
                 "run_command",
                 json.dumps({"command": "sampletool", "executable_grant": grant}),
                 interaction=ApprovingInteraction(),
-            )
+            ),
         )
 
     assert run("unknown")["problem"]["code"] == "sandbox.unavailable"
@@ -988,7 +1044,7 @@ def test_lookup_limits_live_references(tmp_path, monkeypatch, registry):
             "run_command",
             json.dumps({"command": "sampletool", "executable_grant": first}),
             interaction=ApprovingInteraction(),
-        )
+        ),
     )
     assert output["problem"]["code"] == "sandbox.unavailable"
 
@@ -1009,13 +1065,16 @@ def test_lookup_never_grants_a_protected_external_tool(tmp_path, monkeypatch, re
 
 
 def test_external_lookup_reference_round_trips_through_public_virtual_boundary(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Request a bound tool grant while preserving command output without a host retry."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     permissions = PermissionManager(
-        workspace, audit_path=tmp_path / "audit.db", workspace_id="workspace"
+        workspace,
+        audit_path=tmp_path / "audit.db",
+        workspace_id="workspace",
     )
     scratch = permissions.temporary_directory
     installation = tmp_path / "installation"
@@ -1046,7 +1105,7 @@ def test_external_lookup_reference_round_trips_through_public_virtual_boundary(
             "resolve_executable",
             json.dumps({"name": "sampletool"}),
             instructions_manager=instructions,
-        )
+        ),
     )["result"]
     assert looked_up["sandbox_access"] == "external_read_grant_required"
     assert looked_up["path"] == "<external>"
@@ -1058,7 +1117,7 @@ def test_external_lookup_reference_round_trips_through_public_virtual_boundary(
             json.dumps({"command": "sampletool", "executable_grant": looked_up["grant_reference"]}),
             instructions_manager=instructions,
             interaction=interaction,
-        )
+        ),
     )
     assert payload["result"]["exit_code"] == 0
     assert payload["result"]["stderr"]["content"] == f"loaded {installation}/sampletool"
@@ -1070,7 +1129,7 @@ def test_external_lookup_reference_round_trips_through_public_virtual_boundary(
     with closing(sqlite3.connect(tmp_path / "audit.db")) as connection:
         row = connection.execute(
             "SELECT payload_json FROM permission_audit_records "
-            "WHERE event_name = 'sandbox.permission_scope'"
+            "WHERE event_name = 'sandbox.permission_scope'",
         ).fetchone()
     assert json.loads(row[0])["automatic_tool_reads"] == []
 
@@ -1121,7 +1180,10 @@ def test_managed_toolchain_binds_named_tools_and_explicit_children(tmp_path, mon
     host.run_host_command.assert_not_called()
 
     direct, problem = call(
-        registry, "sampletool; childtool", cwd=str(workspace), interaction=interaction
+        registry,
+        "sampletool; childtool",
+        cwd=str(workspace),
+        interaction=interaction,
     )
     assert problem is None and direct["exit_code"] == 0
     assert backend.run.call_args.args[0].automatic_tool_reads == ()
@@ -1142,7 +1204,8 @@ def test_managed_toolchain_binds_named_tools_and_explicit_children(tmp_path, mon
 
 
 def test_managed_toolchain_discovery_rejects_unsafe_or_unavailable_candidates(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """A failed managed lookup adds no installation-root authority to a command."""
     workspace = tmp_path / "workspace"
@@ -1201,13 +1264,13 @@ def test_public_extra_read_contexts_and_protected_root_fail_closed(tmp_path):
                 json.dumps({"command": "/usr/bin/true", "read_roots": [root]}),
                 interaction=interaction,
                 instructions_manager=instructions,
-            )
+            ),
         )
         assert "result" in output, output
         assert output["result"]["exit_code"] == 0
         assert expected in interaction.info.call_args.args[0]
         scope = json.loads(
-            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0]
+            interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0],
         )
         assert root in scope["read_roots"]
     before = backend.run.call_count
@@ -1217,7 +1280,7 @@ def test_public_extra_read_contexts_and_protected_root_fail_closed(tmp_path):
             json.dumps({"command": "/usr/bin/true", "read_roots": [str(protected)]}),
             interaction=interaction,
             instructions_manager=instructions,
-        )
+        ),
     )
     assert output["problem"]["code"] == "sandbox.unavailable"
     assert backend.run.call_count == before
@@ -1273,10 +1336,10 @@ def test_homebrew_candidates_require_scoped_read_approval(tmp_path, monkeypatch)
                         "cwd": str(workspace),
                         "executable_grant": grants,
                         "read_roots": manual,
-                    }
+                    },
                 ),
                 interaction=interaction,
-            )
+            ),
         )
         assert "result" in output, output
         assert output["result"]["exit_code"] == 0
@@ -1368,7 +1431,7 @@ def test_external_reference_requires_approval_even_for_unrelated_command(tmp_pat
             "resolve_executable",
             json.dumps({"name": "reviewtool"}),
             instructions_manager=instructions,
-        )
+        ),
     )["result"]
     assert str(installation) not in json.dumps(result)
     source = f"/bin/cat {secret}"
@@ -1381,7 +1444,7 @@ def test_external_reference_requires_approval_even_for_unrelated_command(tmp_pat
             json.dumps(request),
             instructions_manager=instructions,
             interaction=denied,
-        )
+        ),
     )
     assert output["problem"]["code"] == "tool.denied"
     denied.prompt.assert_called_once()
@@ -1395,7 +1458,7 @@ def test_external_reference_requires_approval_even_for_unrelated_command(tmp_pat
             json.dumps(request),
             instructions_manager=instructions,
             interaction=approved,
-        )
+        ),
     )
     assert output["result"]["boundary"] == "sandbox"
     assert backend.run.call_args.args[0].automatic_tool_reads == ()
@@ -1428,7 +1491,7 @@ def test_external_lookup_reference_rejects_changed_target(tmp_path, monkeypatch)
             "run_command",
             json.dumps({"command": "sampletool", "executable_grant": reference}),
             interaction=ApprovingInteraction(),
-        )
+        ),
     )
     assert output["problem"]["code"] == "sandbox.unavailable"
     backend.run.assert_not_called()
@@ -1624,8 +1687,8 @@ def test_platform_command_capabilities_shape_live_model_definitions(monkeypatch)
                     SandboxCapability.TERMINAL,
                     SandboxCapability.MEDIATED_EGRESS,
                     SandboxCapability.WRITE_FILES,
-                }
-            )
+                },
+            ),
         ),
     )
     service.refresh_backend()
@@ -1727,8 +1790,9 @@ def test_command_wait_accepts_explicit_default(monkeypatch, registry, wait_secon
 
     continuation = json.loads(
         registry.call(
-            "poll_command_job", json.dumps({"handle": "a" * 32, "wait_seconds": wait_seconds})
-        )
+            "poll_command_job",
+            json.dumps({"handle": "a" * 32, "wait_seconds": wait_seconds}),
+        ),
     )
     assert continuation["ok"], continuation
     assert continuation["result"] == {"phase": "poll"}
@@ -1737,7 +1801,10 @@ def test_command_wait_accepts_explicit_default(monkeypatch, registry, wait_secon
 
 @pytest.mark.parametrize(("requested", "expected"), [(0, 0), (5, 5), ("5", 5), (120, 9), (7200, 9)])
 def test_command_wait_bounds_long_requests_without_extending_job_deadline(
-    monkeypatch, registry, requested, expected
+    monkeypatch,
+    registry,
+    requested,
+    expected,
 ):
     """Long waits start and poll the same job with the configured scheduling limit."""
     registry.settings.command_max_wait_seconds = 9
@@ -1752,8 +1819,9 @@ def test_command_wait_bounds_long_requests_without_extending_job_deadline(
     assert initial.call_args.kwargs["wait_seconds"] == expected
     result = json.loads(
         registry.call(
-            "poll_command_job", json.dumps({"handle": "a" * 32, "wait_seconds": requested})
-        )
+            "poll_command_job",
+            json.dumps({"handle": "a" * 32, "wait_seconds": requested}),
+        ),
     )
     assert result["ok"], result
     assert poll.call_args.args[2] == expected
@@ -1766,7 +1834,7 @@ def test_command_wait_rejects_invalid_durations(registry, value):
     _, problem = call(registry, "printf ready", wait_seconds=value)
     assert problem["code"] == "tool.invalid_arguments"
     result = json.loads(
-        registry.call("poll_command_job", json.dumps({"handle": "a" * 32, "wait_seconds": value}))
+        registry.call("poll_command_job", json.dumps({"handle": "a" * 32, "wait_seconds": value})),
     )
     assert result["problem"]["code"] == "tool.invalid_arguments"
 
@@ -1775,7 +1843,10 @@ def test_run_command_accepts_opaque_shell_and_returns_bounded_result(monkeypatch
     """The public tool preserves shell source and returns a successful sandbox result."""
     backend = MagicMock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="hello\n", stderr="warning\n"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="hello\n",
+        stderr="warning\n",
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
 
@@ -1835,7 +1906,9 @@ def test_saved_command_preserves_a_literal_scratch_directory():
 
 @pytest.mark.parametrize("spelling", ["", "None", "nOnE", "null", "NULL"])
 def test_command_optional_capability_null_spelling_keeps_narrow_sandbox_authority(
-    tmp_path, monkeypatch, spelling
+    tmp_path,
+    monkeypatch,
+    spelling,
 ):
     """Optional null spellings add no scope and retain sandbox authorization."""
     backend = MagicMock()
@@ -1908,7 +1981,7 @@ def test_command_null_spelling_never_rewrites_other_values():
             "executable_grant": ["None"],
             "egress_origins": ["None"],
             "reason": "None",
-        }
+        },
     )
     assert parsed.command == parsed.cwd == parsed.reason == "None"
     assert parsed.read_roots == parsed.write_roots == ["None"]
@@ -1975,10 +2048,13 @@ def test_command_null_spelling_does_not_authorize_an_invalid_explicit_capability
 
 
 @pytest.mark.parametrize(
-    "outcome", [SandboxOutcome.COMPLETED, SandboxOutcome.CANCELLED, SandboxOutcome.TIMED_OUT]
+    "outcome",
+    [SandboxOutcome.COMPLETED, SandboxOutcome.CANCELLED, SandboxOutcome.TIMED_OUT],
 )
 def test_command_working_files_survive_success_interruption_and_timeout(
-    monkeypatch, registry, outcome
+    monkeypatch,
+    registry,
+    outcome,
 ):
     """Finishing or interrupting an execution preserves its working files for the next command."""
     directories = []
@@ -1992,7 +2068,8 @@ def test_command_working_files_survive_success_interruption_and_timeout(
             assert file.read_text() == "retained"
         file.write_text("retained")
         return CommandProcessResult(
-            outcome, exit_code=0 if outcome is SandboxOutcome.COMPLETED else None
+            outcome,
+            exit_code=0 if outcome is SandboxOutcome.COMPLETED else None,
         )
 
     backend = MagicMock()
@@ -2017,7 +2094,7 @@ def test_read_only_command_uses_a_nonwritable_workspace_policy(monkeypatch, regi
     """A default read-only command runs without approval or workspace writes."""
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
     interaction = MagicMock()
@@ -2035,7 +2112,7 @@ def test_read_only_command_uses_a_nonwritable_workspace_policy(monkeypatch, regi
     assert result["scratch"]["lifetime"] == "this session"
     approved = backend.run.call_args.args[0]
     assert result["scratch"]["output_path"] == str(
-        approved.output_directory(Path(VirtualPath.TEMPORARY))
+        approved.output_directory(Path(VirtualPath.TEMPORARY)),
     )
     assert backend.run.call_args.args[0].write_roots == ()
     assert result["write_scope"]["roots"] == []
@@ -2058,7 +2135,7 @@ def test_read_only_command_uses_a_nonwritable_workspace_policy(monkeypatch, regi
 def test_known_read_command_defaults_to_read_only(monkeypatch, registry):
     """An exact inspection command receives no automatic write authority."""
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
     result, problem = call(registry, "git diff --staged")
@@ -2079,11 +2156,13 @@ def test_known_read_command_defaults_to_read_only(monkeypatch, registry):
     ],
 )
 def test_command_tool_reports_its_prepared_write_scope_in_the_initial_review(
-    monkeypatch, tmp_path, scope
+    monkeypatch,
+    tmp_path,
+    scope,
 ):
     """The command, the approval disclosure and the receipt use one prepared scope."""
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     interaction = MagicMock(supports_fresh_host_approval=True)
     interaction.prompt.return_value = "approve"
@@ -2094,7 +2173,11 @@ def test_command_tool_reports_its_prepared_write_scope_in_the_initial_review(
     ):
         monkeypatch.setattr(registry._execution_service, "_backend", backend)
         result, problem = call(
-            registry, "./wrapper", cwd=str(tmp_path), interaction=interaction, **scope
+            registry,
+            "./wrapper",
+            cwd=str(tmp_path),
+            interaction=interaction,
+            **scope,
         )
 
     assert problem is None
@@ -2124,7 +2207,12 @@ def test_command_tool_reports_its_prepared_write_scope_in_the_initial_review(
     ],
 )
 def test_command_tool_keeps_only_selected_stock_reads_narrow(
-    monkeypatch, tmp_path, source, lookup, trusted, review_writes
+    monkeypatch,
+    tmp_path,
+    source,
+    lookup,
+    trusted,
+    review_writes,
 ):
     """The actual selected program must support a recognized read-only invocation."""
     from loop.execution import facade
@@ -2132,14 +2220,19 @@ def test_command_tool_keeps_only_selected_stock_reads_narrow(
     program = tmp_path / "program"
     program.touch()
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     if trusted is not None:
         monkeypatch.setattr(
-            type(backend), "trusted_system_path", lambda *_args, **_kwargs: trusted, raising=False
+            type(backend),
+            "trusted_system_path",
+            lambda *_args, **_kwargs: trusted,
+            raising=False,
         )
     monkeypatch.setattr(
-        facade, "_selected_executable", lambda *_args: (program, program) if lookup else None
+        facade,
+        "_selected_executable",
+        lambda *_args: (program, program) if lookup else None,
     )
     interaction = MagicMock(supports_fresh_host_approval=True)
     interaction.prompt.return_value = "approve"
@@ -2149,7 +2242,11 @@ def test_command_tool_keeps_only_selected_stock_reads_narrow(
     ):
         monkeypatch.setattr(registry._execution_service, "_backend", backend)
         _, problem = call(
-            registry, source, cwd=str(tmp_path), interaction=interaction, write_roots=None
+            registry,
+            source,
+            cwd=str(tmp_path),
+            interaction=interaction,
+            write_roots=None,
         )
 
     assert problem is None
@@ -2175,11 +2272,15 @@ def test_run_command_rejects_blank_git_write_before_dispatch(tmp_path):
                 [run_command_tool],
                 permission_manager=permissions,
                 execution_service=CommandExecutionService(sandbox, host),
-            )
+            ),
         ) as registry,
     ):
         result, problem = call(
-            registry, "printf fixture", cwd=str(tmp_path), interaction=interaction, git_write=""
+            registry,
+            "printf fixture",
+            cwd=str(tmp_path),
+            interaction=interaction,
+            git_write="",
         )
 
     assert result is None
@@ -2200,7 +2301,11 @@ def test_public_git_write_asks_before_launch(monkeypatch, registry, tmp_path, op
     interaction.prompt.return_value = "deny"
 
     _, problem = call(
-        registry, "git add file", cwd=str(tmp_path), interaction=interaction, **options
+        registry,
+        "git add file",
+        cwd=str(tmp_path),
+        interaction=interaction,
+        **options,
     )
 
     assert problem["code"] == "tool.denied"
@@ -2226,7 +2331,7 @@ def test_public_command_uses_composed_inspection_for_grant_and_review(monkeypatc
 
     (tmp_path / ".git").mkdir()
     manager = PermissionManager(
-        command_inspection=CommandInspection(()).with_matcher(match_special)
+        command_inspection=CommandInspection(()).with_matcher(match_special),
     )
     registry = native_registry(permission_manager=manager)
     backend = MagicMock()
@@ -2271,7 +2376,10 @@ def test_public_command_uses_composed_inspection_for_grant_and_review(monkeypatc
     ],
 )
 def test_public_direct_destructive_commands_need_fresh_approval(
-    monkeypatch, registry, tmp_path, source
+    monkeypatch,
+    registry,
+    tmp_path,
+    source,
 ):
     """Direct wrappers and truncation ask before launch and cannot reuse an earlier approval."""
     victim = tmp_path / "victim"
@@ -2322,7 +2430,7 @@ def test_git_grant_resolves_linked_worktree_metadata(monkeypatch, registry, tmp_
     linked.mkdir()
     (linked / ".git").write_text(f"gitdir: {gitdir}\n")
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
     result, problem = call(registry, "git add file", cwd=str(linked), git_write=True)
@@ -2336,11 +2444,15 @@ def test_git_grant_resolves_linked_worktree_metadata(monkeypatch, registry, tmp_
 def test_git_grant_binds_absent_metadata_creation(monkeypatch, registry, tmp_path):
     """A fresh workspace can approve Git initialization without precreating `.git`."""
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
     result, problem = call(
-        registry, "git init", cwd=str(tmp_path), git_write=True, write_roots=[str(tmp_path)]
+        registry,
+        "git init",
+        cwd=str(tmp_path),
+        git_write=True,
+        write_roots=[str(tmp_path)],
     )
     assert problem is None
     assert result["boundary"] == "sandbox"
@@ -2369,7 +2481,7 @@ def test_linked_git_status_requests_metadata_read_grant(monkeypatch, registry, t
     linked.mkdir()
     (linked / ".git").write_text(f"gitdir: {gitdir}\n")
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
     interaction = MagicMock()
@@ -2381,7 +2493,7 @@ def test_linked_git_status_requests_metadata_read_grant(monkeypatch, registry, t
     assert request.read_roots == (gitdir,)
     assert "read files outside this workspace" in interaction.info.call_args.args[0]
     scope = json.loads(
-        interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0]
+        interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0],
     )
     assert str(gitdir) in scope["read_roots"]
 
@@ -2435,13 +2547,16 @@ def test_linked_worktree_grant_rejects_invalid_common_metadata(tmp_path, common_
 
 @pytest.mark.parametrize("git_write", [None, True, False])
 def test_git_write_grant_uses_regular_metadata_directory(
-    monkeypatch, registry, tmp_path, git_write
+    monkeypatch,
+    registry,
+    tmp_path,
+    git_write,
 ):
     """A conventional repository keeps its Git grant under the workspace."""
     gitdir = tmp_path / ".git"
     gitdir.mkdir()
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
     _, problem = call(registry, "git add file", cwd=str(tmp_path), git_write=git_write)
@@ -2459,8 +2574,8 @@ def test_run_command_preserves_nonzero_exit(monkeypatch, registry):
                 return_value=CommandProcessResult(
                     SandboxOutcome.COMPLETED,
                     exit_code=17,
-                )
-            )
+                ),
+            ),
         ),
     )
 
@@ -2474,7 +2589,7 @@ def test_run_command_preserves_nonzero_exit(monkeypatch, registry):
 def test_run_command_displays_escaped_explanation_for_requested_network(tmp_path):
     """Public dispatch presents the model explanation and actual network scope to the user."""
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     host = MagicMock()
     interaction = MagicMock()
@@ -2489,7 +2604,12 @@ def test_run_command_displays_escaped_explanation_for_requested_network(tmp_path
     reason = "Fetch dependencies\n\x1b[2J"
 
     result, problem = call(
-        registry, ":", cwd=str(tmp_path), interaction=interaction, network=True, reason=reason
+        registry,
+        ":",
+        cwd=str(tmp_path),
+        interaction=interaction,
+        network=True,
+        reason=reason,
     )
 
     assert problem is None
@@ -2567,7 +2687,9 @@ def test_command_with_exact_origins_and_general_network_stops_before_policy(tmp_
 
 
 def test_run_command_binds_empty_and_relative_path_entries_from_command_cwd(
-    monkeypatch, registry, tmp_path
+    monkeypatch,
+    registry,
+    tmp_path,
 ):
     """Public command binding resolves empty and relative PATH entries from its cwd."""
     workspace = tmp_path / "workspace"
@@ -2609,7 +2731,9 @@ def test_relative_one_character_tool_requires_explicit_external_read(tmp_path, m
     instructions = InstructionsManager(runtime_environment=RuntimeEnvironment(workspace, scratch))
     backend = MagicMock()
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=1, stderr="blocked"
+        SandboxOutcome.COMPLETED,
+        exit_code=1,
+        stderr="blocked",
     )
     host = MagicMock()
     interaction = MagicMock()
@@ -2639,7 +2763,9 @@ def test_relative_one_character_tool_requires_explicit_external_read(tmp_path, m
     host.run_host_command.assert_not_called()
 
     backend.run.return_value = CommandProcessResult(
-        SandboxOutcome.COMPLETED, exit_code=0, stdout="external-ok"
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="external-ok",
     )
     result, problem = call(
         registry,
@@ -2658,7 +2784,9 @@ def test_relative_one_character_tool_requires_explicit_external_read(tmp_path, m
 
 
 def test_resolve_executable_binds_relative_lookup_cwd_and_rejects_missing_cwd(
-    tmp_path, registry, reviewed_system_tool
+    tmp_path,
+    registry,
+    reviewed_system_tool,
 ):
     """Executable lookup resolves workspace cwd and returns typed failures for missing cwd."""
     workspace = tmp_path / "workspace"
@@ -2676,7 +2804,10 @@ def test_resolve_executable_binds_relative_lookup_cwd_and_rejects_missing_cwd(
     result = registry._execution_service.resolve_executable(service_context, "true", "subdirectory")
     missing_without_context = lookup(registry, "true", cwd=str(tmp_path / "missing"))
     missing_with_context = lookup(
-        registry, "true", cwd="missing", instructions_manager=instructions
+        registry,
+        "true",
+        cwd="missing",
+        instructions_manager=instructions,
     )
 
     assert result["status"] == "installed_on_host"
@@ -2686,7 +2817,9 @@ def test_resolve_executable_binds_relative_lookup_cwd_and_rejects_missing_cwd(
 
 
 def test_request_binding_error_redacts_external_paths_without_instructions(
-    monkeypatch, registry, tmp_path
+    monkeypatch,
+    registry,
+    tmp_path,
 ):
     """A late request-binding failure keeps external grant paths out of model output."""
     external = tmp_path / "external-read"
@@ -2711,9 +2844,11 @@ def test_run_command_preserves_system_path_in_redacted_output(tmp_path):
     backend = MagicMock(
         run=MagicMock(
             return_value=CommandProcessResult(
-                SandboxOutcome.COMPLETED, exit_code=0, stdout="/usr/bin/true\n"
-            )
-        )
+                SandboxOutcome.COMPLETED,
+                exit_code=0,
+                stdout="/usr/bin/true\n",
+            ),
+        ),
     )
     backend.system_read_roots = (Path("/usr/bin"),)
     registry = ToolRegistry(
@@ -2727,7 +2862,7 @@ def test_run_command_preserves_system_path_in_redacted_output(tmp_path):
             json.dumps({"command": "printf /usr/bin/true", "read_roots": ["/usr/bin"]}),
             instructions_manager=instructions,
             interaction=ApprovingInteraction(),
-        )
+        ),
     )
 
     assert payload["result"]["stdout"]["content"] == "/usr/bin/true\n"
@@ -2742,8 +2877,8 @@ def test_observed_denial_preserves_exit_without_host_retry(monkeypatch, registry
                 exit_code=7,
                 stderr="Operation not permitted: /outside/secret",
                 observed_denial="file-read-data /outside/secret",
-            )
-        )
+            ),
+        ),
     )
     host = MagicMock()
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
@@ -2780,8 +2915,8 @@ def test_denial_candidate_survives_bounded_command_output(monkeypatch, registry)
                 observed_denial=denial,
                 diagnostic_status="available",
                 diagnostic_source="macos-kernel-log",
-            )
-        )
+            ),
+        ),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
 
@@ -2806,8 +2941,8 @@ def test_control_character_tails_keep_command_result_within_budget(monkeypatch, 
                 observed_denial="Sandbox: fixture deny file-read-data /outside/secret",
                 diagnostic_status="available",
                 diagnostic_source="macos-kernel-log",
-            )
-        )
+            ),
+        ),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
 
@@ -2822,7 +2957,9 @@ def test_control_character_tails_keep_command_result_within_budget(monkeypatch, 
 
 @pytest.mark.parametrize("exit_code", [126, 127])
 def test_executable_failure_hint_preserves_unknown_cause_and_effects(
-    monkeypatch, registry, exit_code
+    monkeypatch,
+    registry,
+    exit_code,
 ):
     """A missing executable suggests grants without offering an unrelated host retry."""
     backend = MagicMock(
@@ -2832,8 +2969,8 @@ def test_executable_failure_hint_preserves_unknown_cause_and_effects(
                 exit_code=exit_code,
                 stderr="/bin/sh: tool: command not found\n",
                 observed_denial="file-read-data /Library/Preferences/unrelated.plist",
-            )
-        )
+            ),
+        ),
     )
     host = MagicMock()
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
@@ -2866,13 +3003,13 @@ def test_observed_denial_never_prompts_for_host_retry(monkeypatch, registry):
                 exit_code=1,
                 stderr="Operation not permitted: /outside/secret",
                 observed_denial="file-read-data /outside/secret",
-            )
-        )
+            ),
+        ),
     )
     host = MagicMock(
         run_host_command=MagicMock(
-            return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
-        )
+            return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0),
+        ),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
     monkeypatch.setattr(registry._execution_service, "_host_executor", host)
@@ -2902,8 +3039,8 @@ def test_boundary_failure_keeps_observed_diagnostic(monkeypatch, registry):
                 detail="Sandbox capture failed.",
                 possible_effects=True,
                 observed_denial="file-read-data /outside/secret",
-            )
-        )
+            ),
+        ),
     )
     host = MagicMock()
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
@@ -2925,9 +3062,10 @@ def test_run_command_reports_typed_sandbox_failure(monkeypatch, registry):
         MagicMock(
             run=MagicMock(
                 return_value=CommandProcessResult(
-                    SandboxOutcome.UNAVAILABLE, detail="profile rejected"
-                )
-            )
+                    SandboxOutcome.UNAVAILABLE,
+                    detail="profile rejected",
+                ),
+            ),
         ),
     )
 
@@ -2940,7 +3078,9 @@ def test_run_command_reports_typed_sandbox_failure(monkeypatch, registry):
 
 @pytest.mark.parametrize(("host_answer", "approved"), [("deny", False), ("approve", True)])
 def test_public_startup_capability_failure_requires_separate_host_approval(
-    tmp_path, host_answer, approved
+    tmp_path,
+    host_answer,
+    approved,
 ):
     """An unavailable native backend offers recovery but never starts host before approval."""
     backend = UnavailableSandboxBackend("Operational sandbox probe failed.")
@@ -2968,7 +3108,10 @@ def test_public_startup_capability_failure_requires_separate_host_approval(
     assert not interaction.host_prompts
     assert not host.requests
     result, problem = call_host(
-        registry, "printf startup-recovery", cwd=str(tmp_path), interaction=interaction
+        registry,
+        "printf startup-recovery",
+        cwd=str(tmp_path),
+        interaction=interaction,
     )
     assert backend.run.call_count == 0
     assert interaction.host_prompts == ["Run this exact command without the OS sandbox?"]
@@ -3000,14 +3143,18 @@ def test_run_command_does_not_retry_after_possible_effects(monkeypatch, registry
         MagicMock(
             run=MagicMock(
                 return_value=CommandProcessResult(
-                    outcome, detail="sandbox stopped", possible_effects=True
-                )
-            )
+                    outcome,
+                    detail="sandbox stopped",
+                    possible_effects=True,
+                ),
+            ),
         ),
     )
 
     _, problem = call(
-        registry, "printf changed > file; cat secret", interaction=ApprovingHostInteraction()
+        registry,
+        "printf changed > file; cat secret",
+        interaction=ApprovingHostInteraction(),
     )
 
     assert problem["code"] == f"sandbox.{outcome.value}"
@@ -3023,13 +3170,13 @@ def test_run_command_host_retry_requires_a_second_prompt(monkeypatch, registry):
     registry.permission_manager.set_direct_host_execution(True)
     backend = MagicMock(
         run=MagicMock(
-            return_value=CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="no profile")
-        )
+            return_value=CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="no profile"),
+        ),
     )
     host = MagicMock(
         run_host_command=MagicMock(
-            return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0, stdout="host")
-        )
+            return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0, stdout="host"),
+        ),
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
     monkeypatch.setattr(registry._execution_service, "_host_executor", host)
@@ -3051,15 +3198,15 @@ def test_run_command_keeps_host_timeout_distinct(monkeypatch, registry):
         "_backend",
         MagicMock(
             run=MagicMock(
-                return_value=CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="no profile")
-            )
+                return_value=CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="no profile"),
+            ),
         ),
     )
     monkeypatch.setattr(
         registry._execution_service,
         "_host_executor",
         MagicMock(
-            run_host_command=MagicMock(return_value=CommandProcessResult(SandboxOutcome.TIMED_OUT))
+            run_host_command=MagicMock(return_value=CommandProcessResult(SandboxOutcome.TIMED_OUT)),
         ),
     )
 
@@ -3128,7 +3275,8 @@ def test_run_command_fails_when_request_paths_are_invalid(tmp_path):
         ),
         permission_manager=manager,
         execution_service=CommandExecutionService(
-            MacOSSeatbeltBackend(), LocalHostCommandExecutor()
+            MacOSSeatbeltBackend(),
+            LocalHostCommandExecutor(),
         ),
     )
     result = run_command_tool(context, ":")
@@ -3148,14 +3296,15 @@ def test_run_command_fails_when_request_paths_are_invalid(tmp_path):
 def test_run_command_preserves_opaque_shell_source(monkeypatch, tmp_path, source):
     """Opaque source, including quoted and embedded paths, reaches the backend unchanged."""
     backend = MagicMock(
-        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0))
+        run=MagicMock(return_value=CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)),
     )
     execution_service = CommandExecutionService(backend, LocalHostCommandExecutor())
     permissions = PermissionManager()
     instructions = MagicMock(
         virtual_paths=VirtualPath(
-            workspace=tmp_path, temporary_directory=permissions.temporary_directory
-        )
+            workspace=tmp_path,
+            temporary_directory=permissions.temporary_directory,
+        ),
     )
     context = ToolContext(
         ApprovingInteraction(),
@@ -3207,8 +3356,8 @@ def test_run_command_spills_an_oversized_backend_preview(monkeypatch, registry):
                     exit_code=0,
                     stdout="x" * MAX_OUTPUT_CHARS,
                     stdout_discarded=1,
-                )
-            )
+                ),
+            ),
         ),
     )
     result, _ = call(registry, "printf lots")
@@ -3231,7 +3380,10 @@ def test_run_command_spills_an_oversized_backend_preview(monkeypatch, registry):
     ],
 )
 def test_linux_integrity_failure_never_uses_host_offer_or_session_rule(
-    tmp_path, monkeypatch, initial_selection, component
+    tmp_path,
+    monkeypatch,
+    initial_selection,
+    component,
 ):
     """Initial and per-command integrity failures cannot prompt, offer or reuse host authority."""
     from loop.execution.sandbox import selection
@@ -3269,7 +3421,10 @@ def test_linux_integrity_failure_never_uses_host_offer_or_session_rule(
 
     exchanged.side_effect = unavailable
     first, problem = call_host(
-        registry, "printf ordinary", cwd=str(tmp_path), interaction=interaction
+        registry,
+        "printf ordinary",
+        cwd=str(tmp_path),
+        interaction=interaction,
     )
     assert problem is None and first["boundary"] == "host"
     assert len(permissions.trusted_host_command_rules()) == 1
@@ -3286,7 +3441,8 @@ def test_linux_integrity_failure_never_uses_host_offer_or_session_rule(
         native = linux.LinuxNativeBackend(record)
         monkeypatch.setattr(platform, "system", lambda: "Linux")
         monkeypatch.setattr(
-            "loop.execution.sandbox.linux.backend.LinuxNativeBackend", lambda: native
+            "loop.execution.sandbox.linux.backend.LinuxNativeBackend",
+            lambda: native,
         )
         selected = selection.select_sandbox_backend()
         registry = ToolRegistry(
@@ -3306,7 +3462,9 @@ def test_linux_integrity_failure_never_uses_host_offer_or_session_rule(
 
 @pytest.mark.parametrize("delivered", [True, False])
 def test_linux_public_timeout_retains_capture_or_reports_unknown_loss(
-    tmp_path, monkeypatch, delivered
+    tmp_path,
+    monkeypatch,
+    delivered,
 ):
     """Public timeout streams retain authenticated text or honestly report unavailable capture."""
     from loop.execution.sandbox import SandboxRequest
@@ -3365,7 +3523,8 @@ def test_command_schema_uses_only_selected_native_transport(platform):
     backend = LinuxNativeBackend() if platform == "linux" else MacOSSeatbeltBackend(MagicMock())
     service = CommandExecutionService(backend, MagicMock())
     registry = ToolRegistry(
-        [ToolRegistration(run_command_tool, name="shell")], execution_service=service
+        [ToolRegistration(run_command_tool, name="shell")],
+        execution_service=service,
     )
     properties = registry.definitions()[0].parameters["properties"]
     ingress = properties["ingress_port"]["description"]
@@ -3374,6 +3533,6 @@ def test_command_schema_uses_only_selected_native_transport(platform):
     assert ("$LOOP_INGRESS_PORT" in ingress) is (platform == "linux")
     assert ("local_ipc" in properties) is (platform == "macos")
     assert properties.keys().isdisjoint(
-        {"account_lookup", "process_pools", "shared_dependencies", "backend_options"}
+        {"account_lookup", "process_pools", "shared_dependencies", "backend_options"},
     )
     assert properties == registry.definitions()[0].parameters["properties"]

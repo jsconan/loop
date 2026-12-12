@@ -85,7 +85,7 @@ def write_text_file(path, content):
             "write_text_file",
             json.dumps({"path": str(path), "content": content}),
             interaction=ConsoleInteraction(),
-        )
+        ),
     )
 
 
@@ -100,10 +100,10 @@ def edit_text_file(path, old_content, new_content, replace_all=False):
                     "old_content": old_content,
                     "new_content": new_content,
                     "replace_all": replace_all,
-                }
+                },
             ),
             interaction=ConsoleInteraction(),
-        )
+        ),
     )
 
 
@@ -114,7 +114,7 @@ def delete_path(path):
             "delete_path",
             json.dumps({"path": str(path)}),
             interaction=ConsoleInteraction(),
-        )
+        ),
     )
 
 
@@ -125,7 +125,7 @@ def read_text_file(path, **ranges):
             "read_text_file",
             json.dumps({"path": str(path), **ranges}),
             interaction=ConsoleInteraction(),
-        )
+        ),
     )
 
 
@@ -136,7 +136,7 @@ def search_text(path, query, **options):
             "search_text",
             json.dumps({"path": str(path), "query": query, **options}),
             interaction=ConsoleInteraction(),
-        )
+        ),
     )
 
 
@@ -145,7 +145,7 @@ def list_folder(path, entry_type="all", recursive=False, **options):
     result = tool_registry.call(
         "list_folder",
         json.dumps(
-            {"path": str(path), "entry_type": entry_type, "recursive": recursive, **options}
+            {"path": str(path), "entry_type": entry_type, "recursive": recursive, **options},
         ),
         interaction=ConsoleInteraction(),
     )
@@ -299,7 +299,9 @@ def test_list_folder_retains_tool_level_ignored_path_protection(tmp_path):
     private = tmp_path / "private"
     private.mkdir()
     context = ToolContext(
-        ConsoleInteraction(), "list_folder", permission_manager=PermissionManager(tmp_path)
+        ConsoleInteraction(),
+        "list_folder",
+        permission_manager=PermissionManager(tmp_path),
     )
 
     result = list_folder_tool(context, str(private))
@@ -351,18 +353,18 @@ def test_file_discovery_skips_a_protected_ignore_source_and_denied_subtree(tmp_p
                     decision=Decision.DENY,
                     action=Action.FILESYSTEM_READ,
                     resource=str(withheld),
-                )
+                ),
             ],
         ),
     )
     registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=manager)
     try:
         listing = json.loads(
-            registry.call("list_folder", json.dumps({"path": str(tmp_path), "recursive": True}))
+            registry.call("list_folder", json.dumps({"path": str(tmp_path), "recursive": True})),
         )
         assert listing["result"] == [{"path": visible.name, "type": "file"}]
         search = json.loads(
-            registry.call("search_text", json.dumps({"path": str(tmp_path), "query": "marker"}))
+            registry.call("search_text", json.dumps({"path": str(tmp_path), "query": "marker"})),
         )
         assert [entry["path"] for entry in search["result"]["matches"]] == [visible.name]
     finally:
@@ -377,7 +379,12 @@ def test_file_discovery_skips_a_protected_ignore_source_and_denied_subtree(tmp_p
     ],
 )
 def test_file_discovery_rechecks_the_selected_root_after_approval(
-    tmp_path, caplog, tool, action, arguments, error
+    tmp_path,
+    caplog,
+    tool,
+    action,
+    arguments,
+    error,
 ):
     """A policy denial published after planning prevents root inspection."""
     (tmp_path / "visible").write_text("owned marker")
@@ -413,7 +420,13 @@ def test_file_discovery_rechecks_the_selected_root_after_approval(
     ],
 )
 def test_file_discovery_refuses_a_replaced_approved_directory(
-    tmp_path, monkeypatch, caplog, tool, action, arguments, error
+    tmp_path,
+    monkeypatch,
+    caplog,
+    tool,
+    action,
+    arguments,
+    error,
 ):
     """One directory approval cannot be consumed against a replacement at the same path."""
     selected = tmp_path / "selected"
@@ -457,7 +470,13 @@ def test_file_discovery_refuses_a_replaced_approved_directory(
     ],
 )
 def test_file_discovery_rechecks_authority_before_returning_results(
-    tmp_path, monkeypatch, caplog, tool, action, arguments, error
+    tmp_path,
+    monkeypatch,
+    caplog,
+    tool,
+    action,
+    arguments,
+    error,
 ):
     """Revocation during traversal prevents returning the collected names or matches."""
     (tmp_path / "observed").write_text("owned marker")
@@ -510,7 +529,11 @@ def test_file_discovery_rechecks_authority_before_returning_results(
     ],
 )
 def test_file_tools_keep_default_review_for_bound_aliases(
-    tmp_path, monkeypatch, tool, is_directory, arguments
+    tmp_path,
+    monkeypatch,
+    tool,
+    is_directory,
+    arguments,
 ):
     """Ordinary default approval follows the canonical root bound by a benign alias."""
     directory = tmp_path / "directory"
@@ -533,7 +556,7 @@ def test_file_tools_keep_default_review_for_bound_aliases(
                     tool,
                     json.dumps({"path": str(selected), **arguments}),
                     interaction=ConsoleInteraction(),
-                )
+                ),
             )
             assert result["ok"], result
             if tool == "list_folder":
@@ -649,7 +672,7 @@ def test_file_navigation_reports_successful_instruction_context_changes(tmp_path
             return_value=(
                 [{"path": "file.txt", "line": 1, "column": 1, "text": "content"}],
                 False,
-            )
+            ),
         ),
     )
     tool_registry.call(
@@ -668,7 +691,7 @@ def test_file_navigation_reports_successful_instruction_context_changes(tmp_path
                 "old_content": "content",
                 "new_content": "edited",
                 "replace_all": False,
-            }
+            },
         ),
         interaction=interaction,
         instructions_manager=manager,
@@ -755,7 +778,11 @@ def test_read_text_file_returns_versioned_section_pages(tmp_path, heading):
 @pytest.mark.parametrize("separator", ["/", "%2F"])
 @pytest.mark.parametrize("absolute", [False, True])
 def test_read_text_file_resolves_encoded_links_through_virtual_paths(
-    tmp_path, dispatch, exact_root, separator, absolute
+    tmp_path,
+    dispatch,
+    exact_root,
+    separator,
+    absolute,
 ):
     """An encoded link works when both the read grant and root name only its document."""
     workspace = tmp_path / "workspace #1"
@@ -787,11 +814,13 @@ def test_read_text_file_resolves_encoded_links_through_virtual_paths(
             output = registry.call("read_text_file", payload, instructions_manager=instructions)
         elif dispatch == "async":
             output = asyncio.run(
-                registry.call_async("read_text_file", payload, instructions_manager=instructions)
+                registry.call_async("read_text_file", payload, instructions_manager=instructions),
             )
         else:
             output = registry.command(
-                "read_text_file", [f"path={path}"], instructions_manager=instructions
+                "read_text_file",
+                [f"path={path}"],
+                instructions_manager=instructions,
             ).output
     finally:
         registry.close()
@@ -834,7 +863,8 @@ def test_read_text_file_approvals_name_the_selected_document(tmp_path, monkeypat
 
 @pytest.mark.parametrize("change_directory", [False, True])
 def test_read_text_file_resolves_inherited_instruction_links_with_an_exact_root(
-    tmp_path, change_directory
+    tmp_path,
+    change_directory,
 ):
     """An authorized inherited section remains resumable at the project root."""
     nested = tmp_path / "component"
@@ -842,13 +872,15 @@ def test_read_text_file_resolves_inherited_instruction_links_with_an_exact_root(
     guide = tmp_path / "guide.md"
     guide.write_text("## Setup\nSelected.\n## Other\nOutside.\n", encoding="utf-8")
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(nested, None), workspace_root=tmp_path
+        runtime_environment=RuntimeEnvironment(nested, None),
+        workspace_root=tmp_path,
     )
     limits = PolicyLimits(readable_roots=(str(guide),))
     registry = ToolRegistry(
         BUILTIN_TOOLS,
         permission_manager=PermissionManager(
-            tmp_path, configuration=PermissionConfiguration(limits=limits)
+            tmp_path,
+            configuration=PermissionConfiguration(limits=limits),
         ),
     )
     displayed = f"{VirtualPath.PROJECT}/guide.md"
@@ -859,7 +891,7 @@ def test_read_text_file_resolves_inherited_instruction_links_with_an_exact_root(
                 "read_text_file",
                 json.dumps({"path": f"{displayed}#setup", "max_lines": 1}),
                 instructions_manager=instructions,
-            )
+            ),
         )
         continuation = first["result"]["next_tool_call"]
         if change_directory:
@@ -871,7 +903,7 @@ def test_read_text_file_resolves_inherited_instruction_links_with_an_exact_root(
                 continuation["name"],
                 json.dumps(continuation["arguments"]),
                 instructions_manager=instructions,
-            )
+            ),
         )
     finally:
         registry.close()
@@ -926,7 +958,7 @@ def test_read_text_file_existing_hash_name_requires_its_own_root(tmp_path, root)
     permissions = PermissionManager(
         tmp_path,
         configuration=PermissionConfiguration(
-            limits=PolicyLimits(readable_roots=(str(tmp_path / root),))
+            limits=PolicyLimits(readable_roots=(str(tmp_path / root),)),
         ),
     )
     registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=permissions)
@@ -953,7 +985,7 @@ def test_read_text_file_exact_root_limits_the_literal_probe_to_one_name(tmp_path
         permission_manager=PermissionManager(
             tmp_path,
             configuration=PermissionConfiguration(
-                limits=PolicyLimits(readable_roots=(str(guide),))
+                limits=PolicyLimits(readable_roots=(str(guide),)),
             ),
         ),
     )
@@ -979,7 +1011,8 @@ def test_read_text_file_checks_exact_root_without_traversing_an_ambiguous_parent
     registry = ToolRegistry(
         BUILTIN_TOOLS,
         permission_manager=PermissionManager(
-            tmp_path, configuration=PermissionConfiguration(limits=limits)
+            tmp_path,
+            configuration=PermissionConfiguration(limits=limits),
         ),
     )
 
@@ -1011,7 +1044,7 @@ def test_read_text_file_rejects_an_alternate_denied_by_a_read_rule(tmp_path, ali
                 decision=Decision.DENY,
                 action=Action.FILESYSTEM_READ,
                 target=FileTarget(path=str(guide)),
-            )
+            ),
         ],
     )
     registry = ToolRegistry(
@@ -1071,7 +1104,9 @@ def test_read_text_file_rejects_encoded_traversal_in_a_link_path(tmp_path):
     path = f"{VirtualPath.WORKSPACE}/%2E%2E/outside.md#setup"
 
     output = tool_registry.call(
-        "read_text_file", json.dumps({"path": path}), instructions_manager=instructions
+        "read_text_file",
+        json.dumps({"path": path}),
+        instructions_manager=instructions,
     )
 
     assert problem(output)["code"] == "tool.planning_failed"
@@ -1089,7 +1124,9 @@ def test_read_text_file_rejects_an_encoded_absolute_link_outside_virtual_roots(t
     link = f"{quote(str(document), safe='/')}#setup"
 
     output = tool_registry.call(
-        "read_text_file", json.dumps({"path": link}), instructions_manager=instructions
+        "read_text_file",
+        json.dumps({"path": link}),
+        instructions_manager=instructions,
     )
 
     assert problem(output)["code"] == "tool.planning_failed"
@@ -1186,8 +1223,11 @@ def test_read_text_file_stops_at_lines_before_the_byte_ceiling(tmp_path, start_b
     first = json.loads(read_text_file(source, max_bytes=5))
     second = json.loads(
         read_text_file(
-            source, start_line=first["next_start_line"], start_byte=start_byte, max_bytes=5
-        )
+            source,
+            start_line=first["next_start_line"],
+            start_byte=start_byte,
+            max_bytes=5,
+        ),
     )
 
     assert first["content"] == "a€\n"
@@ -1235,22 +1275,26 @@ def test_read_text_file_byte_page_supplies_arguments_that_can_be_replayed(tmp_pa
     assert followup["arguments"]["start_byte"] == 6
     page = json.loads(
         tool_registry.call(
-            followup["name"], json.dumps(followup["arguments"]), interaction=ConsoleInteraction()
-        )
+            followup["name"],
+            json.dumps(followup["arguments"]),
+            interaction=ConsoleInteraction(),
+        ),
     )
     assert page["result"]["content"] == "later\n"
 
 
 @pytest.mark.parametrize("spelling", ["None", "nOnE", "null", "NULL"])
 def test_read_text_file_accepts_optional_null_spellings_without_changing_paths(
-    tmp_path, monkeypatch, spelling
+    tmp_path,
+    monkeypatch,
+    spelling,
 ):
     """String nulls behave like JSON null while a file named None stays addressable."""
     source = tmp_path / "None"
     source.write_text("one\ntwo\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     spelled = json.loads(
-        read_text_file("None", start_line=spelling, start_byte=4, max_lines=spelling)
+        read_text_file("None", start_line=spelling, start_byte=4, max_lines=spelling),
     )
     actual = json.loads(read_text_file("None", start_line=None, start_byte=4, max_lines=None))
     assert spelled == actual
@@ -1296,7 +1340,9 @@ def test_file_tools_reject_blank_scalar_include(tmp_path, monkeypatch, tool):
 
 @pytest.mark.parametrize("spelling", ["None", "nOnE", "null", "NULL"])
 def test_search_text_preserves_literal_globs_when_null_spelling_is_supported(
-    tmp_path, monkeypatch, spelling
+    tmp_path,
+    monkeypatch,
+    spelling,
 ):
     """An omitted filter and literal sentinel globs remain distinct through public dispatch."""
     (tmp_path / "None").write_text("needle", encoding="utf-8")
@@ -1353,14 +1399,17 @@ def test_physical_file_read_preserves_virtual_receipt_and_edit_guards(tmp_path):
     assert result["read_versions"][logical] == result["result"]["version"]
     observations = FileObservations([], instructions.virtual_paths)
     observations.observe_result(
-        ToolCall(call_id="read", name="read_text_file", arguments=arguments), output
+        ToolCall(call_id="read", name="read_text_file", arguments=arguments),
+        output,
     )
     operations = (
         Operation(
             tool_id="edit_text_file",
             action=Action.FILESYSTEM_REPLACE,
             target=FileTarget(
-                path=str(source), expected_exists=True, expected_digest=sha256_digest(content)
+                path=str(source),
+                expected_exists=True,
+                expected_digest=sha256_digest(content),
             ),
         ),
     )
@@ -1385,7 +1434,9 @@ def test_byte_pages_preserve_visible_content_guards(tmp_path):
             tool_id="edit_text_file",
             action=Action.FILESYSTEM_REPLACE,
             target=FileTarget(
-                path=str(source), expected_exists=True, expected_digest=sha256_digest(content)
+                path=str(source),
+                expected_exists=True,
+                expected_digest=sha256_digest(content),
             ),
         ),
     )
@@ -1401,7 +1452,8 @@ def test_byte_pages_preserve_visible_content_guards(tmp_path):
             instructions_manager=instructions,
         )
         observations.observe_result(
-            ToolCall(call_id="read", name="read_text_file", arguments=request), output
+            ToolCall(call_id="read", name="read_text_file", arguments=request),
+            output,
         )
         return json.loads(output)["result"]
 
@@ -1425,7 +1477,9 @@ def test_byte_pages_preserve_visible_content_guards(tmp_path):
             tool_id="edit_text_file",
             action=Action.FILESYSTEM_REPLACE,
             target=FileTarget(
-                path=str(source), expected_exists=True, expected_digest=sha256_digest(changed)
+                path=str(source),
+                expected_exists=True,
+                expected_digest=sha256_digest(changed),
             ),
         ),
     )
@@ -1453,7 +1507,9 @@ def test_result_limited_file_pages_preserve_visible_content_guards(tmp_path):
             tool_id="edit_text_file",
             action=Action.FILESYSTEM_REPLACE,
             target=FileTarget(
-                path=str(source), expected_exists=True, expected_digest=sha256_digest(content)
+                path=str(source),
+                expected_exists=True,
+                expected_digest=sha256_digest(content),
             ),
         ),
     )
@@ -1470,7 +1526,8 @@ def test_result_limited_file_pages_preserve_visible_content_guards(tmp_path):
         )
         bounded, handle = bound_tool_result(raw, "synthetic")
         observations.observe_result(
-            ToolCall(call_id="read", name="read_text_file", arguments=request), bounded
+            ToolCall(call_id="read", name="read_text_file", arguments=request),
+            bounded,
         )
         payload = json.loads(bounded)
         return payload["result"], handle or payload.get("handle")
@@ -1507,7 +1564,7 @@ def test_search_text_finds_literal_unicode_with_smart_case_and_context(tmp_path,
                 {"line": 1, "text": "before"},
                 {"line": 3, "text": "after"},
             ],
-        }
+        },
     ]
     engine = MagicMock(return_value=(matches, False))
     monkeypatch.setattr("loop.tools.files.search_text_paths", engine)
@@ -1529,7 +1586,7 @@ def test_search_text_accepts_twenty_context_lines(tmp_path):
         registry.call(
             "search_text",
             json.dumps({"path": str(source), "query": "needle", "context_lines": 20}),
-        )
+        ),
     )
 
     assert result["ok"]
@@ -1561,7 +1618,7 @@ def test_public_search_ignores_forged_virtual_environment_ripgrep(tmp_path, monk
     monkeypatch.setattr("loop.execution.facade.ripgrep_path", lambda: str(binary))
 
     result = json.loads(
-        registry.call("search_text", json.dumps({"path": str(source), "query": "needle"}))
+        registry.call("search_text", json.dumps({"path": str(source), "query": "needle"})),
     )
 
     assert result["result"]["matches"][0]["text"] == "actual needle"
@@ -1571,7 +1628,9 @@ def test_public_search_ignores_forged_virtual_environment_ripgrep(tmp_path, monk
 
 @pytest.mark.parametrize("provenance", ["missing", "untrusted"])
 def test_public_regex_search_uses_python_fallback_without_qualified_ripgrep(
-    tmp_path, monkeypatch, provenance
+    tmp_path,
+    monkeypatch,
+    provenance,
 ):
     """Unavailable or untrusted ripgrep leaves bounded Python regex semantics in place."""
     source = tmp_path / "source.txt"
@@ -1600,7 +1659,7 @@ def test_public_regex_search_uses_python_fallback_without_qualified_ripgrep(
             registry.call(
                 "search_text",
                 json.dumps({"path": str(source), "query": query, "regex": True, **options}),
-            )
+            ),
         )
 
     lookbehind = search(r"(?<=€ )needle", context_lines=1)
@@ -1658,7 +1717,7 @@ def test_public_regex_search_uses_qualified_native_runner(tmp_path, monkeypatch)
             registry.call(
                 "search_text",
                 json.dumps({"path": str(source), "query": query, "regex": True}),
-            )
+            ),
         )
 
     match = search("needle$")
@@ -1686,7 +1745,7 @@ def test_public_search_reports_native_integrity_failure(tmp_path, monkeypatch):
     )
 
     result = json.loads(
-        registry.call("search_text", json.dumps({"path": str(source), "query": "needle"}))
+        registry.call("search_text", json.dumps({"path": str(source), "query": "needle"})),
     )
 
     assert result["problem"]["code"] == "filesystem.search_failed"
@@ -1716,7 +1775,7 @@ def test_search_text_supports_regex_case_globs_files_and_result_limits(tmp_path,
                 ],
                 False,
             ),
-        ]
+        ],
     )
     monkeypatch.setattr("loop.tools.files.search_text_paths", engine)
 
@@ -1728,7 +1787,7 @@ def test_search_text_supports_regex_case_globs_files_and_result_limits(tmp_path,
             case="insensitive",
             include=["*.py"],
             max_results=2,
-        )
+        ),
     )
     direct = json.loads(search_text(selected, "token", case="sensitive"))
 
@@ -1756,7 +1815,7 @@ def test_search_text_skips_binary_and_ignored_content(tmp_path, monkeypatch):
         return_value=(
             [{"path": "visible.txt", "line": 1, "column": 1, "text": "needle"}],
             False,
-        )
+        ),
     )
     monkeypatch.setattr("loop.tools.files.search_text_paths", engine)
 
@@ -1850,7 +1909,8 @@ def test_write_text_file_includes_a_diff_in_the_confirmation_prompt(tmp_path, mo
 
 
 def test_write_text_file_falls_back_to_content_preview_for_binary_destination(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Unreadable existing content does not prevent a bounded write preview."""
     target = tmp_path / "written.txt"
@@ -1909,7 +1969,9 @@ def test_write_text_file_cancels_when_approved_target_changes(tmp_path, monkeypa
         return True
 
     monkeypatch.setattr(
-        PermissionManager, "request_permission", MagicMock(side_effect=approve_changed)
+        PermissionManager,
+        "request_permission",
+        MagicMock(side_effect=approve_changed),
     )
 
     result = write_text_file(target, "replacement")
@@ -2029,7 +2091,7 @@ def test_write_executor_requires_authorized_state_and_existing_replacement(tmp_p
     context = ToolContext(ConsoleInteraction(), "write_text_file")
     target = tmp_path / "target.txt"
     assert write_text_file_tool(context, str(target), "new").detail.startswith(
-        "Authorized file-state precondition is missing"
+        "Authorized file-state precondition is missing",
     )
 
     target.write_text("old", encoding="utf-8")
@@ -2040,10 +2102,12 @@ def test_write_executor_requires_authorized_state_and_existing_replacement(tmp_p
         return True
 
     monkeypatch.setattr(
-        PermissionManager, "request_permission", MagicMock(side_effect=approve_removed)
+        PermissionManager,
+        "request_permission",
+        MagicMock(side_effect=approve_removed),
     )
     assert problem(write_text_file(target, "new"))["detail"].startswith(
-        "The target changed after approval"
+        "The target changed after approval",
     )
 
 
@@ -2070,7 +2134,11 @@ def test_edit_text_file_replaces_inserts_deletes_and_replaces_all(tmp_path):
     ],
 )
 def test_edit_text_file_rejects_invalid_or_ambiguous_replacements(
-    tmp_path, monkeypatch, old_content, new_content, code
+    tmp_path,
+    monkeypatch,
+    old_content,
+    new_content,
+    code,
 ):
     """Invalid exact edits fail with actionable codes before requesting approval."""
     target = tmp_path / "target.txt"
@@ -2102,7 +2170,9 @@ def test_edit_text_file_reports_a_planning_read_failure(tmp_path, monkeypatch):
     target = tmp_path / "target.txt"
     target.write_text("old", encoding="utf-8")
     monkeypatch.setattr(
-        files_module, "open_selected_file", MagicMock(side_effect=OSError("read failed"))
+        files_module,
+        "open_selected_file",
+        MagicMock(side_effect=OSError("read failed")),
     )
 
     result = edit_text_file(target, "old", "new")
@@ -2140,7 +2210,9 @@ def test_edit_text_file_cancels_when_the_approved_target_changes(tmp_path, monke
         return True
 
     monkeypatch.setattr(
-        PermissionManager, "request_permission", MagicMock(side_effect=approve_changed)
+        PermissionManager,
+        "request_permission",
+        MagicMock(side_effect=approve_changed),
     )
 
     result = edit_text_file(target, "approved", "replacement")
@@ -2233,7 +2305,7 @@ def test_delete_path_preserves_the_bound_session_root(tmp_path, saved, path):
     permissions = PermissionManager(tmp_path)
     permissions.bind_temporary_directory(manager.temporary_directory)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory)
+        runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory),
     )
     registry = ToolRegistry([delete_path_tool], permission_manager=permissions)
     binding = manager.store.working_binding(manager.session.id)
@@ -2296,7 +2368,8 @@ def test_delete_path_removes_folder_trees_without_following_symbolic_links(tmp_p
 
 
 def test_delete_path_can_delete_ignored_paths_and_rejects_unsupported_targets(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Explicit ignored paths can be approved; missing and special paths are rejected."""
     (tmp_path / ".git").mkdir()
@@ -2475,7 +2548,9 @@ def test_file_delete_rejects_disappearance_and_executor_without_capability(tmp_p
                 tool_id="delete_path",
                 action=Action.FILESYSTEM_DELETE,
                 target=FileTarget(
-                    path=str(target), expected_exists=True, expected_kind="directory"
+                    path=str(target),
+                    expected_exists=True,
+                    expected_kind="directory",
                 ),
             ),
         ),
@@ -2650,7 +2725,8 @@ def test_recursive_delete_rejects_metadata_drift_between_planning_phases(tmp_pat
 
 
 @pytest.mark.parametrize(
-    "name", [".env", ".env.local", ".env.production", ".ssh/key", ".config/key"]
+    "name",
+    [".env", ".env.local", ".env.production", ".ssh/key", ".config/key"],
 )
 @pytest.mark.parametrize("yolo", [False, True])
 def test_file_tools_enforce_hard_names_before_read_preview_or_mutation(tmp_path, name, yolo):
@@ -2672,19 +2748,20 @@ def test_file_tools_enforce_hard_names_before_read_preview_or_mutation(tmp_path,
         assert payload["problem"]["code"] == "tool.denied"
         assert "hard-canary" not in json.dumps(payload)
     listing = json.loads(
-        registry.call("list_folder", json.dumps({"path": str(tmp_path), "recursive": True}))
+        registry.call("list_folder", json.dumps({"path": str(tmp_path), "recursive": True})),
     )
     assert listing["ok"] is True
     assert name not in {entry["path"] for entry in listing["result"]}
     search = json.loads(
-        registry.call("search_text", json.dumps({"path": str(tmp_path), "query": "hard-canary"}))
+        registry.call("search_text", json.dumps({"path": str(tmp_path), "query": "hard-canary"})),
     )
     assert search["result"]["matches"] == []
     assert source.read_text(encoding="utf-8") == "hard-canary"
 
 
 @pytest.mark.parametrize(
-    "name", [".env.example", ".env.production.example", ".env.sample", ".env.template", "cache"]
+    "name",
+    [".env.example", ".env.production.example", ".env.sample", ".env.template", "cache"],
 )
 def test_public_templates_and_undesignated_ignored_files_stay_readable(tmp_path, name):
     """Ignore discovery does not declassify or hard-deny explicit template/cache reads."""
@@ -2708,7 +2785,7 @@ def test_pending_mutation_obeys_trusted_policy_reload(tmp_path, tool_name):
     def designate():
         """Reload the new exact hard designation after ordinary authorization."""
         configuration = PermissionConfiguration(
-            limits=PolicyLimits(hard_denied_paths=(str(source),))
+            limits=PolicyLimits(hard_denied_paths=(str(source),)),
         )
         policy.write_text(configuration.model_dump_json(), encoding="utf-8")
         manager.reload()
@@ -2785,14 +2862,14 @@ def test_trusted_designation_rechecks_cached_file_results_and_declassification(t
     policy.write_text(PermissionConfiguration().model_dump_json(), encoding="utf-8")
     manager.reload()
     resumed = json.loads(
-        registry.call("read_cached_content", json.dumps({"handle": handle, "max_bytes": 100}))
+        registry.call("read_cached_content", json.dumps({"handle": handle, "max_bytes": 100})),
     )
     assert resumed["ok"] is True
     assert resumed["result"]["content"]
     (tmp_path / ".env.local").write_text("still denied", encoding="utf-8")
     assert (
         json.loads(
-            registry.call("read_text_file", json.dumps({"path": str(tmp_path / ".env.local")}))
+            registry.call("read_text_file", json.dumps({"path": str(tmp_path / ".env.local")})),
         )["problem"]["code"]
         == "tool.denied"
     )
@@ -2989,7 +3066,7 @@ def test_cached_search_retains_its_original_symbolic_selection(tmp_path, monkeyp
     alias = tmp_path / "alias"
     alias.symlink_to(source)
     result = json.loads(
-        tool_registry.call("search_text", json.dumps({"path": str(alias), "query": "needle"}))
+        tool_registry.call("search_text", json.dumps({"path": str(alias), "query": "needle"})),
     )
     metadata = cached_metadata(result["handle"])
     assert str(alias) in metadata["file_sources"]

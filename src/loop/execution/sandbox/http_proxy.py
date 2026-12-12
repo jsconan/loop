@@ -26,7 +26,7 @@ _HOP_HEADERS = frozenset(
         "trailer",
         "transfer-encoding",
         "upgrade",
-    }
+    },
 )
 
 

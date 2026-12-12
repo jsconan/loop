@@ -29,7 +29,8 @@ from .policy import OperationalDisclosurePolicy, freeze
 _LOGGER = logging.getLogger(__name__)
 _OPERATIONAL_LOGGER = logging.getLogger("loop.operational")
 _CURRENT_CONTEXT: ContextVar[TelemetryContext | None] = ContextVar(
-    "loop_telemetry_context", default=None
+    "loop_telemetry_context",
+    default=None,
 )
 _ACTIVE_TELEMETRY: Telemetry | None = None
 _OPERATIONAL_LEVELS = {

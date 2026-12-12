@@ -32,7 +32,7 @@ from loop.tools import BUILTIN_TOOLS
 pytestmark = [pytest.mark.integration, pytest.mark.e2e]
 _NATIVE_PLATFORM = "MACOS" if sys.platform == "darwin" else "LINUX"
 _SYSTEM_TOOL_PATH = os.pathsep.join(
-    (*(str(path) for path in installed_paths() if path.name == "bin"), os.defpath)
+    (*(str(path) for path in installed_paths() if path.name == "bin"), os.defpath),
 )
 _RG = shutil.which("rg", path=_SYSTEM_TOOL_PATH)
 _RG = str(Path(_RG).resolve()) if _RG is not None else None
@@ -48,7 +48,7 @@ def native_write_tool(native_directory, request):
     """Own a checkout, native service and explicit approval surface without host recovery."""
     if not _NATIVE_ENABLED:
         pytest.skip(
-            f"Set LOOP_NATIVE_{_NATIVE_PLATFORM}_TEST={_NATIVE_MODE} for native qualification"
+            f"Set LOOP_NATIVE_{_NATIVE_PLATFORM}_TEST={_NATIVE_MODE} for native qualification",
         )
     workspace = native_directory("/private/tmp" if sys.platform == "darwin" else "/tmp")
     (workspace / "out").mkdir()
@@ -66,7 +66,7 @@ def native_write_tool(native_directory, request):
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = "approve"
     environment = ToolSettings(
-        sandbox_environment=getattr(request, "param", {})
+        sandbox_environment=getattr(request, "param", {}),
     ).sandbox_environment
     registry = ToolRegistry(
         BUILTIN_TOOLS,
@@ -103,7 +103,7 @@ def test_native_allowed_commands_read_and_use_scratch_without_approval(native_wr
     result = run(
         'sh -c "cat ordinary"; '
         'printf scratch > "$TMPDIR/report"; cat "$TMPDIR/report"; '
-        'printf output > "$LOOP_OUTPUT_DIR/status"; cat "$LOOP_OUTPUT_DIR/status"'
+        'printf output > "$LOOP_OUTPUT_DIR/status"; cat "$LOOP_OUTPUT_DIR/status"',
     )
     assert result["ok"], json.dumps(result, indent=2)
     assert result["result"]["exit_code"] == 0, result
@@ -124,10 +124,13 @@ def test_native_scratch_redirection_cannot_acquire_workspace_writes(native_write
 
 @pytest.mark.parametrize("exact_report", [False, True])
 @pytest.mark.parametrize(
-    "native_write_tool", [{"REPORT_FILE": {"output": "test report"}}], indirect=True
+    "native_write_tool",
+    [{"REPORT_FILE": {"output": "test report"}}],
+    indirect=True,
 )
 def test_native_children_keep_configured_report_and_sidecar_in_attempt_output(
-    native_write_tool, exact_report
+    native_write_tool,
+    exact_report,
 ):
     """A launcher can place a report and its dynamically named sibling in private output."""
     workspace, manager, _interaction, run = native_write_tool
@@ -158,7 +161,9 @@ def test_native_children_keep_configured_report_and_sidecar_in_attempt_output(
     ],
 )
 def test_native_undeclared_writes_are_denied_independent_of_shell_spelling(
-    native_write_tool, source, fresh_review
+    native_write_tool,
+    source,
+    fresh_review,
 ):
     """Redirection and opaque interpreter writes cannot acquire an omitted live write root."""
     workspace, _manager, interaction, run = native_write_tool
@@ -172,13 +177,14 @@ def test_native_undeclared_writes_are_denied_independent_of_shell_spelling(
 
 @pytest.mark.parametrize("decision", list(Decision))
 def test_native_exact_write_root_obeys_policy_and_keeps_neighbors_denied(
-    native_write_tool, decision
+    native_write_tool,
+    decision,
 ):
     """One declared directory follows allow/ask/deny without granting neighboring writes."""
     workspace, manager, interaction, run = native_write_tool
     for action in (Action.FILESYSTEM_CREATE, Action.FILESYSTEM_REPLACE, Action.FILESYSTEM_DELETE):
         manager.add_rule(
-            PermissionRule(decision=decision, action=action, resource=str(workspace / "out"))
+            PermissionRule(decision=decision, action=action, resource=str(workspace / "out")),
         )
     result = run(
         "printf approved > out/value; printf bad > neighbor; cat .env",
@@ -213,7 +219,7 @@ def test_native_exact_write_file_remembers_only_the_approved_command(native_writ
     assert str(coverage) in interaction.info.call_args.args[0]
     assert not manager.sandbox_path_rules(ApprovalChoice.SESSION)
     assert [rule.source for rule in manager.sandboxed_command_rules(ApprovalChoice.SESSION)] == [
-        prepare_coverage
+        prepare_coverage,
     ]
 
     interaction.reset_mock()
@@ -257,7 +263,7 @@ def test_native_nested_policy_refuses_encompassing_root_before_effects(native_wr
             decision=decision,
             action=Action.FILESYSTEM_CREATE,
             resource=str(workspace / "out/withheld"),
-        )
+        ),
     )
     result = run("printf effect > out/marker", write_roots=[str(workspace / "out")])
 
@@ -328,7 +334,7 @@ def test_native_git_review_covers_metadata_and_separate_hook_writes(native_write
         'cat neighbor > "$TMPDIR/unstaged"\n'
         "git -c submodule.recurse=0 checkout -- neighbor\n"
         'cat "$TMPDIR/unstaged" > neighbor\n'
-        'printf "hook-ran\\n"\n'
+        'printf "hook-ran\\n"\n',
     )
     hook.chmod(0o700)
 
@@ -376,7 +382,7 @@ def test_native_runtime_baseline_deny_refuses_before_command_effects(native_writ
             decision=Decision.DENY,
             action=Action.FILESYSTEM_READ,
             resource="/usr/bin/withheld-runtime-entry",
-        )
+        ),
     )
     result = run("printf effect > out/marker", write_roots=[str(workspace / "out")])
     assert not result["ok"], result
@@ -392,7 +398,7 @@ def test_native_private_scratch_deny_refuses_before_command_effects(native_write
             decision=Decision.DENY,
             action=Action.FILESYSTEM_CREATE,
             resource=str(manager.temporary_directory / "withheld"),
-        )
+        ),
     )
     result = run('printf effect > "$TMPDIR/withheld"')
     assert not result["ok"], result
@@ -414,7 +420,8 @@ def test_native_default_process_ask_can_deny_without_effects(native_write_tool):
 
 
 @pytest.mark.parametrize(
-    "arguments", [{}, {"write_roots": [], "write_files": []}, {"write_roots": "scratch"}]
+    "arguments",
+    [{}, {"write_roots": [], "write_files": []}, {"write_roots": "scratch"}],
 )
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_native_command_review_prepares_checkout_writes(native_write_tool, arguments, asynchronous):
@@ -437,7 +444,7 @@ def test_native_command_review_prepares_checkout_writes(native_write_tool, argum
     interaction.prompt_async = AsyncMock(side_effect=approve)
     (workspace / "wrapper.sh").write_text(
         'file="report-$$"; printf report > "$file" && printf companion > "$file.side" '
-        "&& ! printf forbidden > .env\n"
+        "&& ! printf forbidden > .env\n",
     )
     result = run("sh ./wrapper.sh", asynchronous=asynchronous, **arguments)
 
@@ -460,7 +467,9 @@ def test_native_command_review_prepares_checkout_writes(native_write_tool, argum
 
 @pytest.mark.parametrize("background", [False, True])
 def test_native_ordinary_workspace_write_preference_keeps_scope_and_approval(
-    native_write_tool, native_directory, background
+    native_write_tool,
+    native_directory,
+    background,
 ):
     """Native foreground and continued commands share normal approval and hard path boundaries."""
     workspace, manager, interaction, run = native_write_tool
@@ -513,7 +522,8 @@ def test_native_workspace_write_preference_accepts_narrower_scope_and_revocation
     workspace, manager, interaction, run = native_write_tool
     manager.set_workspace_command_writes(True)
     manager.update_sandbox_paths(
-        ApprovalChoice.SESSION, {str(workspace / "out"): SandboxPathAccess.READ_ONLY}
+        ApprovalChoice.SESSION,
+        {str(workspace / "out"): SandboxPathAccess.READ_ONLY},
     )
     denied = run("printf forbidden > ordinary")
     assert "read-only sandbox path" in denied["problem"]["detail"], denied
@@ -522,7 +532,8 @@ def test_native_workspace_write_preference_accepts_narrower_scope_and_revocation
     scratch_only = run("printf forbidden > ordinary", write_roots=[])
     assert not scratch_only["ok"], scratch_only
     narrow = run(
-        "printf updated > ordinary; ! printf forbidden > neighbor", write_files=["ordinary"]
+        "printf updated > ordinary; ! printf forbidden > neighbor",
+        write_files=["ordinary"],
     )
     assert narrow["ok"], narrow
     assert (workspace / "ordinary").read_text() == "updated"

@@ -232,7 +232,7 @@ class MacOSNetworkBroker:
                 listener.bind(
                     ("127.0.0.1", self.request.ingress_port)
                     if self.request.ingress_port is not None
-                    else str(self.path)
+                    else str(self.path),
                 )
                 listener.listen(16)
                 listener.setblocking(False)
@@ -387,7 +387,7 @@ class MacOSNetworkBroker:
                             filter=select.KQ_FILTER_PROC,
                             flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
                             fflags=select.KQ_NOTE_EXIT,
-                        )
+                        ),
                     ],
                     0,
                     0,
@@ -470,7 +470,9 @@ class MacOSNetworkBroker:
                         return
                 with self._lock:
                     if self._service_events is not None and self._service_events.control(
-                        None, 1, 0
+                        None,
+                        1,
+                        0,
                     ):
                         break
                     if self._origin_cancel is not None and self._origin_cancel.is_set():
@@ -699,7 +701,7 @@ class MacOSNetworkBroker:
             if code == INGRESS_PEER_MISMATCH:
                 self._fail_ingress(
                     "macOS ingress requires exec of the live foreground Unix service at "
-                    f"{INGRESS_SOCKET_ENVIRONMENT_VARIABLE}; descendant services are unsupported."
+                    f"{INGRESS_SOCKET_ENVIRONMENT_VARIABLE}; descendant services are unsupported.",
                 )
             elif code not in (0, INGRESS_ENDPOINT_NOT_READY):
                 self._fail_ingress(_INGRESS_FAILURE)
@@ -924,5 +926,9 @@ class SocksHttpHandler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         forward_plaintext(
-            self.upstream, self.connection, request, reader=self.rfile, active=self.server.active
+            self.upstream,
+            self.connection,
+            request,
+            reader=self.rfile,
+            active=self.server.active,
         )

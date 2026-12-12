@@ -73,7 +73,9 @@ def _check_deadline(deadline: float | None) -> None:
 
 
 def _validate_private_inventory(
-    record: Path, installed: GenerationLifecycle, deadline: float | None
+    record: Path,
+    installed: GenerationLifecycle,
+    deadline: float | None,
 ) -> None:
     """Reject unexpected names below the protected generation record."""
     expected = {record, *(bound.path for bound in installed.artifacts.values())}
@@ -95,7 +97,9 @@ def _validate_private_inventory(
 
 
 def revalidate_admitted_generation(
-    installed: GenerationLifecycle, authority: HostFile, deadline: float
+    installed: GenerationLifecycle,
+    authority: HostFile,
+    deadline: float,
 ) -> None:
     """Keep the same authenticated generation across one receive and dispatch.
 
@@ -167,7 +171,7 @@ def read_generation(
         != INITIAL_USER_NAMESPACE_UID_MAP
     ):
         raise PermissionError(
-            "Boot recovery requires partial initial-host administrator authority."
+            "Boot recovery requires partial initial-host administrator authority.",
         )
     authority = bind_host_file(record, deadline=deadline)
     with authority.open_verified(deadline=deadline) as descriptor:
@@ -360,7 +364,7 @@ def read_generation(
                 continue
             if current_bound != bound:
                 raise ValueError(
-                    f"Saved partial installation authority changed: {bound.path.name}."
+                    f"Saved partial installation authority changed: {bound.path.name}.",
                 )
     with authority.open_verified(deadline=deadline):
         pass

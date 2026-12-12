@@ -188,7 +188,10 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
 
     @staticmethod
     def _interaction_call(
-        function: Callable[..., Any], args: tuple, kwargs: dict, kind: str
+        function: Callable[..., Any],
+        args: tuple,
+        kwargs: dict,
+        kind: str,
     ) -> InteractionCall:
         """Create a request envelope with the active execution identity."""
         correlation = current_interaction_correlation()

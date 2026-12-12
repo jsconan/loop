@@ -87,7 +87,8 @@ class ApplicationRuntime:
             self._cleanup_callbacks = [lambda: self._close_telemetry(telemetry, shutdown_timeout)]
             if logging_handler is not None:
                 self._cleanup_callbacks.insert(
-                    0, lambda: self._close_logging_handler(logging_handler)
+                    0,
+                    lambda: self._close_logging_handler(logging_handler),
                 )
         else:
             self._cleanup_callbacks = cleanup_callbacks
@@ -223,7 +224,7 @@ class ApplicationRuntime:
                         logging_handler,
                         previous_level=previous_logging_level,
                         installed_level=installed_logging_level,
-                    )
+                    ),
                 )
             backend = cls._create_backend(settings)
             cls._track_close(backend, cleanup_callbacks)
@@ -243,7 +244,7 @@ class ApplicationRuntime:
             if adapter_tracked:
                 cleanup_callbacks.pop()
             cleanup_callbacks.append(
-                lambda: cls._close_telemetry(telemetry, settings.telemetry.shutdown_timeout)
+                lambda: cls._close_telemetry(telemetry, settings.telemetry.shutdown_timeout),
             )
             session_store = SQLiteSessionStore(
                 workspace_paths.sessions,
@@ -296,12 +297,12 @@ class ApplicationRuntime:
                     "YOLO mode is active (source: "
                     f"{configuration.source_for('app.yolo')}). Eligible requests will run "
                     "without confirmation. Explicit host commands require the separate trusted "
-                    "app.allow_direct_host_execution setting and run unrestricted when enabled."
+                    "app.allow_direct_host_execution setting and run unrestricted when enabled.",
                 )
             elif settings.app.yolo:
                 active_interaction.warning(
                     "The saved YOLO setting is inactive because administrator policy prohibits "
-                    "automatic approval. Explicit activation is required after policy permits it."
+                    "automatic approval. Explicit activation is required after policy permits it.",
                 )
             execution_service = CommandExecutionService.for_host()
             execution_tracked = cls._track_close(execution_service, cleanup_callbacks)
@@ -390,7 +391,7 @@ class ApplicationRuntime:
                     yolo_active=lambda: permission_manager.yolo,
                     yolo_gate=permission_manager.suspend_yolo_decisions,
                     pending=loop.configuration_status,
-                )
+                ),
             )
             loop.register_command_provider(
                 ApplicationCommands(
@@ -398,11 +399,15 @@ class ApplicationRuntime:
                     workspace_paths,
                     workspace.id,
                     cast(str, workspace.name),
-                )
+                ),
             )
             loop.register_command_provider(WorkspaceCommands(workspace, workspace_repository))
             loop.register_command_provider(
-                VerificationCommands(workspace_paths.data, tool_registry, loop.instructions_manager)
+                VerificationCommands(
+                    workspace_paths.data,
+                    tool_registry,
+                    loop.instructions_manager,
+                ),
             )
             previous_telemetry = get_telemetry()
             set_telemetry(telemetry)
@@ -413,7 +418,7 @@ class ApplicationRuntime:
             cleanup_succeeded = cls._cleanup(cleanup_callbacks, primary=error)
             if not cleanup_succeeded:
                 raise RuntimeRollbackError(
-                    "Runtime rollback failed; policy recovery cannot retry."
+                    "Runtime rollback failed; policy recovery cannot retry.",
                 ) from error
             raise
 
@@ -495,7 +500,9 @@ class ApplicationRuntime:
         return await self._loop.apply_runtime_settings_async(path, settings)
 
     def apply_configuration_changes(
-        self, paths: tuple[str, ...], settings: ApplicationSettings
+        self,
+        paths: tuple[str, ...],
+        settings: ApplicationSettings,
     ) -> Mapping[str, str]:
         """Apply a set of changed configuration paths from one reload transaction.
 
@@ -510,21 +517,23 @@ class ApplicationRuntime:
         if any(self._refreshes_backend(path) for path in paths):
             self._replace_backend(settings)
             statuses.update(
-                {path: "applied now" for path in paths if self._refreshes_backend(path)}
+                {path: "applied now" for path in paths if self._refreshes_backend(path)},
             )
         statuses.update(
             {
                 path: self._loop.apply_runtime_settings(path, settings)
                 for path in paths
                 if not self._refreshes_backend(path) and path != "conversation.input_mode"
-            }
+            },
         )
         if "conversation.input_mode" in paths:
             statuses["conversation.input_mode"] = self._apply_conversation_input_mode(settings)
         return statuses
 
     async def apply_configuration_changes_async(
-        self, paths: tuple[str, ...], settings: ApplicationSettings
+        self,
+        paths: tuple[str, ...],
+        settings: ApplicationSettings,
     ) -> Mapping[str, str]:
         """Apply changed settings using async model metadata when the backend changes.
 
@@ -542,7 +551,7 @@ class ApplicationRuntime:
         if any(self._refreshes_backend(path) for path in paths):
             await self._replace_backend_async(settings)
             statuses.update(
-                {path: "applied now" for path in paths if self._refreshes_backend(path)}
+                {path: "applied now" for path in paths if self._refreshes_backend(path)},
             )
         for path in paths:
             if not self._refreshes_backend(path):
@@ -620,7 +629,7 @@ class ApplicationRuntime:
         """
         if self._session_controller is not None and self._session_controller.running:
             raise RuntimeError(
-                "Wait for conversation execution to settle before closing the runtime."
+                "Wait for conversation execution to settle before closing the runtime.",
             )
         if self._closed:
             return
@@ -656,7 +665,7 @@ class ApplicationRuntime:
         """
         if self._session_controller is not None and self._session_controller.running:
             raise RuntimeError(
-                "Wait for conversation execution to settle before closing the runtime."
+                "Wait for conversation execution to settle before closing the runtime.",
             )
         if self._closed:
             return
@@ -738,14 +747,16 @@ class ApplicationRuntime:
             first = cleanup_errors[0]
             for error in cleanup_errors[1:]:
                 first.add_note(
-                    f"Additional runtime cleanup failed: {type(error).__name__}: {error}"
+                    f"Additional runtime cleanup failed: {type(error).__name__}: {error}",
                 )
             raise first
         return True
 
     @staticmethod
     async def _cleanup_async(
-        callbacks: list[Callable[[], object]], *, primary: BaseException | None = None
+        callbacks: list[Callable[[], object]],
+        *,
+        primary: BaseException | None = None,
     ) -> None:
         """Close async resources on their owner and settle sync cleanup on bounded workers."""
         cleanup_errors = []
@@ -786,13 +797,13 @@ class ApplicationRuntime:
         if cancellation is not None:
             for error in cleanup_errors:
                 cancellation.add_note(
-                    f"Runtime cleanup also failed: {type(error).__name__}: {error}"
+                    f"Runtime cleanup also failed: {type(error).__name__}: {error}",
                 )
             raise cancellation
         if cleanup_errors:
             first = cleanup_errors[0]
             for error in cleanup_errors[1:]:
                 first.add_note(
-                    f"Additional runtime cleanup failed: {type(error).__name__}: {error}"
+                    f"Additional runtime cleanup failed: {type(error).__name__}: {error}",
                 )
             raise first

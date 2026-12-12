@@ -63,7 +63,9 @@ def authorized_read(tmp_path):
 @pytest.mark.parametrize("absence_report", [False, True])
 @pytest.mark.parametrize("reissued", [False, True])
 def test_context_replay_consumes_results_once_and_allows_reissued_call_ids(
-    tmp_path, absence_report, reissued
+    tmp_path,
+    absence_report,
+    reissued,
 ):
     """A repeated result cannot erase a later write unless a new call establishes its provenance."""
     removal = ToolCall(
@@ -80,7 +82,7 @@ def test_context_replay_consumes_results_once_and_allows_reissued_call_ids(
                 "read_versions": {"$WORKSPACE_ROOT/file.txt": None},
             }
             if absence_report
-            else {"ok": True, "file_versions": {"$WORKSPACE_ROOT/file.txt": None}}
+            else {"ok": True, "file_versions": {"$WORKSPACE_ROOT/file.txt": None}},
         ),
     )
     restore = ToolCall(call_id="restore", name="write_text_file", arguments='{"content":"new"}')
@@ -92,7 +94,7 @@ def test_context_replay_consumes_results_once_and_allows_reissued_call_ids(
         ToolResult(
             call_id=restore.call_id,
             output=json.dumps(
-                {"ok": True, "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new")}}
+                {"ok": True, "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new")}},
             ),
         ),
     ]
@@ -118,7 +120,8 @@ def test_context_replay_consumes_results_once_and_allows_reissued_call_ids(
 def test_changes_outside_a_partial_read_invalidate_an_exact_edit(tmp_path):
     """A matching edit anchor cannot conceal divergence in unseen parts of its source."""
     observations = FileObservations(
-        [observed_message("anchor\nold\n", visible="anchor\n")], VirtualPath(tmp_path)
+        [observed_message("anchor\nold\n", visible="anchor\n")],
+        VirtualPath(tmp_path),
     )
     problem = observations.check(replacement(tmp_path, "anchor\nnew\n"), {"old_content": "anchor"})
 
@@ -142,7 +145,7 @@ def test_untrusted_tool_output_cannot_refresh_a_file_observation(tmp_path):
                 "content": "anchor\n",
                 "start_byte": 0,
             },
-        }
+        },
     )
     observations = FileObservations(
         [
@@ -179,7 +182,7 @@ def test_redacted_read_results_retain_source_identity_without_visible_bytes(tmp_
                             "content": "<redacted:secret>",
                             "payload_redacted": True,
                         },
-                    }
+                    },
                 ),
             ),
         ],
@@ -188,7 +191,8 @@ def test_redacted_read_results_retain_source_identity_without_visible_bytes(tmp_
     for content in ("old", "new"):
         assert (
             observations.check(
-                replacement(tmp_path, content), {"old_content": "<redacted:secret>"}
+                replacement(tmp_path, content),
+                {"old_content": "<redacted:secret>"},
             ).code
             == "filesystem.unread_file"
         )
@@ -227,7 +231,9 @@ def test_conflict_diffs_require_a_complete_matching_current_snapshot(tmp_path, c
     (tmp_path / "file.txt").write_text(current, encoding="utf-8")
     observations = FileObservations([observed_message("old")], VirtualPath(tmp_path))
     problem = observations.check(
-        replacement(tmp_path, "new"), {}, authorized_reads=authorized_read(tmp_path)
+        replacement(tmp_path, "new"),
+        {},
+        authorized_reads=authorized_read(tmp_path),
     )
     assert problem.code == "filesystem.stale_context"
     assert "diff" not in problem.metadata
@@ -250,7 +256,8 @@ def test_partial_reads_allow_visible_exact_edits_but_require_full_replacement_co
     )
     assert (
         observations.check(
-            replacement(tmp_path, text, tool="write_text_file"), {"content": "new"}
+            replacement(tmp_path, text, tool="write_text_file"),
+            {"content": "new"},
         ).code
         == "filesystem.incomplete_read"
     )
@@ -286,7 +293,8 @@ def test_empty_and_overlapping_snapshot_ranges_retain_precise_coverage(tmp_path)
     paths = VirtualPath(tmp_path)
     assert (
         FileObservations([observed_message("")], paths).check(
-            replacement(tmp_path, "", tool="write_text_file"), {"content": "created"}
+            replacement(tmp_path, "", tool="write_text_file"),
+            {"content": "created"},
         )
         is None
     )
@@ -314,7 +322,7 @@ def test_cached_continuations_keep_the_original_immutable_reference_version(tmp_
                     "content": "old",
                     "start_byte": 0,
                 },
-            }
+            },
         ),
     )
     observations = FileObservations(
@@ -356,14 +364,15 @@ def test_deduplicated_references_reuse_only_previously_delivered_snapshot_bytes(
                 "content": "",
                 "payload_start_bytes": 4,
                 "reused": True,
-            }
+            },
         )
     )
     message = Message(role="user", content="same attachment", context=(reused,))
     paths = VirtualPath(tmp_path)
     assert (
         FileObservations(
-            [observed_message("different", path="other.txt"), original, message], paths
+            [observed_message("different", path="other.txt"), original, message],
+            paths,
         ).check(replacement(tmp_path, "same"), {"old_content": "same"})
         is None
     )
@@ -379,7 +388,12 @@ def test_deduplicated_references_reuse_only_previously_delivered_snapshot_bytes(
 )
 @pytest.mark.parametrize("recovering", [False, True])
 def test_reused_references_combine_all_previously_visible_views(
-    tmp_path, visible, other_visible, other_start, complete, recovering
+    tmp_path,
+    visible,
+    other_visible,
+    other_start,
+    complete,
+    recovering,
 ):
     """Reused observations unite delivered ranges across paths without inventing omitted bytes."""
     reference = (
@@ -457,7 +471,7 @@ def test_successful_model_edits_advance_only_the_content_the_model_knows(tmp_pat
             {
                 "old_content": "old",
                 "new_content": "longer",
-            }
+            },
         ),
     )
     output = json.dumps(
@@ -468,7 +482,7 @@ def test_successful_model_edits_advance_only_the_content_the_model_knows(tmp_pat
             "file_versions": {
                 "$WORKSPACE_ROOT/file.txt": content_digest("longer\nhidden\n"),
             },
-        }
+        },
     )
     observations.observe_result(edit, output, include_reads=False)
     assert (
@@ -484,7 +498,7 @@ def test_successful_model_edits_advance_only_the_content_the_model_knows(tmp_pat
                 "ok": True,
                 "result": "written",
                 "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("entire")},
-            }
+            },
         ),
     )
     assert observations.check(replacement(tmp_path, "entire"), {"old_content": "entire"}) is None
@@ -505,7 +519,7 @@ def test_undelivered_reads_do_not_refresh_the_generating_model_view(tmp_path):
                 "content": "new",
                 "start_byte": 0,
             },
-        }
+        },
     )
     observations.observe_result(read, output, include_reads=False)
     assert observations.check(replacement(tmp_path, "new"), {}).code == "filesystem.stale_context"
@@ -537,8 +551,8 @@ def test_missing_or_redacted_reference_bytes_do_not_establish_visibility(tmp_pat
                 reference.model_copy(update={"version": None}),
                 reference.model_copy(update={"content": b"source"}),
                 reference.model_copy(update={"payload_redacted": True}),
-            )
-        }
+            ),
+        },
     )
     assert (
         FileObservations([message], VirtualPath(tmp_path))
@@ -566,7 +580,7 @@ def test_unresolvable_references_and_unknown_cached_handles_require_a_read(tmp_p
                             "content": "source",
                             "start_byte": 0,
                         },
-                    }
+                    },
                 ),
             ),
         ],
@@ -578,7 +592,9 @@ def test_unresolvable_references_and_unknown_cached_handles_require_a_read(tmp_p
 def test_an_edit_receipt_without_its_source_cannot_establish_visible_content(tmp_path):
     """A compacted or legacy edit receipt alone cannot reconstruct omitted source bytes."""
     call = ToolCall(
-        call_id="edited", name="edit_text_file", arguments='{"old_content":"a","new_content":"b"}'
+        call_id="edited",
+        name="edit_text_file",
+        arguments='{"old_content":"a","new_content":"b"}',
     )
     observations = FileObservations(
         [
@@ -592,7 +608,7 @@ def test_an_edit_receipt_without_its_source_cannot_establish_visible_content(tmp
                         "file_versions": {
                             "$WORKSPACE_ROOT/file.txt": content_digest("b"),
                         },
-                    }
+                    },
                 ),
             ),
         ],
@@ -621,7 +637,7 @@ def test_incompatible_mutation_receipts_require_a_fresh_read(tmp_path, versions,
                         "ok": True,
                         "result": "written",
                         "file_versions": versions,
-                    }
+                    },
                 ),
             ),
         ],
@@ -651,7 +667,7 @@ def test_missing_reads_refresh_existence_only_when_delivered(tmp_path, code):
                 "$WORKSPACE_ROOT/file.txt": None,
                 "$WORKSPACE_ROOT/other.txt": "ignored",
             },
-        }
+        },
     )
     observations.observe_result(call, output, include_reads=False)
     assert observations.check(creation, {"content": "new"}).code == "filesystem.stale_context"
@@ -673,7 +689,7 @@ def test_missing_reads_refresh_existence_only_when_delivered(tmp_path, code):
                     "start_byte": 0,
                     "content": "new",
                 },
-            }
+            },
         ),
     )
     assert observations.check(replacement(tmp_path, "new"), {}) is None
@@ -681,7 +697,8 @@ def test_missing_reads_refresh_existence_only_when_delivered(tmp_path, code):
 
 @pytest.mark.parametrize("prior_generation", [False, True])
 def test_deletion_receipts_preserve_generation_recovery_and_session_boundaries(
-    tmp_path, prior_generation
+    tmp_path,
+    prior_generation,
 ):
     """Only delivered absence permits recreation, including after interrupted-batch recovery."""
     paths = VirtualPath(tmp_path)
@@ -704,7 +721,7 @@ def test_deletion_receipts_preserve_generation_recovery_and_session_boundaries(
     result = ToolResult(
         call_id=rejected.call_id,
         output=json.dumps(
-            {"ok": False, "problem": problem.model_dump(), "read_versions": receipts}
+            {"ok": False, "problem": problem.model_dump(), "read_versions": receipts},
         ),
     )
     pending = ToolCall(call_id="pending", name="write_text_file", arguments="{}")
@@ -743,7 +760,7 @@ def test_deletion_receipts_preserve_generation_recovery_and_session_boundaries(
             "problem": {
                 "code": "filesystem.stale_context",
                 "metadata": {"read_versions": {"file.txt": None}},
-            }
+            },
         },
         {"problem": {"code": "filesystem.stale_context"}, "read_versions": []},
         {"problem": {"code": "filesystem.stale_context"}, "read_versions": {"file.txt": "invalid"}},
@@ -825,7 +842,7 @@ def test_successful_removals_allow_creation_and_detect_external_recreation(tmp_p
     observations.observe_result(
         write,
         json.dumps(
-            {"ok": True, "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new")}}
+            {"ok": True, "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new")}},
         ),
         include_reads=False,
     )
@@ -848,7 +865,7 @@ def test_recovery_uses_prior_generation_and_replays_completed_own_writes(tmp_pat
         ToolResult(
             call_id="write",
             output=json.dumps(
-                {"ok": True, "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new")}}
+                {"ok": True, "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new")}},
             ),
         ),
     ]
@@ -889,26 +906,30 @@ def test_recovery_prepares_only_the_preceding_generation_context(tmp_path, compl
                     {
                         "ok": True,
                         "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new secret")},
-                    }
+                    },
                 ),
-            )
+            ),
         )
     redacted = original.model_copy(
         update={
             "context": (
                 original.context[0].model_copy(
-                    update={"content": "<redacted:secret>", "payload_redacted": True}
+                    update={"content": "<redacted:secret>", "payload_redacted": True},
                 ),
-            )
-        }
+            ),
+        },
     )
     prepare = Mock(return_value=[redacted])
     observations = FileObservations.for_recovery(
-        context, VirtualPath(tmp_path), [pending], prepare_context=prepare
+        context,
+        VirtualPath(tmp_path),
+        [pending],
+        prepare_context=prepare,
     )
     prepare.assert_called_once_with(prefix)
     verdict = observations.check(
-        replacement(tmp_path, "new secret" if completed_write else "secret"), {"content": "next"}
+        replacement(tmp_path, "new secret" if completed_write else "secret"),
+        {"content": "next"},
     )
     if completed_write:
         assert verdict is None
@@ -916,7 +937,10 @@ def test_recovery_prepares_only_the_preceding_generation_context(tmp_path, compl
         assert verdict.code == "filesystem.unread_file"
     prepare.reset_mock()
     observations = FileObservations.for_recovery(
-        prefix, VirtualPath(tmp_path), [], prepare_context=prepare
+        prefix,
+        VirtualPath(tmp_path),
+        [],
+        prepare_context=prepare,
     )
     prepare.assert_called_once_with(prefix)
     assert observations.check(replacement(tmp_path, "secret"), {}).code == "filesystem.unread_file"
@@ -931,10 +955,11 @@ def test_invalid_read_receipts_do_not_authorize_cached_content(tmp_path, receipt
             "ok": True,
             "read_versions": receipts,
             "result": {"handle": "unknown", "content": "a", "start_byte": 0},
-        }
+        },
     )
     observations = FileObservations(
-        [call, ToolResult(call_id="cached", output=output)], VirtualPath(tmp_path)
+        [call, ToolResult(call_id="cached", output=output)],
+        VirtualPath(tmp_path),
     )
     assert observations.check(replacement(tmp_path, "a"), {}).code == "filesystem.unread_file"
 
@@ -980,7 +1005,7 @@ def test_cached_rereads_cannot_supply_the_source_of_a_same_batch_edit_receipt(tm
             "read_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("anchor newest")},
             "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("model newest")},
             "result": "edited",
-        }
+        },
     )
     observations = FileObservations(
         [
@@ -995,7 +1020,7 @@ def test_cached_rereads_cannot_supply_the_source_of_a_same_batch_edit_receipt(tm
                         "ok": True,
                         "read_versions": {"snapshot": None},
                         "result": {"handle": "snapshot", "content": "anchor old", "start_byte": 0},
-                    }
+                    },
                 ),
             ),
             ToolResult(call_id="edit", output=result),
@@ -1003,22 +1028,27 @@ def test_cached_rereads_cannot_supply_the_source_of_a_same_batch_edit_receipt(tm
         paths,
     )
     assert observations.check(
-        replacement(tmp_path, "model newest"), {"content": "replace"}
+        replacement(tmp_path, "model newest"),
+        {"content": "replace"},
     ).code == ("filesystem.unread_file")
     assert observations.check(
-        replacement(tmp_path, "model newest"), {"old_content": "old"}
+        replacement(tmp_path, "model newest"),
+        {"old_content": "old"},
     ).code == ("filesystem.unread_file")
 
 
 @pytest.mark.parametrize(
-    "field,value", [("name", "another_tool"), ("arguments", '{"different":true}')]
+    "field,value",
+    [("name", "another_tool"), ("arguments", '{"different":true}')],
 )
 def test_recovery_rejects_a_pending_request_that_does_not_match_history(tmp_path, field, value):
     """A matching identifier cannot substitute for the pending request's actual identity."""
     pending = ToolCall(call_id="pending", name="write_text_file", arguments="{}")
     recorded = pending.model_copy(update={field: value})
     observations = FileObservations.for_recovery(
-        [observed_message("old"), recorded], VirtualPath(tmp_path), [pending]
+        [observed_message("old"), recorded],
+        VirtualPath(tmp_path),
+        [pending],
     )
     creation = Operation(
         tool_id="write_text_file",
@@ -1039,7 +1069,9 @@ def test_recovery_refuses_pending_calls_from_different_generations(tmp_path, bou
     first = ToolCall(call_id="first", name="edit_text_file", arguments="{}")
     last = ToolCall(call_id="last", name="edit_text_file", arguments="{}")
     observations = FileObservations.for_recovery(
-        [observed_message("old"), first, boundary, last], VirtualPath(tmp_path), [first, last]
+        [observed_message("old"), first, boundary, last],
+        VirtualPath(tmp_path),
+        [first, last],
     )
     assert (
         observations.check(replacement(tmp_path, "old"), {}).metadata["regeneration_required"]
@@ -1063,11 +1095,16 @@ def test_recovery_refuses_pending_calls_from_different_generations(tmp_path, bou
     ],
 )
 def test_inconsistent_mutation_receipts_discard_visible_coverage(
-    tmp_path, original, visible, arguments, result
+    tmp_path,
+    original,
+    visible,
+    arguments,
+    result,
 ):
     """Unsupported or inconsistent reconstruction never makes guessed bytes visible."""
     observations = FileObservations(
-        [observed_message(original, visible=visible)], VirtualPath(tmp_path)
+        [observed_message(original, visible=visible)],
+        VirtualPath(tmp_path),
     )
     call = ToolCall(call_id="write", name="mutate", arguments=json.dumps(arguments))
     observations.observe_result(
@@ -1077,7 +1114,7 @@ def test_inconsistent_mutation_receipts_discard_visible_coverage(
                 "ok": True,
                 "read_versions": {"$WORKSPACE_ROOT/file.txt": content_digest(original)},
                 "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest(result)},
-            }
+            },
         ),
     )
     assert (
@@ -1098,7 +1135,7 @@ def test_inconsistent_mutation_receipts_discard_visible_coverage(
                     "start_byte": 0,
                     "content": result,
                 },
-            }
+            },
         ),
     )
     assert observations.check(replacement(tmp_path, result), {"content": "replace"}) is None
@@ -1125,7 +1162,7 @@ def test_redacted_edit_arguments_cannot_invent_visible_replacement_bytes(tmp_pat
                     "ok": True,
                     "read_versions": {"$WORKSPACE_ROOT/file.txt": content_digest(original)},
                     "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest(updated)},
-                }
+                },
             ),
         ),
     ]
@@ -1136,7 +1173,8 @@ def test_redacted_edit_arguments_cannot_invent_visible_replacement_bytes(tmp_pat
     else:
         observations = FileObservations(context, paths)
     problem = observations.check(
-        replacement(tmp_path, updated), {"old_content": "<redacted:secret>"}
+        replacement(tmp_path, updated),
+        {"old_content": "<redacted:secret>"},
     )
     assert problem is not None
     assert problem.code == "filesystem.unread_file"
@@ -1165,7 +1203,7 @@ def test_partial_mutation_receipts_preserve_utf8_ranges_and_offsets(tmp_path):
                 "ok": True,
                 "read_versions": {"$WORKSPACE_ROOT/file.txt": content_digest(original)},
                 "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest(updated)},
-            }
+            },
         ),
         include_reads=False,
     )
@@ -1192,7 +1230,7 @@ def test_recovery_does_not_replay_mutations_from_a_later_generation(tmp_path):
                     {
                         "ok": True,
                         "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new")},
-                    }
+                    },
                 ),
             ),
         ],
@@ -1212,7 +1250,9 @@ def test_recovery_refuses_ambiguous_pending_call_identifiers(tmp_path, same_argu
         first if same_arguments else first.model_copy(update={"arguments": '{"content":"new"}'})
     )
     observations = FileObservations.for_recovery(
-        [observed_message("old"), first, second], VirtualPath(tmp_path), [first, second]
+        [observed_message("old"), first, second],
+        VirtualPath(tmp_path),
+        [first, second],
     )
     problem = observations.check(replacement(tmp_path, "old"), {})
     assert problem.code == "filesystem.stale_context"
@@ -1249,10 +1289,10 @@ def test_read_ranges_must_agree_with_each_other_and_the_complete_digest(tmp_path
                                 "start_byte": offset,
                                 "size_bytes": len(source),
                             },
-                        }
+                        },
                     ),
                 ),
-            ]
+            ],
         )
     observations = FileObservations(context, VirtualPath(tmp_path))
     problem = observations.check(replacement(tmp_path, source), {"old_content": pages[0][1]})
@@ -1264,7 +1304,9 @@ def test_recovery_refuses_duplicate_recorded_calls_before_the_pending_request(tm
     duplicate = ToolCall(call_id="same", name="write_text_file", arguments='{"content":"old"}')
     pending = ToolCall(call_id="pending", name="write_text_file", arguments='{"content":"new"}')
     observations = FileObservations.for_recovery(
-        [observed_message("old"), duplicate, duplicate, pending], VirtualPath(tmp_path), [pending]
+        [observed_message("old"), duplicate, duplicate, pending],
+        VirtualPath(tmp_path),
+        [pending],
     )
     problem = observations.check(replacement(tmp_path, "old"), {})
     assert problem.code == "filesystem.stale_context"
@@ -1291,7 +1333,7 @@ def test_recovery_refuses_duplicate_or_unmatched_results(tmp_path, result_id):
                     {
                         "ok": True,
                         "file_versions": {"$WORKSPACE_ROOT/file.txt": content_digest("new")},
-                    }
+                    },
                 ),
             ),
             ToolResult(call_id=result_id, output=removal),
@@ -1318,7 +1360,8 @@ def test_a_verified_reread_restores_coverage_after_inconsistent_snapshot_bytes(t
     """Rejected bytes do not prevent a later complete verified snapshot from authorizing edits."""
     source = "abcdef"
     observations = FileObservations(
-        [observed_message(source, visible="wrong!")], VirtualPath(tmp_path)
+        [observed_message(source, visible="wrong!")],
+        VirtualPath(tmp_path),
     )
     assert observations.check(replacement(tmp_path, source), {}).code == "filesystem.unread_file"
     call = ToolCall(call_id="read", name="read_text_file", arguments="{}")
@@ -1335,7 +1378,7 @@ def test_a_verified_reread_restores_coverage_after_inconsistent_snapshot_bytes(t
                     "start_byte": 0,
                     "size_bytes": len(source),
                 },
-            }
+            },
         ),
     )
     assert observations.check(replacement(tmp_path, source), {"content": "replacement"}) is None
@@ -1344,7 +1387,9 @@ def test_a_verified_reread_restores_coverage_after_inconsistent_snapshot_bytes(t
 @pytest.mark.parametrize("opaque", [b"new", "<redacted:secret>"])
 @pytest.mark.parametrize("recovering", [False, True])
 def test_opaque_references_replace_the_identity_of_an_older_visible_revision(
-    tmp_path, opaque, recovering
+    tmp_path,
+    opaque,
+    recovering,
 ):
     """Opaque payloads retain their revision without borrowing visible bytes from an older one."""
     latest = (
@@ -1368,7 +1413,8 @@ def test_opaque_references_replace_the_identity_of_an_older_visible_revision(
 
 
 @pytest.mark.parametrize(
-    ("opaque", "fragment"), [(b"new", None), ("<redacted:secret>", None), ("# Setup\n", "setup")]
+    ("opaque", "fragment"),
+    [(b"new", None), ("<redacted:secret>", None), ("# Setup\n", "setup")],
 )
 def test_partial_references_prevent_recreating_a_deleted_file(tmp_path, opaque, fragment):
     """Opaque and section attachments retain source existence for stale-create checks."""
@@ -1380,11 +1426,12 @@ def test_partial_references_prevent_recreating_a_deleted_file(tmp_path, opaque, 
                 "content": opaque,
                 "payload_redacted": isinstance(opaque, str) and fragment is None,
                 "fragment": fragment,
-            }
+            },
         )
     )
     observations = FileObservations(
-        [Message(role="user", content="edit", context=(latest,))], VirtualPath(tmp_path)
+        [Message(role="user", content="edit", context=(latest,))],
+        VirtualPath(tmp_path),
     )
     operation = Operation(
         tool_id="write_text_file",
@@ -1400,7 +1447,8 @@ def test_section_attachment_prevents_recreation_by_resolved_source_name(tmp_path
     guide.write_text("## Setup\nSelected.\n", encoding="utf-8")
     (tmp_path / "alias.md").symlink_to(guide)
     handler = ProjectPathMentionHandler(
-        PathHolder(tmp_path), permission_manager=PermissionManager(tmp_path)
+        PathHolder(tmp_path),
+        permission_manager=PermissionManager(tmp_path),
     )
     (reference,) = handler.resolve_optional(("alias.md#setup",))
     restored = ContextReference.model_validate(reference.model_dump(mode="json"))
@@ -1422,9 +1470,10 @@ def test_opaque_reference_preserves_bytes_already_delivered_for_the_same_revisio
     """Repeated opaque metadata does not erase valid earlier coverage of the same source."""
     original = observed_message("source")
     opaque = original.context[0].model_copy(
-        update={"content": "<redacted:secret>", "payload_redacted": True}
+        update={"content": "<redacted:secret>", "payload_redacted": True},
     )
     observations = FileObservations(
-        [original, Message(role="user", content="edit", context=(opaque,))], VirtualPath(tmp_path)
+        [original, Message(role="user", content="edit", context=(opaque,))],
+        VirtualPath(tmp_path),
     )
     assert observations.check(replacement(tmp_path, "source"), {"content": "new"}) is None

@@ -29,7 +29,10 @@ _NATIVE_ENABLED = os.environ.get("LOOP_NATIVE_MACOS_TEST") == "owned-volume"
 def attachments():
     """Snapshot disk images without modifying unrelated mounted filesystems."""
     result = subprocess.run(
-        ["/usr/bin/hdiutil", "info", "-plist"], capture_output=True, check=True, timeout=10
+        ["/usr/bin/hdiutil", "info", "-plist"],
+        capture_output=True,
+        check=True,
+        timeout=10,
     )
     return {
         (
@@ -54,12 +57,13 @@ def optional_ipc_command(native_directory, native_mount_point, monkeypatch):
         value = token_hex(size)
         if size == 4:
             native_mount_point(
-                Path("/Volumes") / f"{constants.APP_DISPLAY_NAME}IPC-{os.getpid()}-{value}"
+                Path("/Volumes") / f"{constants.APP_DISPLAY_NAME}IPC-{os.getpid()}-{value}",
             )
         return value
 
     monkeypatch.setattr(
-        "loop.execution.sandbox.macos.backend.secrets", SimpleNamespace(token_hex=owned_token)
+        "loop.execution.sandbox.macos.backend.secrets",
+        SimpleNamespace(token_hex=owned_token),
     )
     before = attachments()
     service = CommandExecutionService.for_host()
@@ -84,7 +88,7 @@ def optional_ipc_command(native_directory, native_mount_point, monkeypatch):
                 json.dumps(arguments),
                 interaction=interaction,
                 instructions_manager=instructions,
-            )
+            ),
         )
 
     def call(source, **arguments):
@@ -131,7 +135,7 @@ def test_offline_and_denied_ipc_create_no_attachment(optional_ipc_command):
         "bind($s,pack_sockaddr_un($p)) or die $!; listen($s,1) or die $!; "
         "socket(my $c,PF_UNIX,SOCK_STREAM,0) or die $!; "
         "connect($c,pack_sockaddr_un($p)) or die $!; "
-        'defined accept(my $a,$s) or die $!; print "local-ok";'
+        'defined accept(my $a,$s) or die $!; print "local-ok";',
     )
     result = call(source, local_ipc=True)
     assert result["ok"], result
@@ -183,7 +187,7 @@ def test_synchronization_endpoint_is_scoped_and_retires_on_cancel(optional_ipc_c
             'print $s qq{["create","shared",1,2]\n}; '
             r'$s->flush; <$s> =~ /^\[0,"[0-9a-f]{32}"\]$/ or die "invalid create response"; '
             'open(my $f,">",$ENV{TMPDIR}."/ready") or die $!; close $f; '
-            "sleep 60;"
+            "sleep 60;",
         )
     )
     started = call(source, local_ipc=True, wait_seconds=0)
@@ -197,7 +201,7 @@ def test_synchronization_endpoint_is_scoped_and_retires_on_cancel(optional_ipc_c
         outsider = "/usr/bin/perl -MSocket -e " + shlex.quote(
             "socket(my $s,PF_UNIX,SOCK_STREAM,0) or die $!; "
             "connect($s,pack_sockaddr_un($ARGV[0])) and exit 3; "
-            "exit 0;"
+            "exit 0;",
         )
         other = call(f"{outsider} {shlex.quote(str(endpoint))}", local_ipc=True, wait_seconds=10)
         assert other["ok"] and other["result"]["exit_code"] == 0, other

@@ -74,16 +74,22 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
     settings = settings.model_copy(
         update={
             "app": settings.app.model_copy(
-                update={"temperature": 0.2, "reasoning_effort": "medium"}
+                update={"temperature": 0.2, "reasoning_effort": "medium"},
             ),
-        }
+        },
     )
     configuration = Mock()
     repository = Mock()
     interaction = Mock()
 
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, configuration, repository, interaction
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        configuration,
+        repository,
+        interaction,
     )
 
     active_loop = dependencies["Loop"].create_default.return_value
@@ -155,7 +161,7 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
         [
             call("application.stopping", severity="info", reason="interrupted"),
             call("application.stopped", severity="info", component="main"),
-        ]
+        ],
     )
     dependencies["set_telemetry"].assert_called_with(None)
 
@@ -169,7 +175,13 @@ def test_trusted_persistent_yolo_is_announced_before_runtime_use(dependencies, a
     interaction = Mock()
 
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, configuration, Mock(), interaction
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        configuration,
+        Mock(),
+        interaction,
     )
 
     assert dependencies["PermissionManager"].call_args.kwargs["yolo"] is True
@@ -184,7 +196,13 @@ def test_managed_yolo_suppression_is_announced_at_startup(dependencies, assemble
     dependencies["PermissionManager"].return_value.yolo = False
     interaction = Mock()
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, Mock(), Mock(), interaction
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        interaction,
     )
     assert "saved YOLO setting is inactive" in interaction.warning.call_args.args[0]
     runtime.close()
@@ -198,7 +216,13 @@ def test_policy_recovery_stops_runtime_before_model_composition(dependencies, as
 
     with pytest.raises(PermissionNamespaceError, match="Restore the policy"):
         ApplicationRuntime.create(
-            workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+            workspace,
+            paths,
+            workspace_paths,
+            settings,
+            Mock(),
+            Mock(),
+            Mock(),
         )
 
     dependencies["Loop"].create_default.assert_not_called()
@@ -206,7 +230,9 @@ def test_policy_recovery_stops_runtime_before_model_composition(dependencies, as
 
 
 def test_async_runtime_registers_and_binds_the_session_command_provider(
-    dependencies, assembled, monkeypatch
+    dependencies,
+    assembled,
+    monkeypatch,
 ):
     """Async runtimes share the loop command manager with the registered controller."""
     workspace, paths, workspace_paths, settings = assembled
@@ -216,7 +242,13 @@ def test_async_runtime_registers_and_binds_the_session_command_provider(
     monkeypatch.setattr(runtime_module, "SessionController", controller_class)
 
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, Mock(), Mock(), interaction
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        interaction,
     )
 
     active_loop = dependencies["Loop"].create_default.return_value
@@ -225,7 +257,8 @@ def test_async_runtime_registers_and_binds_the_session_command_provider(
         input_mode=settings.conversation.input_mode,
     )
     assert isinstance(
-        active_loop.register_command_provider.call_args_list[0].args[0], ConversationCommands
+        active_loop.register_command_provider.call_args_list[0].args[0],
+        ConversationCommands,
     )
     assert isinstance(
         active_loop.register_command_provider.call_args_list[1].args[0],
@@ -279,7 +312,13 @@ def test_create_requires_identity_and_skips_environment_model_callback(dependenc
     configuration.source_for.return_value = "environment"
 
     ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, configuration, repository, Mock()
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        configuration,
+        repository,
+        Mock(),
     )
     assert dependencies["Loop"].create_default.call_args.kwargs["on_model_select"] is None
 
@@ -300,11 +339,19 @@ def test_create_accepts_execution_service_without_close_hook(dependencies, assem
     workspace, paths, workspace_paths, settings = assembled
     service = object()
     monkeypatch.setattr(
-        runtime_module, "CommandExecutionService", Mock(for_host=Mock(return_value=service))
+        runtime_module,
+        "CommandExecutionService",
+        Mock(for_host=Mock(return_value=service)),
     )
 
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
     )
 
     assert (
@@ -354,7 +401,7 @@ def test_apply_configuration_async_uses_async_loop_and_backend_paths(dependencie
 
     active_loop.apply_runtime_settings_async.assert_awaited_once_with("app.model", settings)
     active_loop.replace_backend_async.assert_awaited_once_with(
-        dependencies["OpenAIBackend"].return_value
+        dependencies["OpenAIBackend"].return_value,
     )
     active_loop.replace_backend.assert_not_called()
 
@@ -370,7 +417,8 @@ def test_apply_configuration_changes_async_batches_backend_and_model_updates(dep
     async def dispatch():
         """Apply mixed, scalar-only, and empty reload change sets."""
         mixed = await runtime.apply_configuration_changes_async(
-            ("backend.default_model", "app.model", "telemetry.batch_size"), settings
+            ("backend.default_model", "app.model", "telemetry.batch_size"),
+            settings,
         )
         scalar = await runtime.apply_configuration_changes_async(("app.debug",), settings)
         empty = await runtime.apply_configuration_changes_async((), settings)
@@ -400,7 +448,8 @@ def test_apply_configuration_changes_replaces_the_backend_once(dependencies):
     runtime = ApplicationRuntime(active_loop, Mock(), 2.0)
 
     statuses = runtime.apply_configuration_changes(
-        ("backend.base_url", "backend.default_model", "app.debug"), ApplicationSettings()
+        ("backend.base_url", "backend.default_model", "app.debug"),
+        ApplicationSettings(),
     )
 
     assert statuses == {
@@ -448,16 +497,18 @@ def test_conversation_input_mode_without_controller_is_saved_until_restart():
         "saved; restart required"
     )
     assert runtime.apply_configuration_changes(("conversation.input_mode",), settings) == {
-        "conversation.input_mode": "saved; restart required"
+        "conversation.input_mode": "saved; restart required",
     }
     assert asyncio.run(
-        runtime.apply_configuration_changes_async(("conversation.input_mode",), settings)
+        runtime.apply_configuration_changes_async(("conversation.input_mode",), settings),
     ) == {"conversation.input_mode": "saved; restart required"}
 
 
 @pytest.mark.parametrize("after_telemetry", [False, True])
 def test_create_closes_only_successfully_created_telemetry(
-    dependencies, assembled, after_telemetry
+    dependencies,
+    assembled,
+    after_telemetry,
 ):
     """Failed composition closes telemetry only after telemetry construction succeeded."""
     workspace, paths, workspace_paths, settings = assembled
@@ -469,12 +520,18 @@ def test_create_closes_only_successfully_created_telemetry(
 
     with pytest.raises(RuntimeError, match="composition failed"):
         ApplicationRuntime.create(
-            workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+            workspace,
+            paths,
+            workspace_paths,
+            settings,
+            Mock(),
+            Mock(),
+            Mock(),
         )
 
     if after_telemetry:
         dependencies["Telemetry"].return_value.close.assert_called_once_with(
-            timeout=settings.telemetry.shutdown_timeout
+            timeout=settings.telemetry.shutdown_timeout,
         )
     else:
         dependencies["Telemetry"].return_value.close.assert_not_called()
@@ -499,7 +556,13 @@ def test_failed_create_without_logging_or_telemetry_owners_is_safe(dependencies,
 
     with pytest.raises(RuntimeError, match="failed"):
         ApplicationRuntime.create(
-            workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+            workspace,
+            paths,
+            workspace_paths,
+            settings,
+            Mock(),
+            Mock(),
+            Mock(),
         )
 
 
@@ -511,7 +574,13 @@ def test_backend_failure_rolls_back_only_owned_logging(dependencies, assembled):
 
     with pytest.raises(RuntimeError, match="backend failed"):
         ApplicationRuntime.create(
-            workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+            workspace,
+            paths,
+            workspace_paths,
+            settings,
+            Mock(),
+            Mock(),
+            Mock(),
         )
 
     handler.close.assert_called_once_with()
@@ -537,7 +606,13 @@ def test_backend_failure_restores_owned_root_logging_state(dependencies, assembl
     try:
         with pytest.raises(RuntimeError, match="backend failed"):
             ApplicationRuntime.create(
-                workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+                workspace,
+                paths,
+                workspace_paths,
+                settings,
+                Mock(),
+                Mock(),
+                Mock(),
             )
 
         assert handler not in root.handlers
@@ -556,12 +631,18 @@ def test_command_failure_closes_all_acquired_resources(dependencies, assembled):
 
     with pytest.raises(RuntimeError, match="commands failed"):
         ApplicationRuntime.create(
-            workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+            workspace,
+            paths,
+            workspace_paths,
+            settings,
+            Mock(),
+            Mock(),
+            Mock(),
         )
 
     dependencies["SQLiteSessionStore"].return_value.close.assert_called_once_with()
     dependencies["Telemetry"].return_value.close.assert_called_once_with(
-        timeout=settings.telemetry.shutdown_timeout
+        timeout=settings.telemetry.shutdown_timeout,
     )
     dependencies["OpenAIBackend"].return_value.close.assert_called_once_with()
     dependencies["configure_operational_logging"].return_value.close.assert_called_once_with()
@@ -578,7 +659,13 @@ def test_late_startup_failure_unpublishes_before_rollback(dependencies, assemble
 
     with pytest.raises(RuntimeError, match="start event failed"):
         ApplicationRuntime.create(
-            workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+            workspace,
+            paths,
+            workspace_paths,
+            settings,
+            Mock(),
+            Mock(),
+            Mock(),
         )
 
     assert dependencies["set_telemetry"].call_args_list == [
@@ -586,7 +673,7 @@ def test_late_startup_failure_unpublishes_before_rollback(dependencies, assemble
         call(prior),
     ]
     dependencies["Telemetry"].return_value.close.assert_called_once_with(
-        timeout=settings.telemetry.shutdown_timeout
+        timeout=settings.telemetry.shutdown_timeout,
     )
 
 
@@ -598,14 +685,26 @@ def test_runtime_restores_prior_telemetry_owner(dependencies, assembled):
     dependencies["set_telemetry"](prior)
 
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
     )
     runtime.close()
     assert dependencies["get_telemetry"]() is prior
 
     dependencies["set_telemetry"](prior)
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
     )
     dependencies["set_telemetry"](later)
     runtime.close()
@@ -622,7 +721,13 @@ def test_publication_follows_complete_command_registration(dependencies, assembl
     dependencies["set_telemetry"].side_effect = lambda value: events.append(("publish", value))
 
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
     )
 
     assert [name for name, _value in events] == ["register"] * 4 + ["publish"]
@@ -832,7 +937,7 @@ def test_async_close_settles_cleanup_after_cancellation():
             await closing
         assert settled.is_set()
         assert raised.value.__notes__ == [
-            "Runtime cleanup also failed: OSError: resource failed after cancellation"
+            "Runtime cleanup also failed: OSError: resource failed after cancellation",
         ]
 
     asyncio.run(scenario())
@@ -844,14 +949,17 @@ def test_async_close_tries_remaining_resources_after_cleanup_failure():
     first = Mock(side_effect=OSError("first close failed"))
     second = Mock(side_effect=RuntimeError("second close failed"))
     runtime = ApplicationRuntime(
-        Mock(), Mock(), 1.0, cleanup_callbacks=[synchronous, second, first]
+        Mock(),
+        Mock(),
+        1.0,
+        cleanup_callbacks=[synchronous, second, first],
     )
 
     with pytest.raises(OSError, match="first close failed") as raised:
         asyncio.run(runtime.close_async())
 
     assert raised.value.__notes__ == [
-        "Additional runtime cleanup failed: RuntimeError: second close failed"
+        "Additional runtime cleanup failed: RuntimeError: second close failed",
     ]
     first.assert_called_once_with()
     second.assert_called_once_with()
@@ -887,7 +995,10 @@ def test_async_close_preserves_shutdown_event_failure_during_cleanup(dependencie
         """Cancel async shutdown and preserve its original telemetry failure."""
         started, release = asyncio.Event(), asyncio.Event()
         runtime = ApplicationRuntime(
-            Mock(), Mock(), 1.0, cleanup_callbacks=[Resource(started, release).close]
+            Mock(),
+            Mock(),
+            1.0,
+            cleanup_callbacks=[Resource(started, release).close],
         )
         closing = asyncio.create_task(runtime.close_async())
         await started.wait()
@@ -963,17 +1074,24 @@ def test_runtime_accepts_resources_without_close_contract(dependencies, assemble
     dependencies["SQLiteSessionStore"].return_value = object()
 
     runtime = ApplicationRuntime.create(
-        workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
     )
     runtime.close()
 
     dependencies["Telemetry"].return_value.close.assert_called_once_with(
-        timeout=settings.telemetry.shutdown_timeout
+        timeout=settings.telemetry.shutdown_timeout,
     )
 
 
 def test_rollback_reports_incomplete_cleanup_without_losing_the_primary_error(
-    dependencies, assembled
+    dependencies,
+    assembled,
 ):
     """An incomplete rollback prevents another runtime from being composed."""
     workspace, paths, workspace_paths, settings = assembled
@@ -982,12 +1100,18 @@ def test_rollback_reports_incomplete_cleanup_without_losing_the_primary_error(
 
     with pytest.raises(RuntimeError, match="Runtime rollback failed") as raised:
         ApplicationRuntime.create(
-            workspace, paths, workspace_paths, settings, Mock(), Mock(), Mock()
+            workspace,
+            paths,
+            workspace_paths,
+            settings,
+            Mock(),
+            Mock(),
+            Mock(),
         )
 
     assert str(raised.value.__cause__) == "startup failed"
     assert raised.value.__cause__.__notes__ == [
-        "Runtime rollback also failed: OSError: close failed"
+        "Runtime rollback also failed: OSError: close failed",
     ]
 
 
@@ -1072,7 +1196,11 @@ def test_runtime_refuses_to_close_services_while_execution_is_active():
     controller = Mock(running=True)
     resource = Mock()
     runtime = ApplicationRuntime(
-        Mock(), Mock(), 1, cleanup_callbacks=[resource], session_controller=controller
+        Mock(),
+        Mock(),
+        1,
+        cleanup_callbacks=[resource],
+        session_controller=controller,
     )
 
     with pytest.raises(RuntimeError, match="settle before closing"):
@@ -1090,7 +1218,11 @@ def test_sync_runtime_keeps_its_native_path_when_a_controller_is_bound():
     loop = Mock()
     controller = Mock(running=False)
     runtime = ApplicationRuntime(
-        loop, Mock(), 1, cleanup_callbacks=[], session_controller=controller
+        loop,
+        Mock(),
+        1,
+        cleanup_callbacks=[],
+        session_controller=controller,
     )
 
     runtime.run()
@@ -1113,8 +1245,14 @@ def test_startup_recovery_passes_explicit_defaults_choice(assembled, monkeypatch
     monkeypatch.setattr(ApplicationRuntime, "create", create)
     result = asyncio.run(
         ApplicationRuntime.create_interactively_async(
-            workspace, paths, workspace_paths, settings, Mock(), Mock(), interaction
-        )
+            workspace,
+            paths,
+            workspace_paths,
+            settings,
+            Mock(),
+            Mock(),
+            interaction,
+        ),
     )
     assert result is runtime
     assert create.call_args.kwargs["recovery_defaults"] == {path: choice}
@@ -1128,7 +1266,9 @@ def test_startup_recovery_passes_explicit_defaults_choice(assembled, monkeypatch
 
 @pytest.mark.parametrize("original_exists", [False, True])
 def test_create_saves_only_explicitly_selected_recovery_reset(
-    dependencies, assembled, original_exists
+    dependencies,
+    assembled,
+    original_exists,
 ):
     """An explicit reset persists defaults while a temporary user override remains in memory."""
     workspace, paths, workspace_paths, settings = assembled
@@ -1167,7 +1307,7 @@ def test_create_reports_failed_recovery_save_as_another_recovery_choice(dependen
     """A failed archive/reset returns to policy recovery instead of an unhandled I/O exit."""
     workspace, paths, workspace_paths, settings = assembled
     dependencies["PermissionManager"].return_value.save_recovery_defaults.side_effect = OSError(
-        "fixture full disk"
+        "fixture full disk",
     )
     with pytest.raises(PermissionNamespaceError, match="choose temporary defaults"):
         ApplicationRuntime.create(
@@ -1190,7 +1330,7 @@ def test_mixed_reload_refreshes_the_client_and_defers_the_file_projection(depend
     saved = ApplicationSettings.model_validate(
         {
             "backend": {"file_input_mode": "native", "request_timeout_seconds": 3},
-        }
+        },
     )
     statuses = runtime.apply_configuration_changes(
         ("backend.file_input_mode", "backend.request_timeout_seconds"),

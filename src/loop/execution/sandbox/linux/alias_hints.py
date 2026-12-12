@@ -102,7 +102,7 @@ class LinkWitness(NamedTuple):
                     details.st_ctime_ns,
                 ):
                     return False
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return False
         return True
 
@@ -184,7 +184,7 @@ class AliasDirectoryHints:
                 os.close(descriptor)
             if len(data) <= _MAX_BYTES:
                 return json.loads(data)
-        except (OSError, ValueError, TypeError, RecursionError):
+        except OSError, ValueError, TypeError, RecursionError:
             pass
         return None
 
@@ -234,7 +234,10 @@ class AliasDirectoryHints:
                 return None
             topology = tuple((name, tuple(state)) for name, state in rows)
             witness = LinkWitness(
-                Path(value[1]), (device, inode, count, changed), value[3], topology
+                Path(value[1]),
+                (device, inode, count, changed),
+                value[3],
+                topology,
             )
             if witness.fresh:
                 return witness
@@ -325,6 +328,6 @@ def review_scope(request: SandboxRequest) -> str:
                 request.protected_instruction_names,
                 request.git_create,
                 workspace / constants.GIT_DIRECTORY in request.write_roots,
-            )
-        )
+            ),
+        ),
     )

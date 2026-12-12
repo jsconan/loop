@@ -96,7 +96,8 @@ def test_worker_seals_before_fork_and_closes_payload_descriptor(worker, failure)
 
 
 @pytest.mark.parametrize(
-    "direction", ["client", "upstream", "idle", "connect_error", "relay_error", "ack_error"]
+    "direction",
+    ["client", "upstream", "idle", "connect_error", "relay_error", "ack_error"],
 )
 def test_worker_relays_only_to_fixed_private_port_and_releases_handoff(worker, direction):
     """Close-on-exec is valid; accepted bytes never select the worker's upstream destination."""

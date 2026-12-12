@@ -212,9 +212,9 @@ def test_native_root_policy_is_authoritative_for_yolo_and_host(tmp_path):
                         "command": "printf managed-deny",
                         "cwd": str(tmp_path),
                         "egress_origins": ["http://11.0.0.2:18080"],
-                    }
+                    },
                 ),
-            )
+            ),
         )
         assert not result["ok"], result
         assert result["problem"]["code"] == "tool.denied"
@@ -227,12 +227,12 @@ def test_native_root_policy_is_authoritative_for_yolo_and_host(tmp_path):
                         + shlex.quote(
                             "import errno,socket; "
                             "exec('try:\\n socket.socket()\\nexcept OSError as error:\\n "
-                            "print(error.errno)')"
+                            "print(error.errno)')",
                         ),
                         "cwd": str(tmp_path),
-                    }
+                    },
                 ),
-            )
+            ),
         )
         assert local["ok"], local
         assert local["result"]["stdout"]["content"] == "1\n"

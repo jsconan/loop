@@ -274,7 +274,7 @@ def parse_command_line(command: str) -> tuple[str, ...]:  # pylint: disable=too-
         elif character in _SHELL_SYNTAX:
             raise ValueError(
                 "Command contains unquoted shell syntax; quote or escape it when it is literal "
-                "argument data."
+                "argument data.",
             )
         else:
             characters.append(character)
@@ -346,7 +346,7 @@ def read_bounded_stream(
         )
         decoder = (
             codecs.getincrementaldecoder(stream.encoding or "utf-8")(
-                errors=stream.errors or "replace"
+                errors=stream.errors or "replace",
             )
             if callable(read_available)
             else None
@@ -719,7 +719,7 @@ def supervise_process(
                 thread_factory(
                     target=lambda index=i: drain(index),
                     daemon=True,
-                )
+                ),
             )
         for thread in readers:
             try:

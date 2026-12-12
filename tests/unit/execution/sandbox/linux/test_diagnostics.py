@@ -63,7 +63,9 @@ def observation(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(diagnostics.time, "monotonic", lambda: 10)
     monkeypatch.setattr(
-        diagnostics.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/journalctl"
+        diagnostics.shutil,
+        "which",
+        lambda *_args, **_kwargs: "/usr/bin/journalctl",
     )
     monkeypatch.setattr(
         diagnostics,
@@ -217,7 +219,8 @@ def test_rejects_or_sanitizes_ambiguous_kernel_fields(observation, before, after
 
 
 @pytest.mark.parametrize(
-    "line", [b"bad json\n", b"[]\n", b'{"_TRANSPORT":"kernel","_TRANSPORT":"kernel"}\n']
+    "line",
+    [b"bad json\n", b"[]\n", b'{"_TRANSPORT":"kernel","_TRANSPORT":"kernel"}\n'],
 )
 def test_rejects_invalid_journal_envelopes(observation, line):
     """Malformed or duplicate-field input cannot spoof a kernel observation."""
@@ -229,7 +232,8 @@ def test_unrelated_and_oversized_events_do_not_cross_attempts(observation):
     event = dict(observation.event)
     event["MESSAGE"] = event["MESSAGE"].replace(observation.group_name, "other")
     event["MESSAGE"] = event["MESSAGE"].replace(
-        hashlib.sha256(observation.group_name.encode()).hexdigest()[:48], "c" * 48
+        hashlib.sha256(observation.group_name.encode()).hexdigest()[:48],
+        "c" * 48,
     )
     lines = b"x" * 65537 + b"\n" + json.dumps(event).encode() + b"\n"
     assert run_observer(observation, lines) == ("", "unknown")
@@ -377,7 +381,7 @@ def test_journal_discovery_uses_protected_nonstandard_host_paths(observation, mo
     which = Mock(
         side_effect=lambda _name, path: (
             f"{path}/journalctl" if path in {"/home/user/bin", "/opt/system/bin"} else None
-        )
+        ),
     )
     monkeypatch.setattr(diagnostics.shutil, "which", which)
     protected = SimpleNamespace(open_verified=lambda: nullcontext(9))
@@ -413,7 +417,7 @@ def test_script_journal_reader_is_skipped_for_protected_elf(observation, monkeyp
         diagnostics,
         "bind_host_file",
         lambda path: SimpleNamespace(
-            open_verified=lambda: nullcontext(11 if str(path).startswith("/usr/") else 9)
+            open_verified=lambda: nullcontext(11 if str(path).startswith("/usr/") else 9),
         ),
     )
     observation.os.pread = lambda fd, _size, _offset: b"#!/u" if fd == 11 else b"\x7fELF"
@@ -478,7 +482,8 @@ def test_deduplicates_and_bounds_multiple_candidates(observation):
     for index in range(6):
         event = dict(observation.event)
         event["MESSAGE"] = event["MESSAGE"].replace(
-            "/outside/file", f"/outside/{index}" + "x" * 490
+            "/outside/file",
+            f"/outside/{index}" + "x" * 490,
         )
         lines.append(json.dumps(event).encode() + b"\n")
     lines.append(lines[-1])

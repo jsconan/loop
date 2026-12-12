@@ -264,7 +264,7 @@ class InstructionsManager:
                         section.content
                         for section in pinned.sections
                         if section.kind in {"agent_identity", "agent_instructions"}
-                    )
+                    ),
                 )
             )
             self._agent_bytes = self._encoded_size(prefix or "")
@@ -284,7 +284,8 @@ class InstructionsManager:
                 self._generation += 1
 
     def command_skill_snapshot(
-        self, expected: tuple[tuple[str, Path], ...]
+        self,
+        expected: tuple[tuple[str, Path], ...],
     ) -> tuple[tuple[str, Path, str], ...] | None:
         """Capture active skill identities for a prospective command.
 
@@ -474,7 +475,8 @@ class InstructionsManager:
         return result
 
     def reactivate_skills(
-        self, identities: Iterable[tuple[str, str]]
+        self,
+        identities: Iterable[tuple[str, str]],
     ) -> list[SkillActivationResult]:
         """Reactivate skills that still match their persisted identities.
 
@@ -612,7 +614,7 @@ class InstructionsManager:
                     self._refresh_changes,
                 ) = state
                 raise InstructionBudgetExceededError(
-                    "Prepared instructions exceed the configured instruction limit."
+                    "Prepared instructions exceed the configured instruction limit.",
                 )
             return snapshot
 
@@ -751,7 +753,7 @@ class InstructionsManager:
             snapshot = self._snapshot(agent, recovery, pinned)
             if self._encoded_size(snapshot.content_with_suffix) > self._max_bytes:
                 raise InstructionBudgetExceededError(
-                    "Prepared instructions exceed the configured instruction limit."
+                    "Prepared instructions exceed the configured instruction limit.",
                 )
             return snapshot
 
@@ -793,7 +795,7 @@ class InstructionsManager:
             priority_catalog = None
             if self._skill_catalog_priorities:
                 preferred = self._skill_manager.catalog(
-                    preferred_names=self._skill_catalog_priorities
+                    preferred_names=self._skill_catalog_priorities,
                 )
                 if preferred != self._skill_manager.catalog():
                     priority_catalog = preferred
@@ -1082,16 +1084,16 @@ class InstructionsManager:
 
             for skill in skill_manager.activated_skills:
                 instructions = self._render_sections(
-                    self._instruction_sections(loaded=loaded, skills=skill_manager)
+                    self._instruction_sections(loaded=loaded, skills=skill_manager),
                 )
                 if self._with_agent_size(instructions) > self._max_bytes:
                     skill_manager.deactivate(skill.name)
                     diagnostics.append(
-                        f"Deactivated '{skill.name}' during refresh: instruction budget exceeded."
+                        f"Deactivated '{skill.name}' during refresh: instruction budget exceeded.",
                     )
 
             instructions = self._render_sections(
-                self._instruction_sections(loaded=loaded, skills=skill_manager)
+                self._instruction_sections(loaded=loaded, skills=skill_manager),
             )
 
             self._check_bound_budget(instructions)
@@ -1147,7 +1149,7 @@ class InstructionsManager:
         """Refuse to publish sources that exceed a bound agent's instruction budget."""
         if self._agent_bytes and self._with_agent_size(instructions) > self._max_bytes:
             raise InstructionBudgetExceededError(
-                "Prepared instructions exceed the configured instruction limit."
+                "Prepared instructions exceed the configured instruction limit.",
             )
 
     @contextmanager
@@ -1205,9 +1207,11 @@ class InstructionsManager:
                 (
                     InstructionSection("agent_identity", agent.identity.render(), "agent"),
                     InstructionSection(
-                        "agent_instructions", agent.render(), agent.instructions.source
+                        "agent_instructions",
+                        agent.render(),
+                        agent.instructions.source,
                     ),
-                )
+                ),
             )
         sections.extend(
             self._file_section("agents", source.path, source.content)
@@ -1219,8 +1223,10 @@ class InstructionsManager:
         if self._runtime_environment is not None:
             sections.append(
                 InstructionSection(
-                    "runtime_environment", self._runtime_environment.render(), "runtime"
-                )
+                    "runtime_environment",
+                    self._runtime_environment.render(),
+                    "runtime",
+                ),
             )
         if catalog := skills.catalog():
             sections.append(InstructionSection("skill_catalog", catalog, "skill_discovery"))
@@ -1231,7 +1237,12 @@ class InstructionsManager:
         return tuple(sections)
 
     def _file_section(
-        self, kind: str, path: Path, content: str, *, name: str | None = None
+        self,
+        kind: str,
+        path: Path,
+        content: str,
+        *,
+        name: str | None = None,
     ) -> InstructionSection:
         """Capture raw source provenance and render an allowed virtual base for links."""
         relative = None
@@ -1291,7 +1302,7 @@ class InstructionsManager:
                 stat = path.stat()
                 digest = sha256_digest(path.read_bytes()) if path.is_file() else None
                 fingerprints.append(
-                    (str(path.resolve()), stat.st_ino, stat.st_mtime_ns, stat.st_size, digest)
+                    (str(path.resolve()), stat.st_ino, stat.st_mtime_ns, stat.st_size, digest),
                 )
             except FileNotFoundError:
                 fingerprints.append((str(path.resolve()), None))
@@ -1299,7 +1310,8 @@ class InstructionsManager:
             str(working_directory),
             *fingerprints,
             SkillManager.discovery_signature(
-                working_directory, workspace_root=self._workspace_root
+                working_directory,
+                workspace_root=self._workspace_root,
             ),
         )
 

@@ -14,7 +14,7 @@ def test_paths_discover_independent_absolute_environment_overrides(tmp_path: Pat
             "LOOP_CONFIG_HOME": str(tmp_path / "config"),
             "LOOP_DATA_HOME": str(tmp_path / "data"),
             "LOOP_STATE_HOME": str(tmp_path / "state"),
-        }
+        },
     )
 
     assert paths == ApplicationPaths(tmp_path / "config", tmp_path / "data", tmp_path / "state")

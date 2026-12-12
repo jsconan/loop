@@ -158,7 +158,7 @@ def test_live_monitor_ranks_tagged_denials_after_incidental_event(
             record(
                 tag,
                 eventMessage=f"Sandbox: cat deny(1) file-read-data {target}\n{tag}",
-            )
+            ),
         )
         process.send(
             record(
@@ -167,7 +167,7 @@ def test_live_monitor_ranks_tagged_denials_after_incidental_event(
                     "Sandbox: sh deny(1) file-read-data "
                     f"/Library/Preferences/Logging/missing\n{tag}"
                 ),
-            )
+            ),
         )
         assert_denial(monitor, tag, "file-read-data")
         assert str(target) in (monitor.denial(tag, 101) or "")
@@ -188,13 +188,14 @@ def test_live_monitor_retains_distinct_candidates_for_the_exact_attempt(monkeypa
         monitor.register(tag)
         process.send(record(tag, eventMessage=f"{first}\n{tag}"))
         process.send(
-            record(other, eventMessage=f"Sandbox: cat deny(1) file-read-data /other\n{other}")
+            record(other, eventMessage=f"Sandbox: cat deny(1) file-read-data /other\n{other}"),
         )
         process.send(record(tag, eventMessage=f"{second}\n{tag}"))
         process.send(
             record(
-                tag, eventMessage=f"Sandbox: cat(3) deny(1) file-read-data /outside/secret\n{tag}"
-            )
+                tag,
+                eventMessage=f"Sandbox: cat(3) deny(1) file-read-data /outside/secret\n{tag}",
+            ),
         )
         combined = monitor.denial(tag, 101, all_records=True) or ""
         candidates, _ = macos.MacOSSeatbeltBackend().classify_denial_candidates(combined)
@@ -219,7 +220,7 @@ def test_live_monitor_bounds_the_number_of_candidates(monkeypatch):
                 record(
                     tag,
                     eventMessage=f"Sandbox: cat deny(1) file-read-data /outside/{number}\n{tag}",
-                )
+                ),
             )
         combined = monitor.denial(tag, 101, all_records=True) or ""
         candidates, _ = macos.MacOSSeatbeltBackend().classify_denial_candidates(combined)
@@ -251,7 +252,7 @@ def test_live_monitor_retains_runtime_service_denial_through_later_noise(monkeyp
         process.send(record(tag, eventMessage=f"Sandbox: app deny(1) {operation} /one\n{tag}"))
         for number in range(40):
             process.send(
-                record(tag, eventMessage=f"Sandbox: app deny(1) file-read-data /{number}\n{tag}")
+                record(tag, eventMessage=f"Sandbox: app deny(1) file-read-data /{number}\n{tag}"),
             )
         fingerprints = monitor.fingerprints(tag)
         assert len(fingerprints) == 32
@@ -260,7 +261,7 @@ def test_live_monitor_retains_runtime_service_denial_through_later_noise(monkeyp
         assert operation in (monitor.denial(tag, 101, all_records=True) or "")
         for number in range(32):
             process.send(
-                record(tag, eventMessage=f"Sandbox: app deny(1) {operation} /{number}\n{tag}")
+                record(tag, eventMessage=f"Sandbox: app deny(1) {operation} /{number}\n{tag}"),
             )
         process.send(record(tag, eventMessage=f"Sandbox: app deny(1) file-read-data /noise\n{tag}"))
         assert ("file-read-data", "/noise") not in monitor.fingerprints(tag)
@@ -278,10 +279,16 @@ def test_live_monitor_orders_startup_matches_after_other_observations(monkeypatc
     try:
         monitor.register(tag)
         process.send(
-            record(tag, eventMessage=f"Sandbox: tool deny(1) file-read-data /outside/secret\n{tag}")
+            record(
+                tag,
+                eventMessage=f"Sandbox: tool deny(1) file-read-data /outside/secret\n{tag}",
+            ),
         )
         process.send(
-            record(tag, eventMessage=f"Sandbox: tool deny(1) network-outbound /system/noise\n{tag}")
+            record(
+                tag,
+                eventMessage=f"Sandbox: tool deny(1) network-outbound /system/noise\n{tag}",
+            ),
         )
         combined = monitor.denial(tag, 101, all_records=True, startup_denials=baseline) or ""
         candidates, _ = macos.MacOSSeatbeltBackend().classify_denial_candidates(combined)
@@ -304,7 +311,7 @@ def test_live_monitor_respects_encoded_result_budget(monkeypatch):
         monitor.register(tag)
         for path in ("/outside/small", f"/outside/{resource}/first", f"/outside/{resource}/second"):
             process.send(
-                record(tag, eventMessage=f"Sandbox: cat deny(1) file-read-data {path}\n{tag}")
+                record(tag, eventMessage=f"Sandbox: cat deny(1) file-read-data {path}\n{tag}"),
             )
         combined = monitor.denial(tag, 101, all_records=True) or ""
         candidates, _ = macos.MacOSSeatbeltBackend().classify_denial_candidates(combined)

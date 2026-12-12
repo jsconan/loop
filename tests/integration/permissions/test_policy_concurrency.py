@@ -71,7 +71,9 @@ def test_workspace_command_approvals_do_not_stale_another_workspace(tmp_path):
             cleanup.callback(manager.close)
             backend = Mock()
             backend.run.return_value = CommandProcessResult(
-                SandboxOutcome.COMPLETED, exit_code=0, stdout=name
+                SandboxOutcome.COMPLETED,
+                exit_code=0,
+                stdout=name,
             )
             registry = ToolRegistry(
                 BUILTIN_TOOLS,
@@ -94,7 +96,7 @@ def test_workspace_command_approvals_do_not_stale_another_workspace(tmp_path):
                     "run_command",
                     json.dumps({"command": "printf verified", "wait_seconds": 5}),
                     interaction=interaction,
-                )
+                ),
             )
 
         async def approve_first(*_args, **_kwargs):
@@ -113,7 +115,7 @@ def test_workspace_command_approvals_do_not_stale_another_workspace(tmp_path):
                     "list_folder",
                     json.dumps({"path": str(tmp_path / "first")}),
                     interaction=first_input,
-                )
+                ),
             )
             assert listing["ok"], listing
 
@@ -592,7 +594,8 @@ manager.close()
 
 
 @pytest.mark.parametrize(
-    "interruption", ["before_archive", "after_archive", "crash", "published", "marker_remove"]
+    "interruption",
+    ["before_archive", "after_archive", "crash", "published", "marker_remove"],
 )
 def test_policy_reset_interruption_preserves_recoverable_state(tmp_path, interruption):
     """Reset failures and process exits cannot silently discard the prior policy."""
@@ -698,7 +701,12 @@ finally:
     ],
 )
 def test_namespaced_reset_process_death_keeps_policy_or_requires_recovery(
-    tmp_path, scope, phase, exit_code, pending, published
+    tmp_path,
+    scope,
+    phase,
+    exit_code,
+    pending,
+    published,
 ):
     """Each process-death boundary preserves old policy or leaves explicit recovery evidence."""
     workspace = tmp_path / "workspace"
@@ -828,7 +836,11 @@ raise RuntimeError('Expected controlled process death')
     ],
 )
 def test_namespaced_first_use_recovers_process_death_at_publication_boundaries(
-    tmp_path, scope, phase, exit_code, status
+    tmp_path,
+    scope,
+    phase,
+    exit_code,
+    status,
 ):
     """An interrupted first-use ledger reservation resumes without losing its identity."""
     workspace = tmp_path / "workspace"
@@ -958,7 +970,7 @@ def test_async_persistent_approval_is_visible_with_its_saved_revision(tmp_path, 
             pending = executor.submit(lambda: asyncio.run(manager.authorize_async((target,))))
             assert saved.wait(timeout=5)
             observed, revision = executor.submit(manager.evaluate_with_revision, (target,)).result(
-                timeout=5
+                timeout=5,
             )
             model = (
                 PermissionConfiguration
@@ -1064,7 +1076,9 @@ def test_preset_preview_cannot_mix_old_values_with_a_new_revision(tmp_path, monk
     with ThreadPoolExecutor(max_workers=2) as executor:
         try:
             pending = executor.submit(
-                manager.preview_preset_replacement, "locked", scope=PolicyScope.SESSION
+                manager.preview_preset_replacement,
+                "locked",
+                scope=PolicyScope.SESSION,
             )
             assert snapshot_started.wait(timeout=5)
             mutation = executor.submit(mutate)
@@ -1220,7 +1234,9 @@ def test_owner_host_rule_relay_does_not_wait_for_policy_transaction(tmp_path, mo
 
 @pytest.mark.parametrize("change_policy", [False, True])
 def test_revision_bound_host_relay_keeps_owner_available_for_policy_worker(
-    tmp_path, monkeypatch, change_policy
+    tmp_path,
+    monkeypatch,
+    change_policy,
 ):
     """A revision-bound host commit waits without blocking a policy worker's owner callback."""
     import asyncio
@@ -1274,7 +1290,9 @@ def test_revision_bound_host_relay_keeps_owner_available_for_policy_worker(
                     raise TimeoutError("The owner callback did not complete.")
                 if change_policy:
                     manager.set_default(
-                        Action.PROCESS_EXECUTE, Decision.DENY, scope=PolicyScope.SESSION
+                        Action.PROCESS_EXECUTE,
+                        Decision.DENY,
+                        scope=PolicyScope.SESSION,
                     )
 
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -1299,7 +1317,9 @@ def test_revision_bound_host_relay_keeps_owner_available_for_policy_worker(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_sandbox_rule_revocation_during_lookup_prevents_authorization(
-    tmp_path, monkeypatch, asynchronous
+    tmp_path,
+    monkeypatch,
+    asynchronous,
 ):
     """A rule revoked after lookup begins cannot authorize the pending sandbox attempt."""
     import asyncio
@@ -1347,7 +1367,7 @@ def test_sandbox_rule_revocation_during_lookup_prevents_authorization(
         worker_thread.append(threading.get_ident())
         if asynchronous:
             return asyncio.run(
-                manager.authorize_sandboxed_command_async(request, tool_id="run_command")
+                manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
             )
         return manager.authorize_sandboxed_command(request, tool_id="run_command")
 

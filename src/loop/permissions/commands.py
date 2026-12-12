@@ -174,7 +174,11 @@ def _table(
     heading = Text(f"\n{title}", style="bold cyan")
     if items:
         context.interaction.table(
-            items, title=heading, columns=columns, prefix="", no_wrap_columns=no_wrap_columns
+            items,
+            title=heading,
+            columns=columns,
+            prefix="",
+            no_wrap_columns=no_wrap_columns,
         )
     else:
         context.interaction.info(heading.append("\n  None configured.", style="dim"))
@@ -183,7 +187,10 @@ def _table(
 def _facts(context: CommandContext, title: str, rows: Iterable[tuple[str, object]]) -> None:
     """Align named fields and emphasize their labels."""
     _table(
-        context, title, ("Setting", "Value"), ((_cell(key, "bold"), value) for key, value in rows)
+        context,
+        title,
+        ("Setting", "Value"),
+        ((_cell(key, "bold"), value) for key, value in rows),
     )
 
 
@@ -212,7 +219,7 @@ class PermissionCommands:
                 description="Inspect and manage workspace, user and session operation policy.",
                 completion=self._completion(),
                 capabilities=frozenset(
-                    {CommandCapability.CONTEXT_READ, CommandCapability.CONTEXT_UPDATE}
+                    {CommandCapability.CONTEXT_READ, CommandCapability.CONTEXT_UPDATE},
                 ),
             ),
         )
@@ -281,7 +288,7 @@ class PermissionCommands:
                 context.interaction.warning(
                     "Repair the file and retry, or restart the application to choose temporary "
                     "defaults or an archived reset. Protected administrator policy requires repair "
-                    "by its owner."
+                    "by its owner.",
                 )
                 choice = prompt_recovery(
                     context.interaction,
@@ -291,7 +298,7 @@ class PermissionCommands:
                 if choice == "retry":
                     continue
                 context.interaction.warning(
-                    "Permission operations remain blocked until the policy is repaired."
+                    "Permission operations remain blocked until the policy is repaired.",
                 )
                 return
             except (TypeError, ValueError) as error:
@@ -317,7 +324,7 @@ class PermissionCommands:
                 raise CommandArgumentError(
                     "Broad permission rules require a confirmation prompt and cannot be added "
                     "while the agent is working. Use an exact tool, action, and resource, or "
-                    "change an action default or limit."
+                    "change an action default or limit.",
                 )
         if (
             arguments[0] == "sandbox"
@@ -333,7 +340,7 @@ class PermissionCommands:
         action = arguments[0]
         raise CommandArgumentError(
             f"'/permissions {action}' cannot run while the agent is working because it may "
-            "prompt or reload the active policy. Wait for the run to pause."
+            "prompt or reload the active policy. Wait for the run to pause.",
         )
 
     def _inspect(self, context: CommandContext, arguments: tuple[str, ...]) -> bool:
@@ -403,11 +410,14 @@ class PermissionCommands:
             self._show_policy_rules(context, scopes, status)
         elif command == "path":
             self._show_paths(
-                context, {scope: status.paths[scope] for scope in scopes}, include_presets=unscoped
+                context,
+                {scope: status.paths[scope] for scope in scopes},
+                include_presets=unscoped,
             )
         else:
             self._show_sandbox_approvals(
-                context, (rule for scope in scopes for rule in status.sandbox_approvals[scope])
+                context,
+                (rule for scope in scopes for rule in status.sandbox_approvals[scope]),
             )
 
     def _dispatch(self, context: CommandContext, arguments: tuple[str, ...]) -> None:
@@ -417,11 +427,11 @@ class PermissionCommands:
             expected = manager.policy_namespace_identity(scope)
             if identity != expected:
                 raise ValueError(
-                    f"Namespace identity does not match; inspect /permissions show {scope}."
+                    f"Namespace identity does not match; inspect /permissions show {scope}.",
                 )
             context.interaction.info(
                 f"Initializing the absent {scope} permission policy for identity {identity!r}. "
-                "Existing policy and backup data will be preserved; conflicting state is refused."
+                "Existing policy and backup data will be preserved; conflicting state is refused.",
             )
             manager.initialize_policy_namespace(scope, identity, authorized=True)
             context.interaction.info(f"Initialized the {scope} permission policy.")
@@ -438,7 +448,7 @@ class PermissionCommands:
                 archive = manager.reset_configuration(scope)
                 context.interaction.info(
                     f"Reset the {scope} permission policy to built-in defaults; "
-                    f"prior policy archive: {archive or 'none'}."
+                    f"prior policy archive: {archive or 'none'}.",
                 )
                 return
         if arguments[:1] == ("default",):
@@ -612,7 +622,9 @@ class PermissionCommands:
             scopes=default_scopes,
         )
         self._show_effective_limits(
-            context, status, builtin=builtin.limits if builtin is not None else None
+            context,
+            status,
+            builtin=builtin.limits if builtin is not None else None,
         )
         self._show_policy_rules(context, _APPROVAL_SCOPES, status, include_managed=True)
         self._show_paths(
@@ -643,8 +655,8 @@ class PermissionCommands:
                 "in YOLO mode. "
                 "Path rules and remembered approvals apply subject to the boundaries and "
                 "matches for each request. "
-                "Use `/permissions explain <tool> <action> <resource>` for a specific decision."
-            )
+                "Use `/permissions explain <tool> <action> <resource>` for a specific decision.",
+            ),
         )
 
     @staticmethod
@@ -671,12 +683,14 @@ class PermissionCommands:
                         "\n".join(managed.forbidden_backend_options) or "None",
                     ),
                     ("Hard-denied paths", "\n".join(managed.hard_denied_paths) or "None"),
-                )
+                ),
             )
         _facts(context, "Managed policy", facts)
         if include_rules and managed is not None:
             PermissionCommands._show_rules(
-                context, "Managed rules", (("managed", rule) for rule in managed.rules)
+                context,
+                "Managed rules",
+                (("managed", rule) for rule in managed.rules),
             )
 
     def _show_sandbox_controls(
@@ -688,7 +702,7 @@ class PermissionCommands:
     ) -> None:
         """Display ordinary writes and backend opt-ins for the selected configuration."""
         facts = [
-            ("Ordinary command writes", self._write_scope(configuration.workspace_command_writes))
+            ("Ordinary command writes", self._write_scope(configuration.workspace_command_writes)),
         ]
         for name, detail in sandbox_options().items():
             requests = "on" if name in configuration.backend_options else "off"
@@ -749,7 +763,7 @@ class PermissionCommands:
             limit = manager.sandbox_option_limit(name)
             status = limit or "Enabled for explicitly requested, approved commands."
             context.interaction.info(
-                f"{arguments[0]}: {status} {sandbox_options()[name]['notice']}"
+                f"{arguments[0]}: {status} {sandbox_options()[name]['notice']}",
             )
             return
         if arguments[:1] == ("workspace-write",):
@@ -770,11 +784,11 @@ class PermissionCommands:
             context.interaction.info(
                 "Removed sandboxed command approval."
                 if removed
-                else "No matching sandboxed command approval."
+                else "No matching sandboxed command approval.",
             )
             return
         raise ValueError(
-            "Use /permissions sandbox list [scope] or sandbox remove <session|workspace|user> <id>."
+            "Use /permissions sandbox list [scope] or sandbox remove <session|workspace|user> <id>.",
         )
 
     @staticmethod
@@ -800,7 +814,7 @@ class PermissionCommands:
             context.interaction.info(
                 "Removed host command approval."
                 if manager.remove_host_command_rule(arguments[1])
-                else "No matching host command approval."
+                else "No matching host command approval.",
             )
             return
         if arguments[0] == "untrust" and len(arguments) in {2, 3}:
@@ -808,7 +822,7 @@ class PermissionCommands:
             context.interaction.info(
                 "Removed trusted host grant."
                 if manager.remove_trusted_host_command_rule(arguments[-1], scope)
-                else "No matching trusted host grant."
+                else "No matching trusted host grant.",
             )
             return
         if arguments[0] == "trust" and len(arguments) in {2, 3}:
@@ -822,7 +836,7 @@ class PermissionCommands:
                 "authority, subject to independent OS and outer-environment restrictions, "
                 "without another prompt each time the agent explicitly requests it. "
                 "Repeated requests can repeat effects. Host-process eligibility and policy "
-                "denials still apply."
+                "denials still apply.",
             )
             choice = (
                 "trust"
@@ -842,7 +856,7 @@ class PermissionCommands:
         raise ValueError(
             "Use /permissions host list [session]|remove <id>|trusted [scope]|"
             "trust [session|workspace|user] '<command>'|"
-            "untrust [session|workspace|user] <id>."
+            "untrust [session|workspace|user] <id>.",
         )
 
     def _show_host_approvals(
@@ -861,7 +875,9 @@ class PermissionCommands:
     ) -> None:
         """List trusted host grants in the selected scopes."""
         self._show_host_rules(
-            context, "Trusted host grants", (r for r in rules if r.scope in scopes)
+            context,
+            "Trusted host grants",
+            (r for r in rules if r.scope in scopes),
         )
 
     @staticmethod
@@ -951,7 +967,7 @@ class PermissionCommands:
             metadata = preview.preset.metadata
             context.interaction.info(
                 f"Replaced {preview.scope.value} defaults and rules with "
-                f"{metadata.id}@{metadata.revision}; enforcement limits were unchanged."
+                f"{metadata.id}@{metadata.revision}; enforcement limits were unchanged.",
             )
             return
         raise ValueError("Invalid permission preset arguments.")
@@ -965,7 +981,7 @@ class PermissionCommands:
             decision = Decision(raw_decision)
             manager.set_default(action, decision, scope=scope)
             context.interaction.info(
-                f"{scope.value.title()} default for {action.value} set to {decision.value}."
+                f"{scope.value.title()} default for {action.value} set to {decision.value}.",
             )
             return
         if len(arguments) == 3 and arguments[0] == "reset":
@@ -1061,7 +1077,7 @@ class PermissionCommands:
                 context.interaction.info(f"Removed {scope.value} permission rule {rule_id}.")
             else:
                 context.interaction.warning(
-                    f"{scope.value.title()} permission rule {rule_id} was not found."
+                    f"{scope.value.title()} permission rule {rule_id} was not found.",
                 )
             return
         raise ValueError("Invalid permission rule arguments.")
@@ -1110,7 +1126,9 @@ class PermissionCommands:
             by_scope["managed"] = status.managed_rules
         title = f"{scopes[0].title()} permission rules" if len(scopes) == 1 else "Permission rules"
         self._show_rules(
-            context, title, ((scope, rule) for scope, rules in by_scope.items() for rule in rules)
+            context,
+            title,
+            ((scope, rule) for scope, rules in by_scope.items() for rule in rules),
         )
 
     @staticmethod
@@ -1144,12 +1162,12 @@ class PermissionCommands:
                                 f"Preset {source.preset_id}@{source.revision}",
                                 source.content_hash,
                             ),
-                        )
+                        ),
                     )
             match = _cell(
                 f"Tool       {rule.tool}{exact}\n"
                 f"Action     {rule.action or '*'}\n"
-                f"Resource   {target or '*'}"
+                f"Resource   {target or '*'}",
             )
             if details:
                 match.append(f"\n{render_terminal_text(details)}", style="dim")
@@ -1164,7 +1182,10 @@ class PermissionCommands:
                 raise ValueError("Add and remove require a collection permission limit.")
             scope = PolicyScope(raw_scope)
             changed = manager.update_limit_values(
-                _COLLECTION_LIMITS[label], value, add=operation == "add", scope=scope
+                _COLLECTION_LIMITS[label],
+                value,
+                add=operation == "add",
+                scope=scope,
             )
             message = f"{scope.value.title()} permission limit {label} {value!r}"
             if changed:
@@ -1183,7 +1204,7 @@ class PermissionCommands:
             name = _BOOLEAN_LIMITS[label]
             manager.set_limit(name, decision == _BOOLEAN_LIMIT_POLARITY[label], scope=scope)
             context.interaction.info(
-                f"{scope.value.title()} permission limit {label} set to {decision}."
+                f"{scope.value.title()} permission limit {label} set to {decision}.",
             )
             return
         if len(arguments) == 4 and arguments[0] == "classify":
@@ -1195,7 +1216,7 @@ class PermissionCommands:
             manager.classify_limit(_COLLECTION_LIMITS[label], classification, scope=scope)
             context.interaction.info(
                 f"{scope.value.title()} permission limit {label} is {classification.value}; "
-                "the saved limit value was unchanged."
+                "the saved limit value was unchanged.",
             )
             return
         if len(arguments) == 3 and arguments[0] == "reset":
@@ -1340,7 +1361,7 @@ class PermissionCommands:
                     "Match every canonical resource.",
                     required_capabilities=frozenset({CommandCapability.SESSION_IDLE}),
                 ),
-            )
+            ),
         )
         action = CommandCompletion(
             values=(
@@ -1365,7 +1386,8 @@ class PermissionCommands:
             next=action,
         )
         decision = CommandCompletion(
-            values=decisions, children={item.value: tool for item in decisions}
+            values=decisions,
+            children={item.value: tool for item in decisions},
         )
         scoped_decision = CommandCompletion(
             values=approval_scopes,
@@ -1375,7 +1397,8 @@ class PermissionCommands:
             values=(
                 CompletionValue("list", "List rules in all scopes or one selected scope."),
                 CompletionValue(
-                    "add", "Create a scoped policy rule. User rules need exact origins."
+                    "add",
+                    "Create a scoped policy rule. User rules need exact origins.",
                 ),
                 CompletionValue("remove", "Remove an existing scoped rule by identifier."),
             ),
@@ -1386,13 +1409,13 @@ class PermissionCommands:
                     values=approval_scopes,
                     children={
                         PolicyScope.WORKSPACE.value: CommandCompletion(
-                            provider=self._workspace_rule_values
+                            provider=self._workspace_rule_values,
                         ),
                         PolicyScope.SESSION.value: CommandCompletion(
-                            provider=self._session_rule_values
+                            provider=self._session_rule_values,
                         ),
                         ApprovalChoice.USER.value: CommandCompletion(
-                            provider=self._user_rule_values
+                            provider=self._user_rule_values,
                         ),
                     },
                 ),
@@ -1446,7 +1469,7 @@ class PermissionCommands:
                         values=tuple(
                             CompletionValue(access.value, _PATH_ACCESS_DESCRIPTIONS[access])
                             for access in SandboxPathAccess
-                        )
+                        ),
                     ),
                 ),
                 "remove": CommandCompletion(
@@ -1456,9 +1479,9 @@ class PermissionCommands:
                             provider=lambda selected=scope: tuple(
                                 CompletionValue(path, decision.value)
                                 for path, decision in self._permission_manager.sandbox_path_rules(
-                                    selected
+                                    selected,
                                 ).items()
-                            )
+                            ),
                         )
                         for scope in _APPROVAL_SCOPES
                     },
@@ -1482,7 +1505,7 @@ class PermissionCommands:
                         values=(
                             CompletionValue("on", "Allow explicitly approved requests."),
                             CompletionValue("off", "Disable new requests."),
-                        )
+                        ),
                     )
                     for name in sandbox_options()
                 },
@@ -1499,9 +1522,9 @@ class PermissionCommands:
                             provider=lambda selected=scope: tuple(
                                 CompletionValue(rule.id, rule.source)
                                 for rule in self._permission_manager.sandboxed_command_rules(
-                                    selected
+                                    selected,
                                 )
-                            )
+                            ),
                         )
                         for scope in _APPROVAL_SCOPES
                     },
@@ -1518,14 +1541,14 @@ class PermissionCommands:
             ),
             children={
                 "list": CommandCompletion(
-                    values=(CompletionValue("session", "Show session retry approvals."),)
+                    values=(CompletionValue("session", "Show session retry approvals."),),
                 ),
                 "trusted": CommandCompletion(values=approval_scopes),
                 "remove": CommandCompletion(
                     provider=lambda: tuple(
                         CompletionValue(rule.id, rule.source)
                         for rule in self._permission_manager.host_command_rules()
-                    )
+                    ),
                 ),
                 "untrust": CommandCompletion(
                     values=tuple(
@@ -1543,7 +1566,7 @@ class PermissionCommands:
                                 CompletionValue(rule.id, rule.source)
                                 for rule in self._permission_manager.trusted_host_command_rules()
                                 if rule.scope is selected
-                            )
+                            ),
                         )
                         for scope in _APPROVAL_SCOPES
                     },
@@ -1560,7 +1583,7 @@ class PermissionCommands:
                         scope.value: CommandCompletion(
                             values=(
                                 CompletionValue("'command here'", "Exact quoted shell source."),
-                            )
+                            ),
                         )
                         for scope in _APPROVAL_SCOPES
                     },
@@ -1582,7 +1605,7 @@ class PermissionCommands:
             ),
             children={
                 scope: CommandCompletion(
-                    provider=lambda selected=scope: self._namespace_identity_values(selected)
+                    provider=lambda selected=scope: self._namespace_identity_values(selected),
                 )
                 for scope in ("workspace", "user")
             },
@@ -1603,7 +1626,7 @@ class PermissionCommands:
                     "initialize",
                     "Initialize an absent durable policy namespace with its exact identity.",
                     required_capabilities=frozenset(
-                        {CommandCapability.CONTEXT_UPDATE, CommandCapability.SESSION_IDLE}
+                        {CommandCapability.CONTEXT_UPDATE, CommandCapability.SESSION_IDLE},
                     ),
                 ),
                 CompletionValue(
@@ -1661,14 +1684,14 @@ class PermissionCommands:
                 "show": CommandCompletion(
                     values=tuple(
                         CompletionValue(view, detail) for view, detail in _SHOW_VIEWS.items()
-                    )
+                    ),
                 ),
                 "reset": CommandCompletion(
                     values=(
                         CompletionValue("workspace", "Archive and reset the workspace policy."),
                         CompletionValue("user", "Archive and reset the user-wide policy."),
                         CompletionValue("session", "Clear every session override."),
-                    )
+                    ),
                 ),
                 "explain": explain,
                 "default": default,
@@ -1753,7 +1776,7 @@ class PermissionCommands:
             values=(
                 CompletionValue("allow", "Open this user policy limit."),
                 CompletionValue("deny", "Close this user policy limit."),
-            )
+            ),
         )
         scoped_boolean = CommandCompletion(
             values=scopes,
@@ -1774,7 +1797,7 @@ class PermissionCommands:
             children={
                 PolicyScope.WORKSPACE.value: CommandCompletion(values=reset_values),
                 PolicyScope.SESSION.value: CommandCompletion(
-                    provider=self._session_limit_override_values
+                    provider=self._session_limit_override_values,
                 ),
             },
         )
@@ -1788,7 +1811,7 @@ class PermissionCommands:
                             values=tuple(
                                 CompletionValue(item.value, f"Select {item.value} behavior.")
                                 for item in LimitClassification
-                            )
+                            ),
                         )
                         for label in _COLLECTION_LIMITS
                     },
@@ -1899,7 +1922,8 @@ class PermissionCommands:
             return CompletionValue("https://my-host.local", "Example HTTP request URL.")
         if action in {Action.NETWORK_LOCAL, Action.NETWORK_BROAD}:
             return CompletionValue(
-                "network:" + action.value.removeprefix("network."), "Native network scope."
+                "network:" + action.value.removeprefix("network."),
+                "Native network scope.",
             )
         if action is Action.PROCESS_EXECUTE:
             return CompletionValue("git", "Example shell-free process command line.")
@@ -1939,10 +1963,14 @@ class PermissionCommands:
             ),
         )
         self._show_rules(
-            context, "Removed rules", ((scope, rule) for rule in preview.removed_rules)
+            context,
+            "Removed rules",
+            ((scope, rule) for rule in preview.removed_rules),
         )
         self._show_rules(
-            context, "Installed rules", ((scope, rule) for rule in preview.installed_rules)
+            context,
+            "Installed rules",
+            ((scope, rule) for rule in preview.installed_rules),
         )
         context.interaction.info("\nExisting enforcement limits still apply.")
 

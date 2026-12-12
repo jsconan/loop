@@ -21,7 +21,7 @@ from loop.session import GeneratedSessionName, LocalSessionNameGenerator
 def test_initial_name_normalizes_whitespace_and_bounds_complete_words():
     """Provisional names are readable, single-line, and bounded."""
     name = initial_session_name(
-        "  Diagnose\nwhy session retrieval returns the wrong conversation today  "
+        "  Diagnose\nwhy session retrieval returns the wrong conversation today  ",
     )
 
     assert name == "Diagnose why session retrieval returns the…"
@@ -63,9 +63,11 @@ def test_backend_generator_uses_its_replacement_backend():
     replacement = SimpleNamespace(
         get_response=Mock(
             return_value=[
-                ResponseCompleted(structured_output=GeneratedSessionName(title="Replacement title"))
-            ]
-        )
+                ResponseCompleted(
+                    structured_output=GeneratedSessionName(title="Replacement title"),
+                ),
+            ],
+        ),
     )
     generator = BackendSessionNameGenerator(original)
 
@@ -114,7 +116,7 @@ def test_backend_generator_uses_async_response_stream():
         request = kwargs
         yield AnswerCompleted(text="ignored")
         yield ResponseCompleted(
-            structured_output=kwargs["output_format"].model(title="Async session title")
+            structured_output=kwargs["output_format"].model(title="Async session title"),
         )
 
     backend.get_response_async = get_response_async

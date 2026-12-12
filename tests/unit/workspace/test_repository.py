@@ -139,7 +139,8 @@ def test_repository_ignores_malformed_legacy_catalog(tmp_path: Path) -> None:
 
 
 def test_repository_uses_unique_locators_but_not_ambiguous_or_unavailable_hints(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Only one stale locator match may update a canonical location."""
     original = tmp_path / "original"
@@ -164,14 +165,17 @@ def test_repository_uses_unique_locators_but_not_ambiguous_or_unavailable_hints(
     catalog = tmp_path / "app" / "workspaces.db"
     with closing(sqlite3.connect(catalog)) as connection, connection:
         locator = connection.execute(
-            "SELECT locator FROM workspace_locations WHERE workspace_id=?", (first.id,)
+            "SELECT locator FROM workspace_locations WHERE workspace_id=?",
+            (first.id,),
         ).fetchone()[0]
         connection.execute(
             "UPDATE workspace_locations SET locator_kind='same',locator=?,status='active'",
             (locator,),
         )
     monkeypatch.setattr(
-        WorkspaceRepository, "_locator", staticmethod(lambda _path: ("same", locator))
+        WorkspaceRepository,
+        "_locator",
+        staticmethod(lambda _path: ("same", locator)),
     )
     distinct = store.initialize(Workspace.discover(ambiguous))
     assert distinct.id not in {first.id, fresh.id}
@@ -180,7 +184,8 @@ def test_repository_uses_unique_locators_but_not_ambiguous_or_unavailable_hints(
     live_hint.mkdir()
     with closing(sqlite3.connect(catalog)) as connection:
         first_locator = connection.execute(
-            "SELECT locator_kind,locator FROM workspace_locations WHERE workspace_id=?", (first.id,)
+            "SELECT locator_kind,locator FROM workspace_locations WHERE workspace_id=?",
+            (first.id,),
         ).fetchone()
         connection.execute(
             "UPDATE workspace_locations SET locator_kind=NULL,locator=NULL WHERE workspace_id!=?",
@@ -298,7 +303,7 @@ def test_repository_rolls_back_failed_rekey_transaction(tmp_path: Path) -> None:
     with closing(sqlite3.connect(catalog)) as connection, connection:
         connection.execute(
             "CREATE TRIGGER reject_rekey BEFORE INSERT ON workspaces "
-            "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            "BEGIN SELECT RAISE(ABORT, 'blocked'); END",
         )
     with pytest.raises(sqlite3.IntegrityError, match="blocked"):
         store.rekey(project)
@@ -307,7 +312,8 @@ def test_repository_rolls_back_failed_rekey_transaction(tmp_path: Path) -> None:
 
 
 def test_repository_rekey_rejects_destination_conflicts_and_malformed_sessions(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Rekey recovery removes failed copies and never overwrites an existing UUID directory."""
     store = repository(tmp_path)
@@ -389,7 +395,7 @@ def test_repository_rekey_handles_absent_data_non_session_databases_and_catalog_
     with closing(sqlite3.connect(catalog)) as connection, connection:
         connection.execute(
             "CREATE TRIGGER reject_empty_rekey BEFORE INSERT ON workspaces "
-            "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            "BEGIN SELECT RAISE(ABORT, 'blocked'); END",
         )
     with pytest.raises(sqlite3.IntegrityError, match="blocked"):
         failed_store.rekey(failed_project)
@@ -409,7 +415,8 @@ def test_repository_rediscovery_after_forget_creates_a_new_active_identity(tmp_p
 
 
 def test_repository_relocates_legacy_identity_when_locators_are_unavailable(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """The conservative legacy fallback repairs a missing location without locator support."""
     original = tmp_path / "original"

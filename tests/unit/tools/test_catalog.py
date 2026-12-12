@@ -169,14 +169,14 @@ def test_default_registry_search_falls_back_when_installed_rg_is_absent(tmp_path
             "search_text",
             json.dumps({"path": str(tmp_path), "query": "needle"}),
             interaction=interaction,
-        )
+        ),
     )
     expression = json.loads(
         registry.call(
             "search_text",
             json.dumps({"path": str(tmp_path), "query": r"(?<=€ )needle", "regex": True}),
             interaction=interaction,
-        )
+        ),
     )
     assert [(match["path"], match["line"]) for match in literal["result"]["matches"]] == [
         ("first.txt", 2),

@@ -33,7 +33,7 @@ _MAKE_VARIABLE = r"[A-Za-z_][A-Za-z0-9_]*"
 _MAKE_AUTOMATIC = r"[@<^+]"
 _MAKE_REFERENCE_NAME = rf"{_MAKE_VARIABLE}|{_MAKE_AUTOMATIC}"
 _MAKE_REFERENCE = re.compile(
-    rf"\$(?:\(({_MAKE_REFERENCE_NAME})\)|\{{({_MAKE_REFERENCE_NAME})\}}|({_MAKE_AUTOMATIC}))"
+    rf"\$(?:\(({_MAKE_REFERENCE_NAME})\)|\{{({_MAKE_REFERENCE_NAME})\}}|({_MAKE_AUTOMATIC}))",
 )
 _MAKE_ASSIGNMENT = re.compile(rf"({_MAKE_VARIABLE})[ \t]*(:=|=)[ \t]*(.*)")
 _MAKE_CONTROL_VARIABLES = frozenset(
@@ -54,14 +54,14 @@ _MAKE_CONTROL_VARIABLES = frozenset(
         "SHELL",
         "SHELLOPTS",
         "VPATH",
-    }
+    },
 )
 _REQUEST_PATH_NAMES = (
     f"{OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}|{TMPDIR_ENVIRONMENT_VARIABLE}|"
     f"{WORKSPACE_ROOT_ENVIRONMENT_VARIABLE}"
 )
 _REQUEST_PATH_REFERENCE = re.compile(
-    rf"\$(?:\{{(?:{_REQUEST_PATH_NAMES})\}}|(?:{_REQUEST_PATH_NAMES})(?![A-Za-z0-9_]))"
+    rf"\$(?:\{{(?:{_REQUEST_PATH_NAMES})\}}|(?:{_REQUEST_PATH_NAMES})(?![A-Za-z0-9_]))",
 )
 
 
@@ -237,7 +237,10 @@ def _launcher_runtime(
             # read here because another name for the same inode may be protected.
             return True, None
         content = _read_workspace_file(
-            workspace, launcher, may_read, prefix_bytes=_MAX_LAUNCHER_HEADER_BYTES
+            workspace,
+            launcher,
+            may_read,
+            prefix_bytes=_MAX_LAUNCHER_HEADER_BYTES,
         )
     except OSError, RuntimeError, ValueError:
         return False, None
@@ -318,7 +321,9 @@ def workspace_tool_links(
                                 identified.add(str(path))
                             elif entry.is_file(follow_symlinks=False):
                                 installation, interpreter = _launcher_runtime(
-                                    workspace, path, may_read
+                                    workspace,
+                                    path,
+                                    may_read,
                                 )
                                 installation_selected |= installation
                                 if (
@@ -422,7 +427,8 @@ def selected_workspace_executable(
     fully_quoted = ('"$WORKSPACE_ROOT/', '"${WORKSPACE_ROOT}/')
     unquoted = ("$WORKSPACE_ROOT/", "${WORKSPACE_ROOT}/")
     prefix = next(
-        (item for item in (*quoted, *fully_quoted, *unquoted) if raw.startswith(item)), None
+        (item for item in (*quoted, *fully_quoted, *unquoted) if raw.startswith(item)),
+        None,
     )
     if prefix is None:
         return None

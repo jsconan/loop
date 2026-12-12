@@ -23,7 +23,8 @@ def helper(monkeypatch):
 def test_catalog_uses_distribution_resources_and_authenticated_helper(helper):
     """Retained code uses passive barrels, shipped resources and a private exact helper copy."""
     catalog, executable, sources, attachment = linux_catalog.runtime_catalog(
-        Path("/usr/local/libexec/loop/native"), "native_test"
+        Path("/usr/local/libexec/loop/native"),
+        "native_test",
     )
     assert set(linux_catalog.runtime_member_names()) == set(catalog)
     helper.assert_called_once_with()
@@ -73,7 +74,9 @@ def test_catalog_uses_distribution_resources_and_authenticated_helper(helper):
 def test_catalog_uses_preselected_helper_once(helper):
     """Reviewed installation reuses one pre-consent helper selection without another fetch."""
     catalog, executable, _, _ = linux_catalog.runtime_catalog(
-        Path("/native"), "test", helper_bytes=b"selected"
+        Path("/native"),
+        "test",
+        helper_bytes=b"selected",
     )
     assert catalog["helper"] == b"selected"
     assert "helper" in executable
@@ -84,13 +87,16 @@ def test_catalog_import_namespace_does_not_follow_app_name(helper, monkeypatch):
     """Renaming the application does not retarget reviewed Python code or entry filenames."""
     monkeypatch.setattr(app_constants, "APP_NAME", "nova")
     spec = importlib.util.spec_from_file_location(
-        "loop.execution.sandbox.linux._renamed_constants", linux_constants.__file__
+        "loop.execution.sandbox.linux._renamed_constants",
+        linux_constants.__file__,
     )
     renamed_constants = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(renamed_constants)
 
     catalog, _, _, _ = linux_catalog.runtime_catalog(
-        Path("/native"), "test", helper_bytes=b"selected"
+        Path("/native"),
+        "test",
+        helper_bytes=b"selected",
     )
 
     assert "loop/constants.py" in catalog
@@ -112,7 +118,9 @@ def test_catalog_import_namespace_does_not_follow_app_name(helper, monkeypatch):
 def test_recorded_uninstall_catalog_needs_no_helper_or_network(helper):
     """Authenticated recorded removal assembles its imports without a download."""
     catalog, executable, _, _ = linux_catalog.runtime_catalog(
-        Path("/native"), "test", management_only=True
+        Path("/native"),
+        "test",
+        management_only=True,
     )
     assert "helper" not in catalog
     assert "helper" not in executable

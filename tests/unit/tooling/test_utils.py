@@ -23,7 +23,8 @@ from loop.tooling import (
 
 
 @pytest.mark.parametrize(
-    "value", [None, " None ", "null ", "n" * 10000, 0, ["null"], {"value": "None"}]
+    "value",
+    [None, " None ", "null ", "n" * 10000, 0, ["null"], {"value": "None"}],
 )
 def test_normalize_optional_null_preserves_other_values(value):
     """Non-sentinels and nested values remain unchanged."""
@@ -88,7 +89,7 @@ def test_get_tool_arguments_model_omits_typed_tool_context(context_annotation):
     model = get_tool_arguments_model(contextual, "contextual")
 
     assert model.model_json_schema()["properties"] == {
-        "value": {"title": "Value", "type": "integer"}
+        "value": {"title": "Value", "type": "integer"},
     }
     assert model.model_validate({"value": 2}).model_dump() == {"value": 2}
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):

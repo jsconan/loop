@@ -49,7 +49,7 @@ _DYLD_IMAGE_OVERRIDES = frozenset(
         "DYLD_LIBRARY_PATH",
         "DYLD_ROOT_PATH",
         "DYLD_VERSIONED_LIBRARY_PATH",
-    }
+    },
 )
 _OVERRIDES_AT_IMPORT = not _DYLD_IMAGE_OVERRIDES.isdisjoint(os.environ)
 
@@ -116,7 +116,7 @@ def directory_inventory(
             Small directories and entries without sufficient native attributes use ordinary stat.
     """
     attributes = ctypes.create_string_buffer(
-        struct.pack("=HH5I", 5, 0, _COMMON_ATTRIBUTES, 0, 0, _FILE_LINK_COUNT, 0)
+        struct.pack("=HH5I", 5, 0, _COMMON_ATTRIBUTES, 0, 0, _FILE_LINK_COUNT, 0),
     )
     buffers = threading.local()
 
@@ -152,7 +152,7 @@ def directory_inventory(
                         and entry_device == device
                         and kind == _REGULAR_NODE
                         and not flags & _FIRMLINK
-                        and links == 1
+                        and links == 1,
                     )
                     files.append((name, inode, single))
             raise TimeoutError("Alias inventory deadline expired.")
@@ -216,7 +216,7 @@ def _system_membership(
             _DIRECTORY_MOUNT_STATUS,
             _FILE_LINK_COUNT,
             0,
-        )
+        ),
     )
     buffers = threading.local()
 

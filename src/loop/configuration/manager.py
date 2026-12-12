@@ -131,7 +131,7 @@ _CONFIGURATION_ERROR_POLICY = {
             "Workspace configuration cannot control app.yolo.",
             "Persistent app.yolo must be a TOML boolean.",
             "Configuration cannot contain both [loop] and [app].",
-        }
+        },
     ),
     "redacted_prefixes": {
         "Persistent execution setting source is untrusted:": (
@@ -250,7 +250,9 @@ class ConfigurationManager:
             candidate_document = self._read_document()
             candidate_workspace_document = self._read_workspace_document()
             effective, sources = self._resolved(
-                candidate_document, candidate_workspace_document, candidate_environment
+                candidate_document,
+                candidate_workspace_document,
+                candidate_environment,
             )
             self._document = candidate_document
             self._workspace_document = candidate_workspace_document
@@ -350,8 +352,9 @@ class ConfigurationManager:
         with self._state_lock, self._lock_for(candidate.scope):
             directory = Path(
                 tempfile.mkdtemp(
-                    prefix=f".{candidate.path.name}.backup-", dir=candidate.path.parent
-                )
+                    prefix=f".{candidate.path.name}.backup-",
+                    dir=candidate.path.parent,
+                ),
             )
             backup = directory / candidate.path.name
             candidate.path.rename(backup)
@@ -369,7 +372,7 @@ class ConfigurationManager:
                 except OSError:
                     pass
                 raise ConfigurationResetError(
-                    f"Configuration could not be verified; preserved at {backup}."
+                    f"Configuration could not be verified; preserved at {backup}.",
                 ) from error
             if candidate.scope == "user":
                 temporary = directory / "defaults.toml"
@@ -385,7 +388,7 @@ class ConfigurationManager:
                         temporary.unlink()
                 except OSError as error:
                     raise ConfigurationResetError(
-                        f"Configuration reset failed; preserved at {backup}."
+                        f"Configuration reset failed; preserved at {backup}.",
                     ) from error
             return backup
 
@@ -413,7 +416,9 @@ class ConfigurationManager:
             code="configuration.reset_failed",
             title="Configuration reset failed",
             detail=safe_error_detail(
-                error, ApplicationSettings, trusted_types=(ConfigurationResetError,)
+                error,
+                ApplicationSettings,
+                trusted_types=(ConfigurationResetError,),
             ),
             operation="configuration.reset",
         )
@@ -479,7 +484,9 @@ class ConfigurationManager:
                         backup = self.reset_invalid_file(candidate)
                     except OSError as failure:
                         choice = await self.recover_reset_failure_async(
-                            interaction, failure, "Use built-in defaults for this session"
+                            interaction,
+                            failure,
+                            "Use built-in defaults for this session",
                         )
                         if choice == "retry":
                             continue
@@ -489,7 +496,7 @@ class ConfigurationManager:
                 settings = self.use_defaults()
                 interaction.warning(
                     "Using built-in defaults, including the default backend, with saved "
-                    "files unchanged until you explicitly save replacement settings."
+                    "files unchanged until you explicitly save replacement settings.",
                 )
                 return settings
 
@@ -558,13 +565,14 @@ class ConfigurationManager:
                         default=getattr(getattr(defaults, section_name), field_name),
                         description=field.description or field_name.replace("_", " "),
                         choices=self._choices(
-                            schema["properties"][field_name], schema.get("$defs", {})
+                            schema["properties"][field_name],
+                            schema.get("$defs", {}),
                         ),
                         secret=isinstance(current, SecretStr),
                         required_capabilities=(
                             required_capabilities or frozenset({CommandCapability.SESSION_IDLE})
                         ),
-                    )
+                    ),
                 )
         return tuple(values)
 
@@ -934,7 +942,7 @@ class ConfigurationManager:
                 value = document.unwrap()["app"].get(field, False)
                 if not isinstance(value, bool):
                     raise ValueError(  # noqa: TRY004 - configuration recovery handles ValueError.
-                        f"Persistent app.{field} must be a TOML boolean."
+                        f"Persistent app.{field} must be a TOML boolean.",
                     )
                 if value:
                     self._verify_trusted_execution_source(raw)
@@ -973,29 +981,29 @@ class ConfigurationManager:
                 or stat.S_IMODE(before.st_mode) != constants.PRIVATE_FILE_MODE
             ):
                 raise ValueError(
-                    "Persistent execution setting requires an owner-controlled user config."
+                    "Persistent execution setting requires an owner-controlled user config.",
                 )
             descriptor = open_selected_file(path.parent, path, (before.st_dev, before.st_ino))
             with os.fdopen(descriptor, "rb") as stream:
                 if has_extended_access_acl(stream.fileno()):
                     raise ValueError(
-                        "Persistent execution setting config has an extended access ACL."
+                        "Persistent execution setting config has an extended access ACL.",
                     )
                 content = stream.read()
             after = path.lstat()
             if content != raw or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
                 raise ValueError(
-                    "Persistent execution setting changed while its source was verified."
+                    "Persistent execution setting changed while its source was verified.",
                 )
         except (OSError, ValueError) as error:
             raise ValueError(
-                f"Persistent execution setting source is untrusted: {error}"
+                f"Persistent execution setting source is untrusted: {error}",
             ) from error
 
     def _require_trusted_execution_destination(self) -> None:
         """Keep a persistent activation in real, private storage outside the workspace."""
         if self._workspace_path is not None and self.path.resolve().is_relative_to(
-            self._workspace_path.parent.parent
+            self._workspace_path.parent.parent,
         ):
             raise ValueError("Persistent execution setting config cannot be inside the workspace.")
         ensure_private_directory(self.path.parent, create=False)
@@ -1044,7 +1052,7 @@ class ConfigurationManager:
         """Parse one named file without exposing source snippets in syntax diagnostics."""
         try:
             return ConfigurationManager._normalize_legacy_app_section(
-                tomlkit.parse(content.decode("utf-8"))
+                tomlkit.parse(content.decode("utf-8")),
             )
         except (TOMLKitError, UnicodeDecodeError) as error:
             raise ConfigurationParseError(path, error) from None
@@ -1087,7 +1095,9 @@ class ConfigurationManager:
     def _resolve(self) -> ApplicationSettings:
         """Resolve configured, environment, and session values into one snapshot."""
         effective, sources = self._resolved(
-            self._document, self._workspace_document, self._environment
+            self._document,
+            self._workspace_document,
+            self._environment,
         )
         if self._defaults_only and self.path not in self._recovery_saved:
             sources = {path: scope for path, scope in sources.items() if scope != "user"}
@@ -1127,7 +1137,8 @@ class ConfigurationManager:
             value = environment.get(variable)
             if value is not None:
                 self._validate_loaded_fields(
-                    {section: {field: value}}, f"environment variable {variable}"
+                    {section: {field: value}},
+                    f"environment variable {variable}",
                 )
                 section_values(section)[field] = value
                 sources[f"{section}.{field}"] = "environment"
@@ -1164,7 +1175,8 @@ class ConfigurationManager:
                         prefix = (section,) if name is None else (section, name)
                         issue["loc"] = (*prefix, *issue["loc"])
                     raise ValidationError.from_exception_data(
-                        f"Configuration in {source}", issues
+                        f"Configuration in {source}",
+                        issues,
                     ) from None
             if section == "backend" and len(table) > 1:
                 try:
@@ -1179,7 +1191,8 @@ class ConfigurationManager:
                         )
                         issue["loc"] = (section, *issue["loc"])
                     raise ValidationError.from_exception_data(
-                        f"Configuration in {source}", issues
+                        f"Configuration in {source}",
+                        issues,
                     ) from None
 
     def _validate_candidate(self) -> None:
@@ -1202,7 +1215,8 @@ class ConfigurationManager:
         reference = schema.get("$ref")
         if reference:
             return ConfigurationManager._choices(
-                definitions[str(reference).removeprefix("#/$defs/")], definitions
+                definitions[str(reference).removeprefix("#/$defs/")],
+                definitions,
             )
         if "enum" in schema:
             return tuple(schema["enum"])
@@ -1238,7 +1252,7 @@ class ConfigurationManager:
         """Build the complete commented default TOML document."""
         document = tomlkit.document()
         document.add(
-            tomlkit.comment("Workspace configuration. Environment variables override values here.")
+            tomlkit.comment("Workspace configuration. Environment variables override values here."),
         )
         default_values = ConfigurationManager._stored_defaults()
         document.add("config_version", default_values["config_version"])

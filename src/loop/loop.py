@@ -243,7 +243,7 @@ class Loop:
             configured_directory = working_directory.resolve()
         else:
             configured_directory = Path(
-                working_directory or restored_directory or Path.cwd()
+                working_directory or restored_directory or Path.cwd(),
             ).resolve()
             directory_reference = PathHolder(configured_directory)
         configured_permissions = permission_manager or PermissionManager(
@@ -251,7 +251,8 @@ class Loop:
             interaction=configured_interaction,
         )
         configured_interaction = ApprovalInteraction.for_permissions(
-            configured_interaction, configured_permissions
+            configured_interaction,
+            configured_permissions,
         )
         configured_tools = tool_registry or ToolRegistry(
             interaction=configured_interaction,
@@ -274,7 +275,7 @@ class Loop:
                 RuntimeEnvironment(
                     working_directory=configured_directory,
                     temporary_directory=configured_sessions.temporary_directory,
-                )
+                ),
             )
             configured_permissions.recorder = configured_sessions
             configured_commands = CommandManager(
@@ -356,7 +357,8 @@ class Loop:
             ),
             ToolCommands(configured_tools, configured_instructions),
             ModelCommands(
-                configured_selection, configured_runner.request_context.allow_route_switch
+                configured_selection,
+                configured_runner.request_context.allow_route_switch,
             ),
             CompactionCommands(configured_compaction),
             SandboxCommands(
@@ -377,7 +379,7 @@ class Loop:
                         sync_blocking_runner=configured_commands.run_blocking,
                         async_blocking_runner=configured_commands.run_blocking_async,
                     ),
-                )
+                ),
             )
             skill_completion = (
                 MarkerCompletionAdapter(
@@ -393,7 +395,7 @@ class Loop:
                 configured_commands.completion_adapter,
                 *configured_mentions.completion_adapters,
                 *skill_completion,
-            )
+            ),
         )
         return cls(
             agent_runner=configured_runner,
@@ -479,7 +481,7 @@ class Loop:
             self._agent_runner.debug = settings.app.debug
         elif path == "app.allow_direct_host_execution":
             self.permission_manager.set_direct_host_execution(
-                settings.app.allow_direct_host_execution
+                settings.app.allow_direct_host_execution,
             )
         elif path == "app.yolo":
             self.permission_manager.set_yolo(settings.app.yolo)
@@ -578,7 +580,8 @@ class Loop:
         self._agent_runner.backend = backend
         self._model_selection.backend = backend
         if self._owns_session_name_generator and isinstance(
-            self._session_name_generator, BackendSessionNameGenerator
+            self._session_name_generator,
+            BackendSessionNameGenerator,
         ):
             self._session_name_generator.backend = backend
 
@@ -831,7 +834,7 @@ class Loop:
         if has_running_event_loop():
             raise RuntimeError(
                 "Synchronous Loop.run() cannot run inside an event loop; "
-                "await Loop.run_async() instead."
+                "await Loop.run_async() instead.",
             )
 
         with self._session_manager.execution():
@@ -853,7 +856,7 @@ class Loop:
                 if admitted_input is not None:
                     if admitted_input.session_id != self._session_manager.session.id:
                         self._interaction.warning(
-                            "Queued input belongs to a different session and was skipped."
+                            "Queued input belongs to a different session and was skipped.",
                         )
                         continue
                     user_input = admitted_input.message
@@ -870,11 +873,11 @@ class Loop:
                         if pending:
                             marker = self._command_manager.marker
                             self._interaction.warning(
-                                f"Recovery remains pending. Use {marker}retry to try again."
+                                f"Recovery remains pending. Use {marker}retry to try again.",
                             )
                         else:
                             self._interaction.info(
-                                "Recovery completed." if request.retry else "Run continued."
+                                "Recovery completed." if request.retry else "Run continued.",
                             )
                         handled_command = True
                     finally:
@@ -888,11 +891,12 @@ class Loop:
                 if self._skill_marker is not None:
                     try:
                         if not self._instructions_manager.set_skill_catalog_priorities(
-                            self._mentioned_skills(user_input, self._skill_marker), self.agent
+                            self._mentioned_skills(user_input, self._skill_marker),
+                            self.agent,
                         ):
                             self._interaction.warning(
                                 "Referenced skill metadata could not fit in the instruction "
-                                "budget; use activate_skill to load a skill."
+                                "budget; use activate_skill to load a skill.",
                             )
                     except (OSError, UnicodeError, ValueError) as error:
                         problem = Problem.from_exception(
@@ -930,11 +934,11 @@ class Loop:
                             if included < size:
                                 self._interaction.info(
                                     f"Attached {reference.label}: {included} of {size} bytes"
-                                    "; additional content stays local until read."
+                                    "; additional content stays local until read.",
                                 )
                             else:
                                 self._interaction.info(
-                                    f"Attached {reference.label}: {included} bytes."
+                                    f"Attached {reference.label}: {included} bytes.",
                                 )
                         recovering = self._session_manager.recovery_pending
                         self._session_manager.add_user_message(
@@ -1006,7 +1010,7 @@ class Loop:
                 if admitted_input is not None:
                     if admitted_input.session_id != self._session_manager.session.id:
                         self._interaction.warning(
-                            "Queued input belongs to a different session and was skipped."
+                            "Queued input belongs to a different session and was skipped.",
                         )
                         continue
                     user_input = admitted_input.message
@@ -1016,7 +1020,7 @@ class Loop:
                 )
                 if not bypass_commands:
                     handled_command = await self._command_manager.handle_user_command_async(
-                        user_input
+                        user_input,
                     )
                 if handled_command:
                     if self.session is not session:
@@ -1027,11 +1031,12 @@ class Loop:
                 if self._skill_marker is not None:
                     try:
                         if not await self._instructions_manager.set_skill_catalog_priorities_async(
-                            self._mentioned_skills(user_input, self._skill_marker), self.agent
+                            self._mentioned_skills(user_input, self._skill_marker),
+                            self.agent,
                         ):
                             self._interaction.warning(
                                 "Referenced skill metadata could not fit in the instruction "
-                                "budget; use activate_skill to load a skill."
+                                "budget; use activate_skill to load a skill.",
                             )
                     except (OSError, UnicodeError, ValueError, RuntimeError) as error:
                         problem = Problem.from_exception(
@@ -1069,11 +1074,11 @@ class Loop:
                             if included < size:
                                 self._interaction.info(
                                     f"Attached {reference.label}: {included} of {size} bytes"
-                                    "; additional content stays local until read."
+                                    "; additional content stays local until read.",
                                 )
                             else:
                                 self._interaction.info(
-                                    f"Attached {reference.label}: {included} bytes."
+                                    f"Attached {reference.label}: {included} bytes.",
                                 )
                         recovering = self._session_manager.recovery_pending
                         await self._session_manager.add_user_message_async(
@@ -1150,7 +1155,7 @@ class Loop:
             lambda completed, session_id=context.session_id: self._discard_session_name_task(
                 session_id,
                 completed,
-            )
+            ),
         )
 
     def _discard_session_name_task(

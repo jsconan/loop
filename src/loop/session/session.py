@@ -185,7 +185,7 @@ class Session:
                         id=str(new_uuid()),
                         created_at=created_at,
                         compaction_index=checkpoint_index,
-                    )
+                    ),
                 )
             if index < len(self.messages):
                 self.events.append(
@@ -193,7 +193,7 @@ class Session:
                         id=str(new_uuid()),
                         created_at=created_at,
                         item_index=index,
-                    )
+                    ),
                 )
 
     def update_instruction_state(
@@ -279,7 +279,7 @@ class Session:
                             time_to_first_chunk_seconds=message.metrics.time_to_first_chunk_seconds,
                             usage=message.usage,
                         ),
-                    )
+                    ),
                 )
         else:
             self.add_messages((message,))
@@ -362,7 +362,7 @@ class Session:
                 id=str(new_uuid()),
                 created_at=utc_now(),
                 item_index=item_index,
-            )
+            ),
         )
 
     def add_compaction(self, compaction: Compaction) -> None:
@@ -393,7 +393,7 @@ class Session:
                 id=str(new_uuid()),
                 created_at=utc_now(),
                 compaction_index=len(self.compactions) - 1,
-            )
+            ),
         )
 
     @property
@@ -621,7 +621,9 @@ class Session:
         else:
             action = "query_model"
         return SessionRecoveryState(
-            action=action, pending_calls=tuple(pending), superseded=superseded
+            action=action,
+            pending_calls=tuple(pending),
+            superseded=superseded,
         )
 
     @property
@@ -654,7 +656,7 @@ class Session:
                 id=str(new_uuid()),
                 created_at=utc_now(),
                 run_id=run_id,
-            )
+            ),
         )
 
     def begin_run_retry(self) -> None:
@@ -671,7 +673,7 @@ class Session:
                 id=str(new_uuid()),
                 created_at=utc_now(),
                 run_id=run_id,
-            )
+            ),
         )
 
     @property
@@ -733,7 +735,7 @@ class Session:
                         name=names[event.call_id],
                         duration_seconds=event.duration_seconds,
                         succeeded=event.succeeded,
-                    )
+                    ),
                 )
         return tools
 
@@ -762,7 +764,7 @@ class Session:
                 queued[event.input_id] = event
             elif isinstance(event, InputPriorityChangedEvent):
                 queued[event.input_id] = queued[event.input_id].model_copy(
-                    update={"priority": event.priority, "sequence": event.sequence}
+                    update={"priority": event.priority, "sequence": event.sequence},
                 )
             elif isinstance(event, (InputConsumedEvent, InputRejectedEvent, InputRecalledEvent)):
                 settled.add(event.input_id)
@@ -772,7 +774,7 @@ class Session:
             sorted(
                 (event for input_id, event in queued.items() if input_id not in settled),
                 key=lambda event: (event.priority, event.sequence),
-            )
+            ),
         )
 
     def change_input_priority(self, input_id: str, priority: int) -> None:
@@ -798,7 +800,7 @@ class Session:
                 input_id=input_id,
                 priority=priority,
                 sequence=pending.sequence,
-            )
+            ),
         )
 
     def recall_input(self, input_id: str) -> None:
@@ -812,7 +814,7 @@ class Session:
         """
         self._waiting_input(input_id)
         self.events.append(
-            InputRecalledEvent(id=str(new_uuid()), created_at=utc_now(), input_id=input_id)
+            InputRecalledEvent(id=str(new_uuid()), created_at=utc_now(), input_id=input_id),
         )
 
     def edit_waiting_input(self, input_id: str, content: str) -> None:
@@ -894,7 +896,7 @@ class Session:
             input_ids = self._rewind_from_user_message(event.item_index, timeline_index)
             content = message.content
         self.events.append(
-            TurnRecalledEvent(id=str(new_uuid()), created_at=utc_now(), input_ids=input_ids)
+            TurnRecalledEvent(id=str(new_uuid()), created_at=utc_now(), input_ids=input_ids),
         )
         return content
 
@@ -1017,14 +1019,14 @@ class Session:
                 current.layout,
             ):
                 windows[-1] = previous.model_copy(
-                    update={"follows_default": current.follows_default}
+                    update={"follows_default": current.follows_default},
                 )
             else:
                 # Keep the route guard even when portable history must replace provider state.
                 windows.append(
                     current.model_copy(
                         update={"checkpoint_id": None, "provider_state_start": boundary},
-                    )
+                    ),
                 )
         self.windows = windows
         window_ids = {window.id for window in windows}
@@ -1066,7 +1068,7 @@ class Session:
         if not any(item.input_id == input_id for item in self.pending_inputs):
             raise ValueError(f"Input '{input_id}' is not pending.")
         self.events.append(
-            InputDeliveredEvent(id=str(new_uuid()), created_at=utc_now(), input_id=input_id)
+            InputDeliveredEvent(id=str(new_uuid()), created_at=utc_now(), input_id=input_id),
         )
 
     def consume_input(self, input_id: str, item_index: int) -> None:
@@ -1095,7 +1097,7 @@ class Session:
                 created_at=utc_now(),
                 input_id=input_id,
                 item_index=item_index,
-            )
+            ),
         )
 
     def reject_input(self, input_id: str) -> None:
@@ -1110,7 +1112,7 @@ class Session:
         if not any(item.input_id == input_id for item in self.pending_inputs):
             raise ValueError(f"Input '{input_id}' is not pending.")
         self.events.append(
-            InputRejectedEvent(id=str(new_uuid()), created_at=utc_now(), input_id=input_id)
+            InputRejectedEvent(id=str(new_uuid()), created_at=utc_now(), input_id=input_id),
         )
 
     def request_interaction(self, event: InteractionRequestedEvent) -> None:
@@ -1161,7 +1163,7 @@ class Session:
                 request_id=request_id,
                 outcome=outcome,
                 selection=selection,
-            )
+            ),
         )
 
     def _unresolved_execution_ids(self) -> set[str]:
@@ -1183,7 +1185,7 @@ class Session:
         """Return a validated conversation item for storage."""
         if not isinstance(message, ConversationItem):
             raise ValueError(  # noqa: TRY004 - preserve the public deserialization contract.
-                f"Expected a conversation item, got {type(message)}"
+                f"Expected a conversation item, got {type(message)}",
             )
         return message.for_storage() if isinstance(message, ToolCall) else message
 
@@ -1221,13 +1223,13 @@ class Session:
             item_type = type(message)
             if item_type not in _TYPE_NAMES:
                 raise UnsupportedConversationItemError(
-                    f"Unsupported conversation item type: {item_type.__name__}."
+                    f"Unsupported conversation item type: {item_type.__name__}.",
                 )
             messages.append(
                 SerializedMessage(
                     type=_TYPE_NAMES[item_type],
                     data=message.model_dump(mode="json"),
-                )
+                ),
             )
             if not isinstance(message, Message):
                 continue
@@ -1238,7 +1240,7 @@ class Session:
                 digest = content_digest(content)
                 if reference.version != digest or reference.size_bytes != len(content):
                     raise ValueError(
-                        f"Referenced snapshot '{reference.path}' failed integrity validation."
+                        f"Referenced snapshot '{reference.path}' failed integrity validation.",
                     )
                 artifacts.setdefault(
                     digest,
@@ -1291,7 +1293,7 @@ class Session:
             raise ValueError("Invalid serialized session.") from error
         if not isinstance(payload, dict):
             raise ValueError(  # noqa: TRY004 - malformed snapshots share one public contract.
-                "Invalid serialized session."
+                "Invalid serialized session.",
             )
         version = payload.get("version")
         if version == _SCHEMA_VERSION:
@@ -1332,7 +1334,8 @@ class Session:
         if workspace_id is not None and (not isinstance(workspace_id, str) or not workspace_id):
             raise TypeError("Invalid serialized workspace identifier.")
         if instruction_working_directory is not None and not isinstance(
-            instruction_working_directory, str
+            instruction_working_directory,
+            str,
         ):
             raise TypeError("Invalid serialized instruction working directory.")
         if not isinstance(active_skills, list) or any(
@@ -1370,7 +1373,8 @@ class Session:
             if isinstance(event, CompactionEvent) and event.compaction_index >= len(compactions):
                 raise TypeError("Invalid serialized compaction event.")
             if isinstance(
-                event, (ToolExecutionStartedEvent, ToolExecutionCompletedEvent)
+                event,
+                (ToolExecutionStartedEvent, ToolExecutionCompletedEvent),
             ) and not any(
                 isinstance(item, ToolCall) and item.call_id == event.call_id for item in messages
             ):
@@ -1398,7 +1402,7 @@ class Session:
                 ):
                     raise TypeError("Invalid serialized input priority change.")
                 queued_inputs[event.input_id] = current.model_copy(
-                    update={"priority": event.priority, "sequence": event.sequence}
+                    update={"priority": event.priority, "sequence": event.sequence},
                 )
             elif isinstance(event, InputDeliveredEvent):
                 if event.input_id not in queued_inputs or event.input_id in settled_inputs:
@@ -1507,7 +1511,7 @@ class Session:
 
         if not isinstance(payload, dict):
             raise ValueError(  # noqa: TRY004 - all malformed snapshots share one error contract.
-                "Invalid serialized session."
+                "Invalid serialized session.",
             )
 
         version = payload.get("version")
@@ -1547,7 +1551,7 @@ class Session:
                 item_type = item["type"]
                 if item_type not in _ITEM_TYPES:
                     raise UnsupportedConversationItemError(
-                        f"Unsupported conversation item type: {item_type!r}."
+                        f"Unsupported conversation item type: {item_type!r}.",
                     )
                 model = _ITEM_TYPES[item_type]
                 data = item["data"]
@@ -1574,7 +1578,7 @@ class Session:
             workspace_id = payload["workspace_id"]
             compactions = [
                 Compaction.model_validate(
-                    cls._read_legacy_checkpoint(item) if legacy_compactions else item
+                    cls._read_legacy_checkpoint(item) if legacy_compactions else item,
                 )
                 for item in payload["compactions"]
             ]
@@ -1833,13 +1837,15 @@ class Session:
                             id=str(new_uuid()),
                             created_at=created_at,
                             compaction_index=checkpoints[index],
-                        ).model_dump(mode="json")
+                        ).model_dump(mode="json"),
                     )
                 if index < len(messages):
                     events.append(
                         ConversationItemEvent(
-                            id=str(new_uuid()), created_at=created_at, item_index=index
-                        ).model_dump(mode="json")
+                            id=str(new_uuid()),
+                            created_at=created_at,
+                            item_index=index,
+                        ).model_dump(mode="json"),
                     )
         first_user = next(
             (
@@ -1855,7 +1861,8 @@ class Session:
             id=value.get("id", str(new_uuid())),
             name=value.get("name", initial_session_name(first_user) if first_user else None),
             name_source=value.get(
-                "name_source", SESSION_NAME_SOURCE_INITIAL if first_user else None
+                "name_source",
+                SESSION_NAME_SOURCE_INITIAL if first_user else None,
             ),
             compactions=compactions,
             context_window=value.get("context_window"),

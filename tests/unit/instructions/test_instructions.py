@@ -225,7 +225,7 @@ def test_async_skill_priorities_preserve_deduplication_and_instruction_budget(tm
     prioritized = configured_manager(skill_manager=SkillManager(skills))
     assert (
         asyncio.run(
-            prioritized.set_skill_catalog_priorities_async(("unicode",), configured_agent())
+            prioritized.set_skill_catalog_priorities_async(("unicode",), configured_agent()),
         )
         is True
     )
@@ -236,7 +236,7 @@ def test_async_skill_priorities_preserve_deduplication_and_instruction_budget(tm
     )
     assert (
         asyncio.run(
-            constrained.set_skill_catalog_priorities_async(("unicode",), configured_agent())
+            constrained.set_skill_catalog_priorities_async(("unicode",), configured_agent()),
         )
         is False
     )
@@ -399,7 +399,7 @@ def test_manager_prioritizes_referenced_skill_metadata_without_activation(tmp_pa
     )
 
     assert snapshot.suffix.index("<name>second</name>") < snapshot.suffix.index(
-        "<name>first</name>"
+        "<name>first</name>",
     )
     assert catalog.index("<name>first</name>") < catalog.index("<name>second</name>")
     assert "Second instructions." not in instructions
@@ -482,7 +482,7 @@ def test_runtime_environment_is_budgeted_and_only_increment_on_change(tmp_path):
     baseline_size = len(prepared(configured_manager()).encode("utf-8"))
     environment = RuntimeEnvironment(tmp_path, tmp_path / "temporary")
     manager = configured_manager(
-        max_bytes=baseline_size + len(environment.render().encode("utf-8")) + 128
+        max_bytes=baseline_size + len(environment.render().encode("utf-8")) + 128,
     )
     manager.set_runtime_environment(environment)
     generation = manager.generation
@@ -506,13 +506,13 @@ def test_virtual_paths_require_a_runtime_environment_for_workspace_relative_path
 def test_runtime_environment_exposes_canonical_prefixes(tmp_path):
     """File and command guidance share canonical environment-variable prefixes."""
     manager = configured_manager(
-        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "temporary")
+        runtime_environment=RuntimeEnvironment(tmp_path, tmp_path / "temporary"),
     )
 
     assert str(tmp_path) not in prepared(manager)
     assert f"working_directory: {VirtualPath.WORKSPACE}" in prepared(manager)
     assert "temporary_directory: " + manager.virtual_paths.display(
-        str(tmp_path / "temporary")
+        str(tmp_path / "temporary"),
     ) in prepared(manager)
     assert "resolve_executable" not in prepared(manager)
     assert "verified managed toolchains" in prepared(manager)
@@ -521,7 +521,7 @@ def test_runtime_environment_exposes_canonical_prefixes(tmp_path):
     assert "default sandbox can read workspace files" in prepared(manager)
     assert manager.virtual_paths.resolve("$WORKSPACE_ROOT/source.py") == str(tmp_path / "source.py")
     assert manager.virtual_paths.resolve("$TMPDIR/output.txt") == str(
-        tmp_path / "temporary/output.txt"
+        tmp_path / "temporary/output.txt",
     )
     assert manager.virtual_paths.display(str(tmp_path / "source.py")) == "$WORKSPACE_ROOT/source.py"
     assert (
@@ -664,7 +664,7 @@ def test_prepare_refreshes_changed_project_instructions_without_churning_stable_
     assert prepared(manager).endswith("Second and longer rules.")
     assert manager.generation == 1
     assert manager.list_skills()["instruction_context"]["refresh_changes"] == [
-        f"Changed instruction source '{agents.resolve()}'."
+        f"Changed instruction source '{agents.resolve()}'.",
     ]
     assert manager.refresh() is False
     assert manager.generation == 1
@@ -768,7 +768,8 @@ def test_project_read_alias_requires_a_working_directory_in_the_project(tmp_path
     other = tmp_path / "other"
     other.mkdir()
     manager = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(other, None), workspace_root=workspace
+        runtime_environment=RuntimeEnvironment(other, None),
+        workspace_root=workspace,
     )
 
     paths = manager.virtual_paths
@@ -866,7 +867,7 @@ def test_refresh_preserves_same_skill_identity_and_reloads_changed_body(tmp_path
     assert "Second body is longer." in manager.instructions
     assert manager.active_skill_identities == [("review", str(location.location.resolve()))]
     assert manager.list_skills()["instruction_context"]["refresh_changes"] == [
-        "Skill catalog or activated skill instructions changed."
+        "Skill catalog or activated skill instructions changed.",
     ]
 
 
@@ -901,7 +902,7 @@ def test_reactivate_skills_restores_only_matching_current_identities(tmp_path):
             ("review", str(tmp_path / "stale" / "SKILL.md")),
             ("missing", str(tmp_path / "missing" / "SKILL.md")),
             ("review", str(skill.location)),
-        ]
+        ],
     )
 
     assert [result["status"] for result in results] == ["activated"]
@@ -956,7 +957,7 @@ def test_resource_facades_prepare_before_delegating(tmp_path):
     manager.activate_skill("resourceful")
 
     assert manager.list_skill_resources("resourceful")["resources"] == [
-        {"path": "references/guide.md", "size_bytes": 6}
+        {"path": "references/guide.md", "size_bytes": 6},
     ]
     assert manager.read_skill_resource("resourceful", "references/guide.md")["content"] == "Guide."
 

@@ -65,7 +65,7 @@ def connector_arguments(endpoint: Path, process_id: int) -> list[str]:
             '(allow file-write-data (literal "/dev/null"))',
             "(allow system-socket (socket-domain AF_UNIX))",
             f"(allow network-outbound (remote unix-socket (literal {json.dumps(str(endpoint))})))",
-        )
+        ),
     )
     return [
         "/usr/bin/sandbox-exec",

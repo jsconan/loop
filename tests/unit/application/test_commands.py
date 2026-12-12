@@ -69,10 +69,14 @@ def test_logs_and_audit_export_create_files_and_filter_workspace(application, tm
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text("record\n", encoding="utf-8")
     SQLitePermissionAudit(paths.permissions_audit).append(
-        "workspace-id", "permission.decided", {"ok": True}
+        "workspace-id",
+        "permission.decided",
+        {"ok": True},
     )
     SQLitePermissionAudit(paths.permissions_audit).append(
-        "other-workspace", "permission.decided", {"ok": False}
+        "other-workspace",
+        "permission.decided",
+        {"ok": False},
     )
     log_export = tmp_path / "exports" / "log.jsonl"
     audit_export = tmp_path / "exports" / "audit.jsonl"
@@ -127,7 +131,7 @@ def test_application_completion_lists_only_arguments_for_selected_export(applica
                 lambda: commands.get_commands(),
                 providers=(commands,),
             ),
-        )
+        ),
     )
 
     actions = completion.get_completions(Document("/app "), Mock())

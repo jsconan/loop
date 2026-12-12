@@ -42,7 +42,10 @@ _VALIDATION_BOUNDS = {
 
 
 def _schema_constraints(
-    schema: dict[str, Any], location: tuple[object, ...], *, kind: str
+    schema: dict[str, Any],
+    location: tuple[object, ...],
+    *,
+    kind: str,
 ) -> tuple[str, ...] | None:
     """Find unambiguous constraints for one validation path in the trusted model schema."""
     definitions = schema.get("$defs", {})
@@ -317,7 +320,7 @@ def log_problem(
         attributes.update(
             {
                 "exception.type": f"{type(error).__module__}.{type(error).__qualname__}",
-            }
+            },
         )
         location = _exception_location(error)
         if location is not None:

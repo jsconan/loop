@@ -103,7 +103,9 @@ class UnavailableSandboxBackend:
         return QualificationProbeLayout(None, None)
 
     def qualification_failure(
-        self, result: CommandProcessResult | None, reason: str
+        self,
+        result: CommandProcessResult | None,
+        reason: str,
     ) -> str | CommandProcessResult:
         """Retain the original unavailable reason instead of reclassifying it.
 
@@ -282,7 +284,7 @@ def select_sandbox_backend() -> SandboxBackend:
                 tempfile.TemporaryDirectory(
                     prefix=f"{COMMAND_SANDBOX_SCRATCH_PREFIX}probe-",
                     dir=layout.probe_parent,
-                )
+                ),
             )
             root = Path(directory).resolve(strict=True)
             workspace = root / "workspace"
@@ -296,11 +298,11 @@ def select_sandbox_backend() -> SandboxBackend:
                         tempfile.TemporaryDirectory(
                             prefix=f"{COMMAND_SANDBOX_SCRATCH_PREFIX}outside-",
                             dir=layout.outside_parent,
-                        )
-                    )
+                        ),
+                    ),
                 ).resolve(strict=True)
             scratch_directory = directories.enter_context(
-                tempfile.TemporaryDirectory(prefix=backend.scratch_prefix)
+                tempfile.TemporaryDirectory(prefix=backend.scratch_prefix),
             )
             scratch = Path(scratch_directory).resolve(strict=True)
             private = workspace / ".ssh"

@@ -44,7 +44,7 @@ def link_batch_verifier(
     with authority.open_verified(deadline=deadline) as descriptor:
         try:
             native = ctypes.CDLL(f"/proc/self/fd/{descriptor}").loop_verify_link_states
-        except (AttributeError, OSError):
+        except AttributeError, OSError:
             yield None
             return
         native.argtypes = (

@@ -30,7 +30,10 @@ from loop.utils import PathHolder, PathReference
 def _backend(*, base_url=None, model="local-model"):
     """Record requests from either dispatch path without calling a provider."""
     backend = OpenAIBackend(
-        default_model=model, context_window=65536, base_url=base_url, api_key="test-key"
+        default_model=model,
+        context_window=65536,
+        base_url=base_url,
+        api_key="test-key",
     )
     result = ResponseCompleted(items=(Message(role="assistant", content="Recorded."),), model=model)
 
@@ -49,22 +52,28 @@ def _backend(*, base_url=None, model="local-model"):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    "base_url, model", [(None, "gpt-6.2"), ("http://compatible.test/v1", "local-model")]
+    "base_url, model",
+    [(None, "gpt-6.2"), ("http://compatible.test/v1", "local-model")],
 )
 def test_disclosure_tracks_runtime_clock_and_current_tool_directory(
-    tmp_path, monkeypatch, asynchronous, base_url, model
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+    base_url,
+    model,
 ):
     """Place automatic time after the prefix and keep opt-in environment facts scoped."""
     directory = tmp_path / 'nested\n</environment_context>&"'
     directory.mkdir(parents=True)
     moments = iter(
-        [datetime(2026, 11, 22, 22, 59, tzinfo=UTC), datetime(2026, 11, 22, 23, tzinfo=UTC)]
+        [datetime(2026, 11, 22, 22, 59, tzinfo=UTC), datetime(2026, 11, 22, 23, tzinfo=UTC)],
     )
     monkeypatch.setattr("loop.agent.context.utc_now", lambda: next(moments))
     monkeypatch.setattr("loop.agent.context.system", lambda: "HostOS")
     monkeypatch.setattr("loop.agent.context.machine", lambda: "test-arch")
     monkeypatch.setattr(
-        "loop.tools.dates.utc_now", lambda: datetime(2026, 11, 22, 23, 30, tzinfo=UTC)
+        "loop.tools.dates.utc_now",
+        lambda: datetime(2026, 11, 22, 23, 30, tzinfo=UTC),
     )
     backend = _backend(base_url=base_url, model=model)
     tools = ToolRegistry([get_current_datetime])
@@ -111,8 +120,11 @@ def test_disclosure_tracks_runtime_clock_and_current_tool_directory(
 
     settings = ApplicationSettings(
         context=ContextSettings(
-            show_country=True, show_workspace_path=True, country="lu", timezone="Asia/Tokyo"
-        )
+            show_country=True,
+            show_workspace_path=True,
+            country="lu",
+            timezone="Asia/Tokyo",
+        ),
     )
     assert loop.apply_runtime_settings("context.country", settings) == "applied now"
     working_directory.set(directory)
@@ -135,7 +147,8 @@ def test_disclosure_tracks_runtime_clock_and_current_tool_directory(
     assert values["datetime"].startswith("2026-11-23")
 
     loop.apply_runtime_settings(
-        "context.mode", ApplicationSettings(context=ContextSettings(mode="off"))
+        "context.mode",
+        ApplicationSettings(context=ContextSettings(mode="off")),
     )
     third = turn("Another question")
     if base_url is None:
@@ -167,7 +180,12 @@ def test_disclosure_tracks_runtime_clock_and_current_tool_directory(
     ],
 )
 def test_leading_instructions_survive_date_and_offset_rollovers(
-    tmp_path, monkeypatch, before, after, local_date, offset
+    tmp_path,
+    monkeypatch,
+    before,
+    after,
+    local_date,
+    offset,
 ):
     """Midnight and daylight saving leave the system prompt and earlier input byte-stable."""
     now = before
@@ -215,7 +233,12 @@ def test_leading_instructions_survive_date_and_offset_rollovers(
     ],
 )
 def test_next_day_resume_preserves_the_previous_provider_input(
-    tmp_path, monkeypatch, asynchronous, base_url, model, automatic_time
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+    base_url,
+    model,
+    automatic_time,
 ):
     """Reopen persisted history with fresh runtime state and a later calendar date."""
     now = datetime(2026, 11, 24, 23, 59, tzinfo=UTC)
@@ -231,7 +254,7 @@ def test_next_day_resume_preserves_the_previous_provider_input(
             working_directory=tmp_path,
             session=session_id,
             session_manager=SessionManager(
-                session_store=SQLiteSessionStore(database, workspace_id="workspace")
+                session_store=SQLiteSessionStore(database, workspace_id="workspace"),
             ),
             context_settings=ContextSettings(timezone="UTC"),
         )
@@ -376,7 +399,12 @@ def test_large_effective_instructions_omit_the_environment_as_one_block(tmp_path
     ],
 )
 def test_country_disclosure_uses_only_an_enabled_override_or_explicit_locale_region(
-    tmp_path, monkeypatch, locale_settings, override, show_country, expected
+    tmp_path,
+    monkeypatch,
+    locale_settings,
+    override,
+    show_country,
+    expected,
 ):
     """Only an enabled country with a two-letter locale region or override is rendered."""
     for name in ("LC_ALL", "LC_TIME", "LANG"):

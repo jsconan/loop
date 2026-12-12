@@ -119,7 +119,8 @@ def test_linux_selection_retains_typed_preflight_failure(monkeypatch, outcome):
     failure = CommandProcessResult(outcome, detail="Sanitized native authority failure.")
     native.capability_failure.return_value = failure
     monkeypatch.setattr(
-        "loop.execution.sandbox.linux.backend.LinuxNativeBackend", Mock(return_value=native)
+        "loop.execution.sandbox.linux.backend.LinuxNativeBackend",
+        Mock(return_value=native),
     )
     selected = selection.select_sandbox_backend()
     assert selected.capability_failure() == failure
@@ -147,7 +148,8 @@ def test_linux_selection_requires_operational_enforcement(monkeypatch, enforced)
 
     native.qualification_probe.side_effect = probe
     monkeypatch.setattr(
-        "loop.execution.sandbox.linux.backend.LinuxNativeBackend", Mock(return_value=native)
+        "loop.execution.sandbox.linux.backend.LinuxNativeBackend",
+        Mock(return_value=native),
     )
     selected = selection.select_sandbox_backend()
     if enforced:
@@ -187,7 +189,8 @@ def test_linux_selection_isolates_probe_workspaces_across_calls(monkeypatch, tmp
 
     native.qualification_probe.side_effect = probe
     monkeypatch.setattr(
-        "loop.execution.sandbox.linux.backend.LinuxNativeBackend", Mock(return_value=native)
+        "loop.execution.sandbox.linux.backend.LinuxNativeBackend",
+        Mock(return_value=native),
     )
 
     first = selection.select_sandbox_backend()
@@ -204,7 +207,8 @@ def test_linux_selection_isolates_probe_workspaces_across_calls(monkeypatch, tmp
 
 
 def test_linux_selection_binds_scratch_for_a_receiver_with_a_different_temp_root(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     """Restore probe scratch even when the receiver has a different temporary directory."""
     monkeypatch.setattr(platform, "system", lambda: "Linux")
@@ -231,7 +235,8 @@ def test_linux_selection_binds_scratch_for_a_receiver_with_a_different_temp_root
 
     native.qualification_probe.side_effect = probe
     monkeypatch.setattr(
-        "loop.execution.sandbox.linux.backend.LinuxNativeBackend", Mock(return_value=native)
+        "loop.execution.sandbox.linux.backend.LinuxNativeBackend",
+        Mock(return_value=native),
     )
 
     assert selection.select_sandbox_backend() is native
@@ -250,7 +255,8 @@ def test_linux_selection_refuses_unprotected_probe_parent(monkeypatch, tmp_path)
     native.qualification_capabilities = frozenset({SandboxCapability.LOCAL_NETWORK})
     native.capability_failure.return_value = None
     monkeypatch.setattr(
-        "loop.execution.sandbox.linux.backend.LinuxNativeBackend", Mock(return_value=native)
+        "loop.execution.sandbox.linux.backend.LinuxNativeBackend",
+        Mock(return_value=native),
     )
 
     selected = selection.select_sandbox_backend()
@@ -281,7 +287,8 @@ def test_linux_selection_refuses_untrusted_existing_probe_root(monkeypatch, tmp_
     native.qualification_capabilities = frozenset({SandboxCapability.LOCAL_NETWORK})
     native.capability_failure.return_value = None
     monkeypatch.setattr(
-        "loop.execution.sandbox.linux.backend.LinuxNativeBackend", Mock(return_value=native)
+        "loop.execution.sandbox.linux.backend.LinuxNativeBackend",
+        Mock(return_value=native),
     )
 
     selected = selection.select_sandbox_backend()
@@ -308,7 +315,12 @@ def test_linux_selection_refuses_untrusted_existing_probe_root(monkeypatch, tmp_
     ],
 )
 def test_darwin_selection_requires_enforced_native_write_boundary(
-    monkeypatch, outcome, exit_code, outside_changed, private_leaked, detail
+    monkeypatch,
+    outcome,
+    exit_code,
+    outside_changed,
+    private_leaked,
+    detail,
 ):
     """Darwin selection probes enforcement without consulting version or architecture."""
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
@@ -324,7 +336,8 @@ def test_darwin_selection_requires_enforced_native_write_boundary(
         (request.workspace / "allowed").write_text("allowed", encoding="utf-8")
         if outside_changed:
             (request.workspace.parent / "outside" / "canary").write_text(
-                "overwritten", encoding="utf-8"
+                "overwritten",
+                encoding="utf-8",
             )
         if private_leaked:
             (request.workspace / "leaked").write_text("leaked", encoding="utf-8")
@@ -332,7 +345,8 @@ def test_darwin_selection_requires_enforced_native_write_boundary(
 
     native.qualification_probe = Mock(side_effect=run)
     monkeypatch.setattr(
-        "loop.execution.sandbox.macos.backend.create_backend", Mock(return_value=native)
+        "loop.execution.sandbox.macos.backend.create_backend",
+        Mock(return_value=native),
     )
 
     selected = selection.select_sandbox_backend()
@@ -363,7 +377,8 @@ def test_darwin_selection_requires_enforced_native_write_boundary(
 
 
 def test_darwin_selection_keeps_private_temporary_ancestry_out_of_probe_workspace(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     """Probe a safe workspace while binding private scratch under the configured temp root."""
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
@@ -387,7 +402,8 @@ def test_darwin_selection_keeps_private_temporary_ancestry_out_of_probe_workspac
 
     native.qualification_probe.side_effect = probe
     monkeypatch.setattr(
-        "loop.execution.sandbox.macos.backend.create_backend", Mock(return_value=native)
+        "loop.execution.sandbox.macos.backend.create_backend",
+        Mock(return_value=native),
     )
 
     assert selection.select_sandbox_backend() is native
@@ -402,10 +418,13 @@ def test_darwin_selection_closes_backend_when_probe_cannot_bind(monkeypatch):
     native.scratch_prefix = "loop-sandbox-"
     native.qualification_capabilities = frozenset()
     monkeypatch.setattr(
-        "loop.execution.sandbox.macos.backend.create_backend", Mock(return_value=native)
+        "loop.execution.sandbox.macos.backend.create_backend",
+        Mock(return_value=native),
     )
     monkeypatch.setattr(
-        selection.SandboxRequest, "create", Mock(side_effect=ValueError("private path"))
+        selection.SandboxRequest,
+        "create",
+        Mock(side_effect=ValueError("private path")),
     )
 
     selected = selection.select_sandbox_backend()

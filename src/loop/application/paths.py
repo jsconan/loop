@@ -189,7 +189,7 @@ class ApplicationPaths:
             and not _contains_directory(scratch, checkout)
         )
         scratch_roots = tuple(
-            sorted(eligible, key=lambda path: any(character.isspace() for character in str(path)))
+            sorted(eligible, key=lambda path: any(character.isspace() for character in str(path))),
         )
         if not scratch_roots:
             raise ValueError("Session scratch requires a private path outside the workspace.")

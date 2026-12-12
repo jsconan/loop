@@ -35,7 +35,9 @@ def test_telemetry_records_all_signals_with_nested_w3c_correlation():
             telemetry.audit("decision", decision="allow")
             payload = {"input": "complete"}
             telemetry.trace_event(
-                "request", payload=payload, payload_sha256=payload_digest(payload)
+                "request",
+                payload=payload,
+                payload_sha256=payload_digest(payload),
             )
     assert telemetry.flush(1)
     assert telemetry.close(1)
@@ -133,7 +135,9 @@ def test_process_helpers_are_no_ops_without_a_facade_and_delegate_when_active():
             telemetry_error("error", error_type="test.failed", exception=RuntimeError())
             telemetry_audit("audit", decision="allow")
             telemetry_trace_event(
-                "trace", payload_factory=lambda: {"safe": True}, digest_payload=True
+                "trace",
+                payload_factory=lambda: {"safe": True},
+                digest_payload=True,
             )
         assert telemetry.close(1)
     finally:

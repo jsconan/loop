@@ -32,7 +32,8 @@ def test_yolo_command_defaults_to_session_and_displays_state_in_configuration_ta
     interaction.warning.side_effect = lambda message: events.append(("warning", message))
     apply = Mock(side_effect=lambda path, settings: events.append(("apply", path)) or "applied now")
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
     config = next(item for item in manager.active_commands if item.name == "config")
     assert "private data" in config.description
@@ -136,7 +137,10 @@ def test_cancelled_yolo_activation_settles_its_commit_or_rollback(tmp_path, poli
 
     validate = Mock(side_effect=[None, ValueError("policy changed")] if policy_fails else None)
     provider = ConfigurationCommands(
-        configuration, Mock(), apply_async=apply_async, validate_yolo=validate
+        configuration,
+        Mock(),
+        apply_async=apply_async,
+        validate_yolo=validate,
     )
     manager = CommandManager(providers=(provider,), interaction=Mock(spec=ConsoleInteraction))
 
@@ -172,7 +176,10 @@ def test_independently_cancelled_yolo_application_rolls_back(tmp_path):
         return "applied now"
 
     provider = ConfigurationCommands(
-        configuration, Mock(), apply_async=apply_async, validate_yolo=Mock()
+        configuration,
+        Mock(),
+        apply_async=apply_async,
+        validate_yolo=Mock(),
     )
     manager = CommandManager(providers=(provider,), interaction=Mock(spec=ConsoleInteraction))
 
@@ -190,7 +197,9 @@ def test_independently_cancelled_yolo_application_rolls_back(tmp_path):
 
 @pytest.mark.parametrize("fail_save", [False, True])
 def test_yolo_publication_gates_automatic_decisions_and_restores_failed_save(
-    tmp_path, monkeypatch, fail_save
+    tmp_path,
+    monkeypatch,
+    fail_save,
 ):
     """An uncommitted runtime activation cannot approve work and a failed save restores state."""
     configuration = ConfigurationManager(tmp_path / "config" / "config.toml")
@@ -273,7 +282,7 @@ def test_reapplying_yolo_preserves_decisions_during_publication(tmp_path, scope)
     async def dispatch():
         """Authorize while the config command has not yet completed."""
         pending = asyncio.create_task(
-            manager.call_async("config", f"set app.yolo true scope={scope}")
+            manager.call_async("config", f"set app.yolo true scope={scope}"),
         )
         await started.wait()
         assert permissions.yolo is True
@@ -442,7 +451,10 @@ def test_concurrent_yolo_commands_apply_in_order(tmp_path, monkeypatch, cancel_f
         return "applied now"
 
     provider = ConfigurationCommands(
-        configuration, Mock(), apply_async=apply_async, validate_yolo=Mock()
+        configuration,
+        Mock(),
+        apply_async=apply_async,
+        validate_yolo=Mock(),
     )
     manager = CommandManager(providers=(provider,), interaction=Mock(spec=ConsoleInteraction))
 
@@ -452,7 +464,7 @@ def test_concurrent_yolo_commands_apply_in_order(tmp_path, monkeypatch, cancel_f
         try:
             await started.wait()
             second = asyncio.create_task(
-                manager.call_async("config", "set app.yolo false scope=session")
+                manager.call_async("config", "set app.yolo false scope=session"),
             )
             retry = await waits.get()
             assert not second.done()
@@ -491,7 +503,10 @@ def test_cancelled_yolo_waiter_does_not_retain_the_mutation_lock(tmp_path, monke
         return "applied now"
 
     provider = ConfigurationCommands(
-        configuration, Mock(), apply_async=apply_async, validate_yolo=Mock()
+        configuration,
+        Mock(),
+        apply_async=apply_async,
+        validate_yolo=Mock(),
     )
     manager = CommandManager(providers=(provider,), interaction=Mock(spec=ConsoleInteraction))
 
@@ -501,7 +516,7 @@ def test_cancelled_yolo_waiter_does_not_retain_the_mutation_lock(tmp_path, monke
         try:
             await started.wait()
             second = asyncio.create_task(
-                manager.call_async("config", "set app.yolo false scope=session")
+                manager.call_async("config", "set app.yolo false scope=session"),
             )
             retry = await waits.get()
             second.cancel()
@@ -567,7 +582,8 @@ def test_yolo_reload_warns_before_enabling_without_an_extra_confirmation(tmp_pat
     interaction.warning.side_effect = lambda message: events.append(("warning", message))
     apply = Mock(side_effect=lambda path, settings: events.append(("apply", path)) or "applied now")
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
     if async_dispatch:
         asyncio.run(manager.call_async("config", "reload"))
@@ -636,8 +652,8 @@ def test_yolo_deactivation_reports_active_run_authority(tmp_path):
                 CommandCapability.CONTEXT_READ,
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
     assert manager.handle_user_command("/config set app.yolo true scope=session")
     assert manager.handle_user_command("/config set app.yolo false scope=session")
@@ -658,8 +674,8 @@ def test_safe_config_changes_apply_during_runs_and_hide_unsafe_values(tmp_path):
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.CONVERSATION_ACTIVE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
 
     config_command = next(item for item in manager.active_commands if item.name == "config")
@@ -676,7 +692,7 @@ def test_safe_config_changes_apply_during_runs_and_hide_unsafe_values(tmp_path):
                 providers=(provider,),
                 capabilities=lambda: manager.capabilities,
             ),
-        )
+        ),
     )
     action_values = list(completion.get_completions(Document("/config "), None))
     setting_values = list(completion.get_completions(Document("/config set app."), None))
@@ -711,8 +727,8 @@ def test_config_run_restrictions_preserve_scope_prompt_and_reject_unsafe_operati
                 CommandCapability.CONTEXT_READ,
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
 
     interaction.prompt.return_value = "session"
@@ -898,7 +914,7 @@ def test_async_config_cancellation_settles_async_runtime_effect(tmp_path):
     async def dispatch():
         """Cancel a session update while its async runtime callback is pending."""
         pending = asyncio.create_task(
-            manager.call_async("config", "set app.debug true scope=session")
+            manager.call_async("config", "set app.debug true scope=session"),
         )
         await started.wait()
         pending.cancel()
@@ -935,7 +951,7 @@ def test_async_config_cancellation_preserves_failure_from_runtime_effect(tmp_pat
     async def dispatch():
         """Cancel the command before releasing its failing runtime callback."""
         pending = asyncio.create_task(
-            manager.call_async("config", "set app.debug true scope=session")
+            manager.call_async("config", "set app.debug true scope=session"),
         )
         await started.wait()
         pending.cancel()
@@ -1112,8 +1128,8 @@ def test_config_reads_remain_available_during_agent_runs(tmp_path):
                 CommandCapability.CONTEXT_READ,
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
 
     assert manager.handle_user_command("/config get app.debug")
@@ -1123,13 +1139,15 @@ def test_config_reads_remain_available_during_agent_runs(tmp_path):
 def test_config_set_applies_a_session_override(tmp_path):
     """The direct set form changes the active snapshot and calls its runtime applicator."""
     configuration = ConfigurationManager(
-        tmp_path / "config.toml", tmp_path / ".loop" / "config.toml"
+        tmp_path / "config.toml",
+        tmp_path / ".loop" / "config.toml",
     )
     configuration.load()
     apply = Mock(return_value="applied now")
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
 
     manager.call("config", "set app.debug true scope=session")
@@ -1146,7 +1164,8 @@ def test_config_get_rejects_secret_entries(tmp_path):
     configuration.load()
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "get backend.api_key")
@@ -1163,7 +1182,8 @@ def test_config_get_displays_non_secret_entries(tmp_path):
     configuration.load()
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "get app.debug")
@@ -1181,7 +1201,8 @@ def test_config_get_reads_the_selected_layer_beneath_overrides(tmp_path):
     config.set_session("app.temperature", 0.3)
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(config, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(config, Mock()),),
+        interaction=interaction,
     )
 
     for scope, value in (("user", 0.1), ("workspace", 0.2), ("session", 0.3)):
@@ -1202,7 +1223,8 @@ def test_config_get_handles_sparse_scopes_and_secrets(tmp_path):
     config.set_session("backend.api_key", "disposable-fixture-secret")
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(config, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(config, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "get scope=session")
@@ -1229,7 +1251,8 @@ def test_config_without_arguments_displays_only_non_secret_entries(tmp_path):
     configuration.load()
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "")
@@ -1253,13 +1276,15 @@ def test_config_without_arguments_displays_only_non_secret_entries(tmp_path):
 def test_config_set_applies_a_file_override(tmp_path):
     """The direct set form persists the selected scope without a separate command."""
     configuration = ConfigurationManager(
-        tmp_path / "config.toml", tmp_path / ".loop" / "config.toml"
+        tmp_path / "config.toml",
+        tmp_path / ".loop" / "config.toml",
     )
     configuration.load()
     apply = Mock(return_value="applied now")
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
 
     manager.call("config", "set app.stream false scope=workspace")
@@ -1282,7 +1307,8 @@ def test_config_reload_applies_effective_user_and_workspace_changes(tmp_path):
     apply = Mock(return_value="applied now")
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
 
     manager.call("config", "reload")
@@ -1294,7 +1320,7 @@ def test_config_reload_applies_effective_user_and_workspace_changes(tmp_path):
         call("app.debug", configuration.effective),
     ]
     interaction.info.assert_called_once_with(
-        "Configuration reloaded: applied now: app.stream, app.debug."
+        "Configuration reloaded: applied now: app.stream, app.debug.",
     )
 
 
@@ -1326,7 +1352,8 @@ def test_config_reload_reports_no_effective_change(tmp_path):
     apply = Mock()
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
 
     manager.call("config", "reload")
@@ -1343,7 +1370,8 @@ def test_config_reload_rejects_arguments_and_invalid_disk_content(tmp_path):
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = "continue"
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "reload app.debug")
@@ -1365,7 +1393,8 @@ def test_config_reload_reports_invalid_secret_without_disclosing_it(tmp_path):
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = "continue"
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "reload")
@@ -1386,7 +1415,8 @@ def test_config_reload_redacts_unknown_keys(tmp_path):
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = "continue"
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "reload")
@@ -1407,7 +1437,8 @@ def test_config_reload_reports_toml_location_without_source_text(tmp_path):
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = "continue"
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "reload")
@@ -1502,7 +1533,8 @@ def test_config_reload_retries_after_external_repair(tmp_path):
     interaction.prompt.side_effect = repair
     apply = Mock(return_value="applied")
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
     manager.call("config", "reload")
 
@@ -1521,7 +1553,8 @@ def test_config_reload_halts_without_an_explicit_recovery_choice(tmp_path, choic
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = choice
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     with pytest.raises(ShutdownRequested):
@@ -1538,7 +1571,8 @@ def test_config_reload_halt_does_not_expose_invalid_secret_in_traceback(tmp_path
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = "exit"
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     with pytest.raises(ShutdownRequested) as raised:
@@ -1554,7 +1588,8 @@ def test_config_secret_prompts_before_selecting_scope_and_applies_value(tmp_path
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.side_effect = ["new-api-key", "user"]
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
 
     manager.call("config", "secret backend.api_key")
@@ -1583,7 +1618,8 @@ def test_config_set_rejects_secret_entries_and_secret_rejects_plain_entries(tmp_
     configuration.load()
     interaction = Mock(spec=ConsoleInteraction)
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "set backend.api_key exposed scope=session")
@@ -1604,7 +1640,8 @@ def test_config_secret_cancellation_leaves_the_existing_value_unchanged(tmp_path
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.side_effect = [False, "new-api-key", "cancel"]
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "secret backend.api_key")
@@ -1669,14 +1706,16 @@ def test_async_config_reset_rejects_invalid_confirmation(tmp_path):
     interaction = Mock(spec=ConsoleInteraction)
     interaction.confirm_async = AsyncMock(return_value=object())
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     asyncio.run(manager.call_async("config", "reset app.debug scope=session"))
 
     assert configuration.effective.app.debug is True
     interaction.confirm_async.assert_awaited_once_with(
-        "Reset app.debug for session?", default=False
+        "Reset app.debug for session?",
+        default=False,
     )
     manager.close()
 
@@ -1684,7 +1723,8 @@ def test_async_config_reset_rejects_invalid_confirmation(tmp_path):
 def test_config_workspace_reset_reveals_user_value(tmp_path):
     """Reset removes a workspace override so the user configuration wins."""
     configuration = ConfigurationManager(
-        tmp_path / "config.toml", tmp_path / "project" / ".loop" / "config.toml"
+        tmp_path / "config.toml",
+        tmp_path / "project" / ".loop" / "config.toml",
     )
     configuration.initialize()
     configuration.load()
@@ -1744,13 +1784,15 @@ def test_config_scope_picker_cancels_reset_all(tmp_path):
 def test_config_explicit_user_reset_can_be_declined(tmp_path):
     """An explicitly scoped reset-all remains protected by confirmation."""
     configuration = ConfigurationManager(
-        tmp_path / "config.toml", tmp_path / ".loop" / "config.toml"
+        tmp_path / "config.toml",
+        tmp_path / ".loop" / "config.toml",
     )
     configuration.load()
     interaction = Mock(spec=ConsoleInteraction)
     interaction.confirm.return_value = False
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, Mock()),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, Mock()),),
+        interaction=interaction,
     )
 
     manager.call("config", "reset scope=user")
@@ -1761,14 +1803,16 @@ def test_config_explicit_user_reset_can_be_declined(tmp_path):
 def test_config_omitted_scope_prompts_and_supports_workspace_or_cancel(tmp_path):
     """Omitted scope remains interactive, including workspace selection and cancellation."""
     configuration = ConfigurationManager(
-        tmp_path / "config.toml", tmp_path / ".loop" / "config.toml"
+        tmp_path / "config.toml",
+        tmp_path / ".loop" / "config.toml",
     )
     configuration.load()
     apply = Mock(return_value="applied")
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.side_effect = ["workspace", "cancel", "session"]
     manager = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
 
     manager.call("config", "set app.debug true")
@@ -1786,7 +1830,7 @@ def test_config_completion_excludes_secret_paths_from_get_and_set(tmp_path):
     provider = ConfigurationCommands(configuration, Mock())
     commands = CommandManager(providers=(provider,))
     completion = CompletionManager(
-        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),)
+        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),),
     )
 
     values = list(completion.get_completions(Document("/config get app.d"), Mock()))
@@ -1804,7 +1848,7 @@ def test_config_secret_completion_suggests_only_secret_paths(tmp_path):
     provider = ConfigurationCommands(configuration, Mock())
     commands = CommandManager(providers=(provider,))
     completion = CompletionManager(
-        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),)
+        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),),
     )
 
     values = list(completion.get_completions(Document("/config secret backend.a"), Mock()))
@@ -1819,14 +1863,14 @@ def test_config_completion_suggests_scope_values_after_edit_arguments(tmp_path):
     provider = ConfigurationCommands(configuration, Mock())
     commands = CommandManager(providers=(provider,))
     completion = CompletionManager(
-        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),)
+        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),),
     )
 
     values = list(
-        completion.get_completions(Document("/config set app.debug false scope="), Mock())
+        completion.get_completions(Document("/config set app.debug false scope="), Mock()),
     )
     positional_values = list(
-        completion.get_completions(Document("/config set app.debug false "), Mock())
+        completion.get_completions(Document("/config set app.debug false "), Mock()),
     )
 
     assert [value.text for value in values] == [
@@ -1844,7 +1888,7 @@ def test_config_reset_completion_suggests_scope_without_a_path(tmp_path):
     provider = ConfigurationCommands(configuration, Mock())
     commands = CommandManager(providers=(provider,))
     completion = CompletionManager(
-        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),)
+        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),),
     )
 
     values = list(completion.get_completions(Document("/config reset scope="), Mock()))
@@ -1863,7 +1907,7 @@ def test_config_reset_completion_suggests_scope_after_a_path(tmp_path):
     provider = ConfigurationCommands(configuration, Mock())
     commands = CommandManager(providers=(provider,))
     completion = CompletionManager(
-        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),)
+        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),),
     )
 
     values = list(completion.get_completions(Document("/config reset app.debug scope="), Mock()))
@@ -1882,7 +1926,7 @@ def test_config_completion_lists_arguments_for_selected_operation(tmp_path):
     provider = ConfigurationCommands(configuration, Mock())
     commands = CommandManager(providers=(provider,))
     completion = CompletionManager(
-        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),)
+        (CommandCompletionAdapter(lambda: commands.commands, providers=(provider,)),),
     )
 
     actions = list(completion.get_completions(Document("/config "), Mock()))
@@ -1975,7 +2019,8 @@ def test_host_setting_warns_and_applies_without_an_in_request_enable_flow(tmp_pa
     interaction = Mock(spec=ConsoleInteraction)
     apply = Mock(return_value="applied now")
     commands = CommandManager(
-        providers=(ConfigurationCommands(configuration, apply),), interaction=interaction
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
     )
     assert commands.handle_user_command("/config set app.allow_direct_host_execution true")
     assert configuration.effective.app.allow_direct_host_execution
@@ -1990,7 +2035,8 @@ def test_host_setting_warns_and_applies_without_an_in_request_enable_flow(tmp_pa
 def test_context_commands_respect_explicit_scope(tmp_path, scope):
     """A selected scope updates and resets the effective clock preference."""
     configuration = ConfigurationManager(
-        tmp_path / "config.toml", tmp_path / "project" / ".loop" / "config.toml"
+        tmp_path / "config.toml",
+        tmp_path / "project" / ".loop" / "config.toml",
     )
     configuration.initialize()
     configuration.load({})
@@ -2007,7 +2053,8 @@ def test_context_commands_respect_explicit_scope(tmp_path, scope):
     assert manager.handle_user_command(f"/config reset context.timezone scope={scope}")
     assert configuration.effective.context.timezone is None
     interaction.confirm.assert_called_once_with(
-        f"Reset context.timezone for {scope}?", default=False
+        f"Reset context.timezone for {scope}?",
+        default=False,
     )
     interaction.prompt.assert_not_called()
 

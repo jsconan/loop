@@ -178,7 +178,7 @@ class EgressLease:
                 with self._lock:
                     if not self._stopped.is_set() and not self._revoked:
                         self._write_frame(bytes((ord("D"), ticket, int(allowed is True))))
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 self._fail()
 
         threading.Thread(target=reply, daemon=True).start()
@@ -231,7 +231,7 @@ class EgressLease:
             self._send(b"P" + self.revision.to_bytes(8, "big"))
             if self._paused_ack.wait(_EGRESS_CONTROL_SECONDS):
                 return True
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         self._fail()
         return False
@@ -249,7 +249,7 @@ class EgressLease:
             self._send(b"U" + self.revision.to_bytes(8, "big"))
             if self._resumed_ack.wait(_EGRESS_CONTROL_SECONDS):
                 return True
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         self._fail()
         return False
@@ -274,7 +274,7 @@ class EgressLease:
         deadline = started + _EGRESS_CONTROL_SECONDS
         try:
             self._send(b"R" + revision.to_bytes(8, "big"))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             self._fail()
             return False
         if time.monotonic() > deadline:
@@ -351,7 +351,7 @@ class EgressLease:
                 if self._stopped.is_set():
                     return
                 self._send(b"H" + self.revision.to_bytes(8, "big"))
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 self._fail()
                 return
 
@@ -511,7 +511,7 @@ def exchange_request(
             observer.start(connection, config.generation)
         connection.settimeout(min(_remaining(deadline), threading.TIMEOUT_MAX))
         connection.sendall(
-            NATIVE_REQUEST_MAGIC + struct.pack(REQUEST_LENGTH_FORMAT, len(payload)) + payload
+            NATIVE_REQUEST_MAGIC + struct.pack(REQUEST_LENGTH_FORMAT, len(payload)) + payload,
         )
         if cancellation_event is None and egress_lease is None and terminal_input is None:
             connection.shutdown(socket.SHUT_WR)
@@ -533,7 +533,7 @@ def exchange_request(
                     connection.settimeout(min(remaining, _CONTROL_POLL_SECONDS))
                     try:
                         connection.sendall(NATIVE_CANCEL_FRAME)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except BrokenPipeError, ConnectionResetError:
                         # The receiver can finish before it reads cancellation. Drain its result.
                         pass
                     cancel_sent = True
@@ -547,11 +547,14 @@ def exchange_request(
                     if (cancellation_event is not None and not response and not cancel_sent)
                     or egress_lease is not None
                     or terminal_input is not None
-                    else min(remaining, threading.TIMEOUT_MAX)
+                    else min(remaining, threading.TIMEOUT_MAX),
                 )
                 try:
                     block = connection.recv(
-                        min(_RESPONSE_READ_CHUNK_BYTES, MAX_NATIVE_RESULT_BYTES + 1 - len(response))
+                        min(
+                            _RESPONSE_READ_CHUNK_BYTES,
+                            MAX_NATIVE_RESULT_BYTES + 1 - len(response),
+                        ),
                     )
                 except ConnectionResetError:
                     if not response:
@@ -595,7 +598,8 @@ def exchange_request(
                             except UnicodeError as error:
                                 raise ValueError("Invalid native output frame text.") from error
                             output_observer(
-                                "stdout" if controls[1] == ord("1") else "stderr", chunk
+                                "stdout" if controls[1] == ord("1") else "stderr",
+                                chunk,
                             )
                             del controls[: 6 + size]
                         elif marker == ord("E") and not ready and egress_lease is not None:
@@ -640,10 +644,11 @@ def exchange_request(
                                 break
                             if controls[9] not in (ord("0"), ord("1")):
                                 raise ValueError(
-                                    "Invalid mediated egress revision acknowledgement."
+                                    "Invalid mediated egress revision acknowledgement.",
                                 )
                             egress_lease.revision_ack(
-                                int.from_bytes(controls[1:9], "big"), controls[9] == ord("1")
+                                int.from_bytes(controls[1:9], "big"),
+                                controls[9] == ord("1"),
                             )
                             del controls[:10]
                         elif marker == ord("{"):

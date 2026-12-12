@@ -180,7 +180,9 @@ def test_tool_results_remain_unchanged_or_become_bounded_artifacts():
 
 @pytest.mark.parametrize(("multiline", "byte_mode"), [(False, False), (True, False), (False, True)])
 def test_oversized_file_result_keeps_a_direct_resumable_page_and_cached_snapshot(
-    tmp_path, multiline, byte_mode
+    tmp_path,
+    multiline,
+    byte_mode,
 ):
     """Serialization overhead preserves file receipts, byte continuation and the original output."""
     source = tmp_path / "escaped.txt"
@@ -243,7 +245,7 @@ def test_oversized_file_result_keeps_a_direct_resumable_page_and_cached_snapshot
     if multiline:
         assert "next_start_line" in page
         assert result["end_line"] == result["start_line"] + result["content"].count("\n") - int(
-            result["content"].endswith("\n")
+            result["content"].endswith("\n"),
         )
     remaining = read_bounded_text(source, start_byte=result["next_start_byte"], start_line=None)
     assert result["content"] + remaining["content"] == content[page["start_byte"] :]
@@ -255,7 +257,9 @@ def test_oversized_file_result_keeps_a_direct_resumable_page_and_cached_snapshot
 @pytest.mark.parametrize("existing_stream_cache", [False, True])
 @pytest.mark.parametrize("large_metadata", [False, True])
 def test_oversized_command_result_keeps_status_and_resumable_streams(
-    failed, existing_stream_cache, large_metadata
+    failed,
+    existing_stream_cache,
+    large_metadata,
 ):
     """Keep both streams resumable even when the first preview must start empty."""
     text = '"' * (constants.MAX_TOOL_CONTENT_BYTES // 2)
@@ -415,12 +419,14 @@ def test_oversized_unverified_command_results_keep_cache_fallback(change):
             uuid4().hex
             if change == "unknown_cache"
             else store_content(
-                "x" * len(text) if change == "wrong_cache_content" else text, "fixture"
+                "x" * len(text) if change == "wrong_cache_content" else text,
+                "fixture",
             )
         )
         body["stdout"]["handle"] = handle
         body["stdout"]["next_cursor"] = encode_content_cursor(
-            handle, len(text) - int(change == "wrong_cursor")
+            handle,
+            len(text) - int(change == "wrong_cursor"),
         )
         if change == "invalid_cursor":
             body["stdout"]["next_cursor"] = "invalid"
@@ -473,7 +479,7 @@ def test_oversized_unverified_file_results_keep_the_existing_cache_fallback(fiel
     }
     page[field] = value
     output = json.dumps(
-        {"ok": True, "result": page, "read_versions": {logical: version}, "padding": content}
+        {"ok": True, "result": page, "read_versions": {logical: version}, "padding": content},
     )
 
     bounded, handle = bound_tool_result(output, "synthetic")
@@ -732,7 +738,11 @@ def test_bounded_text_applies_both_ceilings_to_byte_started_reads(tmp_path):
     source.write_text("skip\nfirst\nsecond\nthird\n", encoding="utf-8")
 
     line_first = read_bounded_text(
-        source, start_byte=5, start_line=None, max_lines=1, max_bytes=100
+        source,
+        start_byte=5,
+        start_line=None,
+        max_lines=1,
+        max_bytes=100,
     )
     byte_first = read_bounded_text(source, start_byte=5, start_line=None, max_lines=2, max_bytes=3)
 
@@ -752,7 +762,10 @@ def test_bounded_text_trims_utf8_safely_in_byte_resumable_mode(tmp_path):
 
     first = read_bounded_text(source, max_bytes=3)
     second = read_bounded_text(
-        source, start_byte=first["next_start_byte"], start_line=None, max_bytes=4
+        source,
+        start_byte=first["next_start_byte"],
+        start_line=None,
+        max_bytes=4,
     )
 
     assert first["content"] == "a"
@@ -861,7 +874,10 @@ def test_markdown_sections_require_continuation_offsets_within_their_bounds(tmp_
         read_bounded_text(source, section="setup", start_line=2)
     with pytest.raises(ValueError, match="outside the selected Markdown section"):
         read_bounded_text(
-            source, section="setup", start_byte=text.index("## Next"), start_line=None
+            source,
+            section="setup",
+            start_byte=text.index("## Next"),
+            start_line=None,
         )
 
 

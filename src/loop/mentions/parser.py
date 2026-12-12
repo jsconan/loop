@@ -49,7 +49,7 @@ def parse_mentions(
                     link_destinations = markdown_link_destinations(text)
                 if normalizeLink(value) in link_destinations:
                     mentions.append(
-                        Mention(optional_link_marker, value, index, end, required=False)
+                        Mention(optional_link_marker, value, index, end, required=False),
                     )
                 index = end
                 continue

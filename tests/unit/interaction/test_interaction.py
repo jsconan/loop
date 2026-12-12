@@ -39,7 +39,7 @@ def test_recovery_prompt_requires_explicit_supported_choice(choice):
                 interaction,
                 "Recover?",
                 operation="recovery",
-            )
+            ),
         )
 
 
@@ -58,7 +58,7 @@ def test_recovery_prompt_returns_selected_action():
                 interaction,
                 "Recover?",
                 operation="recovery",
-            )
+            ),
         )
         == "retry"
     )
@@ -96,7 +96,10 @@ def test_recovery_prompt_builds_only_requested_actions():
     interaction.prompt.return_value = "reset"
     assert (
         prompt_recovery(
-            interaction, "Recover?", continue_label="Safe bypass", reset_label="Archive"
+            interaction,
+            "Recover?",
+            continue_label="Safe bypass",
+            reset_label="Archive",
         )
         == "reset"
     )

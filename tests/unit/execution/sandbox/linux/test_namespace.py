@@ -107,7 +107,9 @@ def test_namespace_fixed_boundary_and_original_grants(preparation, network):
 
 @pytest.mark.parametrize("parallel", [False, True])
 def test_namespace_measures_the_complete_launch_with_mirrored_and_fixed_bind_fds(
-    preparation, monkeypatch, parallel
+    preparation,
+    monkeypatch,
+    parallel,
 ):
     """Account for the actual bootstrap tail, environment and every pending descriptor duplicate."""
     request, mounts, _, _ = preparation
@@ -129,7 +131,10 @@ def test_namespace_measures_the_complete_launch_with_mirrored_and_fixed_bind_fds
     monkeypatch.setattr(linux_namespace.os, "dup", Mock(return_value=23))
     monkeypatch.setattr(linux_namespace.os, "close", Mock())
     with _namespace_arguments(
-        request, scratch, empty_mask=9, settle_preparation=settled if parallel else None
+        request,
+        scratch,
+        empty_mask=9,
+        settle_preparation=settled if parallel else None,
     ) as (
         arguments,
         _,
@@ -166,7 +171,7 @@ def test_namespace_owns_distinct_repeated_mount_sources(preparation, monkeypatch
             (4,),
             request,
             0,
-        )
+        ),
     )
     duplicate = Mock(side_effect=[20, OSError("descriptor limit")] if failure else [20, 21])
     close = Mock()
@@ -219,7 +224,8 @@ def test_namespace_failure_closes_owned_resources(preparation, monkeypatch, fail
     )
     with (
         pytest.raises(
-            category, match="unsafe paths|filter refused|incomplete|deadline expired|launch refused"
+            category,
+            match="unsafe paths|filter refused|incomplete|deadline expired|launch refused",
         ),
         _namespace_arguments(request, Path("/scratch"), empty_mask=9),
     ):
@@ -311,7 +317,9 @@ def test_runtime_sources_are_pinned_readonly_and_closed(preparation, monkeypatch
 
 
 def test_runtime_path_alias_is_recreated_when_request_mount_is_skipped(
-    preparation, monkeypatch, tmp_path
+    preparation,
+    monkeypatch,
+    tmp_path,
 ):
     """A runtime PATH alias remains present when its duplicate request mount is skipped."""
     request, mounts, _, _ = preparation
@@ -462,7 +470,10 @@ def test_runtime_path_root_recreates_live_protected_symlink_chain(tmp_path, monk
     ],
 )
 def test_selected_system_executable_alias_is_exact_and_bound(
-    tmp_path, monkeypatch, case, logical_alias_private_names
+    tmp_path,
+    monkeypatch,
+    case,
+    logical_alias_private_names,
 ):
     """Only a protected selected executable gets its exact missing alternatives link."""
     runtime = tmp_path / "runtime"
@@ -557,7 +568,11 @@ def test_selected_system_executable_alias_is_exact_and_bound(
         )
         if case in {"valid", "multihop"}:
             _, arguments = linux_namespace._runtime_path_alias_mounts(
-                request, ((runtime, runtime),), (), tmp_path / "scratch", aliases
+                request,
+                ((runtime, runtime),),
+                (),
+                tmp_path / "scratch",
+                aliases,
             )
             assert arguments == (
                 "--dir",
@@ -574,7 +589,9 @@ def test_system_executable_alias_ignores_missing_typed_identities():
 
 
 def test_system_executable_alias_walks_symlinked_ancestors(
-    tmp_path, monkeypatch, logical_alias_private_names
+    tmp_path,
+    monkeypatch,
+    logical_alias_private_names,
 ):
     """Intermediate directory links cannot hide an unmounted alternatives hop."""
     runtime = tmp_path / "runtime"
@@ -601,7 +618,9 @@ def test_system_executable_alias_walks_symlinked_ancestors(
     )
     monkeypatch.setattr(linux_namespace, "_SYSTEM_ALTERNATIVES", alternatives)
     monkeypatch.setattr(
-        linux_namespace, "protected_path", lambda path, **_kwargs: path.resolve(strict=True)
+        linux_namespace,
+        "protected_path",
+        lambda path, **_kwargs: path.resolve(strict=True),
     )
     assert linux_namespace._runtime_executable_aliases(request, ((runtime, runtime),)) == (
         (intermediate, package),
@@ -609,7 +628,9 @@ def test_system_executable_alias_walks_symlinked_ancestors(
 
 
 def test_system_alias_refuses_parent_traversal_across_unresolved_link(
-    tmp_path, monkeypatch, logical_alias_private_names
+    tmp_path,
+    monkeypatch,
+    logical_alias_private_names,
 ):
     """Lexical parent collapse cannot conceal a missing intermediate alternatives link."""
     runtime = tmp_path / "runtime"
@@ -638,7 +659,9 @@ def test_system_alias_refuses_parent_traversal_across_unresolved_link(
     )
     monkeypatch.setattr(linux_namespace, "_SYSTEM_ALTERNATIVES", alternatives)
     monkeypatch.setattr(
-        linux_namespace, "protected_path", lambda path, **_kwargs: path.resolve(strict=True)
+        linux_namespace,
+        "protected_path",
+        lambda path, **_kwargs: path.resolve(strict=True),
     )
     assert spelling.resolve(strict=True) == target
     with pytest.raises(ValueError, match="unresolved symlink parent"):
@@ -725,7 +748,10 @@ def test_runtime_path_roots_without_runtime_coverage_are_unchanged(tmp_path):
     )
 
     covered, arguments = linux_namespace._runtime_path_alias_mounts(
-        request, ((runtime, runtime),), (), tmp_path / "scratch"
+        request,
+        ((runtime, runtime),),
+        (),
+        tmp_path / "scratch",
     )
 
     assert covered == ()
@@ -754,7 +780,10 @@ def test_runtime_path_root_uses_in_tree_symlink_without_extra_alias(tmp_path, mo
     )
 
     covered, arguments = linux_namespace._runtime_path_alias_mounts(
-        request, ((runtime, runtime),), (), tmp_path / "scratch"
+        request,
+        ((runtime, runtime),),
+        (),
+        tmp_path / "scratch",
     )
 
     assert covered == (spelling,)
@@ -790,7 +819,10 @@ def test_runtime_path_alias_rejects_symlink_drift(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="PATH link changed"):
         linux_namespace._runtime_path_alias_mounts(
-            request, ((runtime, runtime),), (), tmp_path / "scratch"
+            request,
+            ((runtime, runtime),),
+            (),
+            tmp_path / "scratch",
         )
 
 
@@ -817,7 +849,10 @@ def test_runtime_path_alias_rejects_unprotected_target(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="target authority differs"):
         linux_namespace._runtime_path_alias_mounts(
-            request, ((runtime, runtime),), (), tmp_path / "scratch"
+            request,
+            ((runtime, runtime),),
+            (),
+            tmp_path / "scratch",
         )
 
 
@@ -846,7 +881,10 @@ def test_runtime_path_alias_rejects_request_mount_overlap(tmp_path, monkeypatch)
 
     with pytest.raises(ValueError, match="overlaps another mount"):
         linux_namespace._runtime_path_alias_mounts(
-            request, ((runtime, runtime),), (), tmp_path / "scratch"
+            request,
+            ((runtime, runtime),),
+            (),
+            tmp_path / "scratch",
         )
 
 
@@ -893,7 +931,10 @@ def test_runtime_path_alias_rejects_conflicting_targets(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="conflicting targets"):
         linux_namespace._runtime_path_alias_mounts(
-            request, ((runtime, runtime),), (), tmp_path / "scratch"
+            request,
+            ((runtime, runtime),),
+            (),
+            tmp_path / "scratch",
         )
 
 
@@ -927,7 +968,10 @@ def test_runtime_path_aliases_reject_nested_destinations(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="aliases overlap"):
         linux_namespace._runtime_path_alias_mounts(
-            request, ((runtime, runtime),), (), tmp_path / "scratch"
+            request,
+            ((runtime, runtime),),
+            (),
+            tmp_path / "scratch",
         )
 
 

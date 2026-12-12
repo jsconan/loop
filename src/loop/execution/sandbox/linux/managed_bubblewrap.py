@@ -86,7 +86,7 @@ def _download_managed_bubblewrap() -> bytes:
     manifest = json.loads(
         files(PACKAGE_NAMESPACE)
         .joinpath("execution/sandbox/linux/resources/bwrap/provenance.json")
-        .read_text(encoding="utf-8")
+        .read_text(encoding="utf-8"),
     )
     if manifest["archive"] != _ARCHIVE or manifest["version"] != _VERSION:
         raise ValueError("Managed Bubblewrap provenance manifest changed.")
@@ -133,7 +133,7 @@ def selected_bubblewrap_bytes() -> bytes:
             if version < _UPSTREAM_VERSION:
                 try:
                     return _download_managed_bubblewrap()
-                except (OSError, ValueError, subprocess.TimeoutExpired, tarfile.TarError):
+                except OSError, ValueError, subprocess.TimeoutExpired, tarfile.TarError:
                     # The verified system helper remains usable if the optional upgrade fails.
                     pass
             with helper.open_verified() as descriptor:

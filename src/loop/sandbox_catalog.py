@@ -35,12 +35,12 @@ def managed_directory(platform: str | None = None) -> Path | None:
         Path | None: Trusted system location, or None for an unsupported platform.
     """
     directory = _PRESETS.get(sys.platform if platform is None else platform, {}).get(
-        "managed_directory"
+        "managed_directory",
     )
     if directory is None:
         return None
     return Path(
-        directory.format(app_name=constants.APP_NAME, app_display_name=constants.APP_DISPLAY_NAME)
+        directory.format(app_name=constants.APP_NAME, app_display_name=constants.APP_DISPLAY_NAME),
     )
 
 
@@ -87,7 +87,7 @@ def hardlink_source_paths(
         home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     except KeyError as error:
         raise ValueError(
-            "The account home for the selected sandbox access is unavailable."
+            "The account home for the selected sandbox access is unavailable.",
         ) from error
     account = tuple(home / source for source in sources)
     if include_temporary:
@@ -161,7 +161,8 @@ def system_paths(platform: str | None = None) -> tuple[Path, ...]:
     return tuple(
         Path(path)
         for path in _PRESETS.get(sys.platform if platform is None else platform, {}).get(
-            "system", ()
+            "system",
+            (),
         )
     )
 
@@ -199,6 +200,7 @@ def package_stores(platform: str | None = None) -> tuple[Path, ...]:
     return tuple(
         Path(group["store"])
         for group in _PRESETS.get(sys.platform if platform is None else platform, {}).get(
-            "installed", ()
+            "installed",
+            (),
         )
     )

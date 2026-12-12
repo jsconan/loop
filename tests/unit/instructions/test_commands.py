@@ -23,7 +23,7 @@ def test_skill_commands_list_and_change_skill_activation_idempotently(tmp_path):
     location = tmp_path / "SKILL.md"
     location.write_text("---\nname: review\ndescription: Review code.\n---\nCheck carefully.\n")
     instructions = InstructionsManager(
-        skill_manager=SkillManager([Skill("review", "Review.", location)])
+        skill_manager=SkillManager([Skill("review", "Review.", location)]),
     )
     agent = Agent("Assistant")
     instructions.prepare(agent)
@@ -52,7 +52,7 @@ def test_skill_commands_list_and_change_skill_activation_idempotently(tmp_path):
     assert interaction.info.call_args_list[-1].args[0] == "Skill 'review' is already inactive."
     completion = provider.get_completion_providers()[0]
     assert [(value.value, value.description) for value in completion.provider()] == [
-        ("review", "Review.")
+        ("review", "Review."),
     ]
 
 
@@ -64,12 +64,12 @@ def test_skill_commands_deactivate_all_loaded_skills(tmp_path):
     second_location.parent.mkdir()
     first_location.write_text("---\nname: first\ndescription: First.\n---\nFirst instructions.\n")
     second_location.write_text(
-        "---\nname: second\ndescription: Second.\n---\nSecond instructions.\n"
+        "---\nname: second\ndescription: Second.\n---\nSecond instructions.\n",
     )
     instructions = InstructionsManager(
         skill_manager=SkillManager(
-            [Skill("first", "First.", first_location), Skill("second", "Second.", second_location)]
-        )
+            [Skill("first", "First.", first_location), Skill("second", "Second.", second_location)],
+        ),
     )
     instructions.prepare(Agent("Assistant"))
     interaction = Mock(spec=Interaction)
@@ -93,9 +93,9 @@ def test_skill_completion_offers_names_without_duplicate_parameter(tmp_path):
     provider = SkillCommands(
         InstructionsManager(
             skill_manager=SkillManager(
-                [Skill("review", "Review code.", Path(tmp_path / "SKILL.md"))]
-            )
-        )
+                [Skill("review", "Review code.", Path(tmp_path / "SKILL.md"))],
+            ),
+        ),
     )
     commands = CommandManager(providers=(provider,))
     completion = CompletionManager(
@@ -104,7 +104,7 @@ def test_skill_completion_offers_names_without_duplicate_parameter(tmp_path):
                 lambda: commands.commands,
                 providers=(provider,),
             ),
-        )
+        ),
     )
 
     actions = completion.get_completions(Document("/skills "), Mock())

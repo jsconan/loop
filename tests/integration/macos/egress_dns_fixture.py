@@ -46,7 +46,13 @@ class FixtureDnsHandler(socketserver.BaseRequestHandler):
         )
         response = (
             struct.pack(
-                "!HHHHHH", struct.unpack_from("!H", packet)[0], 0x8180, 1, int(bool(answer)), 0, 0
+                "!HHHHHH",
+                struct.unpack_from("!H", packet)[0],
+                0x8180,
+                1,
+                int(bool(answer)),
+                0,
+                0,
             )
             + question
             + answer

@@ -48,7 +48,7 @@ def test_activate_skill_loads_matching_instructions_with_a_single_argument(tmp_p
         encoding="utf-8",
     )
     manager = InstructionsManager(
-        skill_manager=SkillManager([Skill("example", "Example workflow.", location)])
+        skill_manager=SkillManager([Skill("example", "Example workflow.", location)]),
     )
 
     interaction = approving_interaction()
@@ -58,7 +58,7 @@ def test_activate_skill_loads_matching_instructions_with_a_single_argument(tmp_p
             '{"name":"example"}',
             interaction=interaction,
             instructions_manager=manager,
-        )
+        ),
     )
     definition = next(tool for tool in tool_registry.definitions() if tool.name == "activate_skill")
 
@@ -85,7 +85,7 @@ def test_activate_skill_reports_unavailable_manager():
             "activate_skill",
             '{"name":"example"}',
             interaction=approving_interaction(),
-        )
+        ),
     )
 
     assert result["code"] == "skill.manager_unavailable"
@@ -98,7 +98,7 @@ def test_activate_skill_sanitizes_loading_failures(tmp_path):
     """The dedicated activation tool withholds local failure details from the model."""
     location = tmp_path / "private" / "SKILL.md"
     manager = InstructionsManager(
-        skill_manager=SkillManager([Skill("broken", "Broken skill.", location)])
+        skill_manager=SkillManager([Skill("broken", "Broken skill.", location)]),
     )
 
     result = decoded(
@@ -107,7 +107,7 @@ def test_activate_skill_sanitizes_loading_failures(tmp_path):
             '{"name":"broken"}',
             interaction=approving_interaction(),
             instructions_manager=manager,
-        )
+        ),
     )
 
     assert result["code"] == "skill.operation_failed"
@@ -147,7 +147,7 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
             '{"action":"list","name":null}',
             interaction=interaction,
             instructions_manager=instructions_manager,
-        )
+        ),
     )
     activated = decoded(
         tool_registry.call(
@@ -155,7 +155,7 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
             '{"action":"activate","name":"example"}',
             interaction=interaction,
             instructions_manager=instructions_manager,
-        )
+        ),
     )
     resources = decoded(
         tool_registry.call(
@@ -163,7 +163,7 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
             '{"action":"list_resources","name":"example","path":null}',
             interaction=interaction,
             instructions_manager=instructions_manager,
-        )
+        ),
     )
     resource = decoded(
         tool_registry.call(
@@ -171,7 +171,7 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
             '{"action":"read_resource","name":"example","path":"references/guide.md"}',
             interaction=interaction,
             instructions_manager=instructions_manager,
-        )
+        ),
     )
     reference.write_text("€z", encoding="utf-8")
     resource_arguments = {
@@ -185,7 +185,7 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
             json.dumps({**resource_arguments, "max_bytes": 1}),
             interaction=interaction,
             instructions_manager=instructions_manager,
-        )
+        ),
     )
     resumed = decoded(
         tool_registry.call(
@@ -196,11 +196,11 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
                     "start_byte": first_page["next_start_byte"],
                     "start_line": None,
                     "max_bytes": 1,
-                }
+                },
             ),
             interaction=interaction,
             instructions_manager=instructions_manager,
-        )
+        ),
     )
     deactivated = decoded(
         tool_registry.call(
@@ -208,7 +208,7 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
             '{"action":"deactivate","name":"example"}',
             interaction=interaction,
             instructions_manager=instructions_manager,
-        )
+        ),
     )
     instructions_manager.activate_skill("example")
     deactivated_all = decoded(
@@ -217,11 +217,11 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
             '{"action":"deactivate_all","name":null}',
             interaction=interaction,
             instructions_manager=instructions_manager,
-        )
+        ),
     )
 
     assert listed == {
-        "skills": [{"name": "example", "description": "Example workflow.", "activated": False}]
+        "skills": [{"name": "example", "description": "Example workflow.", "activated": False}],
     }
     assert activated == {
         "name": "example",
@@ -261,7 +261,7 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
         "instructions_updated": True,
     }
     assert str(tmp_path) not in json.dumps(
-        [listed, activated, resources, resource, deactivated, deactivated_all]
+        [listed, activated, resources, resource, deactivated, deactivated_all],
     )
     assert "skill_root" not in resource
     assert "Do the work." not in instructions_manager.instructions
@@ -275,7 +275,7 @@ def test_manage_skills_preserves_literal_resource_names_with_optional_nulls(tmp_
     (location.parent / "references").mkdir()
     (location.parent / "references" / "None").write_text("resource text", encoding="utf-8")
     manager = InstructionsManager(
-        skill_manager=SkillManager([Skill("example", "Example.", location)])
+        skill_manager=SkillManager([Skill("example", "Example.", location)]),
     )
     tool_registry.call(
         "activate_skill",
@@ -292,13 +292,13 @@ def test_manage_skills_preserves_literal_resource_names_with_optional_nulls(tmp_
         "max_lines": "None",
     }
     result = decoded(
-        tool_registry.call("manage_skills", json.dumps(arguments), instructions_manager=manager)
+        tool_registry.call("manage_skills", json.dumps(arguments), instructions_manager=manager),
     )
     assert result["path"] == "references/None"
     assert result["content"] == "resource text"
     arguments["name"] = "None"
     missing = decoded(
-        tool_registry.call("manage_skills", json.dumps(arguments), instructions_manager=manager)
+        tool_registry.call("manage_skills", json.dumps(arguments), instructions_manager=manager),
     )
     assert missing["code"] != "skill.name_required"
 
@@ -313,7 +313,7 @@ def test_manage_skills_section_selects_from_a_literal_resource_path(tmp_path, un
     (references / "guide.md").write_text("# Setup\nSelected.\n# Next\nOutside.", encoding="utf-8")
     (references / "guide.md#setup").write_text("Literal.", encoding="utf-8")
     manager = InstructionsManager(
-        skill_manager=SkillManager([Skill("example", "Example.", location)])
+        skill_manager=SkillManager([Skill("example", "Example.", location)]),
     )
     manager.activate_skill("example")
     base = {
@@ -329,14 +329,14 @@ def test_manage_skills_section_selects_from_a_literal_resource_path(tmp_path, un
             "manage_skills",
             json.dumps({**base, "path": "references/guide.md#setup", "section": unset}),
             instructions_manager=manager,
-        )
+        ),
     )
     section = decoded(
         tool_registry.call(
             "manage_skills",
             json.dumps({**base, "path": "references/guide.md", "section": "setup"}),
             instructions_manager=manager,
-        )
+        ),
     )
 
     assert literal["content"] == "Literal."
@@ -352,7 +352,7 @@ def test_manage_skills_validates_mutations_and_runtime_manager():
             "manage_skills",
             '{"action":"list","name":null}',
             interaction=interaction,
-        )
+        ),
     )
     missing_name = decoded(
         tool_registry.call(
@@ -360,7 +360,7 @@ def test_manage_skills_validates_mutations_and_runtime_manager():
             '{"action":"activate","name":null}',
             interaction=interaction,
             instructions_manager=InstructionsManager(),
-        )
+        ),
     )
     missing_deactivation_name = decoded(
         tool_registry.call(
@@ -368,7 +368,7 @@ def test_manage_skills_validates_mutations_and_runtime_manager():
             '{"action":"deactivate","name":null}',
             interaction=interaction,
             instructions_manager=InstructionsManager(),
-        )
+        ),
     )
     missing_resource_path = decoded(
         tool_registry.call(
@@ -376,9 +376,9 @@ def test_manage_skills_validates_mutations_and_runtime_manager():
             '{"action":"read_resource","name":"example","path":null}',
             interaction=interaction,
             instructions_manager=InstructionsManager(
-                skill_manager=SkillManager([Skill("example", "Example.", Path("SKILL.md"))])
+                skill_manager=SkillManager([Skill("example", "Example.", Path("SKILL.md"))]),
             ),
-        )
+        ),
     )
 
     assert unavailable["code"] == "skill.manager_unavailable"
@@ -392,7 +392,7 @@ def test_manage_skills_sanitizes_activation_failures(tmp_path):
     """Activation failures do not expose exception details or filesystem paths to the model."""
     location = tmp_path / "private" / "SKILL.md"
     manager = InstructionsManager(
-        skill_manager=SkillManager([Skill("broken", "Broken skill.", location)])
+        skill_manager=SkillManager([Skill("broken", "Broken skill.", location)]),
     )
 
     result = decoded(
@@ -401,7 +401,7 @@ def test_manage_skills_sanitizes_activation_failures(tmp_path):
             '{"action":"activate","name":"broken"}',
             interaction=approving_interaction(),
             instructions_manager=manager,
-        )
+        ),
     )
 
     assert result["code"] == "skill.operation_failed"
@@ -421,7 +421,7 @@ def test_manage_skills_returns_only_public_error_details(tmp_path):
     asset.parent.mkdir()
     asset.write_bytes(b"x" * (64 * 1024 + 1))
     manager = InstructionsManager(
-        skill_manager=SkillManager([Skill("large", "Large resource.", location)])
+        skill_manager=SkillManager([Skill("large", "Large resource.", location)]),
     )
     manager.activate_skill("large")
     interaction = approving_interaction()
@@ -432,7 +432,7 @@ def test_manage_skills_returns_only_public_error_details(tmp_path):
             '{"action":"activate","name":"missing"}',
             interaction=interaction,
             instructions_manager=manager,
-        )
+        ),
     )
     oversized = decoded(
         tool_registry.call(
@@ -440,7 +440,7 @@ def test_manage_skills_returns_only_public_error_details(tmp_path):
             '{"action":"read_resource","name":"large","path":"assets/large.bin"}',
             interaction=interaction,
             instructions_manager=manager,
-        )
+        ),
     )
 
     assert unknown["code"] == "skill.unknown"

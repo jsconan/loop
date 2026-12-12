@@ -29,7 +29,9 @@ from loop.execution.sandbox.macos import metadata
     ],
 )
 def test_native_directory_entries_use_only_complete_single_link_evidence(
-    tmp_path, monkeypatch, case
+    tmp_path,
+    monkeypatch,
+    case,
 ):
     """The native path includes every name and defers ambiguous entries to no-follow stat."""
     name = b"payload\0" if case != "bad-name" else b"a/b\0"
@@ -77,7 +79,8 @@ def test_native_directory_entries_use_only_complete_single_link_evidence(
 
 
 def test_native_directory_inventory_respects_deadline_and_small_directory_fallback(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     """Small directories use ordinary stat and a large inventory honors its original deadline."""
     reader = Mock()
@@ -95,7 +98,9 @@ def test_native_directory_inventory_respects_deadline_and_small_directory_fallba
 
 @pytest.mark.parametrize("available", [False, True])
 def test_native_directory_inventory_loads_only_an_available_system_api(
-    tmp_path, monkeypatch, available
+    tmp_path,
+    monkeypatch,
+    available,
 ):
     """Older platforms can fall back when the descriptor operation is unavailable."""
     function = Mock(return_value=0)
@@ -162,17 +167,21 @@ def test_closing_inventory_maps_only_a_verified_private_image(tmp_path, monkeypa
     assert not private.exists()
     assert ancestor.call_count == len(descriptors)
     metadata.ensure_private_directory.assert_called_once_with(
-        tmp_path, anchor=(tmp_path.parent, descriptors[-1])
+        tmp_path,
+        anchor=(tmp_path.parent, descriptors[-1]),
     )
     mapping.assert_called_once_with(
-        str(private / "checked-census.dylib"), mode=metadata.ctypes.RTLD_LOCAL
+        str(private / "checked-census.dylib"),
+        mode=metadata.ctypes.RTLD_LOCAL,
     )
     assert (reader is not None) is (mode == "loaded")
 
 
 @pytest.mark.parametrize("when", ["startup", "present", "recovered"])
 def test_closing_inventory_declines_loader_overrides_and_retries_transient_errors(
-    tmp_path, monkeypatch, when
+    tmp_path,
+    monkeypatch,
+    when,
 ):
     """Only verified loads are cached, and loader overrides never reach the native loader."""
     prepare = Mock(side_effect=[OSError("Temporary copy failure."), tmp_path / "verified.dylib"])
@@ -204,7 +213,8 @@ def test_closing_inventory_uses_system_reader_if_loading_ancestry_is_unsafe(monk
     """An untrusted ancestor cannot supply a path for code loaded into the host process."""
     base = Path("/account/state")
     directory = {"relative": Path("account"), "root": Path("/"), "parent": base / ".."}.get(
-        case, base
+        case,
+        base,
     )
     opener = Mock(side_effect=[5, NotADirectoryError] if case == "path" else [5, 6])
     closed = Mock()
@@ -246,7 +256,9 @@ def test_closing_inventory_uses_system_reader_if_loading_ancestry_is_unsafe(monk
 
 @pytest.mark.parametrize("batched", [False, True])
 def test_system_closing_inventory_retains_the_same_physical_evidence(
-    tmp_path, monkeypatch, batched
+    tmp_path,
+    monkeypatch,
+    batched,
 ):
     """The system reader preserves directories, aliases and exact guarded names."""
     (tmp_path / "ordinary").touch()
@@ -283,7 +295,7 @@ def test_system_closing_inventory_retains_the_same_physical_evidence(
                 0,
                 info.st_ino,
                 0 if directory else info.st_nlink,
-            )
+            ),
         )
         rows.extend(name)
         if path.name != "ordinary":
@@ -302,12 +314,17 @@ def test_system_closing_inventory_retains_the_same_physical_evidence(
     monkeypatch.setattr(metadata, "_membership_reader", Mock(side_effect=OSError("No image.")))
     monkeypatch.setattr(metadata, "_bulk_reader", lambda: read)
     reader = metadata.closing_inventory(
-        10.0, lambda: 1.0, lambda _path, name: name == "controlled", ("controlled",), tmp_path
+        10.0,
+        lambda: 1.0,
+        lambda _path, name: name == "controlled",
+        ("controlled",),
+        tmp_path,
     )
     descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         details = SimpleNamespace(
-            st_size=4096 if batched else 1, st_dev=os.fstat(descriptor).st_dev
+            st_size=4096 if batched else 1,
+            st_dev=os.fstat(descriptor).st_dev,
         )
         assert dict(reader(tmp_path, descriptor, details)) == expected
         assert dict(reader(tmp_path, descriptor, details)) == expected
@@ -352,7 +369,11 @@ def test_system_closing_inventory_rejects_incomplete_native_evidence(tmp_path, m
     monkeypatch.setattr(metadata, "_membership_reader", Mock(side_effect=OSError("No image.")))
     monkeypatch.setattr(metadata, "_bulk_reader", lambda: batch)
     reader = metadata.closing_inventory(
-        10.0, lambda: 10.0 if mode == "deadline" else 1.0, Mock(), (), tmp_path
+        10.0,
+        lambda: 10.0 if mode == "deadline" else 1.0,
+        Mock(),
+        (),
+        tmp_path,
     )
     descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -368,14 +389,20 @@ def test_system_closing_inventory_rejects_incomplete_native_evidence(tmp_path, m
 
 @pytest.mark.parametrize("mode", ["missing", "deadline"])
 def test_system_closing_inventory_rechecks_incomplete_small_directories(
-    tmp_path, monkeypatch, mode
+    tmp_path,
+    monkeypatch,
+    mode,
 ):
     """Ordinary no-follow scans keep the deadline and decline vanished entries."""
     (tmp_path / "member").touch()
     monkeypatch.setattr(metadata, "_membership_reader", Mock(side_effect=OSError("No image.")))
     monkeypatch.setattr(metadata, "_bulk_reader", Mock(return_value=Mock()))
     reader = metadata.closing_inventory(
-        10.0, lambda: 10.0 if mode == "deadline" else 1.0, Mock(), (), tmp_path
+        10.0,
+        lambda: 10.0 if mode == "deadline" else 1.0,
+        Mock(),
+        (),
+        tmp_path,
     )
     descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:

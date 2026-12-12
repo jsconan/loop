@@ -78,10 +78,12 @@ def test_permissions_manages_paths_in_each_scope(tmp_path, monkeypatch):
     command.call("permissions", f"path set user read-only {path}")
     command.call("permissions", "path list")
     assert {"Scope": "workspace", "Access": "write", "Path": str(runtime)} in table_rows(
-        interaction, "Sandbox paths"
+        interaction,
+        "Sandbox paths",
     )
     assert {"Scope": "user", "Access": "read-only", "Path": str(runtime)} in table_rows(
-        interaction, "Sandbox paths"
+        interaction,
+        "Sandbox paths",
     )
     command.call("permissions", f"path remove user {path}")
     command.call("permissions", f"path remove user {path}")
@@ -135,7 +137,7 @@ def test_permissions_sandbox_rules_can_be_listed_and_removed(tmp_path):
     rule = permissions.sandboxed_command_rules(ApprovalChoice.SESSION)[0]
     command.call("permissions", "sandbox")
     assert table_rows(interaction, "Sandboxed command approvals") == [
-        {"Scope": "session", "Approval ID": rule.id, "Match": "Exact", "Command": "git status"}
+        {"Scope": "session", "Approval ID": rule.id, "Match": "Exact", "Command": "git status"},
     ]
     command.call("permissions", f"sandbox remove session {rule.id}")
     assert not permissions.sandboxed_command_rules(ApprovalChoice.SESSION)
@@ -173,7 +175,10 @@ def test_permissions_controls_ordinary_workspace_write_requests(tmp_path):
     ],
 )
 def test_permissions_shows_and_changes_macos_host_capability(
-    tmp_path, command_name, notice, monkeypatch
+    tmp_path,
+    command_name,
+    notice,
+    monkeypatch,
 ):
     """The owner sees the exposure and can explicitly enable and disable one workspace capability."""
     monkeypatch.setattr("loop.permissions.commands.sandbox_options", lambda: SANDBOX_OPTIONS)
@@ -313,7 +318,9 @@ def test_permissions_applied_report_resolves_managed_review_in_yolo(tmp_path):
             identity="b" * 32,
             rules=(
                 PermissionRule(
-                    id="fresh-review", decision=Decision.ASK, action=Action.SESSION_MUTATE
+                    id="fresh-review",
+                    decision=Decision.ASK,
+                    action=Action.SESSION_MUTATE,
                 ),
                 PermissionRule(id="blocked", decision=Decision.DENY, action=Action.NETWORK_REQUEST),
             ),
@@ -321,7 +328,10 @@ def test_permissions_applied_report_resolves_managed_review_in_yolo(tmp_path):
         (),
     )
     permissions = PermissionManager(
-        tmp_path, managed_policy_store=store, yolo=True, allow_direct_host_execution=True
+        tmp_path,
+        managed_policy_store=store,
+        yolo=True,
+        allow_direct_host_execution=True,
     )
     interaction = Mock(spec=ConsoleInteraction)
     manager = command_manager(permissions, interaction)
@@ -403,7 +413,7 @@ def test_permissions_trusted_host_grant_is_confirmed_listed_and_revoked(tmp_path
     assert "host user's authority" in interaction.info.call_args_list[-2].args[0]
     command.call("permissions", "host trusted")
     assert [row["Approval ID"] for row in table_rows(interaction, "Trusted host grants")] == [
-        rule.id
+        rule.id,
     ]
     command.call("permissions", f"host untrust {rule.id}")
     assert not permissions.trusted_host_command_rules()
@@ -451,7 +461,9 @@ def test_user_reset_command_recovers_invalid_policy_with_an_archive(tmp_path):
     user_path = tmp_path / "user-policy.yaml"
     user_path.write_text("version: invalid\n", encoding="utf-8")
     permissions = PermissionManager(
-        tmp_path, user_configuration_path=user_path, interaction=interaction
+        tmp_path,
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     command = command_manager(permissions, interaction)
 
@@ -531,7 +543,7 @@ def test_permissions_host_trust_command_manages_durable_scopes(tmp_path, scope):
     )
     command.call("permissions", f"host untrust {scope.value} {rule.id}")
     assert [rule.scope for rule in permissions.trusted_host_command_rules()] == [
-        ApprovalChoice.SESSION
+        ApprovalChoice.SESSION,
     ]
     permissions.close()
 
@@ -541,7 +553,9 @@ def test_permissions_sandbox_cli_preserves_other_persisted_scope(tmp_path):
     interaction = Mock(spec=ConsoleInteraction)
     user_path = tmp_path / "user.yaml"
     permissions = PermissionManager(
-        tmp_path, user_configuration_path=user_path, interaction=interaction
+        tmp_path,
+        user_configuration_path=user_path,
+        interaction=interaction,
     )
     permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     command = command_manager(permissions, interaction)
@@ -627,8 +641,8 @@ def test_permission_policy_changes_apply_immediately_during_runs(tmp_path):
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.CONVERSATION_ACTIVE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
     requested = Operation(
         tool_id="read_text_file",
@@ -644,7 +658,8 @@ def test_permission_policy_changes_apply_immediately_during_runs(tmp_path):
     tool_completions = Mock()
     tool_completions.get_completion_providers.return_value = (
         CompletionProviderRegistration(
-            "tools", lambda: (CompletionValue("read_text_file", "tool"),)
+            "tools",
+            lambda: (CompletionValue("read_text_file", "tool"),),
         ),
     )
     completer = CompletionManager(
@@ -654,7 +669,7 @@ def test_permission_policy_changes_apply_immediately_during_runs(tmp_path):
                 providers=(provider, tool_completions),
                 capabilities=lambda: manager.capabilities,
             ),
-        )
+        ),
     )
     actions = {item.text for item in complete(completer, "/permissions ")}
     assert "reload" not in actions
@@ -679,8 +694,8 @@ def test_permission_commands_reject_prompting_changes_during_runs(tmp_path):
                 CommandCapability.CONTEXT_READ,
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
 
     for command in (
@@ -696,7 +711,7 @@ def test_permission_commands_reject_prompting_changes_during_runs(tmp_path):
     interaction.confirm.assert_not_called()
 
     assert manager.handle_user_command(
-        "/permissions rule add session allow read_text_file filesystem.read /docs"
+        "/permissions rule add session allow read_text_file filesystem.read /docs",
     )
     rule = permissions.session_rules[-1]
     assert rule.resource == "/docs"
@@ -739,8 +754,8 @@ def test_bare_approval_listings_are_available_during_runs(tmp_path, command, hea
                 CommandCapability.CONTEXT_READ,
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
 
     assert manager.handle_user_command(command)
@@ -764,8 +779,8 @@ def test_permission_change_during_approval_prompt_overrides_stale_approval(tmp_p
                 CommandCapability.CONTEXT_READ,
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
     interaction.prompt.side_effect = lambda *_args, **_kwargs: (
         manager.handle_user_command("/permissions default set session filesystem.read deny")
@@ -912,10 +927,12 @@ def test_permissions_user_rule_view_preserves_exact_target_and_provenance(tmp_pa
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = ApprovalChoice.USER
     permissions = PermissionManager(
-        tmp_path, user_configuration_path=tmp_path / "user.yaml", interaction=interaction
+        tmp_path,
+        user_configuration_path=tmp_path / "user.yaml",
+        interaction=interaction,
     )
     permissions.add_rule(
-        PermissionRule(id="workspace-rule", decision=Decision.DENY, action=Action.SESSION_MUTATE)
+        PermissionRule(id="workspace-rule", decision=Decision.DENY, action=Action.SESSION_MUTATE),
     )
     requested = Operation(
         tool_id="fetch_url",
@@ -960,7 +977,7 @@ def test_permissions_manage_exact_user_origins(tmp_path):
     assert facts(interaction, "Permission decision")["Effective decision"] == "allow"
     completer = CompletionManager((CommandCompletionAdapter(lambda: manager.commands),))
     assert [item.text for item in complete(completer, "/permissions rule remove user ")] == [
-        saved.id
+        saved.id,
     ]
     manager.call("permissions", f"rule remove user {saved.id}")
     assert not permissions.user_rules
@@ -1064,7 +1081,7 @@ def test_permission_inspection_releases_egress_before_rendering(tmp_path, select
     interaction = Mock(spec=ConsoleInteraction)
     resume_counts = []
     interaction.table.side_effect = lambda *args, **kwargs: resume_counts.append(
-        lease.resume.call_count
+        lease.resume.call_count,
     )
     manager = command_manager(permissions, interaction)
 
@@ -1088,7 +1105,8 @@ def test_permissions_show_uses_one_snapshot_during_rendering(tmp_path):
         """Change the live policy after the snapshot reaches the interaction."""
         if str(title).strip() == "Effective policy":
             permissions.update_sandbox_paths(
-                ApprovalChoice.SESSION, {"/new": SandboxPathAccess.DENY}
+                ApprovalChoice.SESSION,
+                {"/new": SandboxPathAccess.DENY},
             )
 
     interaction.table.side_effect = change_policy
@@ -1152,7 +1170,7 @@ def test_permissions_explains_processes_at_their_actual_shell_boundary(tmp_path)
                 cwd=str(tmp_path),
                 boundary=ProcessBoundary.SANDBOXED,
             ),
-        )
+        ),
     )
     manager.call("permissions", selector)
     assert facts(interaction, "Permission decision")["Determining sources"] == (
@@ -1160,7 +1178,8 @@ def test_permissions_explains_processes_at_their_actual_shell_boundary(tmp_path)
     )
 
     manager.call(
-        "permissions", f"explain request_host_command process.execute {shlex.quote(source)}"
+        "permissions",
+        f"explain request_host_command process.execute {shlex.quote(source)}",
     )
     assert facts(interaction, "Permission decision")["Determining sources"] == (
         "boundary:host_execution_disabled"
@@ -1189,13 +1208,15 @@ def test_permissions_show_all_prints_only_definitions_in_order(tmp_path):
         "Session policy",
     ]
     assert {"Action": "process.execute", "Decision": "ask"} in table_rows(
-        interaction, "Built-in defaults"
+        interaction,
+        "Built-in defaults",
     )
     assert {"Action": "process.execute", "Decision": "allow"} in table_rows(
-        interaction, "Workspace defaults"
+        interaction,
+        "Workspace defaults",
     )
     assert table_rows(interaction, "Session defaults") == [
-        {"Action": "process.execute", "Decision": "deny"}
+        {"Action": "process.execute", "Decision": "deny"},
     ]
 
 
@@ -1229,17 +1250,19 @@ def test_permissions_workspace_view_displays_only_defined_defaults(tmp_path):
     """A sparse workspace policy displays its entries and resolves missing actions to deny."""
     interaction = Mock(spec=ConsoleInteraction)
     permissions = PermissionManager(
-        tmp_path, configuration=PermissionConfiguration(defaults={Action.PROCESS_EXECUTE: "allow"})
+        tmp_path,
+        configuration=PermissionConfiguration(defaults={Action.PROCESS_EXECUTE: "allow"}),
     )
     manager = command_manager(permissions, interaction)
 
     manager.call("permissions", "show workspace")
     assert table_rows(interaction, "Workspace defaults") == [
-        {"Action": "process.execute", "Decision": "allow"}
+        {"Action": "process.execute", "Decision": "allow"},
     ]
     manager.call("permissions", "show effective")
     assert {"Action": "filesystem.read", "Decision": "deny"} in table_rows(
-        interaction, "Effective defaults"
+        interaction,
+        "Effective defaults",
     )
 
 
@@ -1277,7 +1300,9 @@ def test_permissions_reload_can_continue_with_policy_operations_blocked(tmp_path
     PermissionCommands(permissions).permissions(context, ("reload",))
 
     operation = Operation(
-        tool_id="example", action=Action.SESSION_MUTATE, target=SessionTarget(identifier="test")
+        tool_id="example",
+        action=Action.SESSION_MUTATE,
+        target=SessionTarget(identifier="test"),
     )
     assert permissions.evaluate((operation,)).decision is Decision.DENY
     assert asyncio.run(permissions.evaluate_async((operation,))).decision is Decision.DENY
@@ -1385,7 +1410,7 @@ def test_permissions_commands_manage_and_display_session_boundaries(tmp_path):
     assert shown == {"local-network": "deny", "network-origin": "https://my-host.local"}
     manager.call("permissions", "default list session")
     assert table_rows(interaction, "Session defaults") == [
-        {"Action": "process.execute", "Decision": "allow"}
+        {"Action": "process.execute", "Decision": "allow"},
     ]
     manager.call("permissions", "show effective")
     [process] = [
@@ -1523,7 +1548,8 @@ def test_permissions_initialize_binds_exact_workspace_and_user_identity(tmp_path
 
 @pytest.mark.parametrize("declined", [False, object()])
 def test_permissions_preset_commands_preview_and_confirm_scoped_policy_replacement(
-    tmp_path, declined
+    tmp_path,
+    declined,
 ):
     """Preset commands replace confirmed selected-scope defaults and rules only."""
     interaction = Mock(spec=ConsoleInteraction)
@@ -1540,7 +1566,8 @@ def test_permissions_preset_commands_preview_and_confirm_scoped_policy_replaceme
     manager.call("permissions", "preset show workspace")
     assert facts(interaction, "Permission preset")["Preset"] == "workspace@2"
     assert {"Action": "filesystem.create", "Decision": "allow"} in table_rows(
-        interaction, "Preset defaults"
+        interaction,
+        "Preset defaults",
     )
     manager.call("permissions", "preset diff workspace workspace")
     assert facts(interaction, "Permission preset replacement")["Scope"] == "workspace"
@@ -1634,7 +1661,7 @@ def test_permissions_preset_diff_renders_installed_rules(tmp_path):
             },
             "defaults": {action.value: "deny" for action in Action},
             "rules": [{"id": "allow-read", "decision": "allow"}],
-        }
+        },
     )
     interaction = Mock(spec=ConsoleInteraction)
     manager = command_manager(PermissionManager(tmp_path, presets=(preset,)), interaction)
@@ -1715,7 +1742,8 @@ def test_registered_permissions_grammar_completes_described_policy_domains_and_r
     tool_completions = Mock()
     tool_completions.get_completion_providers.return_value = (
         CompletionProviderRegistration(
-            "tools", lambda: (CompletionValue("read_text_file", "tool"),)
+            "tools",
+            lambda: (CompletionValue("read_text_file", "tool"),),
         ),
     )
     completer = CompletionManager(
@@ -1724,7 +1752,7 @@ def test_registered_permissions_grammar_completes_described_policy_domains_and_r
                 lambda: manager.commands,
                 providers=(tool_completions,),
             ),
-        )
+        ),
     )
     assert {item.text for item in complete(completer, "/permissions show ")} == {
         "all",
@@ -1777,7 +1805,7 @@ def test_registered_permissions_grammar_completes_described_policy_domains_and_r
             "remove",
             "workspace-write",
             *(name.replace("_", "-") for name in sandbox_options()),
-        )
+        ),
     )
     assert {item.text for item in complete(completer, "/permissions sandbox workspace-write ")} == {
         "on",
@@ -1809,7 +1837,7 @@ def test_registered_permissions_grammar_completes_described_policy_domains_and_r
         "user",
     }
     assert [item.text for item in complete(completer, "/permissions host trust user ")] == [
-        "'command here'"
+        "'command here'",
     ]
     trusted = permissions.trust_host_command("printf completion")
     assert {item.text for item in complete(completer, "/permissions host untrust ")} == {
@@ -1819,10 +1847,10 @@ def test_registered_permissions_grammar_completes_described_policy_domains_and_r
         "user",
     }
     assert [item.text for item in complete(completer, "/permissions host untrust session ")] == [
-        trusted.id
+        trusted.id,
     ]
     assert [item.text for item in complete(completer, "/permissions rule add session al")] == [
-        "allow"
+        "allow",
     ]
     assert [
         item.text for item in complete(completer, "/permissions rule add session allow read")
@@ -1911,8 +1939,8 @@ def test_permission_initialize_completion_offers_exact_quoted_identity_only_when
                 CommandCapability.CONTEXT_READ,
                 CommandCapability.CONTEXT_UPDATE,
                 CommandCapability.RUN_ACTIVE,
-            }
-        )
+            },
+        ),
     )
     assert "initialize" not in {item.text for item in complete(completer, "/permissions ")}
     assert complete(completer, "/permissions initialize user ") == []

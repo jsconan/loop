@@ -20,7 +20,7 @@ def unavailable_backend():
     failure = backend.capability_failure() if hasattr(backend, "capability_failure") else None
     if failure is None:
         pytest.skip(
-            "Requires unavailable native authority; installed execution has separate checks"
+            "Requires unavailable native authority; installed execution has separate checks",
         )
     return backend, failure
 
@@ -36,7 +36,8 @@ def test_linux_selection_retains_failure_without_implicit_host_execution(unavail
 
 @pytest.mark.e2e
 def test_public_linux_command_cannot_write_without_separate_host_approval(
-    tmp_path, unavailable_backend
+    tmp_path,
+    unavailable_backend,
 ):
     """A public request cannot create data when actual native authority is absent or invalid."""
     target = tmp_path / "must-not-exist"
@@ -57,7 +58,7 @@ def test_public_linux_command_cannot_write_without_separate_host_approval(
                 "run_command",
                 json.dumps({"command": "printf forbidden > must-not-exist", "cwd": str(tmp_path)}),
                 interaction=interaction,
-            )
+            ),
         )
         outcome = (
             failure.outcome

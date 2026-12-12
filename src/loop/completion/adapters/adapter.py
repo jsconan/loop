@@ -25,7 +25,7 @@ class CompletionAdapter(ABC):
         if len(marker) != 1 or marker.isalnum() or marker.isspace() or not marker.isprintable():
             raise ValueError(
                 "A completion marker must be one non-alphanumeric, printable character "
-                "without whitespace."
+                "without whitespace.",
             )
 
     @property

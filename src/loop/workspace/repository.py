@@ -113,7 +113,7 @@ class WorkspaceRepository:
                     previous = Path(existing_location[0])
                     if previous.exists():
                         raise ValueError(
-                            "Copied workspace shares an existing identity; rekey it before use."
+                            "Copied workspace shares an existing identity; rekey it before use.",
                         )
                     connection.execute(
                         "UPDATE workspace_locations SET canonical_path = ?, last_seen_at_ns = ? "
@@ -250,7 +250,8 @@ class WorkspaceRepository:
             connection,
         ):
             row = connection.execute(
-                "SELECT name,name_source FROM workspaces WHERE workspace_id=?", (workspace_id,)
+                "SELECT name,name_source FROM workspaces WHERE workspace_id=?",
+                (workspace_id,),
             ).fetchone()
             if row is None:
                 raise ValueError(f"Unknown workspace identity '{workspace_id}'.")
@@ -399,7 +400,7 @@ class WorkspaceRepository:
         copied_data = self._copy_rekey_data(previous_id, workspace_id)
         try:
             with closing(
-                self._connect(constants.DEFAULT_STORAGE_SQLITE_BUSY_TIMEOUT_MS)
+                self._connect(constants.DEFAULT_STORAGE_SQLITE_BUSY_TIMEOUT_MS),
             ) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
@@ -513,12 +514,12 @@ class WorkspaceRepository:
                     tables = {
                         row[0]
                         for row in connection.execute(
-                            "SELECT name FROM sqlite_master WHERE type='table'"
+                            "SELECT name FROM sqlite_master WHERE type='table'",
                         )
                     }
                     if "sessions" in tables:
                         for session_id, payload in connection.execute(
-                            "SELECT id, session FROM sessions"
+                            "SELECT id, session FROM sessions",
                         ).fetchall():
                             value = json.loads(payload)
                             value["workspace_id"] = workspace_id
@@ -572,7 +573,7 @@ class WorkspaceRepository:
                     created_at_ns INTEGER NOT NULL,
                     updated_at_ns INTEGER NOT NULL
                 )
-                """
+                """,
             )
             connection.execute(
                 """
@@ -586,7 +587,7 @@ class WorkspaceRepository:
                     last_seen_at_ns INTEGER NOT NULL,
                     status TEXT NOT NULL
                 )
-                """
+                """,
             )
         except BaseException:
             connection.close()
@@ -602,7 +603,7 @@ class WorkspaceRepository:
             with closing(sqlite3.connect(path)) as connection:
                 return connection.execute(
                     "SELECT workspace_id, name, name_source, created_at_ns, updated_at_ns "
-                    "FROM workspaces ORDER BY created_at_ns LIMIT 1"
+                    "FROM workspaces ORDER BY created_at_ns LIMIT 1",
                 ).fetchone()
         except sqlite3.Error:
             return None

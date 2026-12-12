@@ -40,7 +40,7 @@ _EXTERNAL_EVENTS = frozenset(
         "socket.gethostbyaddr",
         "socket.getnameinfo",
         "ctypes.dlopen",
-    }
+    },
 )
 _BOUNDARIES_GUARDED = False
 _ASYNC_SLEEP = asyncio.sleep
@@ -244,14 +244,15 @@ def deny_external_resources(unit_patch, isolated_environment):
 def isolated_workers(unit_patch, isolated_environment):
     """Own fallback worker admission and shutdown within each test."""
     with ThreadPoolExecutor(
-        max_workers=asyncio_utils._WORKER_COUNT, thread_name_prefix="loop-test-io"
+        max_workers=asyncio_utils._WORKER_COUNT,
+        thread_name_prefix="loop-test-io",
     ) as executor:
         unit_patch.setattr(asyncio_utils, "_WORKER_EXECUTOR", executor)
         unit_patch.setattr(
             asyncio_utils,
             "_WORKER_SLOTS",
             asyncio_utils.WorkerCapacity(
-                asyncio_utils._WORKER_COUNT + asyncio_utils._WORKER_QUEUE_SIZE
+                asyncio_utils._WORKER_COUNT + asyncio_utils._WORKER_QUEUE_SIZE,
             ),
         )
         yield
@@ -319,17 +320,26 @@ def isolated_native_accounts_and_acls(unit_patch, isolated_environment):
         pwd,
         "getpwuid",
         lambda uid: SimpleNamespace(
-            pw_uid=uid, pw_gid=os.getgid(), pw_name="test-user", pw_dir=os.environ["HOME"]
+            pw_uid=uid,
+            pw_gid=os.getgid(),
+            pw_name="test-user",
+            pw_dir=os.environ["HOME"],
         ),
     )
     unit_patch.setattr(pwd, "getpwnam", forbidden_resource)
     native = SimpleNamespace(
-        acl_get_fd_np=Mock(return_value=None), acl_get_entry=Mock(), acl_free=Mock()
+        acl_get_fd_np=Mock(return_value=None),
+        acl_get_entry=Mock(),
+        acl_free=Mock(),
     )
     unit_patch.setattr(
         "loop.utils.path.ctypes",
         SimpleNamespace(
-            **{**vars(ctypes), "CDLL": Mock(return_value=native), "get_errno": lambda: errno.ENOENT}
+            **{
+                **vars(ctypes),
+                "CDLL": Mock(return_value=native),
+                "get_errno": lambda: errno.ENOENT,
+            },
         ),
     )
 
@@ -397,11 +407,13 @@ def controlled_time(unit_patch, clock_bindings):
             "thread_time": lambda: 0.0,
             "thread_time_ns": lambda: 0,
             "sleep": reject_sleep,
-        }
+        },
     )
     for bindings, alias, kind in clock_bindings:
         unit_patch.setitem(
-            bindings, alias, boundary if kind == "module" else getattr(boundary, kind)
+            bindings,
+            alias,
+            boundary if kind == "module" else getattr(boundary, kind),
         )
     unit_patch.setattr(asyncio, "sleep", yield_without_sleep)
     timestamps = count()
@@ -413,7 +425,7 @@ def controlled_time(unit_patch, clock_bindings):
         def now(cls, tz=None):
             """Return the fixed instant using UTC as the synthetic local timezone."""
             value = datetime(2026, 10, 1, 8, 0, tzinfo=UTC) + timedelta(
-                microseconds=next(timestamps)
+                microseconds=next(timestamps),
             )
             return value if tz is None else value.astimezone(tz)
 
@@ -507,7 +519,8 @@ def telemetry_writer(unit_patch):
         SimpleNamespace(**{**vars(threading), "Thread": Thread, "Event": Event}),
     )
     unit_patch.setattr(
-        "loop.telemetry.telemetry.queue", SimpleNamespace(**{**vars(queue), "Queue": Queue})
+        "loop.telemetry.telemetry.queue",
+        SimpleNamespace(**{**vars(queue), "Queue": Queue}),
     )
     return SimpleNamespace(run=run, empty_reads=empty_reads)
 

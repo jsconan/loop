@@ -726,7 +726,8 @@ def test_sync_runner_rejects_foreign_final_marker(kind, caplog):
 
         try:
             result = make_tool(calculate if kind == "native" else returned_owned).execute(
-                {"number": 1}, async_runner=runner
+                {"number": 1},
+                async_runner=runner,
             )
             assert json.loads(result.output)["problem"]["code"] == "tool.execution_failed"
             assert any(
@@ -810,8 +811,8 @@ def test_sync_keyboard_interrupt_preserves_nested_settled_failure(structured, ca
             if structured:
                 future.set_exception(
                     ProblemException(
-                        Problem(code="tool.nested", title="Nested", detail="Nested failure.")
-                    )
+                        Problem(code="tool.nested", title="Nested", detail="Nested failure."),
+                    ),
                 )
             else:
                 future.set_exception(ValueError("nested failure"))
@@ -1061,7 +1062,8 @@ def test_platform_argument_capabilities_normalize_bare_pairs():
         return number
 
     registered = Tool(
-        calculate, platform_argument_capabilities=(("number", "terminal"),)
+        calculate,
+        platform_argument_capabilities=(("number", "terminal"),),
     ).registered()
 
     assert registered.platform_argument_capabilities == (
@@ -1237,7 +1239,9 @@ def test_sync_execution_admits_at_callable_start(allowed, async_function):
         else:
             with pytest.raises(ToolExecutionAdmissionRejected):
                 selected.execute(
-                    {"number": 3}, async_runner=runner, execution_admission=lambda: False
+                    {"number": 3},
+                    async_runner=runner,
+                    execution_admission=lambda: False,
                 )
             assert effects == []
 
@@ -1287,7 +1291,9 @@ def test_closed_sync_runner_closes_unscheduled_coroutines(caplog):
     runner.close()
     with warnings.catch_warnings(record=True) as captured:
         result = make_tool(calculate).execute(
-            {"number": 3}, async_runner=runner, execution_admission=lambda: True
+            {"number": 3},
+            async_runner=runner,
+            execution_admission=lambda: True,
         )
         gc.collect()
     assert json.loads(result.output)["problem"]["code"] == "tool.execution_failed"
@@ -1299,7 +1305,8 @@ def test_closed_sync_runner_closes_unscheduled_coroutines(caplog):
 
 
 @pytest.mark.parametrize(
-    "cleanup_outcome", ["success", "failure", "interrupt", "suppressed", "loop_stopped"]
+    "cleanup_outcome",
+    ["success", "failure", "interrupt", "suppressed", "loop_stopped"],
 )
 def test_interrupted_sync_runner_preserves_async_cleanup(cleanup_outcome):
     """An interrupted started task settles its async cleanup on its owning loop."""
@@ -1339,7 +1346,7 @@ def test_interrupted_sync_runner_preserves_async_cleanup(cleanup_outcome):
             assert interruption.value.__notes__ == ["Tool cleanup also stopped with ValueError."]
         elif cleanup_outcome == "interrupt":
             assert interruption.value.__notes__ == [
-                "Tool cleanup also stopped with KeyboardInterrupt."
+                "Tool cleanup also stopped with KeyboardInterrupt.",
             ]
         elif cleanup_outcome == "loop_stopped":
             assert interruption.value.__notes__ == ["Tool cleanup also stopped with RuntimeError."]
@@ -1379,7 +1386,9 @@ def test_repeated_runner_interrupt_does_not_leak_cleanup_exception():
 @pytest.mark.parametrize("clear_cancellation", [False, True])
 @pytest.mark.parametrize("custom_task_factory", [False, True])
 def test_interrupted_sync_runner_finishes_already_cancelling_cleanup(
-    admission, clear_cancellation, custom_task_factory
+    admission,
+    clear_cancellation,
+    custom_task_factory,
 ):
     """A later interruption does not cancel cleanup already processing cancellation."""
     cleanup = []
@@ -1612,7 +1621,7 @@ def test_failed_submission_closes_unstarted_owned_work(caplog):
         loop.set_task_factory(bad_factory)
         try:
             output = json.loads(
-                make_tool(calculate).execute({"number": 3}, async_runner=runner).output
+                make_tool(calculate).execute({"number": 3}, async_runner=runner).output,
             )
             assert output["problem"]["code"] == "tool.execution_failed"
             assert effects == []
@@ -1647,7 +1656,7 @@ def test_failed_submission_settles_borrowed_task_before_reporting_result():
         loop.set_task_factory(bad_factory)
         try:
             output = json.loads(
-                make_tool(calculate).execute({"number": 3}, async_runner=runner).output
+                make_tool(calculate).execute({"number": 3}, async_runner=runner).output,
             )
             assert output == {"ok": True, "result": 3}
             assert effects == [3]
@@ -1683,7 +1692,7 @@ def test_failed_submission_settles_started_owned_task_before_reporting_result():
         loop.set_task_factory(bad_factory)
         try:
             output = json.loads(
-                make_tool(calculate).execute({"number": 3}, async_runner=runner).output
+                make_tool(calculate).execute({"number": 3}, async_runner=runner).output,
             )
             assert output == {"ok": True, "result": 3}
             assert effects == [3]
@@ -1956,13 +1965,17 @@ def test_async_execution_admits_at_callable_start(allowed, async_function):
         """Check the observable result and side effect for this admission."""
         if allowed:
             await selected.execute_async(
-                {"number": 3}, sync_dispatch=dispatch, execution_admission=lambda: True
+                {"number": 3},
+                sync_dispatch=dispatch,
+                execution_admission=lambda: True,
             )
             assert effects == [3]
         else:
             with pytest.raises(ToolExecutionAdmissionRejected):
                 await selected.execute_async(
-                    {"number": 3}, sync_dispatch=dispatch, execution_admission=lambda: False
+                    {"number": 3},
+                    sync_dispatch=dispatch,
+                    execution_admission=lambda: False,
                 )
             assert effects == []
 
@@ -1992,8 +2005,10 @@ def test_async_worker_rechecks_admission_after_queuing():
 
         task = asyncio.create_task(
             make_tool(calculate).execute_async(
-                {"number": 3}, sync_dispatch=dispatch, execution_admission=lambda: allowed[0]
-            )
+                {"number": 3},
+                sync_dispatch=dispatch,
+                execution_admission=lambda: allowed[0],
+            ),
         )
         await queued.wait()
         allowed[0] = False
@@ -2149,8 +2164,9 @@ def test_direct_async_tool_rejects_a_live_context_without_a_registry_relay():
 
     result = asyncio.run(
         make_tool(inspect_context).execute_async(
-            {"number": 1}, ToolContext(interaction=None, tool_name="calculate")
-        )
+            {"number": 1},
+            ToolContext(interaction=None, tool_name="calculate"),
+        ),
     )
 
     assert json.loads(result.output)["problem"]["code"] == "tool.context_relay_unavailable"
@@ -2283,7 +2299,8 @@ def test_failed_custom_awaitable_start_closes_only_the_wrapper(monkeypatch, capl
         with monkeypatch.context() as patch:
             patch.setattr(asyncio, "Task", Mock(side_effect=RuntimeError("task creation failed")))
             result = await make_tool(lambda number: BorrowedResult()).execute_async(
-                {"number": 1}, sync_dispatch=dispatch
+                {"number": 1},
+                sync_dispatch=dispatch,
             )
         assert json.loads(result.output)["problem"]["code"] == "tool.execution_failed"
         assert any(

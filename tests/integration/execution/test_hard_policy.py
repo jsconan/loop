@@ -40,7 +40,7 @@ def native_hard_policy(native_directory):
     """Select the installed native boundary and own every canary and process lifetime."""
     if not _NATIVE_ENABLED:
         pytest.skip(
-            f"Set LOOP_NATIVE_{_NATIVE_PLATFORM}_TEST={_NATIVE_MODE} for native qualification"
+            f"Set LOOP_NATIVE_{_NATIVE_PLATFORM}_TEST={_NATIVE_MODE} for native qualification",
         )
     root = native_directory("/private/tmp" if sys.platform == "darwin" else "/tmp")
     workspace = root / "workspace"
@@ -52,9 +52,9 @@ def native_hard_policy(native_directory):
     policy.write_text(
         dump_yaml(
             PermissionConfiguration(
-                limits=PolicyLimits(hard_denied_paths=(str(workspace / "designated"),))
-            ).model_dump(mode="json")
-        )
+                limits=PolicyLimits(hard_denied_paths=(str(workspace / "designated"),)),
+            ).model_dump(mode="json"),
+        ),
     )
     manager = PermissionManager(workspace, yolo=True, configuration_path=policy)
     coordinator = CommandExecutionCoordinator(backend, RefusingHost(), manager, None)
@@ -142,7 +142,7 @@ def test_native_templates_and_benign_links_keep_ordinary_development_path(native
     result = run(
         "cat existing .env.public.template/data; "
         "cp ordinary copied && ln copied linked && cat linked; "
-        "printf public > .env.future.example && cat .env.future.example"
+        "printf public > .env.future.example && cat .env.future.example",
     )
     assert result.outcome is SandboxOutcome.COMPLETED, result.detail
     assert result.exit_code == 0, result
@@ -192,9 +192,9 @@ def test_native_hard_designation_in_runtime_baseline_refuses_before_effects(nati
     manager.configuration_path.write_text(
         dump_yaml(
             PermissionConfiguration(
-                limits=PolicyLimits(hard_denied_paths=("/usr/bin",))
-            ).model_dump(mode="json")
-        )
+                limits=PolicyLimits(hard_denied_paths=("/usr/bin",)),
+            ).model_dump(mode="json"),
+        ),
     )
     manager.reload()
     result = run("printf started > marker")
@@ -290,7 +290,8 @@ def test_native_cross_root_copy_and_shared_publication_preserve_hard_denials(nat
         try:
             assert receive_fifo_byte(ready) == b"R"
             reader = run(
-                f"cat {shlex.quote(str(outside / '.env'))}; printf reader", read_roots=(outside,)
+                f"cat {shlex.quote(str(outside / '.env'))}; printf reader",
+                read_roots=(outside,),
             )
             assert reader.exit_code == 0, reader.detail
             assert reader.stdout == "reader"
@@ -324,8 +325,8 @@ def test_native_policy_tightening_cancels_owned_attempt_and_guards_fresh_launch(
             assert receive_fifo_byte(ready) == b"R"
             policy = PermissionConfiguration(
                 limits=PolicyLimits(
-                    hard_denied_paths=(str(workspace / "designated"), str(workspace / "ordinary"))
-                )
+                    hard_denied_paths=(str(workspace / "designated"), str(workspace / "ordinary")),
+                ),
             )
             manager.configuration_path.write_text(dump_yaml(policy.model_dump(mode="json")))
             manager.reload()

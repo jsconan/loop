@@ -13,7 +13,7 @@ def test_agent_instructions_load_render_and_digest_the_bundled_contract():
     assert instructions.source == "loop.agent/instructions.md"
     assert "an agent that collaborates" in instructions.content
     assert instructions.render().startswith(
-        '<agent_instructions version="1" source="loop.agent/instructions.md">'
+        '<agent_instructions version="1" source="loop.agent/instructions.md">',
     )
     assert instructions.render().endswith("</agent_instructions>")
     assert len(instructions.digest) == 64
@@ -81,7 +81,9 @@ def test_agent_tool_view_tracks_its_owning_registry():
 def test_agent_renders_only_explicit_identity_placeholders():
     """Identity rendering safely substitutes its fields without general string formatting."""
     instructions = AgentInstructions(
-        "You are {{name}}. {{description}} Keep {other} literal.", "1", "tests"
+        "You are {{name}}. {{description}} Keep {other} literal.",
+        "1",
+        "tests",
     )
     agent = Agent(AgentIdentity("A&B"), instructions)
 

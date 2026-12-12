@@ -22,7 +22,9 @@ def installed_ripgrep():
 
 
 def test_installed_ripgrep_searches_literal_and_regex_across_selected_files(
-    tmp_path, caplog, installed_ripgrep
+    tmp_path,
+    caplog,
+    installed_ripgrep,
 ):
     """A real ripgrep handles regex when selected and fallback retains Python syntax."""
     caplog.set_level(logging.WARNING, logger="loop.utils.process")
@@ -50,7 +52,11 @@ def test_installed_ripgrep_searches_literal_and_regex_across_selected_files(
         ("second.txt", 1),
     ]
     expression = search_text_paths(
-        [first, second], r"needle$", root=tmp_path, regex=True, native_runner=run
+        [first, second],
+        r"needle$",
+        root=tmp_path,
+        regex=True,
+        native_runner=run,
     )
     assert expression == literal
     with pytest.raises(RuntimeError, match="regex parse error"):
@@ -60,6 +66,10 @@ def test_installed_ripgrep_searches_literal_and_regex_across_selected_files(
     fallback, _ = search_text_paths([first], r"(?<=€ )needle", root=tmp_path, regex=True)
     assert fallback[0]["column"] == 3
     bounded = search_text_paths(
-        [first, second], "needle", root=tmp_path, max_results=1, native_runner=run
+        [first, second],
+        "needle",
+        root=tmp_path,
+        max_results=1,
+        native_runner=run,
     )
     assert len(bounded[0]) == 1 and bounded[1]

@@ -63,7 +63,7 @@ def test_provider_declares_state_capabilities_and_response_completion():
     assert registrations[0].capabilities == frozenset({CommandCapability.RUN_ACTIVE})
     assert registrations[3].capabilities == frozenset({CommandCapability.PENDING_RESPONSE})
     assert registrations[4].capabilities == frozenset(
-        {CommandCapability.CONVERSATION_ACTIVE, CommandCapability.CONTEXT_READ}
+        {CommandCapability.CONVERSATION_ACTIVE, CommandCapability.CONTEXT_READ},
     )
     assert registrations[5].capabilities == frozenset({CommandCapability.CONVERSATION_ACTIVE})
     assert registrations[6].capabilities == frozenset({CommandCapability.CONVERSATION_ACTIVE})
@@ -219,7 +219,7 @@ def test_recovery_guidance_uses_the_dispatched_command_marker():
     assert manager.handle_user_command(":stop")
     asyncio.run(recover())
     interaction.info.assert_called_once_with(
-        "Run stop requested. Use :continue to resume it later."
+        "Run stop requested. Use :continue to resume it later.",
     )
     assert interaction.warning.call_count == 2
     interaction.warning.assert_called_with("Recovery remains pending. Use :retry to try again.")
@@ -238,7 +238,7 @@ def test_respond_argument_completes_the_pending_response_values():
     values = list(completion.get_completions(Document("/respond y"), CompleteEvent()))
 
     assert [(value.text, value.display_meta_text) for value in values] == [
-        ("Yes", "Approve the request.")
+        ("Yes", "Approve the request."),
     ]
 
 
@@ -326,7 +326,11 @@ def test_status_formats_the_controller_snapshot(command_context):
     ],
 )
 def test_queue_reports_admission_outcomes(
-    command_context, message, accepted, priority_outcome, expected_warning
+    command_context,
+    message,
+    accepted,
+    priority_outcome,
+    expected_warning,
 ):
     """Queued messages preserve their text and report empty, accepted, and rejected input."""
     context, interaction = command_context
@@ -416,7 +420,12 @@ def test_queue_reports_idle_admission_for_the_next_run(command_context):
     ],
 )
 def test_steer_reports_validation_and_control_outcomes(
-    command_context, message, outcome, priority_outcome, method, feedback
+    command_context,
+    message,
+    outcome,
+    priority_outcome,
+    method,
+    feedback,
 ):
     """Steering reports usage and lifecycle outcomes without duplicating queue warnings."""
     context, interaction = command_context
@@ -452,7 +461,9 @@ def test_steer_reports_validation_and_control_outcomes(
     ],
 )
 def test_steer_without_arguments_reprioritizes_and_interrupts(
-    command_context, priority_outcome, feedback
+    command_context,
+    priority_outcome,
+    feedback,
 ):
     """Steer without text prioritizes the latest mailbox message and reports interruption."""
     context, interaction = command_context
@@ -524,7 +535,7 @@ def test_edit_opens_a_draft_without_recalling(command_context, opened):
     control.recall_latest_async.assert_not_called()
     if opened:
         interaction.info.assert_called_once_with(
-            "Editing the message. Press Enter to save or Ctrl+C to cancel."
+            "Editing the message. Press Enter to save or Ctrl+C to cancel.",
         )
     else:
         interaction.warning.assert_called_once_with("No message to edit.")

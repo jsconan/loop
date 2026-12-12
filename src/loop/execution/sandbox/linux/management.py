@@ -150,7 +150,9 @@ def boot_activation_state(directory: Path, deadline: float) -> str:
     unit = bind_host_file(_BOOT_UNIT_DIRECTORY / BOOT_SERVICE_NAME, deadline=deadline)
     with unit.open_verified(deadline=deadline) as descriptor:
         if stat.S_IMODE(unit.identity[2]) != constants.READ_ONLY_FILE_MODE or os.pread(
-            descriptor, MAX_NATIVE_UNIT_BYTES + 1, 0
+            descriptor,
+            MAX_NATIVE_UNIT_BYTES + 1,
+            0,
         ) != _boot_unit_source(directory):
             raise ValueError("Boot unit differs from fixed authority.")
     tool = bind_host_file(SYSTEMCTL_PATH, deadline=deadline)
@@ -199,7 +201,8 @@ def _install_boot_unit(directory: Path, lock: HostFile, deadline: float) -> None
             raise ValueError("Boot enablement directory aliases other authority.")
         if not unit.exists() and not unit.is_symlink():
             descriptor, temporary = tempfile.mkstemp(
-                prefix=f".{constants.APP_NAME}-boot-unit-", dir=_BOOT_UNIT_DIRECTORY
+                prefix=f".{constants.APP_NAME}-boot-unit-",
+                dir=_BOOT_UNIT_DIRECTORY,
             )
             try:
                 with os.fdopen(descriptor, "wb") as stream:
@@ -250,7 +253,8 @@ def _remove_boot_unit(
         if protected_path(_BOOT_UNIT_DIRECTORY, directory=True) != _BOOT_UNIT_DIRECTORY:
             raise ValueError("Boot unit directory aliases other authority.")
         if (wants.exists() or wants.is_symlink()) and protected_path(
-            wants, directory=True
+            wants,
+            directory=True,
         ) != wants:
             raise ValueError("Boot enablement directory aliases other authority.")
         if (link.exists() or link.is_symlink()) and (
@@ -261,7 +265,9 @@ def _remove_boot_unit(
             bound = bind_host_file(unit, deadline=deadline)
             with bound.open_verified(deadline=deadline) as descriptor:
                 if stat.S_IMODE(bound.identity[2]) != constants.READ_ONLY_FILE_MODE or os.pread(
-                    descriptor, MAX_NATIVE_UNIT_BYTES + 1, 0
+                    descriptor,
+                    MAX_NATIVE_UNIT_BYTES + 1,
+                    0,
                 ) not in {
                     _boot_unit_source(directory),
                     _boot_unit_source(directory, previous=True),
@@ -315,7 +321,7 @@ def _staging_temporary(path: Path, limit: int, finals: set[Path]) -> tuple[bytes
             raise ValueError("Partial installation staging changed during inspection.")
         data = os.pread(descriptor, limit + 1, 0)
         if identity(os.fstat(descriptor)) != identity(before) or identity(path.lstat()) != identity(
-            before
+            before,
         ):
             raise ValueError("Partial installation staging changed during inspection.")
     finally:
@@ -420,7 +426,9 @@ def publish_generation_record(
         if bound.path.is_relative_to(directory):
             with bound.open_verified() as descriptor:
                 contents[str(bound.path.relative_to(directory))] = os.pread(
-                    descriptor, bound.identity[4] + 1, 0
+                    descriptor,
+                    bound.identity[4] + 1,
+                    0,
                 )
     contents[_RECORD] = data
     executable = {
@@ -468,15 +476,21 @@ def recover_boot_generation(record: Path, deadline: float) -> None:
         OSError: Protected state or native management operations cannot be completed.
     """
     installed, authority = read_generation(
-        record, partial=True, boot_recovery=True, deadline=deadline
+        record,
+        partial=True,
+        boot_recovery=True,
+        deadline=deadline,
     )
     if not installed.config.python_launcher:
         raise ValueError(
-            "Boot recovery requires the protected Python launcher. Use /sandbox refresh."
+            "Boot recovery requires the protected Python launcher. Use /sandbox refresh.",
         )
     with _administration(installed.lock), authority.open_verified():
         installed, current = read_generation(
-            record, partial=True, boot_recovery=True, deadline=deadline
+            record,
+            partial=True,
+            boot_recovery=True,
+            deadline=deadline,
         )
         if current != authority or any(
             not bound.path.exists() or bound.path.is_symlink()
@@ -490,7 +504,10 @@ def recover_boot_generation(record: Path, deadline: float) -> None:
         receipt_path = record.parent / RECEIPT_FILENAME
         installation_files(receipt_path, deadline=deadline, boot_units=installed.files)
         units = _provision_generation_units(
-            installed.config, installed.lock, nullcontext(), boot_recovery=True
+            installed.config,
+            installed.lock,
+            nullcontext(),
+            boot_recovery=True,
         )
         config = replace(installed.config, slice_unit=units["slice_unit"])
         receipt = installation_files(receipt_path, deadline=deadline)
@@ -561,7 +578,9 @@ def recover_boot_generation(record: Path, deadline: float) -> None:
                     raise ValueError("Generation listener closure is unverified.")
                 prefix = NATIVE_UNIT_PREFIX + config.generation
                 if _manager(
-                    tool, ["list-jobs", "--no-legend", "--", prefix + "*"], deadline
+                    tool,
+                    ["list-jobs", "--no-legend", "--", prefix + "*"],
+                    deadline,
                 ).strip():
                     raise ValueError("Pending generation activation; confinement retained.")
                 attest_idle_generation_instances(tool, config, units["service_unit"], deadline)
@@ -569,7 +588,9 @@ def recover_boot_generation(record: Path, deadline: float) -> None:
                 _manager(tool, ["start", "--", config.slice_unit.path.name], deadline)
                 state = _unit_state(tool, config.slice_unit, deadline)
                 if _manager(
-                    tool, ["list-jobs", "--no-legend", "--", prefix + "*"], deadline
+                    tool,
+                    ["list-jobs", "--no-legend", "--", prefix + "*"],
+                    deadline,
                 ).strip():
                     raise ValueError("Pending generation activation; confinement retained.")
                 attest_idle_generation_instances(tool, config, units["service_unit"], deadline)
@@ -580,7 +601,7 @@ def recover_boot_generation(record: Path, deadline: float) -> None:
                 or state[SYSTEMD_CONTROL_GROUP_PROPERTY] != "/" + group.name
             ):
                 raise ValueError(
-                    "Generation tracking is missing or inactive; confinement retained."
+                    "Generation tracking is missing or inactive; confinement retained.",
                 )
             _manager(tool, ["start", "--", units["socket_unit"].path.name], deadline)
         with authority.open_verified(deadline=deadline):
@@ -725,7 +746,7 @@ def verify_uninstalled(root: Path, deadline: float) -> None:
         if protected_path(root, directory=True) != root:
             raise ValueError("Installation directory aliases other authority.")
         expected = {root / name for name in NATIVE_LOCK_SEEDS} | {
-            root / NATIVE_RESERVATIONS_DIRECTORY_NAME
+            root / NATIVE_RESERVATIONS_DIRECTORY_NAME,
         }
         if not set(root.rglob("*")) <= expected:
             raise ValueError("Partial private installation inventory remains.")
@@ -756,7 +777,9 @@ def verify_uninstalled(root: Path, deadline: float) -> None:
     tool = bind_host_file(SYSTEMCTL_PATH)
     prefix = NATIVE_UNIT_PREFIX + "native_"
     rows = _manager(
-        tool, ["list-units", "--all", "--plain", "--no-legend", "--", prefix + "*"], deadline
+        tool,
+        ["list-units", "--all", "--plain", "--no-legend", "--", prefix + "*"],
+        deadline,
     ).splitlines()
     names = set()
     for row in rows:
@@ -912,7 +935,9 @@ def clean_unrecorded_installation(
                     else max(map(len, candidates.values()), default=0)
                 )
                 data, mode = _staging_temporary(
-                    path, limit, {receipt} if receipt_stage else set(candidates)
+                    path,
+                    limit,
+                    {receipt} if receipt_stage else set(candidates),
                 )
                 if (
                     mode
@@ -929,7 +954,7 @@ def clean_unrecorded_installation(
                     and not any(value.startswith(data) for value in candidates.values())
                 ):
                     raise ValueError(
-                        "Partial installation temporary file differs from reviewed staging."
+                        "Partial installation temporary file differs from reviewed staging.",
                     )
                 temporary_files.add(path)
         for temporary in temporary_files:
@@ -979,7 +1004,7 @@ def clean_unrecorded_installation(
             )
         )
         temporary_units = set(
-            _UNIT_DIRECTORY.glob(f".{constants.APP_NAME}-unit-{config.generation}-*")
+            _UNIT_DIRECTORY.glob(f".{constants.APP_NAME}-unit-{config.generation}-*"),
         )
         if (
             set(_UNIT_DIRECTORY.glob(NATIVE_UNIT_PREFIX + "native_*")) - set(fragments)
@@ -1011,7 +1036,9 @@ def clean_unrecorded_installation(
         _manager(tool, ["daemon-reload"], deadline)
         native_prefix = NATIVE_UNIT_PREFIX + "native_"
         if _manager(
-            tool, ["list-jobs", "--no-legend", "--", native_prefix + "*"], deadline
+            tool,
+            ["list-jobs", "--no-legend", "--", native_prefix + "*"],
+            deadline,
         ).strip():
             raise ValueError("Partial installation has pending manager jobs.")
         for count, row in enumerate(
@@ -1196,7 +1223,8 @@ def clean_unrecorded_installation(
             deadline,
         )
         for path in sorted(
-            (root / name for name in catalog if name not in NATIVE_LOCK_SEEDS), reverse=True
+            (root / name for name in catalog if name not in NATIVE_LOCK_SEEDS),
+            reverse=True,
         ):
             if path.exists() or path.is_symlink():
                 path.unlink()
@@ -1271,7 +1299,8 @@ def installation_status(*, details: bool = False) -> str:
             if isinstance(saved, dict) and isinstance(saved.get("config"), dict):
                 candidate = saved["config"].get("generation")
                 if isinstance(candidate, str) and re.fullmatch(
-                    r"[A-Za-z][A-Za-z0-9_]{0,127}", candidate
+                    r"[A-Za-z][A-Za-z0-9_]{0,127}",
+                    candidate,
                 ):
                     generation = candidate
                 for name in saved.get("artifacts", {}):
@@ -1437,7 +1466,8 @@ def _managed_settings(generation: str | None) -> list[str]:
                     time.monotonic() + _MANAGEMENT_STATUS_TIMEOUT_SECONDS,
                 )
                 state = {"loaded": "current", "not-found": "absent"}.get(
-                    properties.get(SYSTEMD_LOAD_STATE_PROPERTY), "unknown"
+                    properties.get(SYSTEMD_LOAD_STATE_PROPERTY),
+                    "unknown",
                 )
                 observed = {
                     field: value if re.fullmatch(r"[a-z-]{1,32}", value) else "unknown"
@@ -1451,7 +1481,7 @@ def _managed_settings(generation: str | None) -> list[str]:
                     f"enablement={enabled}; "
                     f"observed load={observed.get(SYSTEMD_LOAD_STATE_PROPERTY, 'unknown')} "
                     f"active={observed.get(SYSTEMD_ACTIVE_STATE_PROPERTY, 'unknown')} "
-                    f"enablement={observed.get('UnitFileState', 'unknown')}"
+                    f"enablement={observed.get('UnitFileState', 'unknown')}",
                 )
     except OSError, ValueError, TimeoutError:
         settings = [
@@ -1474,7 +1504,7 @@ def _managed_settings(generation: str | None) -> list[str]:
         namespace = _observed_state(policy / "namespaces" / generation)
         settings.append(
             f"  AppArmor namespace: {'current' if namespace == 'present' else namespace}; "
-            f"{generation}; expected presence=present; observed presence={namespace}"
+            f"{generation}; expected presence=present; observed presence={namespace}",
         )
         attachment = _attachment_entry(policy, device, prefix)
         mode = (
@@ -1488,7 +1518,7 @@ def _managed_settings(generation: str | None) -> list[str]:
             mode = "unknown"
         settings.append(
             f"  AppArmor attachment: {'current' if attachment else 'absent'}; "
-            f"{prefix}; expected mode=enforce; observed mode={mode}"
+            f"{prefix}; expected mode=enforce; observed mode={mode}",
         )
         try:
             settings.extend(
@@ -1498,13 +1528,13 @@ def _managed_settings(generation: str | None) -> list[str]:
                     (
                         f"  AppArmor profiles: {namespace}; {generation}; expected mode=enforce; "
                         f"observed mode={namespace}"
-                    )
-                ]
+                    ),
+                ],
             )
         except OSError, ValueError:
             settings.append(
                 f"  AppArmor profiles: unknown; {generation}; "
-                "expected mode=enforce; observed mode=unknown"
+                "expected mode=enforce; observed mode=unknown",
             )
     except OSError, ValueError:
         settings.extend(
@@ -1521,7 +1551,7 @@ def _managed_settings(generation: str | None) -> list[str]:
                     f"  AppArmor profiles: unknown; {generation}; "
                     "expected mode=enforce; observed mode=unknown"
                 ),
-            )
+            ),
         )
     return settings
 
@@ -1652,7 +1682,13 @@ def install_generation(
     with config.slice_unit.open_verified():
         pass
     namespace, policies, compiled = load_generation_policy(
-        config, lock, staged["helper"], sources, source, compiler_lock, deadline
+        config,
+        lock,
+        staged["helper"],
+        sources,
+        source,
+        compiler_lock,
+        deadline,
     )
     for relative, profiles in policies.items():
         for profile, data in profiles.items():
@@ -1732,7 +1768,8 @@ def install_generation(
                 pass
         except (ValueError, OSError) as closure:
             raise ExceptionGroup(
-                "Installation validation and admission closure failed.", [error, closure]
+                "Installation validation and admission closure failed.",
+                [error, closure],
             ) from error
         raise
     return record

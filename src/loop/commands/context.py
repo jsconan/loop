@@ -80,6 +80,6 @@ class CommandContext:
                         "cannot safely run synchronous work on the event loop."
                     ),
                     operation=self.name,
-                )
+                ),
             )
         return await self._blocking_runner(function, *args, **kwargs)

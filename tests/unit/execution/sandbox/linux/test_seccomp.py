@@ -50,7 +50,12 @@ def host(monkeypatch):
     ],
 )
 def test_descriptor_filter_resolves_native_rules_and_exports(
-    host, monkeypatch, machine, name, architecture, numbers
+    host,
+    monkeypatch,
+    machine,
+    name,
+    architecture,
+    numbers,
 ):
     """Each native ABI uses maintained resolution and exact restrictions before BPF export."""
     monkeypatch.setattr(linux_seccomp.platform, "machine", lambda: machine)
@@ -214,7 +219,8 @@ def test_descriptor_filter_rejects_allocation_failure(host):
 
 
 @pytest.mark.parametrize(
-    "function", ["seccomp_attr_set", "seccomp_rule_add_exact_array", "seccomp_export_bpf"]
+    "function",
+    ["seccomp_attr_set", "seccomp_rule_add_exact_array", "seccomp_export_bpf"],
 )
 def test_descriptor_filter_releases_context_after_api_failure(host, function):
     """Native operation errors stop further preparation and release allocated context."""
@@ -248,7 +254,9 @@ def test_descriptor_filter_refuses_missing_unix_creation_syscall(host):
 
 
 @pytest.mark.parametrize(
-    "program", [b"", b"short", b"x" * 32769], ids=["empty", "unaligned", "oversized"]
+    "program",
+    [b"", b"short", b"x" * 32769],
+    ids=["empty", "unaligned", "oversized"],
 )
 def test_descriptor_filter_refuses_invalid_exports(host, program):
     """Empty, misaligned and oversized exported filters cannot reach a launcher."""

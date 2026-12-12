@@ -52,5 +52,5 @@ class CompactionCommands:
                     code="compaction.failed",
                     title="Could not compact session",
                     operation="compact",
-                )
+                ),
             ) from error

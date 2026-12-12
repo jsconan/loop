@@ -37,7 +37,7 @@ def verification(tmp_path):
     interaction.prompt.return_value = "approve"
     paths = ApplicationPaths(tmp_path / "config", data, tmp_path / "state")
     workspace = WorkspaceRepository(paths.workspace_catalog).initialize(
-        Workspace.discover(checkout)
+        Workspace.discover(checkout),
     )
     permissions = PermissionManager(
         checkout,
@@ -51,7 +51,7 @@ def verification(tmp_path):
     )
     permissions.set_workspace_command_writes(True)
     instructions = InstructionsManager(
-        runtime_environment=RuntimeEnvironment(checkout, permissions.temporary_directory)
+        runtime_environment=RuntimeEnvironment(checkout, permissions.temporary_directory),
     )
     backend = Mock(capabilities=frozenset({SandboxCapability.WRITE_FILES}))
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
@@ -127,7 +127,8 @@ def test_verification_mutation_refuses_a_competing_owner(verification, arguments
 
 @pytest.mark.parametrize("explicit_scope", [False, True])
 def test_verification_dispatch_uses_native_process_approval_and_its_own_scope(
-    verification, explicit_scope
+    verification,
+    explicit_scope,
 ):
     """A selected task gets the requested cwd, file scope and per-command environment only."""
     checkout, _data, interaction, backend, registry, _provider, commands = verification

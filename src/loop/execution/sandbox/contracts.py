@@ -145,7 +145,8 @@ NATIVE_REQUEST_FIELDS = (
 
 
 def _generated_environment_values(
-    environment: dict[str, str], names: tuple[str, ...]
+    environment: dict[str, str],
+    names: tuple[str, ...],
 ) -> tuple[tuple[str, str, str], ...] | None:
     """Validate generated scratch paths and retain their exact relative spellings."""
     if not names:
@@ -325,8 +326,8 @@ def _request_directories(
                 *(target for _, _, _, target in aliases),
                 *(real for _, real in search),
                 *((Path(scratch),) if scratch is not None else ()),
-            )
-        )
+            ),
+        ),
     )
 
 
@@ -354,7 +355,7 @@ def resolve_host_executable(
     ):
         raise ValueError(
             "Executable lookup requires a simple name of at most "
-            f"{constants.MAX_COMMAND_PATH_LENGTH} characters."
+            f"{constants.MAX_COMMAND_PATH_LENGTH} characters.",
         )
     if (
         len(path_value) > constants.MAX_PATH_LENGTH
@@ -368,7 +369,8 @@ def resolve_host_executable(
     if not working_directory.is_dir():
         raise ValueError("Executable lookup working directory must be a directory.")
     for spelling, _ in path_search_roots(
-        {PATH_ENVIRONMENT_VARIABLE: path_value}, working_directory
+        {PATH_ENVIRONMENT_VARIABLE: path_value},
+        working_directory,
     ):
         candidate = spelling / name
         try:
@@ -526,7 +528,9 @@ class SandboxRequest:
         return tuple(item.path for item in self.hardlink_source_identities)
 
     def with_backend_options(
-        self, options: tuple[str, ...], source_paths: tuple[Path, ...]
+        self,
+        options: tuple[str, ...],
+        source_paths: tuple[Path, ...],
     ) -> SandboxRequest:
         """Bind newly selected host metadata directories while preserving existing snapshots.
 
@@ -613,7 +617,7 @@ class SandboxRequest:
                 *protection.files,
                 *(Path(name).name for name in protection.directories),
                 *(path.name for path in (*self.hard_denied_paths, *self.protected_host_roots)),
-            )
+            ),
         )
 
     def inventory_entry_guard(self, roots: tuple[Path, ...]) -> Callable[[Path, str], bool]:
@@ -668,7 +672,7 @@ class SandboxRequest:
                     identity.path
                     for identity in (*self._identities, *self.hardlink_source_identities)
                 ),
-            )
+            ),
         )
 
         def ordinary(path: Path) -> bool:
@@ -678,7 +682,7 @@ class SandboxRequest:
             if any(guards(entry.parent, entry.name) for entry in (path, *path.parents)):
                 return False
             return not path.is_relative_to(
-                self.workspace
+                self.workspace,
             ) or not protection.ends_with_directory_prefix(path.relative_to(self.workspace))
 
         def permits(source: Path, target: Path) -> bool:
@@ -802,7 +806,7 @@ class SandboxRequest:
             or deadline <= 0
         ):
             raise ValueError(
-                "Sandbox source, policy, workspace identity, and deadline are required."
+                "Sandbox source, policy, workspace identity, and deadline are required.",
             )
         if (
             not isinstance(file_creation_mask, int)
@@ -859,7 +863,9 @@ class SandboxRequest:
         path_roots = path_search_roots(environment, cwd)
         for name, spelling, resolved, device, inode in executable_identities:
             match = resolve_host_executable(
-                name, environment.get(PATH_ENVIRONMENT_VARIABLE, MINIMAL_SYSTEM_PATH), cwd
+                name,
+                environment.get(PATH_ENVIRONMENT_VARIABLE, MINIMAL_SYSTEM_PATH),
+                cwd,
             )
             details = resolved.stat()
             if match != (spelling, resolved) or (details.st_dev, details.st_ino) != (device, inode):
@@ -888,7 +894,9 @@ class SandboxRequest:
                 raise ValueError("Selected workspace executable is outside its approved scope.")
             try:
                 match = resolve_selected_executable(
-                    name, environment.get(PATH_ENVIRONMENT_VARIABLE, MINIMAL_SYSTEM_PATH), cwd
+                    name,
+                    environment.get(PATH_ENVIRONMENT_VARIABLE, MINIMAL_SYSTEM_PATH),
+                    cwd,
                 )
                 details = resolved.stat()
             except RuntimeError as error:
@@ -948,7 +956,7 @@ class SandboxRequest:
             or not local_network
         ):
             raise ValueError(
-                "Ingress requires a valid port and isolated, nonterminal local service."
+                "Ingress requires a valid port and isolated, nonterminal local service.",
             )
         if network and egress_origins:
             raise ValueError("General and mediated network grants cannot be combined.")
@@ -1089,7 +1097,9 @@ class SandboxRequest:
         for name, spelling, resolved, device, inode in self.executable_identities:
             try:
                 match = resolve_host_executable(
-                    name, self.shell_environment()[PATH_ENVIRONMENT_VARIABLE], self.cwd
+                    name,
+                    self.shell_environment()[PATH_ENVIRONMENT_VARIABLE],
+                    self.cwd,
                 )
                 details = resolved.stat()
             except (
@@ -1313,7 +1323,8 @@ class SandboxRequest:
             raise ValueError("Invalid bounded sandbox request snapshot.")
         try:
             envelope = load_unique_json(
-                data.decode("utf-8"), duplicate_message="Duplicate sandbox request field."
+                data.decode("utf-8"),
+                duplicate_message="Duplicate sandbox request field.",
             )
         except (UnicodeError, RecursionError) as error:
             raise ValueError("Invalid sandbox request JSON.") from error
@@ -1427,10 +1438,12 @@ class SandboxRequest:
             read_context=value["read_context"],
             environment=dict(_wire_items(value["environment"], (str, str))),
             executable_identities=_wire_items(
-                value["executable_identities"], (str, Path, Path, int, int)
+                value["executable_identities"],
+                (str, Path, Path, int, int),
             ),
             workspace_executable_identities=_wire_items(
-                value["workspace_executable_identities"], (str, Path, Path, int, int)
+                value["workspace_executable_identities"],
+                (str, Path, Path, int, int),
             ),
             generated_environment=tuple(
                 _wire_text(name) for name in value["generated_environment"]
@@ -1470,7 +1483,11 @@ class SandboxRequest:
             restored = restored.with_backend_options((), paths)
         restored = replace(restored, attempt_id=text["attempt_id"])
         canonical = json.dumps(
-            envelope, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")
+            envelope,
+            ensure_ascii=True,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
         ).encode("utf-8")
         if restored.to_wire() != canonical:
             raise ValueError("Sandbox request snapshot differs from current authority.")
@@ -1766,7 +1783,8 @@ class CommandProcessResult:
             raise ValueError("Invalid sandbox result attempt identity.")
         try:
             envelope = load_unique_json(
-                data.decode("utf-8"), duplicate_message="Duplicate sandbox request field."
+                data.decode("utf-8"),
+                duplicate_message="Duplicate sandbox request field.",
             )
         except (UnicodeError, RecursionError) as error:
             raise ValueError("Invalid sandbox result JSON.") from error
@@ -1858,7 +1876,9 @@ class SandboxBackend(Protocol):
         """
 
     def qualification_failure(
-        self, result: CommandProcessResult | None, reason: str
+        self,
+        result: CommandProcessResult | None,
+        reason: str,
     ) -> str | CommandProcessResult:
         """Classify a failed native enforcement probe without permitting a host retry.
 

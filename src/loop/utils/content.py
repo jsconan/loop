@@ -733,7 +733,8 @@ def _bound_command_result(output: str, source: str) -> tuple[str, str] | None:
         page.update(
             truncated=True,
             continuation=page.get(
-                "continuation", "Continue this stream using its handle and cursor."
+                "continuation",
+                "Continue this stream using its handle and cursor.",
             ),
         )
         if previous is None:
@@ -768,7 +769,10 @@ def _bound_command_result(output: str, source: str) -> tuple[str, str] | None:
 
 
 def bound_tool_result(
-    output: str, source: str, *, file_sources: tuple[str, ...] = ()
+    output: str,
+    source: str,
+    *,
+    file_sources: tuple[str, ...] = (),
 ) -> tuple[str, str | None]:
     """Bound a serialized result while preserving file and command continuations.
 
@@ -803,7 +807,7 @@ def bound_tool_result(
                 "truncation_reason": "tool_result_limit",
                 "message": "Use next_tool_call to continue.",
                 **cached_content_continuation(handle, len(preview.encode("utf-8"))),
-            }
+            },
         )
         if len(result.encode("utf-8")) <= constants.MAX_TOOL_RESULT_BYTES:
             return result, handle

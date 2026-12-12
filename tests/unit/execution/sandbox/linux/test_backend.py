@@ -70,14 +70,19 @@ def test_backend_declares_nested_seccomp_without_advertising_namespace_controls(
 @pytest.mark.parametrize("live_review", [False, True])
 @pytest.mark.parametrize("temporary_support", [False, True])
 def test_backend_qualification_uses_installed_run_contract(
-    backend, monkeypatch, write_file_support, shared_dependencies, live_review, temporary_support
+    backend,
+    monkeypatch,
+    write_file_support,
+    shared_dependencies,
+    live_review,
+    temporary_support,
 ):
     """Generic selection probes Linux through the ordinary installed receiver path."""
     expected = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=1)
     run = Mock(return_value=expected)
     monkeypatch.setattr(backend, "run", run)
     support = Mock(
-        return_value=(write_file_support, shared_dependencies, live_review, temporary_support)
+        return_value=(write_file_support, shared_dependencies, live_review, temporary_support),
     )
     monkeypatch.setattr(linux, "installed_optional_support", support)
     probe = Mock(spec=SandboxRequest)
@@ -130,7 +135,11 @@ def test_trusted_file_owners_require_initial_host_namespace(backend, monkeypatch
 @pytest.mark.parametrize("initial", [False, True])
 @pytest.mark.parametrize("directory", [False, True])
 def test_trusted_system_path_uses_protected_host_authority(
-    backend, monkeypatch, tmp_path, initial, directory
+    backend,
+    monkeypatch,
+    tmp_path,
+    initial,
+    directory,
 ):
     """System selections require initial-host and protected path validation."""
     monkeypatch.setattr(linux, "in_initial_host_user_namespace", lambda: initial)
@@ -145,7 +154,9 @@ def test_trusted_system_path_uses_protected_host_authority(
 
 
 def test_trusted_system_path_rejects_changed_or_unverifiable_authority(
-    backend, monkeypatch, tmp_path
+    backend,
+    monkeypatch,
+    tmp_path,
 ):
     """Changed canonical identity is refused and host inspection errors propagate."""
     monkeypatch.setattr(linux, "in_initial_host_user_namespace", lambda: True)
@@ -159,7 +170,10 @@ def test_trusted_system_path_rejects_changed_or_unverifiable_authority(
 
 @pytest.mark.parametrize("needed", [False, True])
 def test_system_executable_alias_requirement_uses_protected_identity(
-    backend, monkeypatch, tmp_path, needed
+    backend,
+    monkeypatch,
+    tmp_path,
+    needed,
 ):
     """Alias preflight carries the selected executable identity into the native checker."""
     binary = tmp_path / "tool"
@@ -179,7 +193,10 @@ def test_system_executable_alias_requirement_uses_protected_identity(
 
 @pytest.mark.parametrize("requested", [False, True])
 def test_system_executable_outside_runtime_requires_requested_scope(
-    backend, monkeypatch, tmp_path, requested
+    backend,
+    monkeypatch,
+    tmp_path,
+    requested,
 ):
     """An external absolute system tool is unavailable unless its directory was requested."""
     runtime = tmp_path / "runtime"
@@ -194,7 +211,10 @@ def test_system_executable_outside_runtime_requires_requested_scope(
     monkeypatch.setattr(linux, "_runtime_executable_aliases", check)
     assert (
         backend.system_executable_requires_alias(
-            tool, tool, tmp_path / "workspace", (external,) if requested else ()
+            tool,
+            tool,
+            tmp_path / "workspace",
+            (external,) if requested else (),
         )
         is not requested
     )
@@ -203,7 +223,11 @@ def test_system_executable_outside_runtime_requires_requested_scope(
 
 @pytest.mark.parametrize("include_alternatives", [False, True])
 def test_requested_external_system_tool_checks_intermediate_mounts(
-    backend, monkeypatch, tmp_path, include_alternatives, logical_alias_private_names
+    backend,
+    monkeypatch,
+    tmp_path,
+    include_alternatives,
+    logical_alias_private_names,
 ):
     """Approved endpoints do not imply that an intermediate alternatives link is mounted."""
     from loop.execution.sandbox.linux import namespace as linux_namespace
@@ -309,7 +333,8 @@ def test_backend_reads_live_file_creation_mask(backend, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "outcome", [item for item in SandboxOutcome if item is not SandboxOutcome.UNSUPPORTED]
+    "outcome",
+    [item for item in SandboxOutcome if item is not SandboxOutcome.UNSUPPORTED],
 )
 def test_backend_restores_only_original_typed_result(backend, outcome, tmp_path):
     """Every accepted outcome preserves the original attempt and supervised fields."""
@@ -362,10 +387,14 @@ def test_backend_streaming_uses_only_original_authenticated_exchange(backend, tm
 
 
 @pytest.mark.parametrize(
-    "view", ["ordinary", "complete", "outside", "masked", "changed", "protected"]
+    "view",
+    ["ordinary", "complete", "outside", "masked", "changed", "protected"],
 )
 def test_linux_backend_infers_metadata_only_for_visible_unresolved_links(
-    backend, tmp_path, monkeypatch, view
+    backend,
+    tmp_path,
+    monkeypatch,
+    view,
 ):
     """Strict preparation distinguishes complete, masked, unsafe and unresolved alias views."""
     workspace = tmp_path / "project"
@@ -414,7 +443,9 @@ def test_linux_backend_infers_metadata_only_for_visible_unresolved_links(
 
 
 def test_linux_backend_does_not_reuse_advisory_evidence_without_a_live_name(
-    backend, tmp_path, monkeypatch
+    backend,
+    tmp_path,
+    monkeypatch,
 ):
     """Missing names and witness-free refusals use ordinary discovery."""
     workspace = tmp_path / "project"
@@ -428,7 +459,7 @@ def test_linux_backend_does_not_reuse_advisory_evidence_without_a_live_name(
             linux.IncompleteHardlinkAliases(witness=(name, name.stat())),
             linux.IncompleteHardlinkAliases(),
             None,
-        ]
+        ],
     )
     request = SandboxRequest.create(
         source=":",
@@ -551,7 +582,10 @@ def test_new_linux_backend_validates_a_saved_review_witness(backend, tmp_path, m
 
 @pytest.mark.parametrize("root", ["available", "missing", "unsafe"])
 def test_linux_backend_proposes_only_available_temporary_metadata(
-    backend, tmp_path, monkeypatch, root
+    backend,
+    tmp_path,
+    monkeypatch,
+    root,
 ):
     """Offer the extra source only when the authenticated receiver and root support it."""
     workspace, scratch, temporary = (tmp_path / role for role in ("project", "scratch", "temp"))
@@ -581,16 +615,20 @@ def test_linux_backend_proposes_only_available_temporary_metadata(
     backend.complete_qualification(request)
 
     assert backend.inferred_options(request) == {
-        "shared_dependencies": (temporary,) if root == "available" else ()
+        "shared_dependencies": (temporary,) if root == "available" else (),
     }
     assert validator.call_count == int(root != "missing")
 
 
 @pytest.mark.parametrize(
-    "case", ["reviewed", "missing-option", "other-option", "missing-feature", "scope", "revision"]
+    "case",
+    ["reviewed", "missing-option", "other-option", "missing-feature", "scope", "revision"],
 )
 def test_linux_backend_binds_only_negotiated_reviewed_cache_option(
-    backend, tmp_path, monkeypatch, case
+    backend,
+    tmp_path,
+    monkeypatch,
+    case,
 ):
     """Only the reviewed option's fixed root and revision enter ordinary native transport."""
     workspace = tmp_path / "project"
@@ -657,7 +695,7 @@ def test_linux_transport_reuses_generated_path_mapping_for_command_output(backen
     wire_request = SandboxRequest.from_wire(linux.exchange_installed_request.call_args.args[1])
     assert "LOOP_OUTPUT_DIR" not in request.shell_environment()
     assert wire_request.shell_environment()["LOOP_OUTPUT_DIR"] == str(
-        request.output_directory(scratch)
+        request.output_directory(scratch),
     )
     assert wire_request.generated_environment == ("TMPDIR", "LOOP_OUTPUT_DIR")
 
@@ -755,12 +793,15 @@ def test_backend_marks_cleanup_only_after_authenticated_receiver_result(backend)
         cleanup_verified=True,
     )
     linux.exchange_installed_request.return_value = native.to_wire(
-        request.attempt_id, include_cleanup_proof=True
+        request.attempt_id,
+        include_cleanup_proof=True,
     )
     assert backend.run(request).cleanup_verified is True
 
     uncertain = CommandProcessResult(
-        SandboxOutcome.TIMED_OUT, possible_effects=True, stdout_discarded=None
+        SandboxOutcome.TIMED_OUT,
+        possible_effects=True,
+        stdout_discarded=None,
     )
     linux.exchange_installed_request.return_value = uncertain.to_wire(request.attempt_id)
     assert backend.run(request).cleanup_verified is None
@@ -816,7 +857,10 @@ def test_backend_encodes_live_review_only_for_a_qualified_receiver(backend, tmp_
     authority = Mock()
     review = Mock()
     actual = backend.run(
-        request, policy_authority=authority, approved_revision=7, review_origin=review
+        request,
+        policy_authority=authority,
+        approved_revision=7,
+        review_origin=review,
     )
     if available:
         assert actual == result
@@ -842,7 +886,8 @@ def test_backend_adds_only_local_observations_to_completed_results(backend, outc
     )
     request.to_wire.return_value = b"request"
     result = CommandProcessResult(
-        outcome, exit_code=7 if outcome is SandboxOutcome.COMPLETED else None
+        outcome,
+        exit_code=7 if outcome is SandboxOutcome.COMPLETED else None,
     )
     linux.exchange_installed_request.return_value = result.to_wire(request.attempt_id)
     linux.LinuxDenialObserver.return_value.finish.return_value = ("apparmor-open /x", "available")
@@ -888,7 +933,10 @@ def test_backend_classifies_bounded_unverified_journal_records(backend, payload,
     ],
 )
 def test_backend_rejects_unsupported_diagnostic_provenance(
-    backend, diagnostic_status, diagnostic_source, observed_denial
+    backend,
+    diagnostic_status,
+    diagnostic_source,
+    observed_denial,
 ):
     """Linux cannot claim a macOS diagnostic source or unimplemented collection status."""
     request = _command_request(
@@ -1092,24 +1140,32 @@ def test_search_preserves_selected_snapshot_and_typed_outcome(selected, monkeypa
         selected = json.loads(invocation[-1])
         assert selected["arguments"] == ["--json", f"/dev/fd/{descriptor}"]
         assert selected["files"] == [
-            [descriptor, str(NATIVE_SCRATCH_PATH / "selected" / str(descriptor))]
+            [descriptor, str(NATIVE_SCRATCH_PATH / "selected" / str(descriptor))],
         ]
         assert invocation[:4] == ["cd", str(NATIVE_SCRATCH_PATH / "selected"), "&&", "exec"]
         assert request.executable_identities[0][2] == executable
         captured.append(request.workspace)
         return CommandProcessResult(
-            outcome, exit_code=2 if outcome is SandboxOutcome.COMPLETED else None, stdout="output"
+            outcome,
+            exit_code=2 if outcome is SandboxOutcome.COMPLETED else None,
+            stdout="output",
         )
 
     monkeypatch.setattr(backend, "run", run)
     if outcome in {SandboxOutcome.INVALID, SandboxOutcome.STALE}:
         with pytest.raises(RuntimeError, match="Native search authority"):
             backend.run_read_only_argv(
-                executable, ("--json", f"/dev/fd/{descriptor}"), (descriptor,), 20
+                executable,
+                ("--json", f"/dev/fd/{descriptor}"),
+                (descriptor,),
+                20,
             )
     else:
         result = backend.run_read_only_argv(
-            executable, ("--json", f"/dev/fd/{descriptor}"), (descriptor,), 20
+            executable,
+            ("--json", f"/dev/fd/{descriptor}"),
+            (descriptor,),
+            20,
         )
         if outcome in {SandboxOutcome.UNAVAILABLE, SandboxOutcome.UNSUPPORTED}:
             assert result is None
@@ -1147,7 +1203,10 @@ def test_search_never_retries_unsupported_result_with_possible_effects(selected,
     )
     with pytest.raises(RuntimeError, match="may already have had effects"):
         backend.run_read_only_argv(
-            executable, ("--json", f"/dev/fd/{descriptor}"), (descriptor,), 20
+            executable,
+            ("--json", f"/dev/fd/{descriptor}"),
+            (descriptor,),
+            20,
         )
 
 
@@ -1169,8 +1228,11 @@ def test_search_reuses_exact_policy_with_disjoint_selected_backing(selected, mon
         workspaces.append(request.workspace)
         profiles.append(
             payload_profile(
-                request, request.workspace.parent, Path("/run/cache.lock"), (executable.parent,)
-            )
+                request,
+                request.workspace.parent,
+                Path("/run/cache.lock"),
+                (executable.parent,),
+            ),
         )
         return CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
 
@@ -1178,7 +1240,10 @@ def test_search_reuses_exact_policy_with_disjoint_selected_backing(selected, mon
     for _ in range(2):
         assert (
             backend.run_read_only_argv(
-                executable, (f"/dev/fd/{descriptor}",), (descriptor,), 20
+                executable,
+                (f"/dev/fd/{descriptor}",),
+                (descriptor,),
+                20,
             ).exit_code
             == 0
         )
@@ -1249,7 +1314,9 @@ def test_search_refuses_unsafe_inputs_or_prelaunch_failure(selected, monkeypatch
         if failure == "drift":
             mock.side_effect = [real, SimpleNamespace(**fields)]
         monkeypatch.setattr(
-            linux.os, "fstat", lambda fd: mock(fd) if fd == descriptor else native_fstat(fd)
+            linux.os,
+            "fstat",
+            lambda fd: mock(fd) if fd == descriptor else native_fstat(fd),
         )
     elif failure == "short":
         monkeypatch.setattr(linux.os, "pread", Mock(return_value=b""))
@@ -1321,7 +1388,7 @@ def test_incompatible_installation_refusal_before_transport_has_no_effects(backe
     request.paths_are_current.return_value = True
     request.to_wire.return_value = b"request"
     linux.exchange_installed_request.side_effect = linux.NativeRepairRequired(
-        "Installed Linux sandbox needs /sandbox refresh."
+        "Installed Linux sandbox needs /sandbox refresh.",
     )
     result = backend.run(request)
     assert result.outcome is SandboxOutcome.INVALID
@@ -1335,7 +1402,7 @@ def test_unsupported_wire_feature_is_unavailable_before_effects(backend):
     request.paths_are_current.return_value = True
     request.to_wire.return_value = b"request"
     linux.exchange_installed_request.side_effect = linux.NativeFeatureUnavailable(
-        "Installed Linux sandbox cannot support this request schema."
+        "Installed Linux sandbox cannot support this request schema.",
     )
     result = backend.run(request)
     assert result.outcome is SandboxOutcome.UNSUPPORTED
@@ -1359,7 +1426,10 @@ def test_missing_admission_socket_is_not_ready(backend, monkeypatch):
 
 @pytest.mark.parametrize("state", ["activating", "active"])
 def test_capability_waits_for_authenticated_boot_without_retrying_command(
-    backend, monkeypatch, tmp_path, state
+    backend,
+    monkeypatch,
+    tmp_path,
+    state,
 ):
     """A caller joins boot activation and only returns ready after restored authority validates."""
     monkeypatch.setattr(linux, "_RECORD", tmp_path / "management.json")
@@ -1374,10 +1444,14 @@ def test_capability_waits_for_authenticated_boot_without_retrying_command(
 
 
 @pytest.mark.parametrize(
-    "failure", ["inactive", "failed", "active_invalid", "state_error", "deadline"]
+    "failure",
+    ["inactive", "failed", "active_invalid", "state_error", "deadline"],
 )
 def test_capability_refuses_when_boot_does_not_safely_complete(
-    backend, monkeypatch, tmp_path, failure
+    backend,
+    monkeypatch,
+    tmp_path,
+    failure,
 ):
     """Unavailable, failed, ambiguous or expired activation remains a fail-closed result."""
     monkeypatch.setattr(linux, "_RECORD", tmp_path / "management.json")
@@ -1422,7 +1496,8 @@ def test_missing_setup_under_aliased_ancestry_is_invalid(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "change", [None, "alias", "mode", "bytes", "reservations", "reservation_alias"]
+    "change",
+    [None, "alias", "mode", "bytes", "reservations", "reservation_alias"],
 )
 def test_uninstalled_scaffolding_requires_exact_safe_authority(tmp_path, monkeypatch, change):
     """Only exact idle scaffolding after uninstall can count as genuine missing setup."""
@@ -1440,7 +1515,9 @@ def test_uninstalled_scaffolding_requires_exact_safe_authority(tmp_path, monkeyp
     bound.open_verified.return_value = nullcontext(4)
     monkeypatch.setattr(linux, "bind_host_file", Mock(return_value=bound))
     monkeypatch.setattr(
-        linux.os, "pread", lambda *_: b"changed" if change == "bytes" else lock.read_bytes()
+        linux.os,
+        "pread",
+        lambda *_: b"changed" if change == "bytes" else lock.read_bytes(),
     )
 
     def protect(path, **_):

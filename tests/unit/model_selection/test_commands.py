@@ -301,7 +301,8 @@ def test_check_command_offers_a_model_when_none_is_configured():
 
     interaction.warning.assert_called_once_with("Backend is available, but no model is selected.")
     interaction.prompt.assert_called_once_with(
-        "Select a replacement model:", choices={"replacement": "replacement"}
+        "Select a replacement model:",
+        choices={"replacement": "replacement"},
     )
 
 

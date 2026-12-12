@@ -152,7 +152,7 @@ class ModelCommands:
         if name is None:
             selected = self._model_selection.selected
             context.interaction.info(
-                f"Selected model: {selected}" if selected else "Using the backend default model."
+                f"Selected model: {selected}" if selected else "Using the backend default model.",
             )
             return
         try:

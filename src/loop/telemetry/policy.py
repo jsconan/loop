@@ -28,7 +28,7 @@ _SENSITIVE_KEYS = frozenset(
         "secret",
         "set_cookie",
         "token",
-    }
+    },
 )
 _MIN_REGISTERED_SECRET_LENGTH = 16
 _MIN_OPAQUE_CREDENTIAL_LENGTH = 20
@@ -36,7 +36,7 @@ _MAX_OPAQUE_CREDENTIAL_LENGTH = 2_048
 _MIN_CREDENTIAL_ENTROPY = 3.0
 _PRIVATE_KEY_PATTERN = re.compile(
     r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?"
-    r"-----END (?:[A-Z ]+ )?PRIVATE KEY-----"
+    r"-----END (?:[A-Z ]+ )?PRIVATE KEY-----",
 )
 _GENERIC_SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)\b(?:[A-Za-z0-9]{1,64}[_.-]){0,4}"
@@ -46,7 +46,7 @@ _GENERIC_SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"[A-Za-z0-9_~+/-]|"
     rf"[A-Za-z0-9_~+/-][A-Za-z0-9._~+/-]{{13,{_MAX_OPAQUE_CREDENTIAL_LENGTH - 34}}}"
     r"[A-Za-z0-9_~+/-]={1,32}))"
-    r"(?=$|[\s,;&/#?\"'`)\]}]|\.(?=$|\s))"
+    r"(?=$|[\s,;&/#?\"'`)\]}]|\.(?=$|\s))",
 )
 _AUTHORIZATION_PATTERN = re.compile(
     r"(?i)\b(?:proxy-)?authorization[\"']?\s*(?::=|=>|<-|=|:)\s*"
@@ -56,7 +56,7 @@ _AUTHORIZATION_PATTERN = re.compile(
     r"[A-Za-z0-9_~+/-]|"
     rf"[A-Za-z0-9._~+/-]{{0,{_MAX_OPAQUE_CREDENTIAL_LENGTH - 33}}}"
     r"[A-Za-z0-9_~+/-]={1,32}))"
-    r"(?=$|[\s,;\"'`)\]}]|\.(?=$|\s))"
+    r"(?=$|[\s,;\"'`)\]}]|\.(?=$|\s))",
 )
 _PROVIDER_CREDENTIAL_PATTERNS = (
     (
@@ -64,21 +64,21 @@ _PROVIDER_CREDENTIAL_PATTERNS = (
         re.compile(
             r"(?<![A-Za-z0-9_-])(?P<credential>sk-"
             r"(?:(?:proj|svcacct|admin|None)-)?[A-Za-z0-9_-]{40,})"
-            r"(?![A-Za-z0-9_-]|\.(?=\S))"
+            r"(?![A-Za-z0-9_-]|\.(?=\S))",
         ),
     ),
     (
         "github_token",
         re.compile(
             r"(?<![A-Za-z0-9_-])(?P<credential>gh[opusr]_[A-Za-z0-9]{36})"
-            r"(?![A-Za-z0-9_-]|\.(?=\S))"
+            r"(?![A-Za-z0-9_-]|\.(?=\S))",
         ),
     ),
     (
         "github_fine_grained_token",
         re.compile(
             r"(?<![A-Za-z0-9_-])(?P<credential>github_pat_[A-Za-z0-9_]{82})"
-            r"(?![A-Za-z0-9_-]|\.(?=\S))"
+            r"(?![A-Za-z0-9_-]|\.(?=\S))",
         ),
     ),
 )
@@ -89,7 +89,7 @@ _WEAK_SECRET_PREFIX_PATTERN = re.compile(
     r"(?:[_.-][A-Za-z0-9]+)*[\"']?\s*(?::=|=>|<-|=|:)\s*[\"']?"
     r"(?:(?:bearer|basic)[ \t]+)?|"
     r"(?:\b(?:proxy-)?authorization[\"']?\s*(?::=|=>|<-|=|:)\s*[\"']?"
-    r"(?:bearer|basic)[ \t]+))$"
+    r"(?:bearer|basic)[ \t]+))$",
 )
 _WEAK_SECRET_END_PATTERN = re.compile(r"(?:$|[\s,;&/#?\"'`)\]}]|\.(?=$|\s))")
 _OPERATIONAL_FORBIDDEN_KEYS = frozenset(
@@ -107,7 +107,7 @@ _OPERATIONAL_FORBIDDEN_KEYS = frozenset(
         "result",
         "stacktrace",
         "tool_definitions",
-    }
+    },
 )
 
 
@@ -139,7 +139,7 @@ class ModelInputPolicy:
         reporter: Callable[[Mapping[str, int]], None] | None = None,
     ) -> None:
         candidates = tuple(
-            sorted(dict.fromkeys(secret for secret in secrets if secret), key=len, reverse=True)
+            sorted(dict.fromkeys(secret for secret in secrets if secret), key=len, reverse=True),
         )
         self._strong_secrets = tuple(
             secret for secret in candidates if len(secret) >= _MIN_REGISTERED_SECRET_LENGTH
@@ -192,7 +192,11 @@ class ModelInputPolicy:
         for secret in self._weak_secrets:
             result = self._redact_weak_secret(result, secret, counts)
         result = self._replace_matches(
-            result, _PRIVATE_KEY_PATTERN, "private_key", counts, validator=None
+            result,
+            _PRIVATE_KEY_PATTERN,
+            "private_key",
+            counts,
+            validator=None,
         )
         result = self._replace_matches(
             result,
@@ -226,7 +230,7 @@ class ModelInputPolicy:
             end = start + len(secret)
             context = value[max(0, start - _MAX_WEAK_SECRET_CONTEXT_LENGTH) : start]
             if _WEAK_SECRET_END_PATTERN.match(value, end) and _WEAK_SECRET_PREFIX_PATTERN.search(
-                context
+                context,
             ):
                 parts.extend((value[position:start], self._replacement))
                 counts["registered_context"] = counts.get("registered_context", 0) + 1

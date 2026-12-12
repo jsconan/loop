@@ -60,7 +60,7 @@ def _journal_program() -> HostFile | None:
                 with bound.open_verified() as descriptor:
                     if os.pread(descriptor, 4, 0) == b"\x7fELF":
                         return bound
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 continue
     return None
 
@@ -69,10 +69,21 @@ def _peer_inode(connection: socket.socket) -> int | None:
     """Read this live connection's peer inode from a bounded kernel socket query."""
     inode = os.fstat(connection.fileno()).st_ino
     request = _UNIX_REQUEST.pack(
-        socket.AF_UNIX, 0, 0, 0xFFFFFFFF, inode, _UDIAG_SHOW_PEER, 0xFFFFFFFF, 0xFFFFFFFF
+        socket.AF_UNIX,
+        0,
+        0,
+        0xFFFFFFFF,
+        inode,
+        _UDIAG_SHOW_PEER,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
     )
     header = _NETLINK_HEADER.pack(
-        _NETLINK_HEADER.size + len(request), _SOCK_DIAG_BY_FAMILY, 1, 1, 0
+        _NETLINK_HEADER.size + len(request),
+        _SOCK_DIAG_BY_FAMILY,
+        1,
+        1,
+        0,
     )
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_SOCK_DIAG) as query:
         query.settimeout(0.02)
@@ -140,7 +151,7 @@ def _receiver_group(connection: socket.socket, generation: str, peer: int) -> st
                     after = (
                         (proc / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()[19]
                     )
-                except (OSError, IndexError):
+                except OSError, IndexError:
                     continue
                 if (
                     descriptor == f"socket:[{peer}]"
@@ -198,7 +209,7 @@ def _journal_record(
         if len(record) > _MAX_DIAGNOSTIC:
             record = record[: _MAX_DIAGNOSTIC - 1] + "…"
         return profile.group(1), record
-    except (ValueError, KeyError, TypeError):
+    except ValueError, KeyError, TypeError:
         return None
 
 
@@ -254,7 +265,7 @@ class LinuxDenialObserver:
                         self._group = hashlib.sha256(group.encode()).hexdigest()[:48]
                     return
                 self._stop.wait(_IDENTITY_RETRY_SECONDS)
-        except (OSError, ValueError, OverflowError, struct.error):
+        except OSError, ValueError, OverflowError, struct.error:
             return
 
     def _read(self) -> None:
@@ -314,7 +325,7 @@ class LinuxDenialObserver:
                     with self._lock:
                         self._events.append(record)
                         del self._events[:-_MAX_EVENTS]
-        except (OSError, ValueError, RuntimeError):
+        except OSError, ValueError, RuntimeError:
             pass
         finally:
             if process is not None:
@@ -342,16 +353,20 @@ class LinuxDenialObserver:
                 pass
         with self._lock:
             candidates = tuple(
-                dict.fromkeys(record for suffix, record in self._events if suffix == self._group)
+                dict.fromkeys(record for suffix, record in self._events if suffix == self._group),
             )[-_MAX_CANDIDATES:]
         if len(candidates) > 1:
             candidate = DENIAL_RECORDS_PREFIX + json.dumps(
-                candidates, ensure_ascii=False, separators=(",", ":")
+                candidates,
+                ensure_ascii=False,
+                separators=(",", ":"),
             )
             while len(candidate) > 2000:
                 candidates = candidates[1:]
                 candidate = DENIAL_RECORDS_PREFIX + json.dumps(
-                    candidates, ensure_ascii=False, separators=(",", ":")
+                    candidates,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
                 )
         else:
             candidate = candidates[0] if candidates else ""

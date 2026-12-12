@@ -53,10 +53,14 @@ def terminal(monkeypatch, tmp_path):
     (root / "management.json").write_bytes(b"record")
     monkeypatch.setattr(module, "_DIRECTORY", root)
     monkeypatch.setattr(
-        module, "runtime_catalog", Mock(return_value=({"helper": b"helper"}, {"helper"}, {}, b""))
+        module,
+        "runtime_catalog",
+        Mock(return_value=({"helper": b"helper"}, {"helper"}, {}, b"")),
     )
     monkeypatch.setattr(
-        module, "bind_host_file", Mock(side_effect=lambda path, **options: bound(path))
+        module,
+        "bind_host_file",
+        Mock(side_effect=lambda path, **options: bound(path)),
     )
     monkeypatch.setattr(module, "protected_path", lambda path, **_: path)
     original = (
@@ -146,7 +150,10 @@ def test_manage_setup_rejects_unavailable_bubblewrap_before_consent(terminal):
 def test_manage_setup_reuses_prefetched_helper_for_refresh(terminal):
     """A prepared replacement is checked but never downloaded after old removal."""
     assert module.manage_setup(
-        "install", Mock(return_value=True), main_app=True, helper_bytes=b"helper"
+        "install",
+        Mock(return_value=True),
+        main_app=True,
+        helper_bytes=b"helper",
     )
     module.selected_bubblewrap_bytes.assert_not_called()
     module.require_reviewed_bubblewrap_bytes.assert_called_once_with(b"helper")
@@ -173,7 +180,10 @@ def test_manage_setup_reviews_exact_managed_runtime_bytes(terminal):
     terminal.side_effect = run
 
     assert module.manage_setup(
-        "install", review, main_app=True, interpreter=module.SetupPython(None, runtime)
+        "install",
+        review,
+        main_app=True,
+        interpreter=module.SetupPython(None, runtime),
     )
     assert "verified Loop-managed Python 3.14" in review.call_args.args[0]
 
@@ -184,7 +194,10 @@ def test_manage_setup_refuses_incomplete_managed_runtime(terminal):
 
     with pytest.raises(ValueError, match="managed Python inventory"):
         module.manage_setup(
-            "install", review, main_app=True, interpreter=module.SetupPython(None, {})
+            "install",
+            review,
+            main_app=True,
+            interpreter=module.SetupPython(None, {}),
         )
 
     review.assert_not_called()
@@ -192,10 +205,14 @@ def test_manage_setup_refuses_incomplete_managed_runtime(terminal):
 
 
 @pytest.mark.parametrize(
-    ("action", "selected"), [("uninstall", False), ("install", False), ("install", True)]
+    ("action", "selected"),
+    [("uninstall", False), ("install", False), ("install", True)],
 )
 def test_manage_setup_preserves_partial_managed_receiver_until_checked_cleanup(
-    terminal, monkeypatch, action, selected
+    terminal,
+    monkeypatch,
+    action,
+    selected,
 ):
     """Use the same reviewed runtime for partial removal before a system-only install."""
     (module._DIRECTORY / "management.json").unlink()
@@ -215,7 +232,10 @@ def test_manage_setup_preserves_partial_managed_receiver_until_checked_cleanup(
         prepare.assert_called_once_with(recovery=True)
     elif selected:
         assert module.manage_setup(
-            action, review, main_app=True, interpreter=module.SetupPython(None, runtime)
+            action,
+            review,
+            main_app=True,
+            interpreter=module.SetupPython(None, runtime),
         )
         prepare.assert_not_called()
     else:
@@ -251,7 +271,8 @@ def test_partial_uninstall_uses_staged_helper_without_archive(terminal, monkeypa
 
 
 @pytest.mark.parametrize(
-    "case", ["library", "stdin", "stdout", "platform", "action", "root", "group"]
+    "case",
+    ["library", "stdin", "stdout", "platform", "action", "root", "group"],
 )
 def test_manage_setup_refuses_before_review(terminal, monkeypatch, case):
     """Library, headless, unsupported and privileged identities cannot request elevation."""
@@ -357,7 +378,8 @@ def administrator(tmp_path, monkeypatch, logical_admission_sources):
         module,
         "runtime_policy_sources",
         lambda directory, generation: render_policy(
-            logical_admission_sources(directory), generation
+            logical_admission_sources(directory),
+            generation,
         ),
     )
     monkeypatch.setattr(module.os, "getuid", lambda: 0)
@@ -684,7 +706,9 @@ def test_unrecorded_setup_recovers_the_original_python_cache(administrator, monk
 
 @pytest.mark.parametrize("case", ["record-conflict", "cache-conflict", "invalid-source", "no-tag"])
 def test_install_reviewed_rejects_invalid_generated_bytecode_inputs(
-    administrator, monkeypatch, case
+    administrator,
+    monkeypatch,
+    case,
 ):
     """Build only derived cache data and support interpreters without a cache tag."""
     name = "loop/example.py"
@@ -759,7 +783,9 @@ def test_install_reviewed_refuses_changed_fixed_authority(administrator, monkeyp
     elif case in {"directory", "reservation"}:
         target = administrator if case == "directory" else administrator / "reservations"
         monkeypatch.setattr(
-            module, "protected_path", lambda path, **k: Path("/alias") if path == target else path
+            module,
+            "protected_path",
+            lambda path, **k: Path("/alias") if path == target else path,
         )
     elif case in {"inventory", "lock", "writable"}:
         administrator.mkdir(parents=True)
@@ -852,7 +878,7 @@ def test_manage_setup_transports_only_bounded_owner_diagnostics(terminal, payloa
     def fail(argv, **options):
         """Write the privileged result to its inherited stdout descriptor."""
         options["stdout"].write(
-            payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            payload if isinstance(payload, bytes) else json.dumps(payload).encode(),
         )
         return SimpleNamespace(returncode=1)
 

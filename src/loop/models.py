@@ -50,7 +50,7 @@ class SandboxOutputPath(BaseModel):
         """Keep the configured suffix within the selected output root."""
         if not value or value.startswith("/") or ".." in value.split("/") or "\x00" in value:
             raise ValueError(
-                "Sandbox output paths must be relative paths without parent traversal."
+                "Sandbox output paths must be relative paths without parent traversal.",
             )
         return value
 
@@ -66,7 +66,8 @@ def _validate_sandbox_environment(
 
 
 type SandboxEnvironment = Annotated[
-    dict[str, str | SandboxOutputPath], AfterValidator(_validate_sandbox_environment)
+    dict[str, str | SandboxOutputPath],
+    AfterValidator(_validate_sandbox_environment),
 ]
 
 
@@ -157,7 +158,7 @@ class StructuredOutputValidationError(ValueError):
         self.category = category
         details = "; ".join(errors) if errors else "unknown validation error"
         super().__init__(
-            f"Response does not satisfy structured output format {format_name!r}: {details}"
+            f"Response does not satisfy structured output format {format_name!r}: {details}",
         )
 
 
@@ -320,10 +321,12 @@ class StructuredOutputFormat:
             value = self._decode_structured_text(payload)
             canonical_schema = dict(self.validation_schema or self.schema)
             schema_validator = validator_for(canonical_schema)(
-                canonical_schema, format_checker=FormatChecker()
+                canonical_schema,
+                format_checker=FormatChecker(),
             )
             schema_errors = sorted(
-                schema_validator.iter_errors(value), key=lambda error: list(error.absolute_path)
+                schema_validator.iter_errors(value),
+                key=lambda error: list(error.absolute_path),
             )
             if schema_errors:
                 errors = tuple(

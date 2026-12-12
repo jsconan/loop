@@ -368,7 +368,9 @@ def _read_ignore_file(path: Path) -> str | None:
 
 
 def _load_ignore_rules(
-    directory: Path, rules: IgnoreRules, read_ignore: Callable[[Path], str | None]
+    directory: Path,
+    rules: IgnoreRules,
+    read_ignore: Callable[[Path], str | None],
 ) -> None:
     """Add ignore files in a directory to their active hierarchical rule sets."""
     for filename in constants.IGNORE_FILENAMES:
@@ -378,7 +380,7 @@ def _load_ignore_rules(
                 (
                     directory,
                     GitIgnoreSpec.from_lines(content.splitlines()),
-                )
+                ),
             )
 
 
@@ -546,7 +548,9 @@ def iter_visible_paths(
 
 
 def filter_paths_by_globs(
-    paths: Iterable[Path], root: Path | str, patterns: Sequence[str] | None
+    paths: Iterable[Path],
+    root: Path | str,
+    patterns: Sequence[str] | None,
 ) -> Iterator[Path]:
     """Yield entries whose root-relative spellings match a supplied Git-style glob.
 

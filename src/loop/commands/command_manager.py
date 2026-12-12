@@ -65,7 +65,7 @@ class SyncCommandInteraction(AsyncInteractionInput):
                     title="Asynchronous interaction required",
                     detail="Initial editor text is unavailable through a synchronous prompt.",
                     operation="command input",
-                )
+                ),
             )
         return self._source.prompt(*args, **kwargs)
 
@@ -160,7 +160,7 @@ class CommandManager:
                 name="help",
                 description="Show the available commands.",
                 capabilities=frozenset({CommandCapability.CONTEXT_READ}),
-            )
+            ),
         )
         for name in exit_command_names or ():
             self.register(
@@ -169,7 +169,7 @@ class CommandManager:
                     name=name,
                     description="End the conversation.",
                     capabilities=frozenset({CommandCapability.CONVERSATION_CONTROL}),
-                )
+                ),
             )
         self.register_providers(providers or ())
         self.register_all(commands or ())
@@ -606,7 +606,7 @@ class CommandManager:
                                 "run on the command manager's loop."
                             ),
                             operation=command.name,
-                        )
+                        ),
                     )
                 if inspect.isawaitable(result):
                     await result
@@ -618,7 +618,7 @@ class CommandManager:
         """Reject a marker in a programmatic call name."""
         if name.startswith(self._marker):
             raise ValueError(
-                f"Command names passed to call() must not start with '{self._marker}'."
+                f"Command names passed to call() must not start with '{self._marker}'.",
             )
 
     def _prepare_call(
@@ -647,7 +647,7 @@ class CommandManager:
                     ),
                     severity="warning",
                     operation=name,
-                )
+                ),
             )
             return None, active_interaction, None
         if command not in available:
@@ -701,7 +701,7 @@ class CommandManager:
                 detail=f"Invalid arguments for command '{self._marker}{name}': {error}",
                 severity="warning",
                 operation=name,
-            )
+            ),
         )
 
     def _sync_runner(self) -> asyncio.Runner | None:
@@ -730,7 +730,7 @@ class CommandManager:
                     "await manager.handle_user_command_async(...) from the running event loop."
                 ),
                 operation=name,
-            )
+            ),
         )
 
     async def _run_sync_async(
@@ -751,7 +751,7 @@ class CommandManager:
                         "or provide an owner-routed interaction."
                     ),
                     operation=command.name,
-                )
+                ),
             )
         return await self.run_blocking_async(
             command.invoke,
@@ -792,7 +792,7 @@ class CommandManager:
                         "Synchronous command capacity is full; retry after active work settles."
                     ),
                     operation=_operation,
-                )
+                ),
             )
         call_context = copy_context()
         callback = partial(function, *args, **kwargs)
@@ -857,7 +857,7 @@ class CommandManager:
                         "Use the asynchronous completion path."
                     ),
                     operation=_operation,
-                )
+                ),
             )
         if current_thread().name.startswith(f"{self._worker_thread_prefix}_"):
             return function(*args, **kwargs)
@@ -870,7 +870,7 @@ class CommandManager:
                         "Synchronous command capacity is full; retry after active work settles."
                     ),
                     operation=_operation,
-                )
+                ),
             )
         call_context = copy_context()
         callback = partial(function, *args, **kwargs)
@@ -898,7 +898,7 @@ class CommandManager:
             raise ValueError("Command dispatch requires an Interaction.")
         interaction.warning(
             f"Command '{self._marker}{name}' is unavailable in the current conversation state. "
-            f"Type {self._marker}help to see commands that can run now."
+            f"Type {self._marker}help to see commands that can run now.",
         )
 
     def help(self, context: CommandContext) -> None:

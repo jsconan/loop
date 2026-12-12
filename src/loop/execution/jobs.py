@@ -22,7 +22,7 @@ from ..utils.process import render_terminal_text
 _LOGGER = logging.getLogger(__name__)
 _OUTPUT_RESULT_KEYS = frozenset({"stdout", "stderr", "terminal_output", "output_handles"})
 _UNATTRIBUTED_DIAGNOSTIC_KEYS = frozenset(
-    {"source", "observed_denial", "denial_candidates", "startup_denial_baseline", "candidate_note"}
+    {"source", "observed_denial", "denial_candidates", "startup_denial_baseline", "candidate_note"},
 )
 MAX_ACTIVE_JOBS = 4
 MAX_RETAINED_JOBS = 8
@@ -107,7 +107,7 @@ class CommandCancellation(threading.Event):
             self._job.wait(
                 JOB_READ_CANCELLATION_CHECK_SECONDS
                 if remaining is None
-                else min(remaining, JOB_READ_CANCELLATION_CHECK_SECONDS)
+                else min(remaining, JOB_READ_CANCELLATION_CHECK_SECONDS),
             )
         return True
 
@@ -238,7 +238,10 @@ class CommandJob:
             CommandCancellation: Signal for the native supervisor.
         """
         return CommandCancellation(
-            self.cancellation_event, origin, self._handoff_complete, self._cancellation_lock
+            self.cancellation_event,
+            origin,
+            self._handoff_complete,
+            self._cancellation_lock,
         )
 
     def end_interaction(self) -> None:
@@ -303,7 +306,7 @@ class CommandJob:
                 if self._outputs[stream].size_bytes == before[stream]:
                     try:
                         self._outputs[stream].append(
-                            render_terminal_text(content) if self.terminal else content
+                            render_terminal_text(content) if self.terminal else content,
                         )
                     except OSError as error:
                         self._capture_error = error
@@ -909,7 +912,7 @@ class CommandJob:
         ):
             raise ValueError(
                 "Command job poll wait must be finite and between 0 and "
-                f"{max_wait_seconds:g} seconds."
+                f"{max_wait_seconds:g} seconds.",
             )
         with self._condition:
             cursors = {"stdout": stdout_cursor, "stderr": stderr_cursor}
@@ -1055,12 +1058,16 @@ class CommandJobs:
             ):
                 return self._problem(
                     "Command job handle is unknown, expired, or belongs to another session. "
-                    "Call inspect_command_jobs to recover an exact handle for a retained job."
+                    "Call inspect_command_jobs to recover an exact handle for a retained job.",
                 )
             return job
 
     def close_terminal(
-        self, owner: str, handle: str, *, user_command: bool = False
+        self,
+        owner: str,
+        handle: str,
+        *,
+        user_command: bool = False,
     ) -> dict | Problem:
         """Cancel and forget a settled owned terminal without losing an unsettled handle.
 

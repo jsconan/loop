@@ -34,7 +34,10 @@ def test_open_selected_parent_rejects_unbound_paths(path):
 @pytest.mark.parametrize("access", ["search", "path", "read"])
 @pytest.mark.parametrize("selection", ["file", "parent"])
 def test_selected_descriptors_use_directory_traversal_access(
-    tmp_path, monkeypatch, access, selection
+    tmp_path,
+    monkeypatch,
+    access,
+    selection,
 ):
     """Descriptor walks request search access without requiring ancestor directory listings."""
     source = tmp_path / "file"
@@ -47,7 +50,10 @@ def test_selected_descriptors_use_directory_traversal_access(
     expected = {"search": search_flag, "path": path_flag, "read": os.O_RDONLY}[access]
     if access != "read":
         monkeypatch.setattr(
-            os, "O_SEARCH" if access == "search" else "O_PATH", expected, raising=False
+            os,
+            "O_SEARCH" if access == "search" else "O_PATH",
+            expected,
+            raising=False,
         )
     original_open = os.open
     directories = []
@@ -89,7 +95,8 @@ def test_open_selected_file_reads_identity_bound_file(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "selection", ["relative-root", "relative-file", "root", "parent", "outside"]
+    "selection",
+    ["relative-root", "relative-file", "root", "parent", "outside"],
 )
 def test_open_selected_file_rejects_paths_outside_its_root(tmp_path, selection):
     """Relative, root-only and traversing paths do not select files under the root."""
@@ -197,7 +204,9 @@ def test_ensure_private_directory_creates_and_reopens_private_storage(tmp_path):
 
 @pytest.mark.parametrize("access", ["search", "path", "read"])
 def test_ensure_private_directory_uses_available_directory_search_access(
-    monkeypatch, tmp_path, access
+    monkeypatch,
+    tmp_path,
+    access,
 ):
     """Use search-only ancestors and an ACL-readable target when O_PATH is selected."""
     directory = tmp_path / "parent" / "acl-target"
@@ -272,7 +281,9 @@ def test_ensure_private_directory_rejects_existing_nonprivate_modes(tmp_path):
 
 @pytest.mark.parametrize("change", ["owner", "type", "alias"])
 def test_ensure_private_directory_rejects_changed_directory_authority(
-    monkeypatch, tmp_path, change
+    monkeypatch,
+    tmp_path,
+    change,
 ):
     """A directory whose owner, type, or spelling changes during preparation is refused."""
     root = tmp_path / "scratch"
@@ -473,7 +484,8 @@ def test_iter_visible_paths_prunes_an_ignored_starting_path_in_the_bound_scope(t
 
 
 def test_private_directory_creation_never_follows_a_concurrently_substituted_parent(
-    monkeypatch, tmp_path
+    monkeypatch,
+    tmp_path,
 ):
     """A symlink inserted after canonical validation cannot redirect directory creation."""
     parent = tmp_path / "parent"
@@ -552,7 +564,12 @@ def test_private_directory_reopen_never_creates_missing_components(tmp_path):
     ],
 )
 def test_private_directory_checks_darwin_access_lists(
-    monkeypatch, tmp_path, acl, entry, error, expected
+    monkeypatch,
+    tmp_path,
+    acl,
+    entry,
+    error,
+    expected,
 ):
     """Darwin extended ACLs are refused and inspection failures remain explicit."""
 
@@ -576,7 +593,8 @@ def test_private_directory_checks_darwin_access_lists(
 
 @pytest.mark.parametrize("tags", [(2,), (2, 1), (2, 0), (2, -1)])
 def test_darwin_loader_ancestry_can_distinguish_restrictive_and_granting_access_lists(
-    monkeypatch, tags
+    monkeypatch,
+    tags,
 ):
     """Only a complete list of deny entries can be ignored for path replacement checks."""
     entries = iter(tags)
@@ -747,7 +765,9 @@ def test_private_directory_anchors_creation_and_validation_at_approved_descripto
 def test_native_ownership_unavailability_does_not_break_portable_imports(monkeypatch, tmp_path):
     """Platforms without advisory locking fail closed when execution requests ownership."""
     monkeypatch.setattr(
-        path_module, "import_module", Mock(side_effect=ModuleNotFoundError("fcntl"))
+        path_module,
+        "import_module",
+        Mock(side_effect=ModuleNotFoundError("fcntl")),
     )
     with (
         pytest.raises(OSError, match="requires macOS or Linux") as failure,

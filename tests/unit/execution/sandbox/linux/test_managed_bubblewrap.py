@@ -62,7 +62,7 @@ def archive(monkeypatch):
                 "package_sha256": hashlib.sha256(package).hexdigest(),
                 "elf_size": len(binary),
                 "elf_sha256": hashlib.sha256(binary).hexdigest(),
-            }
+            },
         },
     }
     resource = Mock()
@@ -151,7 +151,9 @@ def test_fixed_system_helper_is_copied_without_download(archive, monkeypatch):
 
 @pytest.mark.parametrize("failure", [None, "offline", "integrity", "timeout", "extract"])
 def test_older_fixed_helper_prefers_managed_upgrade_with_verified_fallback(
-    archive, monkeypatch, failure
+    archive,
+    monkeypatch,
+    failure,
 ):
     """Keep the authenticated host helper usable when the managed upgrade is unavailable."""
     data = b"host helper"
@@ -194,7 +196,8 @@ def test_unsafe_system_authority_does_not_trigger_download(archive, monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "case", ["architecture", "archive", "version", "package", "bytes", "elf-size", "elf-digest"]
+    "case",
+    ["architecture", "archive", "version", "package", "bytes", "elf-size", "elf-digest"],
 )
 def test_managed_archive_refuses_changed_provenance(archive, monkeypatch, case):
     """Each provenance boundary rejects an unsupported or altered download."""

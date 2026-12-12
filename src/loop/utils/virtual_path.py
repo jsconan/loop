@@ -98,7 +98,8 @@ class VirtualPath:
                     for spelling in spellings:
                         if candidate.is_relative_to(spelling):
                             return self._local_path(
-                                local_root, candidate.relative_to(spelling).as_posix()
+                                local_root,
+                                candidate.relative_to(spelling).as_posix(),
                             )
             raise ValueError("Absolute paths must be inside a configured virtual root.")
         workspace = self._roots.get(self.WORKSPACE)
@@ -119,7 +120,9 @@ class VirtualPath:
         if not path.is_absolute():
             return value
         for virtual_root, local_root in sorted(
-            self._read_roots.items(), key=lambda pair: len(str(pair[1])), reverse=True
+            self._read_roots.items(),
+            key=lambda pair: len(str(pair[1])),
+            reverse=True,
         ):
             if path.is_relative_to(local_root):
                 relative = path.relative_to(local_root).as_posix()
