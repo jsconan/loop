@@ -169,6 +169,57 @@ def catalog_record(model, owner, **extra):
     return httpx.Response(200, json={"data": [data], "object": "list"})
 
 
+def protocol_document(operations):
+    """Advertise request schemas for known fixture operations."""
+    paths = {
+        path: {"post": {"requestBody": {"content": {"application/json": {"schema": schema}}}}}
+        for path, schema in operations.items()
+    }
+    return {"openapi": "3.1.0", "paths": paths}
+
+
+def chat_media_schema(*parts, reasoning="reasoning_content", store=False):
+    """Advertise a Chat content-part shape and optional storage support."""
+    return {
+        "properties": {
+            "messages": {
+                "items": {
+                    "properties": {
+                        reasoning: {"type": "string"},
+                        "content": {
+                            "items": {"properties": {kind: {} for kind in parts}},
+                        },
+                    }
+                },
+            },
+            **({"store": {"type": "boolean"}} if store else {}),
+        },
+    }
+
+
+def chat_result(text="Ready.", *, stream=False):
+    """Return one valid Chat result with text and a terminal finish reason."""
+    choice = {
+        "index": 0,
+        "finish_reason": "stop",
+        ("delta" if stream else "message"): {"content": text, "role": "assistant"},
+    }
+    data = {
+        "object": "chat.completion.chunk" if stream else "chat.completion",
+        "id": "chat-fixture",
+        "created": 1,
+        "model": "fixture",
+        "choices": [choice],
+    }
+    if stream:
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+    return httpx.Response(200, json=data)
+
+
 def run_wire_operations(backend, asynchronous, *operations):
     """Collect public operations and close the SDK on its owning loop."""
 
@@ -195,6 +246,422 @@ def run_wire_operations(backend, asynchronous, *operations):
         ]
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("route_status", [404, 405, 200])
+def test_compatible_generation_detects_missing_responses_route(
+    compatibility_endpoint, asynchronous, route_status
+):
+    """Fallback recognizes a missing route and reuses Chat for the same deployment model."""
+    paths = []
+
+    def handle(request):
+        """Serve the opaque route error or a functioning Chat stream."""
+        paths.append(request.url.path)
+        if request.url.path.endswith("/responses"):
+            if route_status == 200:
+                return httpx.Response(
+                    200,
+                    json={"error": f"Unexpected endpoint or method. (POST {request.url.path})"},
+                )
+            return httpx.Response(route_status, text="404 page not found\n")
+        return chat_result(stream=True)
+
+    backend = compatibility_endpoint(handle)
+    operation = ("get_response", ("Check",), {"stream": True})
+    first, second = run_wire_operations(backend, asynchronous, operation, operation)
+
+    assert first[-1].answer == second[-1].answer == "Ready."
+    assert paths == [
+        "/loop-gateway/v1/responses",
+        "/loop-gateway/v1/chat/completions",
+        "/loop-gateway/v1/chat/completions",
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"malformed",
+        b" " * 8192,
+        b'{"error": "Unexpected endpoint or method. (GET /v1/responses)"}',
+    ],
+)
+def test_compatible_generation_fails_closed_on_non_stream_content(
+    compatibility_endpoint, asynchronous, body
+):
+    """Unexpected JSON cannot cause an additional generation without a clear route rejection."""
+
+    def handle(request):
+        """Return a body that cannot establish a missing Responses route."""
+        assert request.url.path.endswith("/responses")
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+    backend = compatibility_endpoint(handle)
+    with pytest.raises(BackendResponseError, match="expected an event stream") as raised:
+        run_wire_operations(backend, asynchronous, ("get_response", ("Check",), {"stream": True}))
+    assert not raised.value.response_started
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "error"),
+    [
+        (401, "no_key", BackendAuthenticationError),
+        (404, "model_not_found", BackendNotFoundError),
+        (429, "rate_limit", BackendRateLimitError),
+        (503, "unavailable", BackendServerError),
+        (307, "redirect", BackendStatusError),
+    ],
+)
+@pytest.mark.parametrize("structured", [False, True])
+def test_generation_never_uses_chat_for_unrelated_failures(
+    compatibility_endpoint, status, code, error, structured
+):
+    """A model failure, transient fault, or redirect never switches wires or resends input."""
+    paths = []
+
+    def handle(request):
+        """Expose a status distinct from a missing Responses route."""
+        paths.append(request.url.path)
+        if request.method == "GET":
+            return catalog_record("fixture", "compatible")
+        return httpx.Response(
+            status,
+            json={"error": {"code": code, "message": "Test deployment failure."}},
+            headers={"location": "https://different.test/v1/responses"},
+        )
+
+    backend = compatibility_endpoint(handle)
+    options = {"output_format": StructuredOutputFormat.from_model(Person)} if structured else {}
+    with pytest.raises(error) as raised:
+        run_wire_operations(backend, False, ("get_response", ("Check",), options))
+    assert raised.value.status_code == status
+    expected = ["/loop-gateway/v1/models"] if structured else []
+    assert paths == [*expected, "/loop-gateway/v1/responses"]
+
+
+def test_chat_fallback_requires_the_same_storage_policy(compatibility_endpoint):
+    """A required no-storage policy refuses Chat when the contract is unknown."""
+    paths = []
+
+    def handle(request):
+        """Serve absent Responses and an unrecognized model owner."""
+        paths.append(request.url.path)
+        if request.method == "GET":
+            return catalog_record("fixture", "vllm")
+        assert json.loads(request.content)["store"] is False
+        return httpx.Response(405)
+
+    backend = compatibility_endpoint(handle, retention_policy="required_false")
+    with pytest.raises(BackendBadRequestError, match="verified Chat storage contract"):
+        run_wire_operations(backend, False, ("get_response", ("Check",), {}))
+    assert (
+        backend.count_generation(
+            [Message(role="user", content="Check")], model="fixture", instructions=None, tools=()
+        )
+        is None
+    )
+    assert paths == ["/loop-gateway/v1/models", "/loop-gateway/v1/responses"]
+
+
+def test_missing_generation_routes_do_not_retry_an_already_rejected_wire(compatibility_endpoint):
+    """If Responses and Chat both reject their routes, Loop returns the pre-generation error."""
+    generations = []
+
+    def handle(request):
+        """Return a definite route rejection for each protocol."""
+        assert request.method == "POST"
+        generations.append(request.url.path)
+        return httpx.Response(405)
+
+    backend = compatibility_endpoint(handle)
+
+    with pytest.raises(BackendStatusError) as raised:
+        run_wire_operations(backend, False, ("get_response", ("Check",), {}))
+
+    assert raised.value.status_code == 405
+    assert generations == ["/loop-gateway/v1/responses", "/loop-gateway/v1/chat/completions"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("failure", [None, "chat_auth", "responses_missing"])
+def test_schema_prefers_advertised_chat_until_route_is_rejected(
+    compatibility_endpoint, asynchronous, failure
+):
+    """A missing Chat route retries Responses once while authorization failures stop immediately."""
+    generations = []
+    document = protocol_document(
+        {
+            "/v1/chat/completions": {
+                "properties": {"response_format": {"properties": {"schema": {}}}}
+            }
+        }
+    )
+
+    def handle(request):
+        """Advertise a Chat schema behind a gateway whose actual routes can differ."""
+        operation = request.url.path.removeprefix("/loop-gateway/v1/")
+        if request.method == "GET":
+            assert operation == "models"
+            return catalog_record("fixture", "arbitrary")
+        generations.append(operation)
+        if operation == "chat/completions":
+            return httpx.Response(401 if failure == "chat_auth" else 405)
+        assert operation == "responses"
+        assert json.loads(request.content)["text"]["format"]["type"] == "json_schema"
+        if failure == "responses_missing":
+            return httpx.Response(
+                200, json={"error": f"Unexpected endpoint or method. (POST {request.url.path})"}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "model": "fixture",
+                "output": [sdk_output_message('{"name":"Ada","age":36}').model_dump(mode="json")],
+            },
+        )
+
+    backend = compatibility_endpoint(handle, document=document)
+    operation = (
+        "get_response",
+        ("Record",),
+        {"output_format": StructuredOutputFormat.from_model(Person)},
+    )
+
+    if failure == "chat_auth":
+        with pytest.raises(BackendAuthenticationError):
+            run_wire_operations(backend, asynchronous, operation)
+        assert generations == ["chat/completions"]
+    elif failure == "responses_missing":
+        with pytest.raises(BackendResponseError, match="unavailable Responses route"):
+            run_wire_operations(backend, asynchronous, operation)
+        assert generations == ["chat/completions", "responses"]
+    else:
+        results = run_wire_operations(backend, asynchronous, operation, operation)
+        assert [events[-1].structured_output for events in results] == [
+            Person(name="Ada", age=36),
+            Person(name="Ada", age=36),
+        ]
+        assert generations == ["chat/completions", "responses", "responses"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_chat_only_deployment_never_creates_unreplayable_checkpoints(
+    compatibility_endpoint, asynchronous
+):
+    """Once Responses is absent, compact ordinary history without creating opaque state."""
+    paths = []
+
+    def handle(request):
+        """Serve Chat generation and fail the original Responses route."""
+        paths.append(request.url.path)
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(405)
+        assert request.url.path.endswith("/chat/completions")
+        return chat_result("Summary.")
+
+    backend = compatibility_endpoint(handle)
+    checkpoint = CompactionContextItem(
+        model="fixture",
+        route=backend.route,
+        data={"type": "compaction", "encrypted_content": "opaque-state"},
+    )
+    assert backend.can_replay_checkpoint([checkpoint], "fixture")
+    _, compacted = run_wire_operations(
+        backend,
+        asynchronous,
+        ("get_response", ("Check",), {}),
+        ("compact", ([Message(role="user", content="Summarize")],), {"model": "fixture"}),
+    )
+
+    assert not backend.can_replay_checkpoint([checkpoint], "fixture")
+    assert isinstance(compacted.items[0], Message)
+    assert "Summary." in compacted.items[0].content
+    assert paths == [
+        "/loop-gateway/v1/responses",
+        "/loop-gateway/v1/chat/completions",
+        "/loop-gateway/v1/chat/completions",
+    ]
+
+
+def test_native_schema_selection_and_control_rejection_are_wire_specific(compatibility_endpoint):
+    """Chat can provide native schema support without changing subsequent Responses controls."""
+    requests = []
+
+    def handle(request):
+        """Reject the Responses schema and the Chat reasoning knob independently."""
+        if request.method == "GET":
+            return catalog_record("fixture", "compatible")
+        body = json.loads(request.content)
+        requests.append(body)
+        if "input" in body:
+            if "text" in body:
+                return httpx.Response(400, json={"error": {"message": "Unsupported text.format"}})
+            return httpx.Response(
+                200, json={"status": "completed", "output": [], "model": "fixture"}
+            )
+        if "reasoning_effort" in body:
+            return httpx.Response(
+                400, json={"error": {"message": "Unsupported parameter reasoning_effort"}}
+            )
+        return chat_result('{"name":"Ada","age":36}')
+
+    backend = compatibility_endpoint(handle, structured_output_mode="native")
+    knobs = GenerationHyperparameters(temperature=0.25, reasoning_effort="low")
+    settings = {
+        "output_format": StructuredOutputFormat.from_model(Person),
+        "hyperparameters": knobs,
+    }
+    first, second, plain = run_wire_operations(
+        backend,
+        False,
+        ("get_response", ("Record",), settings),
+        ("get_response", ("Another record",), settings),
+        ("get_response", ("Respond normally",), {"hyperparameters": knobs}),
+    )
+
+    assert first[-1].structured_output == second[-1].structured_output == Person(name="Ada", age=36)
+    assert isinstance(plain[-1], ResponseCompleted)
+    assert [body.get("text") is not None for body in requests] == [True, False, False, False, False]
+    assert requests[1]["response_format"]["type"] == "json_schema"
+    assert requests[1]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in requests[2] and "reasoning_effort" not in requests[3]
+    assert requests[4]["reasoning"] == {"effort": "low"}
+    assert all(body["temperature"] == 0.25 for body in requests)
+
+
+def test_schema_prompt_fallback_keeps_the_working_wire(compatibility_endpoint):
+    """Auto schema generation returns to Responses when Chat itself is absent."""
+    requests = []
+
+    def handle(request):
+        """Expose a prompt-capable Responses server without Chat support."""
+        if request.method == "GET":
+            return catalog_record("fixture", "compatible")
+        body = json.loads(request.content)
+        requests.append(body)
+        if "messages" in body:
+            return httpx.Response(501)
+        if "text" in body:
+            return httpx.Response(422, json={"error": {"message": "Unsupported JSON Schema"}})
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "model": "fixture",
+                "output": [sdk_output_message('{"name":"Ada","age":36}').model_dump(mode="json")],
+            },
+        )
+
+    backend = compatibility_endpoint(handle)
+    [events] = run_wire_operations(
+        backend,
+        True,
+        ("get_response", ("Record",), {"output_format": StructuredOutputFormat.from_model(Person)}),
+    )
+
+    assert events[-1].structured_output == Person(name="Ada", age=36)
+    assert len(requests) == 3
+    assert "text" in requests[0] and "response_format" in requests[1]
+    assert "input" in requests[2] and "text" not in requests[2]
+
+
+def test_chat_retries_optional_usage_and_token_limit_spelling(compatibility_endpoint):
+    """Chat preserves the configured token cap when optional wire field spellings differ."""
+    requests = []
+
+    def handle(request):
+        """Represent a gateway accepting only max_completion_tokens without stream options."""
+        if request.method == "GET":
+            return catalog_record("fixture", "compatible")
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(404, json={"detail": "Not Found"})
+        body = json.loads(request.content)
+        requests.append(body)
+        if request.url.path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 15})
+        if "max_tokens" in body:
+            return httpx.Response(400, json={"error": {"message": "Unsupported max_tokens"}})
+        if "stream_options" in body:
+            return httpx.Response(
+                422, json={"error": {"message": "Unknown parameter stream_options"}}
+            )
+        if "reasoning_effort" in body:
+            return httpx.Response(422, json={"error": {"message": "Unsupported reasoning_effort"}})
+        return chat_result(stream=True)
+
+    backend = compatibility_endpoint(handle, max_output_tokens=37)
+    knobs = GenerationHyperparameters(reasoning_effort="low")
+    operation = ("get_response", ("Check",), {"stream": True, "hyperparameters": knobs})
+    first, second, counted = run_wire_operations(
+        backend,
+        True,
+        operation,
+        operation,
+        (
+            "count_generation",
+            ([Message(role="user", content="Check")],),
+            {"model": "fixture", "tools": (), "instructions": None, "hyperparameters": knobs},
+        ),
+    )
+
+    assert first[-1].answer == second[-1].answer == "Ready."
+    assert first[-1].usage == Usage()
+    assert counted == 15
+    assert len(requests) == 6
+    assert requests[0]["max_tokens"] == 37
+    assert requests[1]["stream_options"] == {"include_usage": True}
+    assert all(body["max_completion_tokens"] == 37 for body in requests[1:-1])
+    assert all("stream_options" not in body for body in requests[2:])
+    assert all("reasoning_effort" not in body for body in requests[3:])
+
+
+@pytest.mark.parametrize(
+    ("status", "error"), [(429, BackendRateLimitError), (400, BackendBadRequestError)]
+)
+def test_chat_control_retry_does_not_hide_unrelated_statuses(compatibility_endpoint, status, error):
+    """Chat retries only an explicitly rejected usage field or cap dialect."""
+    seen = []
+
+    def handle(request):
+        """Return a retryable or unrelated error without identifying any rejected field."""
+        seen.append(request.url.path)
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(405)
+        return httpx.Response(status, json={"error": {"message": "Request failed"}})
+
+    backend = compatibility_endpoint(handle, max_output_tokens=37)
+    with pytest.raises(error):
+        run_wire_operations(backend, False, ("get_response", ("Check",), {"stream": True}))
+    assert len(seen) == 2
+
+
+def test_working_chat_route_does_not_dispatch_incomplete_responses_state(compatibility_endpoint):
+    """Existing Chat support cannot justify dropping unfinished provider reasoning."""
+    paths = []
+
+    def handle(request):
+        """Serve the selected Chat route and track count requests."""
+        paths.append(request.url.path)
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(405)
+        return chat_result()
+
+    backend = compatibility_endpoint(handle)
+    try:
+        assert list(backend.get_response("Check"))[-1].answer == "Ready."
+        context = [Reasoning(content="Partial", status="incomplete")]
+        assert (
+            backend.count_generation(context, model="fixture", instructions=None, tools=()) is None
+        )
+        with pytest.raises(BackendResponseError, match="requires the Responses API"):
+            list(backend.get_response(context))
+    finally:
+        backend.close()
+    assert paths == ["/loop-gateway/v1/responses", "/loop-gateway/v1/chat/completions"]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -340,41 +807,601 @@ def test_context_can_be_detected_without_a_valid_model_catalog(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("body", [b'{"truncated":', b"[" * 1500, b" " * (2 * 1024 * 1024) + b"{}"])
+def test_invalid_optional_metadata_preserves_generation_and_context_discovery(
+    compatibility_endpoint, asynchronous, body
+):
+    """Bad OpenAPI or native metadata leaves the following compatible routes usable."""
+    probes = []
+
+    def invalid_metadata():
+        """Return a successful HTTP response with out-of-contract discovery content."""
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+    def handle(request):
+        """Serve the model catalog and a native schema result on Responses."""
+        if request.method == "GET":
+            assert request.url.path.endswith("/models")
+            return catalog_record("fixture", "arbitrary", context_window=1024)
+        assert request.url.path.endswith("/responses")
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "model": "fixture",
+                "output": [sdk_output_message('{"name":"Ada","age":36}').model_dump(mode="json")],
+            },
+        )
+
+    def native(operation, request):
+        """Advertise an active capacity after the first native metadata route fails."""
+        if operation == "api/v1/models":
+            return invalid_metadata()
+        assert operation == "props" and request.url.params["model"] == "fixture"
+        return httpx.Response(
+            200, json={"model_alias": "fixture", "default_generation_settings": {"n_ctx": 750}}
+        )
+
+    backend = compatibility_endpoint(
+        handle, document=invalid_metadata(), native=native, probes=probes, context_window=900
+    )
+
+    events, context = run_wire_operations(
+        backend,
+        asynchronous,
+        ("get_response", ("Record",), {"output_format": StructuredOutputFormat.from_model(Person)}),
+        ("get_context_window", (), {}),
+    )
+
+    assert events[-1].structured_output == Person(name="Ada", age=36)
+    assert context == 750
+    assert probes == ["openapi.json", "api/v1/models", "props"]
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_loaded_instance_schema_hint_respects_advertised_storage(compatibility_endpoint, required):
+    """Use Chat schemas for a native catalog or preserve strict policy through prompt guidance."""
+    generations = []
+    probes = []
+
+    def handle(request):
+        """Serve the listed endpoint and report which generation wire was selected."""
+        if request.method == "GET":
+            return catalog_record("fixture", "arbitrary")
+        body = json.loads(request.content)
+        generations.append(body)
+        if request.url.path.endswith("/chat/completions"):
+            return chat_result('{"name":"Ada","age":36}')
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "model": "fixture",
+                "output": [sdk_output_message('{"name":"Ada","age":36}').model_dump(mode="json")],
+            },
+        )
+
+    def native(operation, request):
+        """Return the loaded instance contract through the caller's mount."""
+        assert operation == "api/v1/models"
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {
+                        "type": "llm",
+                        "key": "fixture",
+                        "loaded_instances": [
+                            {"id": "fixture", "config": {"context_length": 6000}},
+                        ],
+                    }
+                ]
+            },
+        )
+
+    backend = compatibility_endpoint(
+        handle,
+        native=native,
+        probes=probes,
+        retention_policy="required_false" if required else "provider_managed",
+    )
+    [events] = run_wire_operations(
+        backend,
+        True,
+        ("get_response", ("Record",), {"output_format": StructuredOutputFormat.from_model(Person)}),
+    )
+
+    assert events[-1].structured_output == Person(name="Ada", age=36)
+    assert probes == ["openapi.json", "api/v1/models"]
+    [generation] = generations
+    if required:
+        assert generation["store"] is False
+        assert "input" in generation and "text" not in generation
+    else:
+        assert generation["response_format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("wire", "render", "count"),
+    [
+        ("responses", "rendered prompt", 3),
+        ("responses", "fixture-registered-key", None),
+        ("responses", None, None),
+        ("responses", 405, None),
+        ("responses_tools", "rendered prompt", None),
+        ("chat_tools", "rendered prompt", 3),
+    ],
+)
+def test_native_rendering_counts_only_policy_prepared_tokenizable_text(
+    compatibility_endpoint, asynchronous, wire, render, count
+):
+    """Render safe text on the proper wire and refuse a cross-wire tool count."""
+    paths = []
+    model = "fixture"
+
+    def handle(request):
+        """Serve the native renderer and tokenizer behind a reverse proxy."""
+        paths.append(request.url.path)
+        if request.method == "GET":
+            return catalog_record(model, "arbitrary", context_length=4096)
+        body = json.loads(request.content)
+        assert "fixture-registered-key" not in json.dumps(body)
+        if request.url.path.endswith("/chat/completions"):
+            return chat_result()
+        if request.url.path.endswith("/apply-template"):
+            if wire == "chat_tools":
+                assert body["messages"][-1]["tool_call_id"] == "call-1"
+                assert body["tools"][0]["function"]["name"] == "lookup"
+            else:
+                assert wire == "responses"
+                assert body["messages"][-1]["content"] == "Lookup <redacted:secret>"
+            if render == 405:
+                return httpx.Response(405)
+            return httpx.Response(200, json={"prompt": render})
+        if request.url.path.endswith("/tokenize"):
+            assert body["content"] == render and body["parse_special"] is True
+            return httpx.Response(200, json={"tokens": [1, 2, 3]})
+        return httpx.Response(405)
+
+    def native(path, request):
+        """Identify the properties contract for the configured model."""
+        if path == "props":
+            return httpx.Response(
+                200, json={"model_alias": model, "default_generation_settings": {"n_ctx": 4096}}
+            )
+        return httpx.Response(404)
+
+    backend = compatibility_endpoint(handle, native=native)
+    history = [Message(role="user", content="Lookup fixture-registered-key")]
+    tooling = ()
+    if wire != "responses":
+        history.extend(
+            [
+                ToolCall(name="lookup", call_id="call-1", arguments="{}"),
+                ToolResult(call_id="call-1", output="fixture-registered-key"),
+            ]
+        )
+        tooling = (
+            ToolDefinition(
+                name="lookup", description="Lookup fixture-registered-key", parameters={}
+            ),
+        )
+    count_operation = (
+        "count_generation",
+        (history,),
+        {"model": model, "instructions": "Check", "tools": tooling},
+    )
+    operations = [("get_context_window", (), {})]
+    if wire == "chat_tools":
+        operations.append(("get_response", ("Establish the route.",), {}))
+    *_, estimate, repeated = run_wire_operations(
+        backend,
+        asynchronous,
+        *operations,
+        count_operation,
+        count_operation,
+    )
+
+    assert paths[0] == "/loop-gateway/v1/models"
+    count_route = "chat/completions" if wire == "chat_tools" else "responses"
+    assert f"/loop-gateway/v1/{count_route}/input_tokens" in paths
+    assert estimate == repeated == count, paths
+    assert ("/loop-gateway/tokenize" in paths) == (count is not None)
+    render_calls = paths.count("/loop-gateway/apply-template")
+    assert render_calls == (0 if wire == "responses_tools" else 1 if render == 405 else 2)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_rendered_token_counts_recover_when_the_tokenizer_returns(
+    compatibility_endpoint, monkeypatch, asynchronous
+):
+    """Retry the rendering and tokenizer chain after a temporary route rejection expires."""
+    now = 100.0
+    attempts = []
+    monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
+    document = protocol_document({"/apply-template": {"properties": {"messages": {}}}})
+
+    def handle(request):
+        """Keep rendering available while the tokenizer is briefly unavailable."""
+        operation = request.url.path.rsplit("/", 1)[-1]
+        attempts.append(operation)
+        if operation == "apply-template":
+            return httpx.Response(200, json={"prompt": "rendered"})
+        if operation == "tokenize" and now > 160.0:
+            assert json.loads(request.content)["content"] == "rendered"
+            return httpx.Response(200, json={"tokens": [1, 2, 3]})
+        return httpx.Response(405)
+
+    backend = compatibility_endpoint(handle, document=document)
+    operation = (
+        "count_generation",
+        ([Message(role="user", content="Check")],),
+        {"model": "fixture", "instructions": None, "tools": ()},
+    )
+
+    assert run_wire_operations(backend, asynchronous, operation, operation) == [None, None]
+    assert attempts == ["input_tokens", "render", "apply-template", "tokenize"]
+
+    now += 61.0
+    assert run_wire_operations(backend, asynchronous, operation) == [3]
+    assert attempts[-4:] == ["input_tokens", "render", "apply-template", "tokenize"]
+
+
+def test_plain_native_token_count_can_be_unavailable(compatibility_endpoint):
+    """The advertised tokenizer uses its native request shape and reports absence honestly."""
+
+    def handle(request):
+        """Serve the model catalog and reject standalone tokenization."""
+        if request.method == "GET":
+            return catalog_record("fixture", "arbitrary", context_window=512)
+        assert request.url.path == "/loop-gateway/tokenize"
+        assert json.loads(request.content) == {
+            "model": "fixture",
+            "content": "Count <redacted:secret>",
+            "add_special": False,
+        }
+        return httpx.Response(403)
+
+    document = protocol_document({"/tokenize": {"properties": {"content": {"type": "string"}}}})
+    backend = compatibility_endpoint(handle, document=document)
+    assert run_wire_operations(
+        backend,
+        False,
+        ("get_context_window", (), {}),
+        ("count_tokens", ("Count fixture-registered-key",), {}),
+    ) == [512, None]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("code", ["not_found", "model_not_found", "malformed"])
+def test_count_generation_remembers_confirmed_route_absence(
+    compatibility_endpoint, monkeypatch, asynchronous, code
+):
+    """Route absence expires and model-specific or malformed responses allow later attempts."""
+    attempts = []
+    now = 100.0
+    monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
+
+    def handle(request):
+        """Keep count operation failures distinct from unavailable model identifiers."""
+        attempts.append(request.url.path)
+        if request.url.path.endswith("/tokenize"):
+            return httpx.Response(200, json={"count": 12})
+        if code == "malformed":
+            return httpx.Response(200, content=b"{", headers={"content-type": "application/json"})
+        return httpx.Response(
+            404, json={"error": {"code": code, "message": "Unavailable for this request."}}
+        )
+
+    backend = compatibility_endpoint(handle)
+    operation = (
+        "count_generation",
+        ([Message(role="user", content="Check")],),
+        {"model": "fixture", "instructions": None, "tools": ()},
+    )
+
+    assert run_wire_operations(backend, asynchronous, operation, operation) == [12, 12]
+    routes = [
+        "/loop-gateway/v1/responses/input_tokens",
+        "/loop-gateway/v1/responses/render",
+        "/loop-gateway/tokenize",
+    ]
+    assert attempts == routes + ([routes[-1]] if code == "not_found" else routes)
+
+    now += 61.0
+    assert run_wire_operations(backend, asynchronous, operation) == [12]
+    assert attempts[-3:] == routes
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_plain_token_count_handles_malformed_provider_data(compatibility_endpoint, asynchronous):
+    """An invalid tokenizer payload leaves the standalone token count unknown."""
+
+    def handle(request):
+        """Return a successful HTTP response with incomplete tokenizer JSON."""
+        assert request.url.path == "/loop-gateway/tokenize"
+        return httpx.Response(200, content=b"{", headers={"content-type": "application/json"})
+
+    assert run_wire_operations(
+        compatibility_endpoint(handle), asynchronous, ("count_tokens", ("Check",), {})
+    ) == [None]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 def test_configured_context_ceiling_is_available_before_model_selection(asynchronous):
     """Configured capacity is available while an explicit model has yet to be selected."""
     backend = OpenAIBackend(context_window=4096)
     assert run_wire_operations(backend, asynchronous, ("get_context_window", (), {})) == [4096]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("body", [b'{"truncated":', b"[" * 1500, b" " * (2 * 1024 * 1024) + b"{}"])
-def test_invalid_native_metadata_preserves_other_capacity_sources(
-    compatibility_endpoint,
-    asynchronous,
-    body,
-):
-    """A malformed native metadata document cannot hide a valid deployed context limit."""
-    probes = []
+def test_measured_chat_replay_preserves_policy_media_and_tool_correlation(compatibility_endpoint):
+    """Chat receives the correct file and media shapes and counts on the selected wire."""
+    seen = []
+    media_types = ("image/png", "video/mp4", "audio/x-wav", "application/pdf")
+    references = tuple(
+        ContextReference(
+            kind="file",
+            path=f"attachment-{index}",
+            media_type=media_type,
+            content=b"test",
+            size_bytes=4,
+            included_bytes=4,
+            truncated=False,
+        )
+        for index, media_type in enumerate(media_types)
+    )
 
     def handle(request):
-        """Serve the model catalog."""
-        assert request.url.path.endswith("/models")
-        return catalog_record("fixture", "arbitrary", context_window=1024)
+        """Serve a media-capable model with a Chat-native count operation."""
+        if request.method == "GET":
+            return catalog_record("fixture", "arbitrary", max_model_len=4096)
+        body = json.loads(request.content)
+        seen.append((request.url.path, body))
+        if request.url.path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 88})
+        return chat_result()
 
-    def native(operation, request):
-        """Advertise a loaded capacity after the first native metadata route fails."""
-        if operation == "api/v1/models":
-            return httpx.Response(200, content=body, headers={"content-type": "application/json"})
-        assert operation == "props" and request.url.params["model"] == "fixture"
+    document = protocol_document(
+        {
+            "/v1/chat/completions": chat_media_schema(
+                "video_url", "input_audio", "file", reasoning="reasoning", store=True
+            )
+        }
+    )
+    backend = compatibility_endpoint(handle, retention_policy="required_false", document=document)
+    history = [
+        Message(
+            role="user",
+            content="Consume these fixture-registered-key attachments",
+            context=references,
+        ),
+        Reasoning(content="Decide first"),
+        ToolCall(name="lookup", call_id="call-1", arguments='{"term":"fixture-registered-key"}'),
+        ToolResult(call_id="call-1", output="fixture-registered-key"),
+    ]
+    context_window, events, estimate = run_wire_operations(
+        backend,
+        True,
+        ("get_context_window", (), {}),
+        ("get_response", (history,), {}),
+        ("count_generation", (history,), {"model": "fixture", "instructions": None, "tools": ()}),
+    )
+
+    assert context_window == 4096
+    assert events[-1].answer == "Ready."
+    assert estimate == 88
+    generation, counting = seen
+    assert generation[0] == "/loop-gateway/v1/chat/completions"
+    assert generation[1]["store"] is False
+    assert counting[0] == "/loop-gateway/v1/chat/completions/input_tokens"
+    assert counting[1]["store"] is False
+    assert generation[1]["messages"] == counting[1]["messages"]
+    assert "fixture-registered-key" not in json.dumps(generation[1])
+    user, assistant, tool = generation[1]["messages"]
+    assert [part["type"] for part in user["content"][-4:]] == [
+        "image_url",
+        "video_url",
+        "input_audio",
+        "file",
+    ]
+    assert user["content"][-4]["image_url"]["url"] == "data:image/png;base64,dGVzdA=="
+    assert user["content"][-3]["video_url"]["url"] == "data:video/mp4;base64,dGVzdA=="
+    assert user["content"][-2]["input_audio"] == {"data": "dGVzdA==", "format": "wav"}
+    assert user["content"][-1]["file"]["file_data"] == "data:application/pdf;base64,dGVzdA=="
+    assert assistant["reasoning"] == "Decide first"
+    assert assistant["tool_calls"][0]["id"] == tool["tool_call_id"] == "call-1"
+
+
+@pytest.mark.parametrize(
+    ("media_type", "chat_part", "accepted"),
+    [
+        ("audio/wav", "input_audio", True),
+        ("application/pdf", "file", True),
+        ("video/mp4", "video_url", True),
+        ("video/mp4", "video_url", False),
+    ],
+)
+def test_advertised_media_uses_chat_and_surfaces_deployment_limits(
+    compatibility_endpoint, media_type, chat_part, accepted
+):
+    """Send audio, video, and native files to Chat and surface an explicit provider rejection."""
+    calls = []
+
+    def handle(request):
+        """Advertise an oMLX model and record any attempted generation."""
+        if request.method == "GET":
+            return catalog_record("fixture", "arbitrary", context_length=8192)
+        calls.append(request)
+        assert request.url.path.endswith("/chat/completions")
+        if not accepted:
+            return httpx.Response(
+                400, json={"error": {"message": "Video input is not supported by this model."}}
+            )
+        return chat_result()
+
+    document = protocol_document(
+        {"/v1/chat/completions": chat_media_schema("input_audio", "file", "video_url")}
+    )
+    backend = compatibility_endpoint(handle, document=document)
+    clip = ContextReference(
+        kind="file",
+        path="clip",
+        media_type=media_type,
+        content=b"test",
+        size_bytes=4,
+        included_bytes=4,
+        truncated=False,
+    )
+    operation = ("get_response", ([Message(role="user", content="Read", context=(clip,))],), {})
+
+    if not accepted:
+        with pytest.raises(BackendBadRequestError, match="Video input is not supported") as raised:
+            run_wire_operations(backend, True, operation)
+        assert not raised.value.response_started
+    else:
+        [events] = run_wire_operations(backend, True, operation)
+        assert events[-1].answer == "Ready."
+    assert len(calls) == 1
+    parts = json.loads(calls[0].content)["messages"][0]["content"]
+    assert parts[-1]["type"] == chat_part
+
+
+@pytest.mark.parametrize(
+    ("reject_schema", "strict"), [(False, False), (True, False), (False, True)]
+)
+def test_schema_routing_preserves_known_responses_media(
+    compatibility_endpoint, reject_schema, strict
+):
+    """Keep media on its advertised wire and use prompt validation if needed."""
+    generations = []
+    answer = '{"name":"Ada","age":36}'
+    document = protocol_document(
+        {
+            "/v1/chat/completions": {
+                "properties": {"response_format": {"properties": {"schema": {}}}}
+            },
+            "/v1/responses": {
+                "properties": {
+                    "input": {
+                        "items": {
+                            "properties": {"content": {"items": {"properties": {"video_url": {}}}}}
+                        }
+                    }
+                }
+            },
+        }
+    )
+    clip = ContextReference(
+        kind="file",
+        path="clip.mp4",
+        content=b"test",
+        size_bytes=4,
+        included_bytes=4,
+        truncated=False,
+    )
+
+    def handle(request):
+        """Serve a gateway with a media extension on its Responses route."""
+        if request.method == "GET":
+            return catalog_record("fixture", "arbitrary")
+        operation = request.url.path.removeprefix("/loop-gateway/v1/")
+        body = json.loads(request.content)
+        generations.append((operation, "text" in body or "response_format" in body))
+        if operation != "responses":
+            assert operation == "chat/completions"
+            assert body["messages"][-1]["content"] == "Record"
+            assert body["response_format"]["type"] == "json_schema"
+            return chat_result(answer)
+        if strict:
+            assert body["store"] is False
+        assert body["input"][0]["content"][-1]["type"] == "input_video"
+        if reject_schema and "text" in body:
+            return httpx.Response(400, json={"error": {"message": "text.format is not supported"}})
         return httpx.Response(
             200,
-            json={"model_alias": "fixture", "default_generation_settings": {"n_ctx": 750}},
+            json={
+                "status": "completed",
+                "model": "fixture",
+                "output": [sdk_output_message(answer).model_dump(mode="json")],
+            },
         )
 
-    backend = compatibility_endpoint(handle, native=native, probes=probes, context_window=900)
+    retention = "required_false" if strict else "provider_managed"
+    backend = compatibility_endpoint(handle, document=document, retention_policy=retention)
+    history = [Message(role="user", content="Describe the clip.", context=(clip,))]
+    output = StructuredOutputFormat.from_model(Person)
+    options = {"output_format": output}
+    operations = [("get_response", (history,), options)]
+    expected = [("responses", True)]
+    if reject_schema:
+        expected.append(("responses", False))
+    if not strict:
+        operations.append(("get_response", ("Record",), options))
+        expected.append(("chat/completions", True))
 
-    assert run_wire_operations(backend, asynchronous, ("get_context_window", (), {})) == [750]
-    assert probes == ["api/v1/models", "props"]
+    results = run_wire_operations(backend, True, *operations)
+
+    assert [events[-1].structured_output for events in results] == [
+        Person(name="Ada", age=36)
+    ] * len(operations)
+    assert generations == expected
+
+
+def test_tool_schema_and_counts_follow_operation_contracts(compatibility_endpoint):
+    """Retry a rejected combination and avoid counting tools through an unverified tokenizer."""
+    paths = []
+
+    def handle(request):
+        """Serve one schema combination and no exact token count for tool replay."""
+        paths.append(request.url.path)
+        if request.method == "GET":
+            return catalog_record("fixture", "arbitrary", context_length=8192)
+        if request.url.path.endswith("/responses"):
+            body = json.loads(request.content)
+            assert body["tools"][0]["name"] == "lookup"
+            if "text" in body:
+                return httpx.Response(
+                    400, json={"error": {"message": "json_schema is not supported with tools"}}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "model": "fixture",
+                    "output": [
+                        sdk_output_message('{"name":"Ada","age":36}').model_dump(mode="json")
+                    ],
+                },
+            )
+        return httpx.Response(405)
+
+    document = protocol_document({"/tokenize": {"properties": {"messages": {}, "tools": {}}}})
+    backend = compatibility_endpoint(handle, document=document)
+    context = [Message(role="user", content="Find the person")]
+    tools = (ToolDefinition(name="lookup", description="Find a person", parameters={}),)
+    contract = StructuredOutputFormat.from_model(Person)
+    events, counted = run_wire_operations(
+        backend,
+        False,
+        ("get_response", (context,), {"tools": tools, "output_format": contract}),
+        (
+            "count_generation",
+            (context,),
+            {"model": "fixture", "tools": tools, "instructions": None},
+        ),
+    )
+
+    assert events[-1].structured_output == Person(name="Ada", age=36)
+    assert counted is None
+    assert paths == [
+        "/loop-gateway/v1/models",
+        "/loop-gateway/v1/responses",
+        "/loop-gateway/v1/chat/completions",
+        "/loop-gateway/v1/responses",
+        "/loop-gateway/v1/responses/input_tokens",
+        "/loop-gateway/v1/responses/render",
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -740,8 +1767,8 @@ def test_repetition_policy_selects_server_extensions_and_client_protection(
     """Each repetition policy independently chooses server and client protection."""
     client = OpenAIBackend(default_model="model", repetition_detection=policy)
 
-    assert bool(client._repetition_request("model")) is expects_server
-    assert client._client_repetition_observes("model") is expects_client
+    assert bool(client._repetition_request("model", False)) is expects_server
+    assert client._client_repetition_observes("model", False) is expects_client
     assert client._client_repetition_cancels() is (policy in ("client", "server", "both"))
 
 
@@ -759,11 +1786,12 @@ def test_server_policy_enables_client_stopping_fallback_after_extension_rejectio
         backend._unsupported_extension(
             rejected,
             "model",
+            False,
             {"extra_body": {"repetition_detection": {}}},
         )
         == "repetition_detection"
     )
-    assert backend._client_repetition_observes("model") is True
+    assert backend._client_repetition_observes("model", False) is True
     assert backend._client_repetition_cancels() is True
 
 
@@ -793,7 +1821,7 @@ def test_repetition_extension_rejection_retries_once_and_caches_only_that_extens
     assert "repetition_detection" in first["extra_body"]
     assert fallback["extra_body"] == {"repetition_penalty": 1.03}
     assert cached["extra_body"] == {"repetition_penalty": 1.03}
-    assert backend._client_repetition_observes("model") is True
+    assert backend._client_repetition_observes("model", False) is True
 
 
 def test_server_repetition_terminal_becomes_a_recoverable_repetition_error():
@@ -827,8 +1855,8 @@ def test_extension_rejection_ignores_unrelated_statuses_and_requests():
         "unsupported", response=httpx.Response(400, request=request), body=None
     )
 
-    assert backend._unsupported_extension(server_error, "model", {"extra_body": {}}) is None
-    assert backend._unsupported_extension(client_error, "model", {}) is None
+    assert backend._unsupported_extension(server_error, "model", False, {"extra_body": {}}) is None
+    assert backend._unsupported_extension(client_error, "model", False, {}) is None
 
 
 def test_async_extension_rejection_removes_the_extra_body_field():
@@ -840,17 +1868,17 @@ def test_async_extension_rejection_removes_the_extra_body_field():
         body=None,
     )
     sdk = Mock()
-    sdk.responses.create = AsyncMock(side_effect=[rejected, object()])
+    sdk.responses.create = AsyncMock(
+        side_effect=[rejected, sdk_response(output=[], output_text="", usage=None, model=None)]
+    )
     backend = OpenAIBackend(default_model="model")
 
     with patch("loop.backend.openai.AsyncOpenAI", return_value=sdk):
-        asyncio.run(
-            backend._create_response_async(
-                {"model": "model", "extra_body": {"repetition_detection": {}}}, "model"
-            )
-        )
+        events = asyncio.run(collect_events(backend.get_response_async("Hello")))
 
-    assert sdk.responses.create.await_args.kwargs["extra_body"] == {}
+    assert isinstance(events[-1], ResponseCompleted)
+    assert "repetition_detection" in sdk.responses.create.await_args_list[0].kwargs["extra_body"]
+    assert "extra_body" not in sdk.responses.create.await_args.kwargs
 
 
 @pytest.mark.parametrize(
@@ -1509,6 +2537,8 @@ def test_file_input_mode_defaults_from_the_endpoint_and_allows_overrides():
     def content_for(**options):
         """Return serialized content for one backend configuration."""
         sdk = Mock()
+        sdk.get.return_value = httpx.Response(200, json={})
+        sdk.models.list.return_value = []
         sdk.responses.create.return_value = sdk_response(
             output=[], output_text="", usage=None, model="model"
         )
@@ -1599,6 +2629,7 @@ def test_model_listing_reads_metadata_without_model_extra(asynchronous):
     [
         ({"supported_parameters": ["temperature"]}, ("temperature",)),
         ({"capabilities": {"reasoning_effort": True}}, ("reasoning",)),
+        ({"capabilities": ["vision", "tools"]}, None),
         ({"supported_hyperparameters": ["other"]}, ()),
         ({}, None),
     ],
@@ -1898,8 +2929,6 @@ def test_context_window_is_discovered_from_matching_model_metadata():
 
     selected.models.list.assert_called_once_with(timeout=2.0)
 
-    assert OpenAIBackend(default_model="default", context_window=4096).context_window == 4096
-
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
@@ -1964,28 +2993,29 @@ def test_context_window_discovery_gracefully_handles_unavailable_metadata():
 
 def test_prompt_tokens_use_the_server_tokenizer_when_available():
     """Prompt counting uses vLLM's tokenizer without adding a model special token."""
-    response = Mock()
-    response.json.return_value = {"count": 3}
-    with patch("loop.backend.openai.httpx.post", return_value=response) as post:
+    sdk = Mock()
+    sdk.get.return_value = httpx.Response(200, json={})
+    sdk.post.return_value = {"count": 3}
+    with patch("loop.backend.openai.OpenAI", return_value=sdk):
         backend = OpenAIBackend(
             default_model="model", base_url="http://localhost:8000/v1", api_key="key"
         )
         assert backend.count_tokens("Hi", model="active") == 3
 
-    post.assert_called_once_with(
+    sdk.post.assert_called_once_with(
         "http://localhost:8000/tokenize",
-        json={"model": "active", "prompt": "Hi", "add_special_tokens": False},
-        headers={"Authorization": "Bearer key"},
-        timeout=2.0,
+        body={"model": "active", "prompt": "Hi", "add_special_tokens": False},
+        cast_to=object,
+        options={"timeout": 2.0, "max_retries": 0},
     )
-    response.raise_for_status.assert_called_once_with()
 
 
 def test_prompt_tokenizer_preserves_a_nonstandard_api_base_path():
-    """Tokenizer requests only remove the conventional trailing v1 path."""
-    response = Mock()
-    response.json.return_value = {"count": 1}
-    with patch("loop.backend.openai.httpx.post", return_value=response) as post:
+    """Tokenizer requests preserve the configured service mount."""
+    sdk = Mock()
+    sdk.get.return_value = httpx.Response(200, json={})
+    sdk.post.return_value = {"count": 1}
+    with patch("loop.backend.openai.OpenAI", return_value=sdk):
         assert (
             OpenAIBackend(base_url="https://example.test/api", default_model="model").count_tokens(
                 "x"
@@ -1993,7 +3023,7 @@ def test_prompt_tokenizer_preserves_a_nonstandard_api_base_path():
             == 1
         )
 
-    assert post.call_args.args[0] == "https://example.test/api/tokenize"
+    assert sdk.post.call_args.args[0] == "https://example.test/api/tokenize"
 
 
 def test_prompt_tokenizers_are_unavailable_without_a_base_url():
@@ -2011,27 +3041,27 @@ def test_async_model_metadata_and_tokenizer_use_the_selected_model():
     sdk.models.list.return_value = AsyncModelPage(
         [SimpleNamespace(id="active", model_extra={"max_model_len": 65536})]
     )
-    response = Mock()
-    response.json.return_value = {"count": 4}
-    http = AsyncMock()
-    http.__aenter__.return_value.post = AsyncMock(return_value=response)
+    sdk.post = AsyncMock(return_value={"count": 4})
     client = OpenAIBackend(
         default_model="default", base_url="http://localhost:8000/v1", api_key="key"
     )
 
-    with (
-        patch("loop.backend.openai.AsyncOpenAI", return_value=sdk),
-        patch("loop.backend.openai.httpx.AsyncClient", return_value=http),
-    ):
-        assert asyncio.run(client.get_context_window_async("active")) == 65536
-        assert asyncio.run(client.get_context_window_async("active")) == 65536
-        assert asyncio.run(client.count_tokens_async("Hi", model="active")) == 4
+    async def verify():
+        """Use metadata and the tokenizer on the same owning event loop."""
+        assert await client.get_context_window_async("active") == 65536
+        assert await client.get_context_window_async("active") == 65536
+        assert await client.count_tokens_async("Hi", model="active") == 4
+        await client.close_async()
 
-    http.__aenter__.return_value.post.assert_awaited_once_with(
+    sdk.close = AsyncMock()
+    with patch("loop.backend.openai.AsyncOpenAI", return_value=sdk):
+        asyncio.run(verify())
+
+    sdk.post.assert_awaited_once_with(
         "http://localhost:8000/tokenize",
-        json={"model": "active", "prompt": "Hi", "add_special_tokens": False},
-        headers={"Authorization": "Bearer key"},
-        timeout=2.0,
+        body={"model": "active", "prompt": "Hi", "add_special_tokens": False},
+        cast_to=object,
+        options={"timeout": 2.0, "max_retries": 0},
     )
     sdk.models.list.assert_called_once_with(timeout=2.0)
 
@@ -2041,35 +3071,41 @@ def test_async_usage_helpers_gracefully_handle_configuration_and_failures():
     assert asyncio.run(OpenAIBackend(context_window=4096).get_context_window_async()) == 4096
 
     sdk = Mock()
+    sdk.get = AsyncMock(
+        side_effect=APIConnectionError(request=httpx.Request("GET", "https://example.test/api"))
+    )
     sdk.models.list.return_value = AsyncModelPage(
         error=APIConnectionError(request=httpx.Request("GET", "https://example.test/v1/models"))
     )
-    response = Mock()
-    response.raise_for_status.side_effect = httpx.HTTPError("unavailable")
-    http = AsyncMock()
-    http.__aenter__.return_value.post = AsyncMock(return_value=response)
+    sdk.post = AsyncMock(
+        side_effect=APIConnectionError(
+            request=httpx.Request("POST", "https://example.test/api/tokenize")
+        )
+    )
     client = OpenAIBackend(
         default_model="default", base_url="https://example.test/api", api_key="key"
     )
 
-    with (
-        patch("loop.backend.openai.AsyncOpenAI", return_value=sdk),
-        patch("loop.backend.openai.httpx.AsyncClient", return_value=http),
-    ):
-        assert asyncio.run(client.get_context_window_async()) is None
-        assert asyncio.run(client.count_tokens_async("Hi")) is None
+    async def verify():
+        """Keep optional lookup failures on the same async client boundary."""
+        assert await client.get_context_window_async() is None
+        assert await client.count_tokens_async("Hi") is None
+        await client.close_async()
 
-    assert http.__aenter__.return_value.post.await_args.args[0] == (
-        "https://example.test/api/tokenize"
-    )
+    sdk.close = AsyncMock()
+    with patch("loop.backend.openai.AsyncOpenAI", return_value=sdk):
+        asyncio.run(verify())
+
+    assert sdk.post.await_args.args[0] == "https://example.test/api/tokenize"
 
 
 @pytest.mark.parametrize("payload", [{}, {"count": "invalid"}])
 def test_prompt_counting_gracefully_handles_unavailable_counts(payload):
     """Unsupported and malformed tokenizer responses leave prompt usage unknown."""
-    response = Mock()
-    response.json.return_value = payload
-    with patch("loop.backend.openai.httpx.post", return_value=response):
+    sdk = Mock()
+    sdk.get.return_value = httpx.Response(200, json={})
+    sdk.post.return_value = payload
+    with patch("loop.backend.openai.OpenAI", return_value=sdk):
         assert (
             OpenAIBackend(default_model="default", base_url="https://example.test/v1").count_tokens(
                 "Hi"
@@ -2105,7 +3141,6 @@ def test_sync_response_forwards_schema_streaming_and_model_selection():
         input="hello",
         instructions="Follow the project rules.",
         stream=True,
-        stream_options={"include_usage": True},
         extra_body={
             "repetition_detection": {
                 "min_pattern_size": 1024,
@@ -2182,7 +3217,7 @@ def test_weak_and_builtin_credentials_do_not_change_ordinary_model_text(api_key,
 
 def test_native_text_attachment_is_redacted_before_encoding_with_canonical_metadata():
     """Text attachment redaction preserves its immutable source artifact manifest."""
-    secret = "fixture-secret-value"
+    secret = "fixture-registered-key-value"
     content = f"before {secret} after"
     reference = ContextReference(
         kind="file",
@@ -2627,7 +3662,6 @@ def test_async_response_uses_default_model():
         model="default",
         input=[{"role": "user", "content": "hi"}],
         stream=False,
-        stream_options={"include_usage": True},
         extra_body={
             "repetition_detection": {
                 "min_pattern_size": 1024,
@@ -3508,31 +4542,33 @@ def test_portable_text_file_context_escapes_payload_boundaries():
             "diagram.png",
             "https://compatible.test/v1",
             {
-                "type": "image_url",
-                "image_url": {"url": "data:image/png;base64,AHBheWxvYWQ="},
+                "type": "input_image",
+                "image_url": "data:image/png;base64,AHBheWxvYWQ=",
             },
         ),
         (
             "recording.mp3",
             "https://compatible.test/v1",
             {
-                "type": "audio_url",
-                "audio_url": {"url": "data:audio/mpeg;base64,AHBheWxvYWQ="},
+                "type": "input_audio",
+                "input_audio": {"data": "AHBheWxvYWQ=", "format": "mp3"},
             },
         ),
         (
             "demo.mp4",
             "https://compatible.test/v1",
             {
-                "type": "video_url",
-                "video_url": {"url": "data:video/mp4;base64,AHBheWxvYWQ="},
+                "type": "input_video",
+                "video_url": "data:video/mp4;base64,AHBheWxvYWQ=",
             },
         ),
     ],
 )
 def test_file_context_preserves_compatible_media_parts(path, base_url, expected):
-    """Official requests use Responses parts without changing custom-backend wire formats."""
+    """Responses attachments use each media type's Responses wire representation."""
     sdk = Mock()
+    sdk.get.return_value = httpx.Response(200, json={})
+    sdk.models.list.return_value = []
     sdk.responses.create.return_value = sdk_response(
         output=[], output_text="", usage=None, model="model"
     )
@@ -3608,6 +4644,8 @@ def test_user_context_rejects_a_payload_range_beyond_its_declared_prefix():
 def test_custom_endpoint_preserves_unknown_binary_files_as_native_inputs():
     """Binary files without a multimodal part retain their exact bytes as input files."""
     sdk = Mock()
+    sdk.get.return_value = httpx.Response(200, json={})
+    sdk.models.list.return_value = []
     sdk.responses.create.return_value = sdk_response(
         output=[], output_text="", usage=None, model="model"
     )
@@ -5012,30 +6050,30 @@ def test_native_sql_secrets_are_irreversible_in_model_output(asynchronous):
 def test_remote_tokenization_uses_the_same_secret_policy(asynchronous):
     """Remote counting receives prepared text and no secret mapping or transport credential body."""
     backend = OpenAIBackend(
-        default_model="model", base_url="https://provider.test/v1", api_key="fixture-secret-value"
+        default_model="model",
+        base_url="https://provider.test/v1",
+        api_key="fixture-registered-key-value",
     )
-    response = Mock()
-    response.json.return_value = {"count": 3}
+    client = Mock()
     if asynchronous:
-        client = Mock()
-        client.post = AsyncMock(return_value=response)
-        context = AsyncMock()
-        context.__aenter__.return_value = client
-        with patch("loop.backend.openai.httpx.AsyncClient", return_value=context):
-            assert asyncio.run(backend.count_tokens_async("fixture-secret-value")) == 3
-        sent = client.post.call_args.kwargs["json"]
+        client.get = AsyncMock(return_value=httpx.Response(200, json={}))
+        client.post = AsyncMock(return_value={"count": 3})
+        with patch("loop.backend.openai.AsyncOpenAI", return_value=client):
+            assert asyncio.run(backend.count_tokens_async("fixture-registered-key-value")) == 3
     else:
-        with patch("loop.backend.openai.httpx.post", return_value=response) as post:
-            assert backend.count_tokens("fixture-secret-value") == 3
-        sent = post.call_args.kwargs["json"]
-    assert "fixture-secret-value" not in str(sent)
+        client.get.return_value = httpx.Response(200, json={})
+        client.post.return_value = {"count": 3}
+        with patch("loop.backend.openai.OpenAI", return_value=client):
+            assert backend.count_tokens("fixture-registered-key-value") == 3
+    sent = client.post.call_args.kwargs["body"]
+    assert "fixture-registered-key-value" not in str(sent)
     assert sent["prompt"] == "<redacted:secret>"
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_streamed_secret_markers_remain_irreversible(asynchronous):
     """The rendered stream and final answer never expand a model-selected secret marker."""
-    backend = OpenAIBackend(default_model="model", api_key="fixture-secret-value")
+    backend = OpenAIBackend(default_model="model", api_key="fixture-registered-key-value")
     sdk = Mock()
 
     def stream(**request):
@@ -5068,10 +6106,12 @@ def test_streamed_secret_markers_remain_irreversible(asynchronous):
     ):
         events = (
             asyncio.run(
-                collect_events(backend.get_response_async("fixture-secret-value", stream=True))
+                collect_events(
+                    backend.get_response_async("fixture-registered-key-value", stream=True)
+                )
             )
             if asynchronous
-            else list(backend.get_response("fixture-secret-value", stream=True))
+            else list(backend.get_response("fixture-registered-key-value", stream=True))
         )
     assert (
         "".join(event.text for event in events if isinstance(event, AnswerDelta))
@@ -5083,7 +6123,7 @@ def test_streamed_secret_markers_remain_irreversible(asynchronous):
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_structured_secret_stream_keeps_irreversible_marker(asynchronous):
     """Structured output validation receives the irreversible model-visible marker."""
-    secret = 'fixture-secret-"quoted\\value'
+    secret = 'fixture-registered-key-"quoted\\value'
     backend = OpenAIBackend(default_model="model", api_key=secret)
     sdk = Mock()
 
@@ -5126,7 +6166,7 @@ def test_structured_secret_stream_keeps_irreversible_marker(asynchronous):
 
 def test_protocol_and_schema_identifiers_survive_content_redaction():
     """Schema identifiers stay intact while annotations and instance values are protected."""
-    secret = "fixture-secret-value"
+    secret = "fixture-registered-key-value"
     schema = {
         "type": "object",
         "properties": {
@@ -5362,6 +6402,9 @@ def test_count_generation_uses_available_provider_capability(asynchronous, endpo
     def handle(request):
         """Expose only the counting capability under test at the actual SDK wire boundary."""
         nonlocal attachment_text
+        if request.url.path == "/openapi.json":
+            assert request.method == "GET" and not request.content
+            return httpx.Response(404)
         path = request.url.path
         paths.append(path)
         body = json.loads(request.content)

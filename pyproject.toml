@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "loop"
 version = "0.0.1"
-description = "An experimental agentic loop for OpenAI-compatible Responses API servers"
+description = "An experimental agentic loop for OpenAI-compatible servers"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

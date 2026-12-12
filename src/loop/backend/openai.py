@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import aclosing, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from inspect import isawaitable
@@ -109,6 +110,8 @@ from ..utils import (
     validate_term,
 )
 from .backend import Backend, GenerationHyperparameters
+from .capabilities import EndpointCapabilities, read_capabilities
+from .chat import ChatDecoder, ChatReply
 from .errors import (
     BackendAuthenticationError,
     BackendBadRequestError,
@@ -128,14 +131,39 @@ from .errors import (
 from .utils import project_context
 
 _ReasoningChannel = Literal["content", "summary"]
+type _StructuredRequest = tuple[str, bool, frozenset[str]]
 
 
 _GPT_VERSION = re.compile(r"gpt-([0-9]+)(?:\.([0-9]+))?(?:-|$)")
 _INVALID_JSON = (json.JSONDecodeError, UnicodeDecodeError, RecursionError)
 _TOKEN_COUNT_OPTIONS = {"timeout": 2.0, "max_retries": 0}
 _METADATA_MAX_BYTES = 2 * 1024 * 1024
+_ROUTE_ERROR_BYTES = 8192
+_RESPONSES_ROUTE_REJECTION = re.compile(
+    r"Unexpected endpoint or method\. \(POST /(?:[^ ()]+/)?responses\)",
+)
+_REJECTED_PARAMETER = (
+    "unsupported",
+    "not supported",
+    "unknown parameter",
+    "unrecognized parameter",
+    "does not support",
+    "not allowed",
+    "cannot be set with",
+    "extra inputs are not permitted",
+)
+_CHAT_REPLAY_ITEMS = frozenset({"message", "reasoning", "function_call", "function_call_output"})
 _MODEL_METADATA_OPERATIONS = ("api/v1/models", "props", "api/ps")
+_UNKNOWN_CAPABILITIES = EndpointCapabilities()
 _CAPABILITY_CACHE_SECONDS = 60.0
+
+
+@dataclass(slots=True)
+class _GenerationRoute:
+    """Track the wire and the original rejection during a single generation."""
+
+    chat: bool
+    schema_error: APIStatusError | None = None
 
 
 class OpenAIBackend(Backend):
@@ -148,7 +176,7 @@ class OpenAIBackend(Backend):
         default_model (str | None): Model identifier used when a request does not specify one.
         base_url (str | None): Base URL of the OpenAI-compatible backend.
         api_key (str | None): API key used privately by the backend client.
-        context_window (int | None): Optional upper bound for the discovered deployed capacity.
+        context_window (int | None): Optional ceiling on the discovered deployed context limit.
         file_input_mode (FileInputMode | None): How referenced text files cross the
             API boundary. ``"text"`` is portable across OpenAI-compatible servers; ``"native"``
             uses OpenAI ``input_file`` parts. Defaults to ``"text"`` when ``base_url`` is set and
@@ -185,14 +213,12 @@ class OpenAIBackend(Backend):
     _async_client_loop: asyncio.AbstractEventLoop | None
     _configured_context_window: int | None
     _context_windows: dict[str, tuple[float, int | None]]
-    _model_metadata_contracts: dict[str, str]
-    _unavailable_metadata: dict[str, float]
     _file_input_mode: FileInputMode
     _file_projection: ContextVar[FileInputMode | None]
     _state_namespace: str | None
     _structured_output_mode: StructuredOutputMode
     _structured_output_max_retries: int
-    _prompt_structured_models: set[str]
+    _prompt_structured_requests: set[_StructuredRequest]
     _max_retries: int
     _request_timeout_seconds: float
     _max_generation_seconds: float | None
@@ -205,16 +231,25 @@ class OpenAIBackend(Backend):
     _repetition_min_count: int
     _hyperparameter_policy: HyperparameterPolicy
     _retention_policy: RetentionPolicy
-    _unsupported_hyperparameters: dict[str, set[str]]
-    _unsupported_extensions: dict[str, set[str]]
-    _unavailable_count_routes: set[str]
+    _unsupported_hyperparameters: dict[tuple[str, bool | None], set[str]]
+    _unsupported_extensions: dict[tuple[str, bool], set[str]]
+    _unavailable_count_routes: dict[tuple[str, str], float]
     _declared_hyperparameters: dict[str, frozenset[str]]
     _hyperparameter_discovery_attempted: set[str]
+    _model_metadata_contracts: dict[str, str]
+    _unavailable_metadata: dict[str, float]
+    _endpoint_capabilities: EndpointCapabilities
+    _endpoint_capabilities_expire: float
+    _chat_only: set[str]
+    _unavailable_chat: dict[str, float]
+    _chat_schema: set[tuple[str, bool]]
+    _chat_completion_limit: set[str]
+    _chat_without_usage: set[str]
     _schema_annotation_keys = frozenset(
-        {"description", "title", "$comment", "default", "const", "enum", "examples"}
+        {"description", "title", "$comment", "default", "const", "enum", "examples"},
     )
     _schema_named_subschema_keys = frozenset(
-        {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+        {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"},
     )
     _model_input_policy: ModelInputPolicy
 
@@ -242,11 +277,7 @@ class OpenAIBackend(Backend):
         retention_policy: RetentionPolicy | None = None,
     ) -> None:
         base_url = base_url or os.environ.get("OPENAI_BASE_URL")
-        super().__init__(
-            base_url=base_url,
-            default_model=default_model,
-            api_key=api_key,
-        )
+        super().__init__(base_url=base_url, default_model=default_model, api_key=api_key)
         self._client = None
         self._async_client = None
         self._async_client_loop = None
@@ -256,11 +287,9 @@ class OpenAIBackend(Backend):
         namespace = (os.environ.get("OPENAI_ORG_ID"), os.environ.get("OPENAI_PROJECT_ID"))
         self._state_namespace = sha256_digest(json.dumps(namespace)) if any(namespace) else None
         self._context_windows = {}
-        self._model_metadata_contracts = {}
-        self._unavailable_metadata = {}
         self._structured_output_mode = structured_output_mode
         self._structured_output_max_retries = structured_output_max_retries
-        self._prompt_structured_models = set()
+        self._prompt_structured_requests = set()
         self._max_retries = max_retries
         self._request_timeout_seconds = request_timeout_seconds
         self._max_generation_seconds = max_generation_seconds
@@ -277,9 +306,18 @@ class OpenAIBackend(Backend):
         self._retention_policy = retention_policy
         self._unsupported_hyperparameters = {}
         self._unsupported_extensions = {}
-        self._unavailable_count_routes = set()
+        self._unavailable_count_routes = {}
         self._declared_hyperparameters = {}
         self._hyperparameter_discovery_attempted = set()
+        self._model_metadata_contracts = {}
+        self._unavailable_metadata = {}
+        self._endpoint_capabilities = _UNKNOWN_CAPABILITIES
+        self._endpoint_capabilities_expire = 0.0
+        self._chat_only = set()
+        self._unavailable_chat = {}
+        self._chat_schema = set()
+        self._chat_completion_limit = set()
+        self._chat_without_usage = set()
         registered_secrets = (api_key,) if api_key and api_key != constants.DEFAULT_API_KEY else ()
         self._model_input_policy = ModelInputPolicy(
             registered_secrets,
@@ -396,6 +434,7 @@ class OpenAIBackend(Backend):
         return all(
             isinstance(item, Message)
             or self._allows_native_checkpoint(prefix)
+            and model not in self._chat_only
             and self._can_replay_item(item, model)
             for item in items
         )
@@ -417,7 +456,7 @@ class OpenAIBackend(Backend):
         kind = data.get("type")
         if kind == "compaction":
             return isinstance(data.get("encrypted_content"), str) and bool(
-                data["encrypted_content"]
+                data["encrypted_content"],
             )
         if kind == "message":
             content = data.get("content")
@@ -485,18 +524,39 @@ class OpenAIBackend(Backend):
         Returns:
             int | None: Provider input count, or None if unavailable.
         """
+        self._discover_capabilities()
         for path, body, field in self._count_requests(
-            items, instructions, tools, model, hyperparameters
+            items,
+            instructions,
+            tools,
+            model,
+            hyperparameters,
         ):
             try:
-                response = self._get_client().post(
+                client = self._get_client()
+                self._trace_request(body)
+                response = client.post(
                     path,
                     body=body,
                     cast_to=object,
                     options=_TOKEN_COUNT_OPTIONS,
                 )
+                if field == "prompt":
+                    tokenization = self._rendered_tokenization(response, model)
+                    if tokenization is None:
+                        continue
+                    path, body, field = tokenization
+                    self._trace_request(body)
+                    response = client.post(
+                        path,
+                        body=body,
+                        cast_to=object,
+                        options=_TOKEN_COUNT_OPTIONS,
+                    )
             except OpenAIError as error:
-                self._record_count_unavailable(path, error)
+                self._record_count_unavailable(model, path, error)
+                continue
+            except _INVALID_JSON:
                 continue
             count = self._count_result(response, field)
             if count is not None:
@@ -524,18 +584,39 @@ class OpenAIBackend(Backend):
         Returns:
             int | None: Provider input count, or None if unavailable.
         """
+        await self._discover_capabilities_async()
         for path, body, field in self._count_requests(
-            items, instructions, tools, model, hyperparameters
+            items,
+            instructions,
+            tools,
+            model,
+            hyperparameters,
         ):
             try:
-                response = await self._get_async_client().post(
+                client = self._get_async_client()
+                self._trace_request(body)
+                response = await client.post(
                     path,
                     body=body,
                     cast_to=object,
                     options=_TOKEN_COUNT_OPTIONS,
                 )
+                if field == "prompt":
+                    tokenization = self._rendered_tokenization(response, model)
+                    if tokenization is None:
+                        continue
+                    path, body, field = tokenization
+                    self._trace_request(body)
+                    response = await client.post(
+                        path,
+                        body=body,
+                        cast_to=object,
+                        options=_TOKEN_COUNT_OPTIONS,
+                    )
             except OpenAIError as error:
-                self._record_count_unavailable(path, error)
+                self._record_count_unavailable(model, path, error)
+                continue
+            except _INVALID_JSON:
                 continue
             count = self._count_result(response, field)
             if count is not None:
@@ -552,40 +633,111 @@ class OpenAIBackend(Backend):
     ) -> Iterator[tuple[str, dict, str]]:
         """Try non-inference endpoints that can measure the prepared generation input."""
         base = self.base_url
-        routes = {}
-        if base is None or self._retention_policy != "required_false":
-            routes["/responses/input_tokens"] = "input_tokens"
-        if base is not None:
-            routes["/responses/render"] = "token_ids"
-            routes[f"{base.rstrip('/').removesuffix('/v1')}/tokenize"] = "count"
-        paths = {
-            path: field
-            for path, field in routes.items()
-            if path not in self._unavailable_count_routes
-        }
-        if not paths:
+        serialized, portable = self._generation_input(items, model)
+        chat = portable and self._prefers_chat({"input": serialized}, model)
+        if chat and not self._chat_retention_allowed():
             return
         controls = self._hyperparameter_request_parameters(model, hyperparameters)
+        for parameter in self._unsupported_hyperparameters.get((model, chat), ()):
+            controls.pop(parameter, None)
         request = self._prepared_request(
+            trace=False,
             model=model,
-            input=self._serialize_input(items, model),
+            input=serialized,
             tools=self._serialize_tools(tools),
             **({"instructions": instructions} if instructions else {}),
             **({"reasoning": controls["reasoning"]} if "reasoning" in controls else {}),
         )
-        for path, field in paths.items():
-            if field == "count":
-                if tokenizer := self._tokenizer_projection(request):
-                    yield path, tokenizer, field
-                continue
-            body = {**request, "store": False} if field == "token_ids" else request
-            yield path, body, field
+        if chat:
+            path = "/chat/completions/input_tokens"
+            if self._can_count(model, path) and (
+                self._chat_messages(request, "reasoning_content", media=True) is not None
+            ):
+                counting = self._retention_request({**request, "stream": False})
+                yield path, self._chat_request(counting), "input_tokens"
+        else:
+            path = "/responses/input_tokens"
+            if (base is None or self._retention_policy != "required_false") and self._can_count(
+                model,
+                path,
+            ):
+                yield path, request, "input_tokens"
+            path = "/responses/render"
+            if base is not None and self._can_count(model, path):
+                yield path, {**request, "store": False}, "token_ids"
+        if base is None or not portable:
+            return
+        if tokenizer := self._tokenizer_projection(request):
+            tool_prompt = bool(tools) or any(
+                item["role"] == "tool" or item.get("tool_calls") for item in tokenizer["messages"]
+            )
+            if (
+                self._endpoint_capabilities.template
+                or self._model_metadata_contracts.get(model) == "props"
+            ):
+                path = self._native_url("apply-template")
+                # Responses can normalize tool schemas differently from the Chat renderer.
+                if (
+                    (chat or not tool_prompt)
+                    and self._can_count(model, path)
+                    and self._can_count(model, self._native_url("tokenize"))
+                ):
+                    yield path, self._chat_request({**request, "stream": False}), "prompt"
+            elif self._endpoint_capabilities.tokenizer_tools is not False or not tool_prompt:
+                path = self._native_url("tokenize")
+                if self._can_count(model, path):
+                    yield path, tokenizer, "count"
 
-    @staticmethod
-    def _tokenizer_projection(request: dict) -> dict | None:
+    def _rendered_tokenization(self, data: object, model: str) -> tuple[str, dict, str] | None:
+        """Tokenize a provider-rendered prompt only if it passes the input policy unchanged."""
+        prompt = data.get("prompt") if isinstance(data, dict) else None
+        path = self._native_url("tokenize")
+        if not isinstance(prompt, str) or not self._can_count(model, path):
+            return None
+        if self._model_input_policy.apply(prompt) != prompt:
+            return None
+        return (
+            path,
+            {"model": model, "content": prompt, "add_special": False, "parse_special": True},
+            "tokens",
+        )
+
+    def _tokenizer_projection(self, request: dict) -> dict | None:
         """Project ordinary Responses messages and tool rounds for chat tokenization."""
+        reasoning = self._endpoint_capabilities.chat.reasoning_field or "reasoning"
+        messages = self._chat_messages(request, reasoning, media=False)
+        if messages is None:
+            return None
+        return {
+            "model": request["model"],
+            "messages": messages,
+            "tools": self._chat_tools(request["tools"]),
+            "add_generation_prompt": True,
+            **(
+                {"chat_template_kwargs": {"enable_thinking": False}}
+                if request.get("reasoning", {}).get("effort") == "none"
+                else {}
+            ),
+        }
+
+    @classmethod
+    def _chat_messages(
+        cls,
+        request: dict,
+        reasoning_field: str,
+        *,
+        media: bool,
+    ) -> list[dict] | None:
+        """Project prepared items into Chat roles, grouping consecutive assistant items."""
         items = request["input"]
-        if items and items[-1].get("status") in ("in_progress", "incomplete"):
+        if isinstance(items, str):
+            items = [{"role": "user", "content": items}]
+        if any(
+            item.get("status") in ("in_progress", "incomplete")
+            or item.get("type", "message") not in _CHAT_REPLAY_ITEMS
+            or item.get("encrypted_content")
+            for item in items
+        ):
             return None
         messages = (
             [{"role": "system", "content": request["instructions"]}]
@@ -604,60 +756,76 @@ class OpenAIBackend(Backend):
                         "type": "function",
                         "id": item["call_id"],
                         "function": {"name": item["name"], "arguments": item["arguments"]},
-                    }
+                    },
                 )
                 continue
             if kind == "function_call_output":
                 messages.append(
-                    {"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]}
+                    {"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]},
                 )
                 continue
-            if kind == "reasoning" and not item.get("encrypted_content"):
+            if kind == "reasoning":
                 parts = item["content"] or item["summary"]
-                role, field, value = "assistant", "reasoning", parts[0]["text"] if parts else ""
-            elif (
-                kind == "message"
-                and item.get("role") in ("user", "assistant")
-                and isinstance(item.get("content"), (str, list))
-            ):
+                role, field, value = (
+                    "assistant",
+                    reasoning_field,
+                    "".join(part["text"] for part in parts),
+                )
+            else:
                 role, field, value = item["role"], "content", item["content"]
                 if isinstance(value, list):
-                    if any(
-                        part.get("type") != "input_text" or not isinstance(part.get("text"), str)
-                        for part in value
-                    ):
+                    parts = [cls._chat_part(part, media) for part in value]
+                    if None in parts:
                         return None
-                    value = [{"type": "text", "text": part["text"]} for part in value]
-            else:
-                return None
+                    value = parts
             if role == "assistant" and assistant is not None and field not in assistant:
                 assistant[field] = value
             else:
                 messages.append({"role": role, field: value})
-        return {
-            "model": request["model"],
-            "messages": messages,
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {key: value for key, value in tool.items() if key != "type"},
-                }
-                for tool in request["tools"]
-            ],
-            "add_generation_prompt": True,
-            **(
-                {"chat_template_kwargs": {"enable_thinking": False}}
-                if request.get("reasoning", {}).get("effort") == "none"
-                else {}
-            ),
-        }
+        return messages
 
-    def _record_count_unavailable(self, path: str, error: OpenAIError) -> None:
-        """Skip confirmed unsupported or unavailable counting endpoints for this client."""
+    @staticmethod
+    def _chat_part(part: dict, media: bool) -> dict | None:
+        """Translate a prepared text or media part without losing its payload."""
+        kind = part.get("type")
+        if kind in ("input_text", "output_text") and isinstance(part.get("text"), str):
+            return {"type": "text", "text": part["text"]}
+        if media and kind == "input_image":
+            return {"type": "image_url", "image_url": {"url": part["image_url"]}}
+        if media and kind == "input_video":
+            return {"type": "video_url", "video_url": {"url": part["video_url"]}}
+        if media and kind == "input_audio":
+            return part
+        if media and kind == "input_file":
+            return {
+                "type": "file",
+                "file": {key: value for key, value in part.items() if key != "type"},
+            }
+        return None
+
+    @staticmethod
+    def _chat_tools(definitions: list[dict]) -> list[dict]:
+        """Nest a prepared function declaration under the Chat function field."""
+        return [
+            {
+                "type": "function",
+                "function": {key: value for key, value in tool.items() if key != "type"},
+            }
+            for tool in definitions
+        ]
+
+    def _can_count(self, model: str, path: str) -> bool:
+        """Check whether a previous failure still makes this count route unavailable."""
+        return self._unavailable_count_routes.get((model, path), 0) <= monotonic()
+
+    def _record_count_unavailable(self, model: str, path: str, error: OpenAIError) -> None:
+        """Temporarily skip unavailable counting operations for the selected model."""
         if isinstance(error, APIStatusError) and (
-            error.status_code == 403 or self._missing_endpoint(error)
+            error.status_code == 403
+            or (error.status_code == 404 and error.code == "not_found")
+            or self._missing_endpoint(error)
         ):
-            self._unavailable_count_routes.add(path)
+            self._unavailable_count_routes[(model, path)] = monotonic() + _CAPABILITY_CACHE_SECONDS
 
     @staticmethod
     def _count_result(response: object, field: str) -> int | None:
@@ -665,7 +833,7 @@ class OpenAIBackend(Backend):
         if not isinstance(response, dict):
             return None
         value = response.get(field)
-        if field == "token_ids":
+        if field in ("token_ids", "tokens"):
             return len(value) if isinstance(value, list) else None
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             return value
@@ -675,11 +843,7 @@ class OpenAIBackend(Backend):
         """Validate the backend attributes after initialization."""
         if self._configured_context_window is not None and self._configured_context_window <= 0:
             raise ValueError("Context window must be a positive integer.")
-        validate_term(
-            self._file_input_mode,
-            (None, "text", "native"),
-            "File input mode must be",
-        )
+        validate_term(self._file_input_mode, (None, "text", "native"), "File input mode must be")
         validate_term(
             self._structured_output_mode,
             ("auto", "native", "prompt"),
@@ -834,7 +998,7 @@ class OpenAIBackend(Backend):
         if self._async_client is not None:
             if self._async_client_loop is not asyncio.get_running_loop():
                 raise RuntimeError(
-                    "OpenAIBackend async client must be closed on its owning event loop."
+                    "OpenAIBackend async client must be closed on its owning event loop.",
                 )
             try:
                 await self._async_client.close()
@@ -852,7 +1016,7 @@ class OpenAIBackend(Backend):
                 else:
                     first_error.add_note(
                         f"Closing the synchronous SDK client also failed with "
-                        f"{type(error).__name__}: {error}"
+                        f"{type(error).__name__}: {error}",
                     )
             else:
                 self._client = None
@@ -860,7 +1024,8 @@ class OpenAIBackend(Backend):
             raise first_error
 
     @classmethod
-    def _translated_error(cls, error: OpenAIError, operation: str) -> BackendError:  # pylint: disable=too-many-branches
+    # pylint: disable-next=too-many-branches
+    def _translated_error(cls, error: OpenAIError, operation: str) -> BackendError:
         """Translate an OpenAI SDK failure into the backend error contract."""
         status_code = getattr(error, "status_code", None)
         response = getattr(error, "response", None)
@@ -921,14 +1086,18 @@ class OpenAIBackend(Backend):
             retry_at = retry_at.replace(tzinfo=UTC)
         return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
-    def _prepared_request(self, **values: object) -> dict[str, object]:
+    def _prepared_request(
+        self,
+        *,
+        chat: bool = False,
+        trace: bool = True,
+        **values: object,
+    ) -> dict[str, object]:
         """Return and trace the exact policy-prepared provider request."""
         prepared = deepcopy(values)
-        for key in ("instructions", "prompt"):
-            if key in prepared:
-                prepared[key] = self._model_input_policy.apply(prepared[key])
-        if "input" in prepared:
-            prepared["input"] = self._prepared_input(prepared["input"])
+        if "instructions" in prepared:
+            prepared["instructions"] = self._model_input_policy.apply(prepared["instructions"])
+        prepared["input"] = self._prepared_input(prepared["input"])
         if "tools" in prepared:
             prepared["tools"] = [
                 {
@@ -952,6 +1121,15 @@ class OpenAIBackend(Backend):
                     ),
                 },
             }
+        if chat:
+            prepared = self._chat_request(prepared)
+        if trace:
+            self._trace_request(prepared)
+        return prepared
+
+    @staticmethod
+    def _trace_request(prepared: dict) -> None:
+        """Record the policy-prepared payload without transport credentials."""
         telemetry_trace_event(
             "gen_ai.request",
             payload=prepared,
@@ -959,7 +1137,39 @@ class OpenAIBackend(Backend):
             model=prepared.get("model"),
             stream=prepared.get("stream"),
         )
-        return prepared
+
+    def _chat_request(self, request: dict) -> dict:
+        """Encode a policy-prepared generation request for Chat Completions."""
+        model = request["model"]
+        reasoning_field = self._endpoint_capabilities.chat.reasoning_field or "reasoning_content"
+        messages = self._chat_messages(request, reasoning_field, media=True)
+        if messages is None:
+            raise BackendResponseError(
+                "The prepared model input requires the Responses API.",
+                provider="openai",
+                operation="prepare_context",
+            )
+        omitted = {"input", "instructions", "max_output_tokens", "reasoning", "text", "tools"}
+        result = {key: value for key, value in request.items() if key not in omitted}
+        result["messages"] = messages
+        if request["tools"]:
+            result["tools"] = self._chat_tools(request["tools"])
+        if request["stream"] and model not in self._chat_without_usage:
+            result["stream_options"] = {"include_usage": True}
+        if "max_output_tokens" in request:
+            limit = (
+                "max_completion_tokens" if model in self._chat_completion_limit else "max_tokens"
+            )
+            result[limit] = request["max_output_tokens"]
+        if "reasoning" in request:
+            result["reasoning_effort"] = request["reasoning"]["effort"]
+        if "text" in request:
+            format_spec = request["text"]["format"]
+            result["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {key: value for key, value in format_spec.items() if key != "type"},
+            }
+        return result
 
     def _prepared_schema(self, value: object) -> object:
         """Filter schema annotations and instance values while retaining structural identifiers."""
@@ -983,11 +1193,7 @@ class OpenAIBackend(Backend):
     def _report_model_input_redactions(counts: Mapping[str, int]) -> None:
         """Record content-free model-input redaction counts by detector."""
         for detector, count in counts.items():
-            telemetry_activity(
-                "gen_ai.input_redacted",
-                detector=detector,
-                count=count,
-            )
+            telemetry_activity("gen_ai.input_redacted", detector=detector, count=count)
 
     def _prepared_input(self, value: str | list[dict]) -> str | list[dict]:
         """Return a copied input with semantic fields filtered and protocol data unchanged."""
@@ -1006,7 +1212,7 @@ class OpenAIBackend(Backend):
                                 key: self._model_input_policy.apply(part[key])
                                 for key in ("text", "filename")
                                 if key in part
-                            }
+                            },
                         )
                 else:
                     item[field] = self._model_input_policy.apply(content)
@@ -1018,7 +1224,7 @@ class OpenAIBackend(Backend):
         hyperparameters: GenerationHyperparameters | None,
     ) -> dict[str, object]:
         """Return request hyperparameters supported by the selected model."""
-        unsupported = self._unsupported_hyperparameters.get(model, set())
+        unsupported = self._unsupported_hyperparameters.get((model, None), set())
         parameters = {}
         if (
             hyperparameters is not None
@@ -1068,7 +1274,7 @@ class OpenAIBackend(Backend):
         declared = self._declared_hyperparameters.get(model)
         if declared is None:
             return
-        unsupported = self._unsupported_hyperparameters.setdefault(model, set())
+        unsupported = self._unsupported_hyperparameters.setdefault((model, None), set())
         for parameter in requested:
             if parameter in declared or parameter in unsupported:
                 continue
@@ -1099,7 +1305,7 @@ class OpenAIBackend(Backend):
         declared = self._declared_hyperparameters.get(model)
         if declared is None:
             return
-        unsupported = self._unsupported_hyperparameters.setdefault(model, set())
+        unsupported = self._unsupported_hyperparameters.setdefault((model, None), set())
         for parameter in requested:
             if parameter in declared or parameter in unsupported:
                 continue
@@ -1112,45 +1318,275 @@ class OpenAIBackend(Backend):
                 discovery="metadata",
             )
 
-    def _create_response(self, request: dict[str, object], model: str) -> Any:
-        """Create a response, retrying only explicit unsupported-hyperparameter rejections."""
-        effective_request = self._retention_request(request)
+    def _create_response(self, request: dict, model: str, *, portable: bool = True) -> Any:
+        """Resolve and create a generation on the configured deployment."""
+        route = _GenerationRoute(chat=portable and self._prefers_chat(request, model))
+        client = self._get_client()
         while True:
+            effective = self._effective_generation_request(request, model, route.chat)
             try:
-                return self._get_client().responses.create(
-                    **self._prepared_request(**effective_request)
-                )
+                if route.chat:
+                    self._discover_capabilities()
+                self._check_chat_retention(route.chat)
+                prepared = self._prepared_request(chat=route.chat, **effective)
+                if route.chat:
+                    return self._chat_reply(
+                        client.chat.completions.create(**prepared),
+                        model,
+                        route,
+                        bool(request["tools"]),
+                    )
+                response = client.responses.create(**prepared)
+                raw = self._unexpected_stream(response)
+                if raw is not None:
+                    try:
+                        payload = next(raw.iter_bytes(chunk_size=_ROUTE_ERROR_BYTES), b"")
+                    finally:
+                        self._close_stream(response)
+                    response = self._check_unexpected_stream(payload)
+                if self._unhandled_route(response):
+                    self._use_chat_for_missing_responses(model, portable, route)
+                    continue
+                return response
             except APIStatusError as error:
-                self._raise_retention_error(error)
-                parameter = self._unsupported_hyperparameter(error, model, effective_request)
-                if parameter is None:
-                    parameter = self._unsupported_extension(error, model, effective_request)
-                if parameter is None:
+                if not self._recover_generation(error, model, portable, route, effective):
                     raise
-                if parameter in effective_request:
-                    effective_request.pop(parameter)
-                else:
-                    effective_request["extra_body"].pop(parameter)
 
-    async def _create_response_async(self, request: dict[str, object], model: str) -> Any:
-        """Asynchronously create a response with the synchronous fallback policy."""
-        effective_request = self._retention_request(request)
+    async def _create_response_async(
+        self,
+        request: dict,
+        model: str,
+        *,
+        portable: bool = True,
+    ) -> Any:
+        """Resolve and create a generation using the same asynchronous SDK client."""
+        route = _GenerationRoute(chat=portable and self._prefers_chat(request, model))
+        client = self._get_async_client()
         while True:
+            effective = self._effective_generation_request(request, model, route.chat)
             try:
-                return await self._get_async_client().responses.create(
-                    **self._prepared_request(**effective_request)
-                )
+                if route.chat:
+                    await self._discover_capabilities_async()
+                self._check_chat_retention(route.chat)
+                prepared = self._prepared_request(chat=route.chat, **effective)
+                if route.chat:
+                    response = await client.chat.completions.create(**prepared)
+                    return self._chat_reply(response, model, route, bool(request["tools"]))
+                response = await client.responses.create(**prepared)
+                raw = self._unexpected_stream(response)
+                if raw is not None:
+                    try:
+                        payload = await anext(raw.aiter_bytes(chunk_size=_ROUTE_ERROR_BYTES), b"")
+                    finally:
+                        await self._close_stream_async(response)
+                    response = self._check_unexpected_stream(payload)
+                if self._unhandled_route(response):
+                    self._use_chat_for_missing_responses(model, portable, route)
+                    continue
+                return response
             except APIStatusError as error:
-                self._raise_retention_error(error)
-                parameter = self._unsupported_hyperparameter(error, model, effective_request)
-                if parameter is None:
-                    parameter = self._unsupported_extension(error, model, effective_request)
-                if parameter is None:
+                if not self._recover_generation(error, model, portable, route, effective):
                     raise
-                if parameter in effective_request:
-                    effective_request.pop(parameter)
-                else:
-                    effective_request["extra_body"].pop(parameter)
+
+    def _effective_generation_request(self, request: dict, model: str, chat: bool) -> dict:
+        """Apply retention and omit controls rejected on an earlier attempt."""
+        effective = self._retention_request(request)
+        for parameter in self._unsupported_hyperparameters.get((model, chat), ()):
+            effective.pop(parameter, None)
+        effective.update(self._repetition_request(model, chat))
+        return effective
+
+    def _chat_reply(
+        self,
+        value: object,
+        model: str,
+        route: _GenerationRoute,
+        tools: bool,
+    ) -> ChatReply:
+        """Remember a native schema accepted through Chat after a Responses rejection."""
+        if route.schema_error is not None:
+            self._chat_schema.add((model, tools))
+        return ChatReply(value)
+
+    @staticmethod
+    def _unexpected_stream(value: object) -> httpx.Response | None:
+        """Recognize an HTTP JSON body returned in place of a Responses event stream."""
+        raw = getattr(value, "response", None)
+        if isinstance(raw, httpx.Response) and raw.headers.get("content-type", "").startswith(
+            "application/json",
+        ):
+            return raw
+        return None
+
+    @classmethod
+    def _check_unexpected_stream(cls, payload: bytes) -> dict:
+        """Accept only a bounded, explicit route rejection in place of an event stream."""
+        if len(payload) < _ROUTE_ERROR_BYTES:
+            try:
+                data = json.loads(payload)
+            except ValueError, UnicodeError:
+                data = None
+            if cls._unhandled_route(data):
+                return data
+        raise cls._invalid_terminal_error("expected an event stream")
+
+    @staticmethod
+    def _unhandled_route(value: object) -> bool:
+        """Recognize a compatible server's explicit unsupported-operation envelope."""
+        error = value.get("error") if isinstance(value, Mapping) else getattr(value, "error", None)
+        return isinstance(error, str) and _RESPONSES_ROUTE_REJECTION.fullmatch(error) is not None
+
+    @staticmethod
+    def _input_media(value: object) -> set[str]:
+        """Inspect projected request parts without reading or interpreting their payloads."""
+        return (
+            {
+                part.get("type")
+                for item in value
+                if isinstance(item, Mapping) and isinstance(item.get("content"), list)
+                for part in item["content"]
+                if isinstance(part, Mapping)
+                and part.get("type") in ("input_file", "input_audio", "input_video", "input_image")
+            }
+            if isinstance(value, list)
+            else set()
+        )
+
+    def _prefers_chat(self, request: dict, model: str) -> bool:
+        """Select Chat for verified deployment features whose Responses contract differs."""
+        if model in self._chat_only:
+            return True
+        media = self._input_media(request.get("input"))
+        if self._has_responses_only_media(media):
+            return False
+        if (
+            "text" in request
+            and self._chat_retention_allowed()
+            and self._chat_has_schema(model, bool(request["tools"]))
+        ):
+            return True
+        capabilities = self._endpoint_capabilities
+        # Images have a standard Responses representation even in untyped input lists.
+        extensions = media - {"input_image"}
+        return bool((capabilities.chat.media - capabilities.responses.media) & extensions)
+
+    def _has_responses_only_media(self, media: set[str] | frozenset[str]) -> bool:
+        """Check for requested media extensions advertised solely by Responses."""
+        capabilities = self._endpoint_capabilities
+        extensions = media - {"input_image"}
+        return bool((capabilities.responses.media - capabilities.chat.media) & extensions)
+
+    def _chat_has_schema(self, model: str, tools: bool) -> bool:
+        """Prefer the schema wire advertised or accepted for this request combination."""
+        if self._unavailable_chat.get(model, 0) > monotonic():
+            return False
+        capabilities = self._endpoint_capabilities
+        return (model, tools) in self._chat_schema or (
+            not capabilities.responses.json_schema
+            and (
+                capabilities.chat.json_schema
+                or self._model_metadata_contracts.get(model) == "api/v1/models"
+            )
+        )
+
+    def _check_chat_retention(self, chat: bool) -> None:
+        """Require a known Chat storage contract for a required no-storage policy."""
+        if chat and not self._chat_retention_allowed():
+            raise BackendBadRequestError(
+                "The configured retention policy requires a verified Chat storage contract.",
+                provider="openai",
+                operation="retention_policy",
+            )
+
+    def _chat_retention_allowed(self) -> bool:
+        """Return whether Chat can enforce the configured storage policy."""
+        return self._retention_policy != "required_false" or self._endpoint_capabilities.chat.store
+
+    def _can_try_chat(self, model: str, portable: bool) -> bool:
+        """Check whether the input can change wires and Chat has a possible route."""
+        return (
+            self.base_url is not None
+            and portable
+            and self._unavailable_chat.get(model, 0) <= monotonic()
+        )
+
+    def _use_chat_for_missing_responses(
+        self,
+        model: str,
+        portable: bool,
+        route: _GenerationRoute,
+    ) -> None:
+        """Remember a missing Responses route before trying the portable wire."""
+        if not self._can_try_chat(model, portable):
+            raise self._invalid_terminal_error("reported an unavailable Responses route")
+        self._chat_only.add(model)
+        route.chat = True
+
+    def _recover_generation(
+        self,
+        error: APIStatusError,
+        model: str,
+        portable: bool,
+        route: _GenerationRoute,
+        request: dict,
+    ) -> bool:
+        """Retry only a known route or field rejection before any generation output."""
+        missing = self._missing_endpoint(error)
+        if route.chat and missing:
+            self._unavailable_chat[model] = monotonic() + _CAPABILITY_CACHE_SECONDS
+            if route.schema_error is not None:
+                raise route.schema_error from error
+            if (
+                "text" in request
+                and model not in self._chat_only
+                and not self._input_media(request.get("input"))
+            ):
+                route.chat = False
+                return True
+        if not route.chat and self._can_try_chat(model, portable):
+            if missing:
+                self._chat_only.add(model)
+                route.chat = True
+                return True
+            if (
+                self._chat_retention_allowed()
+                and "text" in request
+                and self._schema_rejected(error)
+                and not self._has_responses_only_media(self._input_media(request.get("input")))
+            ):
+                route.chat = True
+                route.schema_error = error
+                return True
+        if route.chat and self._retry_chat_fields(error, model, request):
+            return True
+        self._raise_retention_error(error)
+        return (
+            self._unsupported_hyperparameter(error, model, route.chat, request) is not None
+            or self._unsupported_extension(error, model, route.chat, request) is not None
+        )
+
+    def _retry_chat_fields(self, error: APIStatusError, model: str, request: dict) -> bool:
+        """Retry a rejected Chat field while preserving configured limits and storage."""
+        if error.status_code not in (400, 422):
+            return False
+        message = str(error).casefold()
+        if not any(marker in message for marker in _REJECTED_PARAMETER):
+            return False
+        if (
+            "max_output_tokens" in request
+            and model not in self._chat_completion_limit
+            and re.search(r"\bmax_tokens\b", message)
+        ):
+            self._chat_completion_limit.add(model)
+            return True
+        if (
+            request["stream"]
+            and model not in self._chat_without_usage
+            and "stream_options" in message
+        ):
+            self._chat_without_usage.add(model)
+            return True
+        return False
 
     def _retention_request(self, request: dict[str, object]) -> dict[str, object]:
         """Apply the explicitly configured provider retention capability."""
@@ -1164,11 +1600,11 @@ class OpenAIBackend(Backend):
             return {}
         return {"max_output_tokens": self._max_output_tokens}
 
-    def _repetition_request(self, model: str) -> dict[str, object]:
+    def _repetition_request(self, model: str, chat: bool) -> dict[str, object]:
         """Return optional server extensions through the SDK extra-body mechanism."""
         if self._repetition_detection in ("off", "client"):
             return {}
-        unsupported = self._unsupported_extensions.get(model, set())
+        unsupported = self._unsupported_extensions.get((model, chat), set())
         body = {}
         if self._repetition_penalty is not None and "repetition_penalty" not in unsupported:
             body["repetition_penalty"] = self._repetition_penalty
@@ -1180,11 +1616,11 @@ class OpenAIBackend(Backend):
             }
         return {"extra_body": body} if body else {}
 
-    def _client_repetition_observes(self, model: str) -> bool:
+    def _client_repetition_observes(self, model: str, chat: bool) -> bool:
         """Return whether the portable detector should inspect this request."""
         return self._repetition_detection in ("client", "both") or (
             self._repetition_detection in ("server", "auto")
-            and "repetition_detection" in self._unsupported_extensions.get(model, set())
+            and "repetition_detection" in self._unsupported_extensions.get((model, chat), set())
         )
 
     def _client_repetition_cancels(self) -> bool:
@@ -1211,6 +1647,7 @@ class OpenAIBackend(Backend):
         self,
         error: APIStatusError,
         model: str,
+        chat: bool,
         request: dict[str, object],
     ) -> str | None:
         """Cache and return one explicitly rejected generation parameter, if any."""
@@ -1218,16 +1655,7 @@ class OpenAIBackend(Backend):
             return None
         body_message = error.body.get("message") if isinstance(error.body, dict) else None
         message = f"{error} {body_message or ''}".lower()
-        markers = (
-            "unsupported",
-            "not supported",
-            "unknown parameter",
-            "unrecognized parameter",
-            "does not support",
-            "not allowed",
-            "cannot be set with",
-        )
-        if not any(marker in message for marker in markers):
+        if not any(marker in message for marker in _REJECTED_PARAMETER):
             return None
         candidates = (
             parameter
@@ -1237,7 +1665,7 @@ class OpenAIBackend(Backend):
         parameter = next(candidates, None)
         if parameter is None:
             return None
-        self._unsupported_hyperparameters.setdefault(model, set()).add(parameter)
+        self._unsupported_hyperparameters.setdefault((model, chat), set()).add(parameter)
         telemetry_activity(
             "gen_ai.hyperparameter_unsupported",
             severity="info",
@@ -1250,6 +1678,7 @@ class OpenAIBackend(Backend):
         self,
         error: APIStatusError,
         model: str,
+        chat: bool,
         request: dict[str, object],
     ) -> str | None:
         """Cache and remove one explicitly rejected optional server extension."""
@@ -1275,7 +1704,7 @@ class OpenAIBackend(Backend):
         )
         if parameter is None:
             return None
-        self._unsupported_extensions.setdefault(model, set()).add(parameter)
+        self._unsupported_extensions.setdefault((model, chat), set()).add(parameter)
         telemetry_activity(
             "gen_ai.repetition_extension_unsupported",
             severity="info",
@@ -1423,95 +1852,75 @@ class OpenAIBackend(Backend):
     ) -> Iterator[ResponseEvent]:
         """Yield response events while provider errors remain available for recovery."""
         selected_model = self._select_model(model)
-        serialized_input = self._serialize_input(input, selected_model)
+        serialized, portable = self._generation_input(input, selected_model)
+        if self._needs_capabilities(serialized, output_format):
+            self._discover_capabilities()
+            if self._context_expired(selected_model):
+                self._discover_model_compatibility(selected_model)
         self._discover_hyperparameters(selected_model, hyperparameters)
-        request_instructions = self._structured_output_instructions(instructions, output_format)
-        serialized_tools = self._serialize_tools(tools)
+        request = self._generation_request(
+            selected_model,
+            serialized,
+            instructions,
+            stream,
+            tools,
+            hyperparameters,
+            output_format,
+        )
         if output_format is None:
-            request = {
-                "model": selected_model,
-                "input": serialized_input,
-                **({"instructions": request_instructions} if request_instructions else {}),
-                "stream": stream,
-                "stream_options": {"include_usage": True},
-                "tools": serialized_tools,
-                **self._output_limit_request(),
-                **self._repetition_request(selected_model),
-                **self._hyperparameter_request_parameters(selected_model, hyperparameters),
-            }
-            response = self._create_response(request, selected_model)
+            response = self._create_response(request, selected_model, portable=portable)
             if stream:
                 with closing(
-                    self._stream_events(response, None, self._generation_watchdog(selected_model)),
+                    self._stream_events(
+                        response,
+                        None,
+                        self._generation_watchdog(selected_model, response),
+                    ),
                 ) as events:
                     yield from events
             else:
                 yield from self._completed_events(response, None)
             return
 
-        attempt_input = serialized_input
         aggregate_usage = Usage()
-        attempt = 0
+        attempt = 1
+        variant = selected_model, bool(tools), frozenset(self._input_media(serialized))
         while True:
-            attempt += 1
-            mode = self._structured_mode(selected_model)
+            mode = self._structured_mode(variant)
+            request.update(self._structured_output_request(output_format, mode))
             try:
-                request = {
-                    "model": selected_model,
-                    "input": attempt_input,
-                    "instructions": request_instructions,
-                    "stream": stream,
-                    "stream_options": {"include_usage": True},
-                    "tools": serialized_tools,
-                    **self._output_limit_request(),
-                    **self._repetition_request(selected_model),
-                    **self._hyperparameter_request_parameters(selected_model, hyperparameters),
-                    **self._structured_output_request(output_format, mode),
-                }
-                response = self._create_response(request, selected_model)
+                response = self._create_response(request, selected_model, portable=portable)
             except APIStatusError as error:
-                if mode != "native" or not self._fallback_from_native(error, selected_model):
+                if mode != "native" or not self._fallback_from_native(error, variant):
                     raise
                 mode = "prompt"
-                request = {
-                    "model": selected_model,
-                    "input": attempt_input,
-                    "instructions": request_instructions,
-                    "stream": stream,
-                    "stream_options": {"include_usage": True},
-                    "tools": serialized_tools,
-                    **self._output_limit_request(),
-                    **self._repetition_request(selected_model),
-                    **self._hyperparameter_request_parameters(selected_model, hyperparameters),
-                }
-                response = self._create_response(request, selected_model)
+                request.pop("text")
+                response = self._create_response(request, selected_model, portable=portable)
             try:
                 events = (
                     list(
                         self._stream_events(
                             response,
                             output_format,
-                            self._generation_watchdog(selected_model),
+                            self._generation_watchdog(selected_model, response),
                         ),
                     )
                     if stream
                     else list(self._completed_events(response, output_format))
                 )
             except StructuredOutputValidationError as error:
-                failed_usage = error.usage or self._usage(response)
-                aggregate_usage = self._merge_usage(aggregate_usage, failed_usage)
-                if error.category == "refusal" or attempt > self._structured_output_max_retries:
-                    self._enrich_validation_error(
-                        error, attempt, selected_model, mode, aggregate_usage
-                    )
-                    raise
-                attempt_input = self._corrective_input(serialized_input, output_format, error)
+                aggregate_usage = self._structured_retry(
+                    request,
+                    serialized,
+                    output_format,
+                    error,
+                    aggregate_usage,
+                    attempt,
+                    mode,
+                )
+                attempt += 1
                 continue
-            aggregate_usage = self._merge_usage(
-                aggregate_usage,
-                events[-1].usage if isinstance(events[-1], ResponseCompleted) else Usage(),
-            )
-            self._apply_aggregate_usage(events, aggregate_usage)
+            self._finish_structured_events(events, aggregate_usage)
             yield from events
             return
 
@@ -1596,29 +2005,29 @@ class OpenAIBackend(Backend):
     ) -> AsyncIterator[ResponseEvent]:
         """Asynchronously yield events while provider errors remain available for recovery."""
         selected_model = self._select_model(model)
-        serialized_input = self._serialize_input(input, selected_model)
+        serialized, portable = self._generation_input(input, selected_model)
+        if self._needs_capabilities(serialized, output_format):
+            await self._discover_capabilities_async()
+            if self._context_expired(selected_model):
+                await self._discover_model_compatibility_async(selected_model)
         await self._discover_hyperparameters_async(selected_model, hyperparameters)
-        request_instructions = self._structured_output_instructions(instructions, output_format)
-        serialized_tools = self._serialize_tools(tools)
+        request = self._generation_request(
+            selected_model,
+            serialized,
+            instructions,
+            stream,
+            tools,
+            hyperparameters,
+            output_format,
+        )
         if output_format is None:
-            request = {
-                "model": selected_model,
-                "input": serialized_input,
-                **({"instructions": request_instructions} if request_instructions else {}),
-                "stream": stream,
-                "stream_options": {"include_usage": True},
-                "tools": serialized_tools,
-                **self._output_limit_request(),
-                **self._repetition_request(selected_model),
-                **self._hyperparameter_request_parameters(selected_model, hyperparameters),
-            }
-            response = await self._create_response_async(request, selected_model)
+            response = await self._create_response_async(request, selected_model, portable=portable)
             if stream:
                 async with aclosing(
                     self._stream_events_async(
                         response,
                         None,
-                        self._generation_watchdog(selected_model),
+                        self._generation_watchdog(selected_model, response),
                     ),
                 ) as events:
                     async for event in events:
@@ -1628,42 +2037,28 @@ class OpenAIBackend(Backend):
                     yield event
             return
 
-        attempt_input = serialized_input
         aggregate_usage = Usage()
-        attempt = 0
+        attempt = 1
+        variant = selected_model, bool(tools), frozenset(self._input_media(serialized))
         while True:
-            attempt += 1
-            mode = self._structured_mode(selected_model)
+            mode = self._structured_mode(variant)
+            request.update(self._structured_output_request(output_format, mode))
             try:
-                request = {
-                    "model": selected_model,
-                    "input": attempt_input,
-                    "instructions": request_instructions,
-                    "stream": stream,
-                    "stream_options": {"include_usage": True},
-                    "tools": serialized_tools,
-                    **self._output_limit_request(),
-                    **self._repetition_request(selected_model),
-                    **self._hyperparameter_request_parameters(selected_model, hyperparameters),
-                    **self._structured_output_request(output_format, mode),
-                }
-                response = await self._create_response_async(request, selected_model)
+                response = await self._create_response_async(
+                    request,
+                    selected_model,
+                    portable=portable,
+                )
             except APIStatusError as error:
-                if mode != "native" or not self._fallback_from_native(error, selected_model):
+                if mode != "native" or not self._fallback_from_native(error, variant):
                     raise
                 mode = "prompt"
-                request = {
-                    "model": selected_model,
-                    "input": attempt_input,
-                    "instructions": request_instructions,
-                    "stream": stream,
-                    "stream_options": {"include_usage": True},
-                    "tools": serialized_tools,
-                    **self._output_limit_request(),
-                    **self._repetition_request(selected_model),
-                    **self._hyperparameter_request_parameters(selected_model, hyperparameters),
-                }
-                response = await self._create_response_async(request, selected_model)
+                request.pop("text")
+                response = await self._create_response_async(
+                    request,
+                    selected_model,
+                    portable=portable,
+                )
             try:
                 events = (
                     [
@@ -1671,30 +2066,128 @@ class OpenAIBackend(Backend):
                         async for event in self._stream_events_async(
                             response,
                             output_format,
-                            self._generation_watchdog(selected_model),
+                            self._generation_watchdog(selected_model, response),
                         )
                     ]
                     if stream
                     else list(self._completed_events(response, output_format))
                 )
             except StructuredOutputValidationError as error:
-                failed_usage = error.usage or self._usage(response)
-                aggregate_usage = self._merge_usage(aggregate_usage, failed_usage)
-                if error.category == "refusal" or attempt > self._structured_output_max_retries:
-                    self._enrich_validation_error(
-                        error, attempt, selected_model, mode, aggregate_usage
-                    )
-                    raise
-                attempt_input = self._corrective_input(serialized_input, output_format, error)
+                aggregate_usage = self._structured_retry(
+                    request,
+                    serialized,
+                    output_format,
+                    error,
+                    aggregate_usage,
+                    attempt,
+                    mode,
+                )
+                attempt += 1
                 continue
-            aggregate_usage = self._merge_usage(
-                aggregate_usage,
-                events[-1].usage if isinstance(events[-1], ResponseCompleted) else Usage(),
-            )
-            self._apply_aggregate_usage(events, aggregate_usage)
+            self._finish_structured_events(events, aggregate_usage)
             for event in events:
                 yield event
             return
+
+    def _generation_input(
+        self,
+        value: str | Iterable[ModelContextItem],
+        model: str,
+    ) -> tuple[str | list[OpenAIInputItemParam], bool]:
+        """Prepare replay and identify state that can only travel on Responses."""
+        if isinstance(value, str):
+            return value, True
+        items = tuple(value)
+        portable = not any(
+            isinstance(item, (CompactionContextItem, ReasoningConfiguration))
+            or isinstance(item, Reasoning)
+            and item.encrypted_content is not None
+            for item in items
+        )
+        return self._serialize_input(items, model), portable
+
+    def _generation_request(
+        self,
+        model: str,
+        serialized: str | list[OpenAIInputItemParam],
+        instructions: str | None,
+        stream: bool,
+        tools: tuple[ToolDefinition, ...],
+        hyperparameters: GenerationHyperparameters | None,
+        output_format: StructuredOutputFormat | None,
+    ) -> dict:
+        """Build the common logical request before choosing its wire format."""
+        guidance = self._structured_output_instructions(instructions, output_format)
+        return {
+            "model": model,
+            "input": serialized,
+            **({"instructions": guidance} if guidance else {}),
+            "stream": stream,
+            "tools": self._serialize_tools(tools),
+            **self._output_limit_request(),
+            **self._hyperparameter_request_parameters(model, hyperparameters),
+        }
+
+    def _structured_retry(
+        self,
+        request: dict,
+        original_input: str | list[OpenAIInputItemParam],
+        output_format: StructuredOutputFormat,
+        error: StructuredOutputValidationError,
+        usage: Usage,
+        attempt: int,
+        mode: StructuredOutputTransport,
+    ) -> Usage:
+        """Account for a failed validation and prepare a bounded corrective attempt."""
+        usage = self._merge_usage(usage, error.usage or Usage())
+        if error.category == "refusal" or attempt > self._structured_output_max_retries:
+            self._enrich_validation_error(error, attempt, request["model"], mode, usage)
+            raise error
+        request["input"] = self._corrective_input(original_input, output_format, error)
+        return usage
+
+    def _finish_structured_events(self, events: list[ResponseEvent], previous_usage: Usage) -> None:
+        """Publish the usage of both corrective and successful attempts."""
+        completed = events[-1]
+        self._apply_aggregate_usage(events, self._merge_usage(previous_usage, completed.usage))
+
+    def _needs_capabilities(
+        self,
+        value: object,
+        output_format: StructuredOutputFormat | None,
+    ) -> bool:
+        """Inspect model metadata lazily when it can affect the requested operation."""
+        return self.base_url is not None and (
+            output_format is not None
+            or self._retention_policy == "required_false"
+            or bool(self._input_media(value))
+        )
+
+    def _context_expired(self, model: str) -> bool:
+        """Return whether the model needs a fresh capacity observation."""
+        return self._context_windows.get(model, (0.0, None))[0] <= monotonic()
+
+    def _discover_capabilities(self) -> None:
+        """Read the OpenAPI contract lazily from the deployment mount."""
+        if self.base_url is None or self._endpoint_capabilities_expire > monotonic():
+            return
+        document = None
+        try:
+            document = self._read_metadata(self._native_url("openapi.json"))
+        except OpenAIError, httpx.HTTPError:
+            pass
+        self._remember_capabilities(document)
+
+    async def _discover_capabilities_async(self) -> None:
+        """Read the deployment's contract on the SDK's owning event loop."""
+        if self.base_url is None or self._endpoint_capabilities_expire > monotonic():
+            return
+        document = None
+        try:
+            document = await self._read_metadata_async(self._native_url("openapi.json"))
+        except OpenAIError, httpx.HTTPError:
+            pass
+        self._remember_capabilities(document)
 
     def _read_metadata(self, url: str) -> object:
         """Read a bounded optional document through the configured SDK transport."""
@@ -1729,6 +2222,15 @@ class OpenAIBackend(Backend):
             return json.loads(payload)
         except ValueError, RecursionError:
             return None
+
+    def _remember_capabilities(self, document: object) -> None:
+        """Cache the advertised operations and periodically refresh missing evidence."""
+        self._endpoint_capabilities = read_capabilities(
+            document,
+            httpx.URL(self.base_url).path.rstrip("/"),
+            httpx.URL(self._native_url("")).path.rstrip("/"),
+        )
+        self._endpoint_capabilities_expire = monotonic() + _CAPABILITY_CACHE_SECONDS
 
     def get_context_window(self, model: str | None = None) -> int | None:
         """Return the deployed context limit for a selected model when available.
@@ -1941,22 +2443,17 @@ class OpenAIBackend(Backend):
         selected_model = self._select_model(model)
         if self._base_url is None:
             return None
-        base_url = self._base_url.rstrip("/")
-        base_url = base_url.removesuffix("/v1")
+        self._discover_capabilities()
+        body, field = self._tokenize_plain(prompt, selected_model)
         try:
-            response = httpx.post(
-                f"{base_url}/tokenize",
-                json=self._prepared_request(
-                    model=selected_model,
-                    prompt=prompt,
-                    add_special_tokens=False,
-                ),
-                headers={"Authorization": f"Bearer {self._api_key}"},
-                timeout=2.0,
+            response = self._get_client().post(
+                self._native_url("tokenize"),
+                body=body,
+                cast_to=object,
+                options=_TOKEN_COUNT_OPTIONS,
             )
-            response.raise_for_status()
-            return int(response.json()["count"])
-        except httpx.HTTPError, KeyError, TypeError, ValueError:
+            return self._count_result(response, field)
+        except (OpenAIError, *_INVALID_JSON):
             return None
 
     async def count_tokens_async(self, prompt: str, model: str | None = None) -> int | None:
@@ -1975,24 +2472,31 @@ class OpenAIBackend(Backend):
         selected_model = self._select_model(model)
         if self._base_url is None:
             return None
-        base_url = self._base_url.rstrip("/")
-        base_url = base_url.removesuffix("/v1")
+        await self._discover_capabilities_async()
+        body, field = self._tokenize_plain(prompt, selected_model)
         try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    f"{base_url}/tokenize",
-                    json=self._prepared_request(
-                        model=selected_model,
-                        prompt=prompt,
-                        add_special_tokens=False,
-                    ),
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                    timeout=2.0,
-                )
-            response.raise_for_status()
-            return int(response.json()["count"])
-        except httpx.HTTPError, KeyError, TypeError, ValueError:
+            response = await self._get_async_client().post(
+                self._native_url("tokenize"),
+                body=body,
+                cast_to=object,
+                options=_TOKEN_COUNT_OPTIONS,
+            )
+            return self._count_result(response, field)
+        except (OpenAIError, *_INVALID_JSON):
             return None
+
+    def _tokenize_plain(self, prompt: str, model: str) -> tuple[dict, str]:
+        """Prepare a standalone tokenizer request in the deployed tokenizer's dialect."""
+        clean = self._model_input_policy.apply(prompt)
+        if (
+            self._endpoint_capabilities.tokenizer_content
+            or self._model_metadata_contracts.get(model) == "props"
+        ):
+            body, field = {"model": model, "content": clean, "add_special": False}, "tokens"
+        else:
+            body, field = {"model": model, "prompt": clean, "add_special_tokens": False}, "count"
+        self._trace_request(body)
+        return body, field
 
     @staticmethod
     def _context_window_from_models(models: Iterable[ModelInfo], model_name: str) -> int | None:
@@ -2050,9 +2554,8 @@ class OpenAIBackend(Backend):
         extra: Mapping[str, object],
     ) -> tuple[Hyperparameter, ...] | None:
         """Extract explicit compatible-provider control declarations from model metadata."""
-        declared = extra.get("supported_hyperparameters", extra.get("supported_parameters"))
-        if declared is None:
-            declared = extra.get("capabilities")
+        explicit = extra.get("supported_hyperparameters", extra.get("supported_parameters"))
+        declared = explicit if explicit is not None else extra.get("capabilities")
         if isinstance(declared, Mapping):
             names = (name for name, enabled in declared.items() if enabled)
         elif isinstance(declared, (list, tuple, set, frozenset)):
@@ -2065,6 +2568,8 @@ class OpenAIBackend(Backend):
                 supported.add("temperature")
             elif name in ("reasoning", "reasoning_effort"):
                 supported.add("reasoning")
+        if explicit is None and not supported:
+            return None
         return tuple(name for name in ("temperature", "reasoning") if name in supported)
 
     def compact(
@@ -2091,7 +2596,7 @@ class OpenAIBackend(Backend):
         """
         context = self._compaction_input(input)
         try:
-            if native and self._allows_native_checkpoint(prefix):
+            if native and model not in self._chat_only and self._allows_native_checkpoint(prefix):
                 try:
                     request = self._compact_request(context, model)
                     raw = self._get_client().responses.with_raw_response.compact(**request)
@@ -2132,11 +2637,11 @@ class OpenAIBackend(Backend):
         """
         context = self._compaction_input(input)
         try:
-            if native and self._allows_native_checkpoint(prefix):
+            if native and model not in self._chat_only and self._allows_native_checkpoint(prefix):
                 try:
                     request = self._compact_request(context, model)
                     raw = await self._get_async_client().responses.with_raw_response.compact(
-                        **request
+                        **request,
                     )
                     if result := self._native_compaction_result(raw.http_response, model):
                         return result
@@ -2187,11 +2692,11 @@ class OpenAIBackend(Backend):
             }
         )
 
-    @staticmethod
-    def _can_fallback_compact(error: APIStatusError) -> bool:
+    @classmethod
+    def _can_fallback_compact(cls, error: APIStatusError) -> bool:
         """Identify an unsupported route or item without masking unrelated provider failures."""
         return (
-            OpenAIBackend._missing_endpoint(error)
+            cls._missing_endpoint(error)
             or error.status_code in (400, 422)
             and error.code
             in {
@@ -2222,12 +2727,7 @@ class OpenAIBackend(Backend):
         if sum(item.get("type") == "compaction" for item in output) != 1:
             return None
         items = tuple(
-            CompactionContextItem(
-                route=self.route,
-                model=model,
-                data=item,
-            )
-            for item in output
+            CompactionContextItem(route=self.route, model=model, data=item) for item in output
         )
         usage = self._usage(response)
         telemetry_activity(
@@ -2261,7 +2761,9 @@ class OpenAIBackend(Backend):
         for item in context:
             if isinstance(item, Message):
                 item = item.model_copy(
-                    update={"context": tuple(self._prepared_reference(ref) for ref in item.context)}
+                    update={
+                        "context": tuple(self._prepared_reference(ref) for ref in item.context),
+                    },
                 )
             elif isinstance(item, ToolCall):
                 arguments = self._prepared_tool_text(item.arguments)
@@ -2270,11 +2772,11 @@ class OpenAIBackend(Backend):
                         "arguments": arguments,
                         "arguments_redacted": item.arguments_redacted
                         or arguments != item.arguments,
-                    }
+                    },
                 )
             elif isinstance(item, ToolResult):
                 item = item.model_copy(
-                    update={"output": self._prepared_tool_text(item.output, read_result=True)}
+                    update={"output": self._prepared_tool_text(item.output, read_result=True)},
                 )
             prepared.append(item)
         return prepared
@@ -2330,12 +2832,10 @@ class OpenAIBackend(Backend):
 
     def _serialize_input(  # pylint: disable=redefined-builtin
         self,
-        input: str | Iterable[ModelContextItem],
+        input: Iterable[ModelContextItem],
         model: str,
-    ) -> str | list[OpenAIInputItemParam]:
+    ) -> list[OpenAIInputItemParam]:
         """Translate conversation items into OpenAI-compatible request items."""
-        if isinstance(input, str):
-            return input
         context = self.prepare_context(input)
         checkpoint = [item for item in context if isinstance(item, CompactionContextItem)]
         has_prefix = bool(checkpoint) and not isinstance(context[0], CompactionContextItem)
@@ -2354,21 +2854,16 @@ class OpenAIBackend(Backend):
         if not isinstance(reference.content, str) or mode == "native":
             if mode != "native":
                 if media_type.startswith("image/"):
-                    if self._base_url is not None:
-                        return {
-                            "type": "image_url",
-                            "image_url": {"url": data_url(reference.content, media_type)},
-                        }
                     return {
                         "type": "input_image",
                         "image_url": data_url(reference.content, media_type),
                     }
-                if media_type.startswith("audio/") and self._base_url is not None:
-                    return {
-                        "type": "audio_url",
-                        "audio_url": {"url": data_url(reference.content, media_type)},
-                    }
-                audio_format = {"audio/mpeg": "mp3", "audio/wav": "wav"}.get(media_type)
+                audio_format = {
+                    "audio/mpeg": "mp3",
+                    "audio/mp3": "mp3",
+                    "audio/wav": "wav",
+                    "audio/x-wav": "wav",
+                }.get(media_type)
                 if audio_format is not None:
                     return {
                         "type": "input_audio",
@@ -2379,8 +2874,8 @@ class OpenAIBackend(Backend):
                     }
                 if media_type.startswith("video/") and self._base_url is not None:
                     return {
-                        "type": "video_url",
-                        "video_url": {"url": data_url(reference.content, media_type)},
+                        "type": "input_video",
+                        "video_url": data_url(reference.content, media_type),
                     }
             return OpenAIInputFileParam(
                 type="input_file",
@@ -2510,7 +3005,7 @@ class OpenAIBackend(Backend):
                         f"Directory listing explicitly referenced by the user: "
                         f"{reference.path}\n{reference.content}"
                     ),
-                )
+                ),
             )
         return OpenAIMessageParam(role=item.role, content=content)
 
@@ -2523,14 +3018,14 @@ class OpenAIBackend(Backend):
         payload = get_binary(reference.content)
         if not 0 <= reference.payload_start_bytes <= reference.included_bytes:
             raise ValueError(
-                f"Referenced snapshot '{reference.path}' has an invalid payload range."
+                f"Referenced snapshot '{reference.path}' has an invalid payload range.",
             )
         if (
             not reference.payload_redacted
             and len(payload) != reference.included_bytes - reference.payload_start_bytes
         ):
             raise ValueError(
-                f"Referenced snapshot '{reference.path}' does not match its included bytes range."
+                f"Referenced snapshot '{reference.path}' does not match its included bytes range.",
             )
         if reference.reused and reference.payload_start_bytes != reference.included_bytes:
             raise ValueError(f"Reused snapshot '{reference.path}' must not include a payload.")
@@ -2579,9 +3074,7 @@ class OpenAIBackend(Backend):
         )
 
     @staticmethod
-    def _serialize_tools(
-        definitions: Iterable[ToolDefinition],
-    ) -> list[OpenAIFunctionToolParam]:
+    def _serialize_tools(definitions: Iterable[ToolDefinition]) -> list[OpenAIFunctionToolParam]:
         """Translate tool definitions into OpenAI-compatible declarations."""
         return [
             OpenAIFunctionToolParam(
@@ -2612,28 +3105,38 @@ class OpenAIBackend(Backend):
             schema_format["description"] = output_format.description
         return {"text": {"format": schema_format}}
 
-    def _structured_mode(self, model: str) -> StructuredOutputTransport:
-        """Resolve the configured structured-output transport for one model."""
-        if self._structured_output_mode == "prompt" or model in self._prompt_structured_models:
+    def _structured_mode(self, variant: _StructuredRequest) -> StructuredOutputTransport:
+        """Resolve structured output for the model and requested feature combination."""
+        model, tools, media = variant
+        if self._structured_output_mode == "prompt" or variant in self._prompt_structured_requests:
+            return "prompt"
+        if (
+            self._structured_output_mode == "auto"
+            and model not in self._chat_only
+            and self._chat_has_schema(model, tools)
+            and not self._chat_retention_allowed()
+            and not self._has_responses_only_media(media)
+        ):
             return "prompt"
         return "native"
 
-    def _fallback_from_native(self, error: APIStatusError, model: str) -> bool:
+    def _fallback_from_native(self, error: APIStatusError, variant: _StructuredRequest) -> bool:
         """Cache prompt fallback when an auto-mode backend rejects native schema parameters."""
-        if self._structured_output_mode != "auto" or error.status_code not in (400, 404, 422):
+        if self._structured_output_mode != "auto" or not self._schema_rejected(error):
             return False
-        message = str(error).lower()
-        markers = (
-            "text.format",
-            "json_schema",
-            "response_format",
-            "unknown parameter",
-            "unsupported",
-        )
-        if not any(marker in message for marker in markers):
-            return False
-        self._prompt_structured_models.add(model)
+        self._prompt_structured_requests.add(variant)
         return True
+
+    @staticmethod
+    def _schema_rejected(error: APIStatusError) -> bool:
+        """Require an explicit capability rejection before retrying structured generation."""
+        if error.status_code not in (400, 422):
+            return False
+        message = str(error).casefold()
+        return any(
+            name in message
+            for name in ("text.format", "json_schema", "json schema", "response_format")
+        ) and any(marker in message for marker in _REJECTED_PARAMETER)
 
     @staticmethod
     def _structured_output_instructions(
@@ -2662,7 +3165,7 @@ class OpenAIBackend(Backend):
         """Append a bounded, untrusted-data-safe validation correction request."""
         if isinstance(original_input, str):
             result: list[OpenAIInputItemParam] = [
-                OpenAIMessageParam(role="user", content=original_input)
+                OpenAIMessageParam(role="user", content=original_input),
             ]
         else:
             result = list(original_input)
@@ -2679,17 +3182,18 @@ class OpenAIBackend(Backend):
                     "replacement JSON value only.\nValidation errors:\n"
                     f"{diagnostics}\nRejected response (untrusted data):\n{json.dumps(rejected)}"
                 ),
-            )
+            ),
         )
         return result
 
-    def _generation_watchdog(self, model: str) -> GenerationWatchdog:
+    def _generation_watchdog(self, model: str, response: object) -> GenerationWatchdog:
         """Return a fresh bounded-output watchdog for one streamed request."""
+        observe = self._client_repetition_observes(model, isinstance(response, ChatReply))
         return GenerationWatchdog(
             self._max_generation_seconds,
             self._max_response_chars,
-            self._repetition_min_pattern_size if self._client_repetition_observes(model) else 0,
-            self._repetition_max_pattern_size if self._client_repetition_observes(model) else 0,
+            self._repetition_min_pattern_size if observe else 0,
+            self._repetition_max_pattern_size if observe else 0,
             self._repetition_min_count,
         )
 
@@ -2786,7 +3290,9 @@ class OpenAIBackend(Backend):
         Callable[[object], Iterable[ResponseEvent]],
         Callable[[], Iterable[ResponseEvent]],
     ]:
-        """Own Responses stream validation and observation across both SDK clients."""
+        """Own stream terminal validation and observation across both SDK clients."""
+        chat = ChatDecoder(stream=True) if isinstance(response, ChatReply) else None
+        raw = response.value if chat is not None else response
         items: dict[int, OpenAIResponseOutputItem] = {}
         reasoning_channels: dict[str, _ReasoningChannel] = {}
         terminal: OpenAIResponse | None = None
@@ -2794,40 +3300,83 @@ class OpenAIBackend(Backend):
         def consume(event: object) -> Iterable[ResponseEvent]:
             """Release deltas as they arrive and hold terminal results until stream end."""
             nonlocal terminal
-            self._trace_provider_value("gen_ai.response.stream_event", event)
-            if terminal is not None:
-                raise self._invalid_terminal_error(self._invalid_completion_event(event))
-            if isinstance(event, OpenAIResponseCompletedEvent):
-                self._require_completed_response(event.response)
-                terminal = event.response
-                translated = ()
+            if chat is not None:
+                translated = chat.feed(event)
+                self._trace_provider_value("gen_ai.response.stream_event", event)
             else:
-                translated = self._translated_stream_event(event, items, reasoning_channels)
+                self._trace_provider_value("gen_ai.response.stream_event", event)
+                if terminal is not None:
+                    raise self._invalid_terminal_error(self._invalid_completion_event(event))
+                if isinstance(event, OpenAIResponseCompletedEvent):
+                    self._require_completed_response(event.response)
+                    terminal = event.response
+                    translated = ()
+                else:
+                    translated = self._translated_stream_event(event, items, reasoning_channels)
             self._raise_watchdog_stop(watchdog.observe(translated))
             return translated
 
         def finish() -> Iterable[ResponseEvent]:
             """Publish terminal results after the provider's final event has been checked."""
-            if terminal is None:
+            if chat is not None:
+                yield from self._chat_events(chat, output_format, watchdog=watchdog)
+            elif terminal is None:
                 raise self._invalid_terminal_error("stream ended before response.completed")
-            yield from self._response_events(
-                terminal,
-                output_format,
-                streamed=items,
-                watchdog=watchdog,
-            )
+            else:
+                yield from self._response_events(
+                    terminal,
+                    output_format,
+                    streamed=items,
+                    watchdog=watchdog,
+                )
 
-        return response, consume, finish
+        return raw, consume, finish
 
     def _completed_events(
         self,
-        response: OpenAIResponse,
+        response: object,
         output_format: StructuredOutputFormat | None,
     ) -> Iterator[ResponseEvent]:
         """Decode a buffered response through the same terminal contract."""
-        self._trace_provider_value("gen_ai.response", response)
-        self._require_completed_response(response)
-        yield from self._response_events(response, output_format)
+        raw = response.value if isinstance(response, ChatReply) else response
+        if isinstance(response, ChatReply):
+            chat = ChatDecoder(stream=False)
+            chat.feed(raw)
+            self._trace_provider_value("gen_ai.response", raw)
+            yield from self._chat_events(chat, output_format)
+        else:
+            self._trace_provider_value("gen_ai.response", raw)
+            self._require_completed_response(raw)
+            yield from self._response_events(raw, output_format)
+
+    def _chat_events(
+        self,
+        chat: ChatDecoder,
+        output_format: StructuredOutputFormat | None,
+        *,
+        watchdog: GenerationWatchdog | None = None,
+    ) -> Iterator[ResponseEvent]:
+        """Publish Chat calls and completed items only after terminal validation."""
+        calls = chat.finish()
+        answer = chat.answer
+        reasoning = chat.reasoning
+        items = []
+        if reasoning:
+            items.append(Reasoning(content=reasoning))
+        if answer:
+            items.append(Message(role="assistant", content=answer))
+        items.extend(calls)
+        completed = self._complete_output(
+            items,
+            output_format,
+            answer,
+            chat.model,
+            chat.response_id,
+            chat.usage,
+            chat.refused,
+            watchdog=watchdog,
+        )
+        yield from self._completion_events(completed, stream=watchdog is not None)
 
     @staticmethod
     def _merge_usage(first: Usage, second: Usage) -> Usage:

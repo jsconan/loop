@@ -98,11 +98,15 @@ sqlite_busy_timeout_ms = 2500
 
 ## OpenAI-compatible endpoints
 
-Set `backend.base_url` to the server's OpenAI-compatible base URL, including any deployment prefix. Set `backend.api_key` for authentication and `backend.default_model` to a model ID exposed by the server.
+Set `backend.base_url` to the server's OpenAI-compatible base URL, including any deployment prefix. Set `backend.api_key` for authentication and `backend.default_model` to a model ID exposed by the server. Loop uses Responses where available and selects Chat Completions when the endpoint lacks Responses or an operation has a different supported contract. A route change requires a pre-generation capability rejection or known model or server metadata. Opaque Responses state requires a Responses route that can replay it.
 
 `backend.context_window` sets an optional upper bound. Loop discovers the selected model's active capacity from deployed metadata and uses the smaller value when both are available. When the endpoint does not expose a deployed limit, Loop uses the configured value if present.
 
-Loop validates the final answer against the schema after any requested tool rounds and after checking any streamed completion and output limits.
+Structured output uses the wire's JSON Schema field when supported. In `auto` mode, an explicit schema capability rejection can also use prompt guidance and local schema validation while preserving the wire required by attached media. `native` requires the provider's schema field. `prompt` uses prompt guidance and local validation on the selected wire. Loop validates the final answer against the schema after any requested tool rounds and after checking any streamed completion and output limits. Function calling, reasoning, usage, modalities, provider token counts, and native compaction depend on the deployed model and endpoint. Loop uses portable compaction for ordinary history when native compaction is unavailable.
+
+Loop uses the endpoint's OpenAPI request schemas, model metadata, and explicit capability rejections to choose supported operations. Feature discovery uses the configured origin and deployment prefix and reads optional OpenAPI and native metadata documents up to 2 MiB. Tokenizer fallbacks require a compatible request shape, and Loop estimates usage locally when an exact provider count is unavailable.
+
+When `backend.retention_policy` requires `store=false`, Loop sends that field for generation and compatible Chat input counts. Loop uses Chat Completions only when the endpoint advertises an unambiguous, writable top-level boolean `store` field that accepts `false`. A request that requires Chat Completions fails before generation when discovery cannot establish that contract. Auto structured output can use prompt guidance and local validation over Responses when only the Chat schema route is known and the storage control is unavailable.
 
 ## Edit settings while Loop is running
 

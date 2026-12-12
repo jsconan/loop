@@ -1,6 +1,6 @@
 # loop
 
-`loop` is a small, experimental Python conversation loop for learning about agentic loops with local or remote [OpenAI-compatible Responses API](https://platform.openai.com/docs/api-reference/responses) servers. It keeps conversation history, supports streaming and asynchronous requests, and lets models call a few local tools.
+`loop` is a small, experimental Python conversation loop for learning about agentic loops with local or remote OpenAI-compatible servers. It keeps conversation history, supports streaming and asynchronous requests, and lets models call a few local tools.
 
 The project defaults to a local server at `http://localhost:8000/v1` running `nvidia/Qwen3.6-35B-A3B-NVFP4`.
 
@@ -11,7 +11,7 @@ The project defaults to a local server at `http://localhost:8000/v1` running `nv
 - Agent-scoped instructions, tools, permissions, and bounded model/tool execution
 - Streaming response and reasoning output
 - Synchronous and asynchronous backend access
-- Responses API function-call handling
+- Automatic use of Responses or Chat Completions with function calling and structured output
 - A decorator-based registry for synchronous and asynchronous Python tools
 - Built-in tools for filesystem access, shell commands, and the current date and time
 - Native command confinement and separate [direct-host authorization](docs/permissions.md#direct-host-authorization), disabled by default and requiring a trusted setting plus exact consent
@@ -24,7 +24,7 @@ The project defaults to a local server at `http://localhost:8000/v1` running `nv
 ## Requirements
 
 - Python 3.14 or later
-- An OpenAI-compatible server that implements the Responses API
+- An OpenAI-compatible server that implements Responses or Chat Completions
 - [`uv`](https://docs.astral.sh/uv/) (recommended), or another Python package manager
 
 ## Installation
@@ -51,7 +51,7 @@ uv tool install git+https://github.com/jsconan/loop.git
 
 The installation provides the `loop` command.
 
-Before running the examples, start your Responses API server. By default, `loop` expects it at:
+Start your OpenAI-compatible server before running the examples. By default, `loop` uses the following base URL.
 
 ```text
 http://localhost:8000/v1
@@ -67,7 +67,7 @@ For local servers that do not require authentication, no environment variable is
 
 ## Run Loop
 
-Start your Responses API server, then run:
+Run Loop with your configured server.
 
 ```bash
 uv run loop
