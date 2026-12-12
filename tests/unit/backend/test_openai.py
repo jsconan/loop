@@ -6,7 +6,7 @@ from base64 import b64decode
 from collections.abc import AsyncIterator
 from threading import get_ident
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -107,6 +107,274 @@ class AsyncModelPage:
                 yield model
 
         return iterate()
+
+
+@pytest.fixture
+def compatibility_endpoint(monkeypatch):
+    """Run the actual SDK and wire encoders against a controlled deployment."""
+
+    def configure(handler, model="fixture", *, document=None, native=None, probes=None, **options):
+        """Create a backend whose HTTP requests are confined to the configured endpoint."""
+
+        def dispatch(request):
+            """Keep credentials and content within the configured gateway mount."""
+            assert request.url.host == "compatibility.test"
+            assert request.url.path.startswith("/loop-gateway/")
+            assert request.headers["authorization"] == "Bearer fixture-registered-key"
+            operation = request.url.path.removeprefix("/loop-gateway/")
+            if request.method == "GET":
+                if operation == "openapi.json":
+                    if probes is not None:
+                        probes.append(operation)
+                    if isinstance(document, httpx.Response):
+                        return document
+                    return (
+                        httpx.Response(404)
+                        if document is None
+                        else httpx.Response(200, json=document)
+                    )
+                if operation in ("api/v1/models", "props", "api/ps"):
+                    if probes is not None:
+                        probes.append(operation)
+                    return (
+                        httpx.Response(404, json={"detail": "Not Found"})
+                        if native is None
+                        else native(operation, request)
+                    )
+            return handler(request)
+
+        transport = httpx.MockTransport(dispatch)
+        monkeypatch.setattr(
+            "loop.backend.openai.DefaultHttpxClient",
+            lambda **kwargs: httpx.Client(transport=transport, **kwargs),
+        )
+        monkeypatch.setattr(
+            "loop.backend.openai.DefaultAsyncHttpxClient",
+            lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs),
+        )
+        return OpenAIBackend(
+            base_url="https://compatibility.test/loop-gateway/v1",
+            default_model=model,
+            api_key="fixture-registered-key",
+            max_retries=0,
+            **{"repetition_detection": "off", **options},
+        )
+
+    return configure
+
+
+def catalog_record(model, owner, **extra):
+    """Describe the selected model in an OpenAI catalog."""
+    data = {"id": model, "object": "model", "created": 1, "owned_by": owner, **extra}
+    return httpx.Response(200, json={"data": [data], "object": "list"})
+
+
+def run_wire_operations(backend, asynchronous, *operations):
+    """Collect public operations and close the SDK on its owning loop."""
+
+    async def perform_async():
+        """Run operations sequentially on one async SDK."""
+        try:
+            results = []
+            for name, args, kwargs in operations:
+                operation = getattr(backend, name + "_async")(*args, **kwargs)
+                results.append(
+                    await collect_events(operation) if name == "get_response" else await operation
+                )
+            return results
+        finally:
+            await backend.close_async()
+
+    if asynchronous:
+        return asyncio.run(perform_async())
+    try:
+        return [
+            list(operation) if name == "get_response" else operation
+            for name, args, kwargs in operations
+            for operation in (getattr(backend, name)(*args, **kwargs),)
+        ]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("owner", "model", "operation", "metadata", "detected"),
+    [
+        ("arbitrary", "fixture", "props", {"model_alias": "other"}, 950),
+        ("arbitrary", "fixture", "props", {"model_alias": "fixture"}, 950),
+        (
+            "arbitrary",
+            "fixture",
+            "props",
+            {"model_alias": "fixture", "default_generation_settings": {"n_ctx": 640}},
+            640,
+        ),
+        (
+            "arbitrary",
+            "fixture",
+            "api/ps",
+            {"models": [None, {"name": "other"}, {"name": "fixture", "context_length": 600}]},
+            600,
+        ),
+        (
+            "team",
+            "team/fixture:latest",
+            "api/ps",
+            {"models": [{"model": "team/fixture:latest", "context_length": 700}]},
+            700,
+        ),
+        ("arbitrary", "fixture", "api/ps", {"models": [{"name": "other"}]}, 950),
+        ("arbitrary", "fixture", "api/ps", {"models": None}, 950),
+        ("arbitrary", "fixture", "props", [], 950),
+    ],
+)
+def test_context_capacity_matches_native_metadata_to_the_model(
+    compatibility_endpoint, asynchronous, owner, model, operation, metadata, detected
+):
+    """Use a native deployed capacity only when the response identifies the selected model."""
+    seen = []
+
+    def handle(request):
+        """Serve only the standard model listing."""
+        assert request.url.path.endswith("/v1/models")
+        return catalog_record(model, owner)
+
+    def native(path, request):
+        """Record mount-relative discovery and expose the selected native protocol."""
+        seen.append((path, dict(request.url.params)))
+        return httpx.Response(200, json=metadata) if path == operation else httpx.Response(404)
+
+    backend = compatibility_endpoint(handle, model, context_window=950, native=native)
+    operation_call = ("get_context_window", (), {})
+
+    assert run_wire_operations(backend, asynchronous, operation_call, operation_call) == [
+        detected,
+        detected,
+    ]
+    assert seen[0] == ("api/v1/models", {})
+    assert seen.count((operation, {"model": model} if operation == "props" else {})) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_capacity_uses_loaded_instances_and_preserves_catalog_on_failure(
+    compatibility_endpoint, asynchronous, unavailable
+):
+    """A loaded instance can tighten an advertised capacity without breaking its fallback."""
+
+    def handle(request):
+        """Serve a model's advertised maximum."""
+        assert request.url.path == "/loop-gateway/v1/models"
+        return catalog_record("fixture", "arbitrary", context_window="1024")
+
+    def native(path, request):
+        """Serve the deployment's active instance list, when available."""
+        if path != "api/v1/models":
+            return httpx.Response(404)
+        if unavailable:
+            return httpx.Response(403)
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {"type": "embedding", "key": "fixture"},
+                    {"type": "llm", "key": "unloaded", "loaded_instances": None},
+                    {
+                        "type": "llm",
+                        "key": "other",
+                        "loaded_instances": [
+                            {"id": "other", "config": {"context_length": 4}},
+                        ],
+                    },
+                    {
+                        "type": "llm",
+                        "key": "fixture",
+                        "max_context_length": 128000,
+                        "loaded_instances": [
+                            {"id": "alias", "config": {"context_length": 800}},
+                            {"id": "fixture", "config": {"context_length": 900}},
+                            {"id": "fixture", "config": False},
+                        ],
+                    },
+                ]
+            },
+        )
+
+    backend = compatibility_endpoint(handle, context_window=1000, native=native)
+
+    assert run_wire_operations(backend, asynchronous, ("get_context_window", (), {})) == [
+        1000 if unavailable else 800
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("status", [200, 404])
+def test_context_can_be_detected_without_a_valid_model_catalog(
+    compatibility_endpoint, asynchronous, status
+):
+    """An available native model limit remains usable when the public catalog fails."""
+    probes = []
+
+    def handle(request):
+        """Expose a missing route or malformed catalog on the standard model path."""
+        assert request.url.path == "/loop-gateway/v1/models"
+        return httpx.Response(status, content=b"{", headers={"content-type": "application/json"})
+
+    def native(operation, request):
+        """Serve the matching model’s loaded limit using the properties contract."""
+        if operation != "props":
+            return httpx.Response(405)
+        assert request.url.params["model"] == "fixture"
+        return httpx.Response(
+            200, json={"model_alias": "fixture", "default_generation_settings": {"n_ctx": 750}}
+        )
+
+    backend = compatibility_endpoint(handle, native=native, probes=probes, context_window=900)
+
+    if status == 200:
+        with pytest.raises(BackendResponseError, match="invalid model catalog"):
+            run_wire_operations(backend, asynchronous, ("get_models", (), {}))
+    assert run_wire_operations(backend, asynchronous, ("get_context_window", (), {})) == [750]
+    assert probes == ["api/v1/models", "props"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_configured_context_ceiling_is_available_before_model_selection(asynchronous):
+    """Configured capacity is available while an explicit model has yet to be selected."""
+    backend = OpenAIBackend(context_window=4096)
+    assert run_wire_operations(backend, asynchronous, ("get_context_window", (), {})) == [4096]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("body", [b'{"truncated":', b"[" * 1500, b" " * (2 * 1024 * 1024) + b"{}"])
+def test_invalid_native_metadata_preserves_other_capacity_sources(
+    compatibility_endpoint,
+    asynchronous,
+    body,
+):
+    """A malformed native metadata document cannot hide a valid deployed context limit."""
+    probes = []
+
+    def handle(request):
+        """Serve the model catalog."""
+        assert request.url.path.endswith("/models")
+        return catalog_record("fixture", "arbitrary", context_window=1024)
+
+    def native(operation, request):
+        """Advertise a loaded capacity after the first native metadata route fails."""
+        if operation == "api/v1/models":
+            return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+        assert operation == "props" and request.url.params["model"] == "fixture"
+        return httpx.Response(
+            200,
+            json={"model_alias": "fixture", "default_generation_settings": {"n_ctx": 750}},
+        )
+
+    backend = compatibility_endpoint(handle, native=native, probes=probes, context_window=900)
+
+    assert run_wire_operations(backend, asynchronous, ("get_context_window", (), {})) == [750]
+    assert probes == ["api/v1/models", "props"]
 
 
 @pytest.fixture(autouse=True)
@@ -257,11 +525,21 @@ def test_configuration_and_lazy_clients_use_explicit_credentials(monkeypatch):
         assert asyncio.run(list_models_twice()) == ([], [])
 
     openai.assert_called_once_with(
-        base_url="https://example.test/v1", api_key="secret", max_retries=2, timeout=600.0
+        base_url="https://example.test/v1",
+        api_key="secret",
+        max_retries=2,
+        timeout=600.0,
+        http_client=ANY,
     )
     async_openai.assert_called_once_with(
-        base_url="https://example.test/v1", api_key="secret", max_retries=2, timeout=600.0
+        base_url="https://example.test/v1",
+        api_key="secret",
+        max_retries=2,
+        timeout=600.0,
+        http_client=ANY,
     )
+    assert not openai.call_args.kwargs["http_client"].follow_redirects
+    assert not async_openai.call_args.kwargs["http_client"].follow_redirects
 
 
 def test_backend_closes_both_lazy_sdk_clients_on_the_async_owner():
@@ -758,8 +1036,12 @@ def test_configured_transport_retries_reach_both_clients():
         backend.get_models()
         asyncio.run(backend.get_models_async())
 
-    openai.assert_called_once_with(base_url=None, api_key=None, max_retries=5, timeout=600.0)
-    async_openai.assert_called_once_with(base_url=None, api_key=None, max_retries=5, timeout=600.0)
+    openai.assert_called_once_with(
+        base_url=None, api_key=None, max_retries=5, timeout=600.0, http_client=ANY
+    )
+    async_openai.assert_called_once_with(
+        base_url=None, api_key=None, max_retries=5, timeout=600.0, http_client=ANY
+    )
 
 
 def test_backend_does_not_apply_cli_configuration(monkeypatch):
@@ -1619,6 +1901,35 @@ def test_context_window_is_discovered_from_matching_model_metadata():
     assert OpenAIBackend(default_model="default", context_window=4096).context_window == 4096
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("configured", "detected", "expected"),
+    [
+        (4096, 8192, 4096),
+        (8192, 4096, 4096),
+        (8192, " 4096 ", 4096),
+        (8192, True, 8192),
+        (8192, None, 8192),
+        pytest.param(8192, "9" * 5000, 8192, id="oversized-metadata"),
+    ],
+)
+def test_context_window_caps_the_detected_deployment(asynchronous, configured, detected, expected):
+    """An explicit capacity bounds the model's deployed limit without bypassing discovery."""
+    backend = OpenAIBackend(default_model="model", context_window=configured)
+    sdk = Mock()
+    models = [SimpleNamespace(id="model", model_extra={"max_model_len": detected})]
+    if asynchronous:
+        sdk.models.list.return_value = AsyncModelPage(models)
+        with patch("loop.backend.openai.AsyncOpenAI", return_value=sdk):
+            assert asyncio.run(backend.get_context_window_async()) == expected
+        sdk.models.list.assert_called_once_with(timeout=2.0)
+    else:
+        sdk.models.list.return_value = models
+        with patch("loop.backend.openai.OpenAI", return_value=sdk):
+            assert backend.get_context_window() == expected
+        sdk.models.list.assert_called_once_with(timeout=2.0)
+
+
 def test_context_window_discovery_gracefully_handles_unavailable_metadata():
     """Missing models and connection failures leave the context limit unknown."""
     unavailable = Mock()
@@ -1696,6 +2007,7 @@ def test_prompt_tokenizers_are_unavailable_without_a_base_url():
 def test_async_model_metadata_and_tokenizer_use_the_selected_model():
     """Async metadata and tokenization mirror the model-aware synchronous helpers."""
     sdk = Mock()
+    sdk.get = AsyncMock(return_value=httpx.Response(200, json={}))
     sdk.models.list.return_value = AsyncModelPage(
         [SimpleNamespace(id="active", model_extra={"max_model_len": 65536})]
     )

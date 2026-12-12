@@ -6,7 +6,7 @@ import os
 import re
 from base64 import b64decode
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import aclosing, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -14,6 +14,7 @@ from email.utils import parsedate_to_datetime
 from inspect import isawaitable
 from math import isfinite
 from mimetypes import guess_type
+from time import monotonic
 from typing import Any, Literal
 
 import httpx
@@ -23,6 +24,8 @@ from openai import (
     APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
+    DefaultAsyncHttpxClient,
+    DefaultHttpxClient,
     OpenAI,
     OpenAIError,
 )
@@ -54,6 +57,7 @@ from openai.types.responses.response_input_item_param import (
 )
 from openai.types.responses.response_reasoning_item_param import Content as OpenAIReasoningContent
 from openai.types.responses.response_reasoning_item_param import Summary as OpenAIReasoningSummary
+from pydantic import ValidationError
 
 from .. import constants
 from ..models import (
@@ -127,7 +131,11 @@ _ReasoningChannel = Literal["content", "summary"]
 
 
 _GPT_VERSION = re.compile(r"gpt-([0-9]+)(?:\.([0-9]+))?(?:-|$)")
+_INVALID_JSON = (json.JSONDecodeError, UnicodeDecodeError, RecursionError)
 _TOKEN_COUNT_OPTIONS = {"timeout": 2.0, "max_retries": 0}
+_METADATA_MAX_BYTES = 2 * 1024 * 1024
+_MODEL_METADATA_OPERATIONS = ("api/v1/models", "props", "api/ps")
+_CAPABILITY_CACHE_SECONDS = 60.0
 
 
 class OpenAIBackend(Backend):
@@ -140,8 +148,7 @@ class OpenAIBackend(Backend):
         default_model (str | None): Model identifier used when a request does not specify one.
         base_url (str | None): Base URL of the OpenAI-compatible backend.
         api_key (str | None): API key used privately by the backend client.
-        context_window (int | None): Deployed model context limit, or ``None`` to use best-effort
-            model metadata discovery.
+        context_window (int | None): Optional upper bound for the discovered deployed capacity.
         file_input_mode (FileInputMode | None): How referenced text files cross the
             API boundary. ``"text"`` is portable across OpenAI-compatible servers; ``"native"``
             uses OpenAI ``input_file`` parts. Defaults to ``"text"`` when ``base_url`` is set and
@@ -177,7 +184,9 @@ class OpenAIBackend(Backend):
     _async_client: AsyncOpenAI | None
     _async_client_loop: asyncio.AbstractEventLoop | None
     _configured_context_window: int | None
-    _context_windows: dict[str, int | None]
+    _context_windows: dict[str, tuple[float, int | None]]
+    _model_metadata_contracts: dict[str, str]
+    _unavailable_metadata: dict[str, float]
     _file_input_mode: FileInputMode
     _file_projection: ContextVar[FileInputMode | None]
     _state_namespace: str | None
@@ -247,6 +256,8 @@ class OpenAIBackend(Backend):
         namespace = (os.environ.get("OPENAI_ORG_ID"), os.environ.get("OPENAI_PROJECT_ID"))
         self._state_namespace = sha256_digest(json.dumps(namespace)) if any(namespace) else None
         self._context_windows = {}
+        self._model_metadata_contracts = {}
+        self._unavailable_metadata = {}
         self._structured_output_mode = structured_output_mode
         self._structured_output_max_retries = structured_output_max_retries
         self._prompt_structured_models = set()
@@ -759,6 +770,7 @@ class OpenAIBackend(Backend):
                 api_key=self._api_key,
                 max_retries=self._max_retries,
                 timeout=self._request_timeout_seconds,
+                http_client=DefaultHttpxClient(follow_redirects=False),
             )
         return self._client
 
@@ -771,6 +783,7 @@ class OpenAIBackend(Backend):
                 api_key=self._api_key,
                 max_retries=self._max_retries,
                 timeout=self._request_timeout_seconds,
+                http_client=DefaultAsyncHttpxClient(follow_redirects=False),
             )
             self._async_client_loop = loop
         elif self._async_client_loop is not loop:
@@ -1298,6 +1311,8 @@ class OpenAIBackend(Backend):
             return model_info
         except OpenAIError as error:
             raise self._translated_error(error, "list_models") from error
+        except (ValidationError, *_INVALID_JSON) as error:
+            raise self._invalid_model_catalog() from error
 
     async def get_models_async(self) -> list[ModelInfo]:
         """Asynchronously return the models available from the configured backend.
@@ -1315,6 +1330,17 @@ class OpenAIBackend(Backend):
             return model_info
         except OpenAIError as error:
             raise self._translated_error(error, "list_models") from error
+        except (ValidationError, *_INVALID_JSON) as error:
+            raise self._invalid_model_catalog() from error
+
+    @staticmethod
+    def _invalid_model_catalog() -> BackendResponseError:
+        """Report an invalid catalog without including its raw contents."""
+        return BackendResponseError(
+            "The provider returned an invalid model catalog.",
+            provider="openai",
+            operation="list_models",
+        )
 
     def get_response(
         self,
@@ -1697,6 +1723,40 @@ class OpenAIBackend(Backend):
                 yield event
             return
 
+    def _read_metadata(self, url: str) -> object:
+        """Read a bounded optional document through the configured SDK transport."""
+        response = self._get_client().get(
+            url,
+            cast_to=httpx.Response,
+            stream=True,
+            options=_TOKEN_COUNT_OPTIONS,
+        )
+        with closing(response):
+            payload = next(response.iter_bytes(chunk_size=_METADATA_MAX_BYTES + 1), b"")
+        return self._decode_metadata(payload)
+
+    async def _read_metadata_async(self, url: str) -> object:
+        """Read a bounded optional document on the asynchronous SDK transport."""
+        response = await self._get_async_client().get(
+            url,
+            cast_to=httpx.Response,
+            stream=True,
+            options=_TOKEN_COUNT_OPTIONS,
+        )
+        async with aclosing(response):
+            payload = await anext(response.aiter_bytes(chunk_size=_METADATA_MAX_BYTES + 1), b"")
+        return self._decode_metadata(payload)
+
+    @staticmethod
+    def _decode_metadata(payload: bytes) -> object:
+        """Use a well-formed optional document within the maximum discovery size."""
+        if len(payload) > _METADATA_MAX_BYTES:
+            return None
+        try:
+            return json.loads(payload)
+        except ValueError, RecursionError:
+            return None
+
     def get_context_window(self, model: str | None = None) -> int | None:
         """Return the deployed context limit for a selected model when available.
 
@@ -1709,18 +1769,13 @@ class OpenAIBackend(Backend):
         Raises:
             ValueError: If neither the request nor backend selects a model.
         """
-        if self._configured_context_window is not None:
+        if not (model or self.default_model) and self._configured_context_window is not None:
             return self._configured_context_window
         selected_model = self._select_model(model)
-        if selected_model not in self._context_windows:
-            try:
-                models = self.get_models()
-            except BackendError:
-                models = []
-            self._context_windows[selected_model] = self._context_window_from_models(
-                models, selected_model
-            )
-        return self._context_windows[selected_model]
+        expires, detected = self._context_windows.get(selected_model, (0.0, None))
+        if expires <= monotonic():
+            detected = self._discover_model_compatibility(selected_model)
+        return self._bounded_context_window(detected)
 
     async def get_context_window_async(self, model: str | None = None) -> int | None:
         """Asynchronously return the selected model's deployed context limit.
@@ -1734,18 +1789,168 @@ class OpenAIBackend(Backend):
         Raises:
             ValueError: If neither the request nor backend selects a model.
         """
-        if self._configured_context_window is not None:
+        if not (model or self.default_model) and self._configured_context_window is not None:
             return self._configured_context_window
         selected_model = self._select_model(model)
-        if selected_model not in self._context_windows:
+        expires, detected = self._context_windows.get(selected_model, (0.0, None))
+        if expires <= monotonic():
+            detected = await self._discover_model_compatibility_async(selected_model)
+        return self._bounded_context_window(detected)
+
+    def _discover_model_compatibility(self, model: str) -> int | None:
+        """Read optional deployed metadata from the catalog and native operations."""
+        try:
+            catalog = self.get_models()
+        except BackendError as error:
+            if not isinstance(error, BackendResponseError) and error.status_code not in (
+                404,
+                405,
+                501,
+            ):
+                return self._remember_context_window(model, None)
+            catalog = []
+        detected = self._context_window_from_models(catalog, model)
+        for operation, url in self._metadata_requests(model, detected):
             try:
-                models = await self.get_models_async()
-            except BackendError:
-                models = []
-            self._context_windows[selected_model] = self._context_window_from_models(
-                models, selected_model
+                data = self._read_metadata(url)
+            except (OpenAIError, httpx.HTTPError) as error:
+                self._record_metadata_unavailable(operation, error)
+                continue
+            matched, native = self._metadata_context(model, operation, data)
+            if matched:
+                detected = self._positive_min(detected, native)
+                self._model_metadata_contracts[model] = operation
+                break
+        return self._remember_context_window(model, detected)
+
+    async def _discover_model_compatibility_async(self, model: str) -> int | None:
+        """Read deployed model and native metadata on the async owning client."""
+        try:
+            catalog = await self.get_models_async()
+        except BackendError as error:
+            if not isinstance(error, BackendResponseError) and error.status_code not in (
+                404,
+                405,
+                501,
+            ):
+                return self._remember_context_window(model, None)
+            catalog = []
+        detected = self._context_window_from_models(catalog, model)
+        for operation, url in self._metadata_requests(model, detected):
+            try:
+                data = await self._read_metadata_async(url)
+            except (OpenAIError, httpx.HTTPError) as error:
+                self._record_metadata_unavailable(operation, error)
+                continue
+            matched, native = self._metadata_context(model, operation, data)
+            if matched:
+                detected = self._positive_min(detected, native)
+                self._model_metadata_contracts[model] = operation
+                break
+        return self._remember_context_window(model, detected)
+
+    def _metadata_requests(self, model: str, detected: int | None) -> Iterator[tuple[str, str]]:
+        """Probe read-only model metadata operations on the configured service mount."""
+        if self.base_url is None:
+            return
+        preferred = self._model_metadata_contracts.get(model)
+        for operation in dict.fromkeys((preferred, *_MODEL_METADATA_OPERATIONS)):
+            if operation is None or self._unavailable_metadata.get(operation, 0) > monotonic():
+                continue
+            if operation == "api/ps" and detected is not None and operation != preferred:
+                continue
+            url = self._native_url(operation)
+            if operation == "props":
+                url = str(httpx.URL(url).copy_merge_params({"model": model}))
+            yield operation, url
+
+    def _record_metadata_unavailable(
+        self,
+        operation: str,
+        error: OpenAIError | httpx.HTTPError,
+    ) -> None:
+        """Avoid repeating discovery for a definitively unavailable route."""
+        if isinstance(error, APIStatusError) and self._missing_endpoint(error):
+            self._unavailable_metadata[operation] = monotonic() + _CAPABILITY_CACHE_SECONDS
+
+    def _remember_context_window(self, model: str, detected: int | None) -> int | None:
+        """Cache a deployment observation only until model metadata can change."""
+        self._context_windows[model] = (
+            monotonic() + constants.MODEL_CATALOG_CACHE_SECONDS,
+            detected,
+        )
+        return detected
+
+    def _metadata_context(
+        self,
+        model: str,
+        operation: str,
+        data: object,
+    ) -> tuple[bool, int | None]:
+        """Match native metadata to the selected model before using its context limit."""
+        if not isinstance(data, dict):
+            return False, None
+        if operation == "props":
+            if data.get("model_alias") != model:
+                return False, None
+            settings = data.get("default_generation_settings")
+            if not isinstance(settings, dict):
+                return False, None
+            return True, self._positive_limit(settings.get("n_ctx"))
+        models = data.get("models")
+        if not isinstance(models, list):
+            return False, None
+        if operation == "api/ps":
+            for row in models:
+                if isinstance(row, dict) and (
+                    model == row.get("model") or model == row.get("name")
+                ):
+                    return True, self._positive_limit(row.get("context_length"))
+            return False, None
+        return self._instance_context(model, models)
+
+    def _instance_context(self, model: str, models: list) -> tuple[bool, int | None]:
+        """Use a loaded instance's capacity, leaving an unloaded limit unknown."""
+        matched = False
+        limits = []
+        for row in models:
+            if not isinstance(row, dict) or row.get("type") != "llm":
+                continue
+            instances = row.get("loaded_instances")
+            if not isinstance(instances, list):
+                continue
+            matches = [
+                entry
+                for entry in instances
+                if isinstance(entry, dict) and (entry.get("id") == model or row.get("key") == model)
+            ]
+            if row.get("key") != model and not matches:
+                continue
+            matched = True
+            limits.extend(
+                limit
+                for entry in matches
+                if isinstance(config := entry.get("config"), dict)
+                and (limit := self._positive_limit(config.get("context_length"))) is not None
             )
-        return self._context_windows[selected_model]
+        return matched, min(limits, default=None)
+
+    def _native_url(self, operation: str) -> str:
+        """Resolve a named native operation under the same service mount as the API."""
+        url = httpx.URL(self.base_url)
+        path = url.raw_path.partition(b"?")[0].rstrip(b"/")
+        parent, _, namespace = path.rpartition(b"/")
+        mount = parent if namespace == b"v1" else path
+        return str(url.copy_with(raw_path=mount + b"/" + operation.encode("ascii"), fragment=None))
+
+    def _bounded_context_window(self, detected: int | None) -> int | None:
+        """Apply the configured capacity as a ceiling on the deployed limit."""
+        return self._positive_min(self._configured_context_window, detected)
+
+    @staticmethod
+    def _positive_min(*limits: int | None) -> int | None:
+        """Return the smallest known capacity from validated limits."""
+        return min((limit for limit in limits if limit is not None), default=None)
 
     def count_tokens(self, prompt: str, model: str | None = None) -> int | None:
         """Count text tokens for the selected model when available.
@@ -1828,28 +2033,44 @@ class OpenAIBackend(Backend):
     def _remember_declared_hyperparameters(self, models: Iterable[ModelInfo]) -> None:
         """Cache explicit compatible-provider hyperparameter declarations by model."""
         for model in models:
+            self._hyperparameter_discovery_attempted.add(model.id)
             if model.supported_hyperparameters is not None:
                 self._declared_hyperparameters[model.id] = frozenset(
-                    model.supported_hyperparameters
+                    model.supported_hyperparameters,
                 )
 
-    @staticmethod
-    def _model_info(model: OpenAIModel) -> ModelInfo:
+    @classmethod
+    def _model_info(cls, model: OpenAIModel) -> ModelInfo:
         """Translate OpenAI model metadata into a model description across Pydantic versions."""
         extra = getattr(model, "model_extra", None)
         if extra is None:
             extra = vars(model)
-        context_window = extra.get("max_model_len")
-        try:
-            context_window = int(context_window) if context_window is not None else None
-        except TypeError, ValueError:
-            context_window = None
-        supported_hyperparameters = OpenAIBackend._declared_hyperparameters_from_extra(extra)
+        context_window = min(
+            (
+                limit
+                for field in ("max_model_len", "context_length", "context_window")
+                if (limit := cls._positive_limit(extra.get(field))) is not None
+            ),
+            default=None,
+        )
+        supported_hyperparameters = cls._declared_hyperparameters_from_extra(extra)
         return ModelInfo(
             id=model.id,
             context_window=context_window,
             supported_hyperparameters=supported_hyperparameters,
         )
+
+    @staticmethod
+    def _positive_limit(value: object) -> int | None:
+        """Accept only positive capacities reported as integers or decimal strings."""
+        if isinstance(value, str) and value.strip().isdecimal():
+            try:
+                value = int(value)
+            except ValueError:
+                return None
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return None
 
     @staticmethod
     def _declared_hyperparameters_from_extra(
@@ -1983,6 +2204,8 @@ class OpenAIBackend(Backend):
             return True
         return error.status_code == 404 and (
             error.body == {"detail": "Not Found"}
+            or isinstance(error.body, str)
+            and error.body.strip() == "404 page not found"
             or error.code
             in {
                 "route_not_found",

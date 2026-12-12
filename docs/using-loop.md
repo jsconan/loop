@@ -396,7 +396,7 @@ Skill files under `references/`, `scripts/`, and `assets/` remain unloaded until
 
 Skill links can point to a specific section, for example `[Setup](references/guide.md#setup)`. In `manage_skills` with `action="read_resource"`, pass `references/guide.md` as `path` and `setup` as `section`, or use the complete link destination as `path`. An exact filename takes precedence when using the complete destination. Keep the same section selection when continuing a read.
 
-The complete instruction document retains a deterministic 64 KiB UTF-8 safety ceiling. Section-level sizes and stable content digests make prompt growth and cache-prefix churn observable without adding model-metadata or tokenizer requests to the backend request path. When explicitly configured, the backend context window is reported alongside context usage after each completed response.
+The complete instruction document retains a deterministic 64 KiB UTF-8 safety ceiling. Section-level sizes and stable content digests make prompt growth and cache-prefix churn observable. The effective context window is reported alongside context usage when the provider exposes a deployed limit or a ceiling is configured.
 
 A minimal skill looks like this:
 

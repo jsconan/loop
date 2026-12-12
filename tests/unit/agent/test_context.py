@@ -40,6 +40,8 @@ def _backend(*, base_url=None, model="local-model"):
 
     backend.get_response = Mock(return_value=[result])
     backend.get_response_async = Mock(side_effect=respond)
+    backend.get_models = Mock(return_value=[])
+    backend.get_models_async = AsyncMock(return_value=[])
     backend.count_generation = Mock(return_value=None)
     backend.count_generation_async = AsyncMock(return_value=None)
     return backend

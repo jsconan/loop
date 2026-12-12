@@ -35,6 +35,7 @@ config_version = 1
 base_url = "http://localhost:8000/v1"
 default_model = "nvidia/Qwen3.6-35B-A3B-NVFP4"
 api_key = "local-api-key"
+# context_window = <unset>
 max_retries = 2
 request_timeout_seconds = 600.0
 # max_generation_seconds = <unset>
@@ -94,6 +95,12 @@ flush_seconds = 0.1
 shutdown_timeout = 2.0
 sqlite_busy_timeout_ms = 2500
 ```
+
+## OpenAI-compatible endpoints
+
+Set `backend.base_url` to the server's OpenAI-compatible base URL, including any deployment prefix. Set `backend.api_key` for authentication and `backend.default_model` to a model ID exposed by the server.
+
+`backend.context_window` sets an optional upper bound. Loop discovers the selected model's active capacity from deployed metadata and uses the smaller value when both are available. When the endpoint does not expose a deployed limit, Loop uses the configured value if present.
 
 ## Edit settings while Loop is running
 
