@@ -5,7 +5,7 @@ import json
 import os
 import re
 from base64 import b64decode
-from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import aclosing, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -1441,30 +1441,12 @@ class OpenAIBackend(Backend):
             }
             response = self._create_response(request, selected_model)
             if stream:
-                items = []
-                reasoning_channels = {}
-                completed = False
-                watchdog = self._generation_watchdog(selected_model)
-                try:
-                    for event in response:
-                        self._trace_provider_value("gen_ai.response.stream_event", event)
-                        if completed:
-                            reason = self._invalid_completion_event(event)
-                            raise self._invalid_terminal_error(reason)
-                        translated = self._translated_stream_event(
-                            event, items, None, reasoning_channels
-                        )
-                        self._raise_watchdog_stop(watchdog.observe(translated))
-                        if any(isinstance(item, ResponseCompleted) for item in translated):
-                            completed = True
-                        yield from translated
-                finally:
-                    self._close_stream(response)
-                if not completed:
-                    raise self._invalid_terminal_error("stream ended before response.completed")
-                return
-            self._trace_provider_value("gen_ai.response", response)
-            yield from self._response_events(response, None)
+                with closing(
+                    self._stream_events(response, None, self._generation_watchdog(selected_model)),
+                ) as events:
+                    yield from events
+            else:
+                yield from self._completed_events(response, None)
             return
 
         attempt_input = serialized_input
@@ -1503,15 +1485,17 @@ class OpenAIBackend(Backend):
                     **self._hyperparameter_request_parameters(selected_model, hyperparameters),
                 }
                 response = self._create_response(request, selected_model)
-            if not stream:
-                self._trace_provider_value("gen_ai.response", response)
             try:
                 events = (
-                    self._buffered_stream_events(
-                        response, output_format, self._generation_watchdog(selected_model)
+                    list(
+                        self._stream_events(
+                            response,
+                            output_format,
+                            self._generation_watchdog(selected_model),
+                        ),
                     )
                     if stream
-                    else list(self._response_events(response, output_format))
+                    else list(self._completed_events(response, output_format))
                 )
             except StructuredOutputValidationError as error:
                 failed_usage = error.usage or self._usage(response)
@@ -1629,33 +1613,19 @@ class OpenAIBackend(Backend):
                 **self._hyperparameter_request_parameters(selected_model, hyperparameters),
             }
             response = await self._create_response_async(request, selected_model)
-            if not stream:
-                self._trace_provider_value("gen_ai.response", response)
-                for event in self._response_events(response, None):
+            if stream:
+                async with aclosing(
+                    self._stream_events_async(
+                        response,
+                        None,
+                        self._generation_watchdog(selected_model),
+                    ),
+                ) as events:
+                    async for event in events:
+                        yield event
+            else:
+                for event in self._completed_events(response, None):
                     yield event
-                return
-            items = []
-            reasoning_channels = {}
-            completed = False
-            watchdog = self._generation_watchdog(selected_model)
-            try:
-                async for event in response:
-                    self._trace_provider_value("gen_ai.response.stream_event", event)
-                    if completed:
-                        reason = self._invalid_completion_event(event)
-                        raise self._invalid_terminal_error(reason)
-                    translated_events = self._translated_stream_event(
-                        event, items, None, reasoning_channels
-                    )
-                    self._raise_watchdog_stop(watchdog.observe(translated_events))
-                    if any(isinstance(item, ResponseCompleted) for item in translated_events):
-                        completed = True
-                    for translated in translated_events:
-                        yield translated
-            finally:
-                await self._close_stream_async(response)
-            if not completed:
-                raise self._invalid_terminal_error("stream ended before response.completed")
             return
 
         attempt_input = serialized_input
@@ -1694,15 +1664,18 @@ class OpenAIBackend(Backend):
                     **self._hyperparameter_request_parameters(selected_model, hyperparameters),
                 }
                 response = await self._create_response_async(request, selected_model)
-            if not stream:
-                self._trace_provider_value("gen_ai.response", response)
             try:
                 events = (
-                    await self._buffered_stream_events_async(
-                        response, output_format, self._generation_watchdog(selected_model)
-                    )
+                    [
+                        event
+                        async for event in self._stream_events_async(
+                            response,
+                            output_format,
+                            self._generation_watchdog(selected_model),
+                        )
+                    ]
                     if stream
-                    else list(self._response_events(response, output_format))
+                    else list(self._completed_events(response, output_format))
                 )
             except StructuredOutputValidationError as error:
                 failed_usage = error.usage or self._usage(response)
@@ -2710,25 +2683,6 @@ class OpenAIBackend(Backend):
         )
         return result
 
-    @classmethod
-    def _buffer_event(
-        cls,
-        event: OpenAIResponseStreamEvent,
-        events: list[ResponseEvent],
-        items: list[ConversationItem],
-        output_format: StructuredOutputFormat,
-        reasoning_channels: dict[str, _ReasoningChannel],
-    ) -> None:
-        """Buffer one structured stream event until terminal validation succeeds."""
-        try:
-            events.extend(
-                cls._translated_stream_event(event, items, output_format, reasoning_channels)
-            )
-        except StructuredOutputValidationError as error:
-            completed_response = getattr(event, "response", None)
-            error.usage = cls._usage(completed_response)
-            raise
-
     def _generation_watchdog(self, model: str) -> GenerationWatchdog:
         """Return a fresh bounded-output watchdog for one streamed request."""
         return GenerationWatchdog(
@@ -2790,61 +2744,90 @@ class OpenAIBackend(Backend):
             if isawaitable(result):
                 await result
 
-    def _buffered_stream_events(
+    def _stream_events(
         self,
-        response: Iterable[OpenAIResponseStreamEvent],
-        output_format: StructuredOutputFormat,
+        response: object,
+        output_format: StructuredOutputFormat | None,
         watchdog: GenerationWatchdog,
-    ) -> list[ResponseEvent]:
-        """Buffer structured stream events until terminal validation succeeds."""
-        items = []
-        events = []
-        reasoning_channels = {}
-        completed = False
+    ) -> Iterator[ResponseEvent]:
+        """Consume and close a synchronous stream through the selected decoder."""
+        raw, consume, finish = self._stream_decoder(response, output_format, watchdog)
         try:
-            for provider_event in response:
-                self._trace_provider_value("gen_ai.response.stream_event", provider_event)
-                if completed:
-                    reason = self._invalid_completion_event(provider_event)
-                    raise self._invalid_terminal_error(reason)
-                previous_length = len(events)
-                self._buffer_event(provider_event, events, items, output_format, reasoning_channels)
-                self._raise_watchdog_stop(watchdog.observe(events[previous_length:]))
-                if events and isinstance(events[-1], ResponseCompleted):
-                    completed = True
+            for event in raw:
+                yield from consume(event)
+            yield from finish()
         finally:
-            self._close_stream(response)
-        if not completed:
-            raise self._invalid_terminal_error("stream ended before response.completed")
-        return events
+            self._close_stream(raw)
 
-    async def _buffered_stream_events_async(
+    async def _stream_events_async(
         self,
-        response: AsyncIterator[OpenAIResponseStreamEvent],
-        output_format: StructuredOutputFormat,
+        response: object,
+        output_format: StructuredOutputFormat | None,
         watchdog: GenerationWatchdog,
-    ) -> list[ResponseEvent]:
-        """Asynchronously buffer structured events until terminal validation succeeds."""
-        items = []
-        events = []
-        reasoning_channels = {}
-        completed = False
+    ) -> AsyncIterator[ResponseEvent]:
+        """Consume and close an asynchronous stream through the selected decoder."""
+        raw, consume, finish = self._stream_decoder(response, output_format, watchdog)
         try:
-            async for provider_event in response:
-                self._trace_provider_value("gen_ai.response.stream_event", provider_event)
-                if completed:
-                    reason = self._invalid_completion_event(provider_event)
-                    raise self._invalid_terminal_error(reason)
-                previous_length = len(events)
-                self._buffer_event(provider_event, events, items, output_format, reasoning_channels)
-                self._raise_watchdog_stop(watchdog.observe(events[previous_length:]))
-                if events and isinstance(events[-1], ResponseCompleted):
-                    completed = True
+            async for event in raw:
+                for translated in consume(event):
+                    yield translated
+            for translated in finish():
+                yield translated
         finally:
-            await self._close_stream_async(response)
-        if not completed:
-            raise self._invalid_terminal_error("stream ended before response.completed")
-        return events
+            await self._close_stream_async(raw)
+
+    def _stream_decoder(
+        self,
+        response: object,
+        output_format: StructuredOutputFormat | None,
+        watchdog: GenerationWatchdog,
+    ) -> tuple[
+        Any,
+        Callable[[object], Iterable[ResponseEvent]],
+        Callable[[], Iterable[ResponseEvent]],
+    ]:
+        """Own Responses stream validation and observation across both SDK clients."""
+        items: dict[int, OpenAIResponseOutputItem] = {}
+        reasoning_channels: dict[str, _ReasoningChannel] = {}
+        terminal: OpenAIResponse | None = None
+
+        def consume(event: object) -> Iterable[ResponseEvent]:
+            """Release deltas as they arrive and hold terminal results until stream end."""
+            nonlocal terminal
+            self._trace_provider_value("gen_ai.response.stream_event", event)
+            if terminal is not None:
+                raise self._invalid_terminal_error(self._invalid_completion_event(event))
+            if isinstance(event, OpenAIResponseCompletedEvent):
+                self._require_completed_response(event.response)
+                terminal = event.response
+                translated = ()
+            else:
+                translated = self._translated_stream_event(event, items, reasoning_channels)
+            self._raise_watchdog_stop(watchdog.observe(translated))
+            return translated
+
+        def finish() -> Iterable[ResponseEvent]:
+            """Publish terminal results after the provider's final event has been checked."""
+            if terminal is None:
+                raise self._invalid_terminal_error("stream ended before response.completed")
+            yield from self._response_events(
+                terminal,
+                output_format,
+                streamed=items,
+                watchdog=watchdog,
+            )
+
+        return response, consume, finish
+
+    def _completed_events(
+        self,
+        response: OpenAIResponse,
+        output_format: StructuredOutputFormat | None,
+    ) -> Iterator[ResponseEvent]:
+        """Decode a buffered response through the same terminal contract."""
+        self._trace_provider_value("gen_ai.response", response)
+        self._require_completed_response(response)
+        yield from self._response_events(response, output_format)
 
     @staticmethod
     def _merge_usage(first: Usage, second: Usage) -> Usage:
@@ -2879,44 +2862,65 @@ class OpenAIBackend(Backend):
             if item.metadata is not None:
                 item.metadata.usage = usage if usage.model_dump() else None
 
-    @classmethod
     def _response_events(
-        cls,
+        self,
         response: OpenAIResponse,
         output_format: StructuredOutputFormat | None,
+        *,
+        streamed: Mapping[int, OpenAIResponseOutputItem] | None = None,
+        watchdog: GenerationWatchdog | None = None,
     ) -> Iterator[ResponseEvent]:
         """Translate a completed OpenAI response into normalized events."""
-        cls._require_completed_response(response)
-        items = [
-            translated
-            for item in response.output
-            if (translated := cls._translate_item(item)) is not None
-        ]
-        final_reasoning = next(
-            (
-                item
-                for item in reversed(items)
-                if isinstance(item, Reasoning) and (item.summary or item.content)
-            ),
-            None,
+        items = self._response_items(response, streamed)
+        refused = self._has_refusal(response.output)
+        if streamed is None:
+            answer = response.output_text
+        else:
+            answer = "".join(item.content for item in items if isinstance(item, Message))
+            refused = refused or self._has_refusal(streamed.values())
+        completed = self._complete_output(
+            items,
+            output_format,
+            answer,
+            response.model,
+            getattr(response, "id", None),
+            self._usage(response),
+            refused,
+            watchdog=watchdog,
         )
-        for translated in items:
-            if isinstance(translated, Reasoning) and (translated.summary or translated.content):
-                if translated is final_reasoning:
-                    yield ReasoningCompleted(text=translated.summary or translated.content)
-            elif isinstance(translated, ToolCall):
-                yield ToolCallCompleted(call=translated)
-        answer = response.output_text
-        if isinstance(answer, str) and answer:
-            yield AnswerCompleted(text=answer)
-        yield cls._completion(response, items, output_format)
+        yield from self._completion_events(completed, stream=streamed is not None)
+
+    @staticmethod
+    def _completion_events(
+        completed: ResponseCompleted,
+        *,
+        stream: bool,
+    ) -> Iterator[ResponseEvent]:
+        """Publish the validated result and its tool calls in conversation order."""
+        final_reasoning = None
+        if not stream:
+            final_reasoning = next(
+                (
+                    item
+                    for item in reversed(completed.items)
+                    if isinstance(item, Reasoning) and (item.summary or item.content)
+                ),
+                None,
+            )
+        for item in completed.items:
+            if item is final_reasoning:
+                yield ReasoningCompleted(text=completed.reasoning)
+            elif isinstance(item, ToolCall):
+                yield ToolCallCompleted(call=item)
+        if not stream and completed.answer:
+            yield AnswerCompleted(text=completed.answer)
+        yield completed
 
     @classmethod
     def _translated_stream_event(
         cls,
         event: OpenAIResponseStreamEvent,
-        items: list[ConversationItem],
-        output_format: StructuredOutputFormat | None,
+        items: dict[int, OpenAIResponseOutputItem],
         reasoning_channels: dict[str, _ReasoningChannel],
     ) -> list[ResponseEvent]:
         """Translate one OpenAI stream event and update completed history items."""
@@ -2933,21 +2937,57 @@ class OpenAIBackend(Backend):
         if isinstance(event, OpenAITextDeltaEvent):
             return [AnswerDelta(text=event.delta)]
         if isinstance(event, OpenAIOutputItemDoneEvent):
-            item = cls._translate_item(event.item)
-            if item is None:
-                return []
-            items.append(item)
-            return [ToolCallCompleted(call=item)] if isinstance(item, ToolCall) else []
-        if isinstance(event, OpenAIResponseCompletedEvent):
-            return [cls._completion(event.response, items, output_format)]
+            index = event.output_index
+            if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index in items:
+                raise cls._invalid_terminal_error("reported an invalid completed output index")
+            items[index] = event.item
+            return []
         if isinstance(event, OpenAIResponseFailedEvent):
             raise cls._provider_terminal_error(event.response, "failed")
         if isinstance(event, OpenAIResponseIncompleteEvent):
             raise cls._provider_terminal_error(event.response, "incomplete")
         return []
 
-    @staticmethod
-    def _translate_item(item: OpenAIResponseOutputItem) -> ConversationItem | None:
+    @classmethod
+    def _response_items(
+        cls,
+        response: OpenAIResponse,
+        streamed: Mapping[int, OpenAIResponseOutputItem] | None = None,
+    ) -> list[ConversationItem]:
+        """Reconcile the envelope with completed stream items in output order."""
+        indexed = {
+            index: translated
+            for index, item in enumerate(response.output)
+            if (translated := cls._translate_item(item)) is not None
+        }
+        for index, raw in (streamed or {}).items():
+            item = cls._translate_item(raw)
+            if item is None:
+                continue
+            terminal = indexed.get(index)
+            if (
+                terminal is not None
+                and (isinstance(item, ToolCall) or isinstance(terminal, ToolCall))
+                and not (
+                    isinstance(item, ToolCall)
+                    and isinstance(terminal, ToolCall)
+                    and (item.call_id, item.name, item.arguments)
+                    == (terminal.call_id, terminal.name, terminal.arguments)
+                )
+            ):
+                raise cls._invalid_terminal_error("reported conflicting tool calls")
+            if isinstance(item, Message) and isinstance(terminal, Message) and terminal.content:
+                continue
+            # Completed reasoning may include replay state omitted by the response envelope.
+            indexed[index] = item
+        items = [indexed[index] for index in sorted(indexed)]
+        call_ids = [item.call_id for item in items if isinstance(item, ToolCall)]
+        if len(set(call_ids)) != len(call_ids):
+            raise cls._invalid_terminal_error("reported a duplicate tool call")
+        return items
+
+    @classmethod
+    def _translate_item(cls, item: OpenAIResponseOutputItem) -> ConversationItem | None:
         """Translate a supported OpenAI output item into a conversation item."""
         if isinstance(item, OpenAIReasoningItem):
             return Reasoning(
@@ -2958,12 +2998,13 @@ class OpenAIBackend(Backend):
                 id=item.id,
             )
         if isinstance(item, OpenAIOutputMessage):
-            text = "".join(content.text for content in item.content if hasattr(content, "text"))
-            return Message(
-                role="assistant",
-                content=text,
+            text = "".join(
+                part.text for part in item.content if getattr(part, "type", None) == "output_text"
             )
+            return Message(role="assistant", content=text)
         if isinstance(item, OpenAIFunctionToolCall):
+            if item.status not in (None, "completed"):
+                raise cls._invalid_terminal_error("included an unfinished tool call")
             return ToolCall(
                 id=item.id,
                 call_id=item.call_id,
@@ -2974,10 +3015,12 @@ class OpenAIBackend(Backend):
 
     @classmethod
     def _require_completed_response(cls, response: object) -> None:
-        """Reject a non-streaming response without an explicit successful status."""
+        """Reject a response envelope without an explicit successful status."""
         status = getattr(response, "status", None)
         if status != "completed":
             raise cls._provider_terminal_error(response, status or "missing")
+        if not isinstance(getattr(response, "output", None), list):
+            raise cls._invalid_terminal_error("did not include an output array")
 
     @staticmethod
     def _invalid_terminal_error(reason: str) -> BackendResponseError:
@@ -2991,6 +3034,7 @@ class OpenAIBackend(Backend):
 
     @staticmethod
     def _invalid_completion_event(event: object) -> str:
+        """Describe the provider event that followed a completed response."""
         return (
             "multiple completed events"
             if isinstance(event, OpenAIResponseCompletedEvent)
@@ -3040,17 +3084,19 @@ class OpenAIBackend(Backend):
             details=details,
         )
 
-    @classmethod
-    def _completion(
-        cls,
-        response: OpenAIResponse,
+    def _complete_output(
+        self,
         items: Iterable[ConversationItem],
         output_format: StructuredOutputFormat | None,
+        answer: object,
+        model: object,
+        response_id: object,
+        usage: Usage,
+        refused: bool,
+        *,
+        watchdog: GenerationWatchdog | None = None,
     ) -> ResponseCompleted:
-        """Translate terminal OpenAI response content and metadata."""
-        usage = cls._usage(response)
-        model = response.model
-        response_id = getattr(response, "id", None)
+        """Check normalized output budgets before applying the shared structured contract."""
         metadata = ResponseMetadata(
             response_id=response_id if isinstance(response_id, str) else None,
             model=model if isinstance(model, str) else None,
@@ -3060,7 +3106,6 @@ class OpenAIBackend(Backend):
         if metadata.model_dump():
             for item in completed_items:
                 item.metadata = metadata
-        answer = response.output_text
         reasoning_item = next(
             (
                 item
@@ -3070,43 +3115,47 @@ class OpenAIBackend(Backend):
             None,
         )
         reasoning = reasoning_item.summary or reasoning_item.content if reasoning_item else ""
-        answer_text = answer if isinstance(answer, str) else ""
-        structured_output = None
-        if output_format is not None and (
-            answer_text or not any(isinstance(item, ToolCall) for item in completed_items)
-        ):
-            category = cls._structured_response_failure(response)
-            if category is not None:
-                raise StructuredOutputValidationError(
-                    output_format.name,
-                    answer_text,
-                    (f"provider returned a {category} response",),
-                    category=category,
-                )
-            structured_output = output_format.validate(answer_text)
-        return ResponseCompleted(
+        completed = ResponseCompleted(
             items=completed_items,
             usage=usage,
             model=model if isinstance(model, str) else None,
-            answer=answer_text,
+            answer=answer if isinstance(answer, str) else "",
             reasoning=reasoning,
-            structured_output=structured_output,
         )
+        if watchdog is not None:
+            self._raise_watchdog_stop(watchdog.observe((completed,)))
+        if output_format is not None and (
+            refused or not any(isinstance(item, ToolCall) for item in completed_items)
+        ):
+            try:
+                if refused:
+                    raise StructuredOutputValidationError(
+                        output_format.name,
+                        completed.answer,
+                        ("provider returned a refusal response",),
+                        category="refusal",
+                    )
+                completed.structured_output = output_format.validate(completed.answer)
+            except StructuredOutputValidationError as error:
+                error.usage = usage
+                raise
+        return completed
 
     @staticmethod
-    def _structured_response_failure(response: object) -> Literal["refusal"] | None:
-        """Classify provider terminal states that cannot contain a valid structured answer."""
-        for output_item in getattr(response, "output", ()):
-            for content in getattr(output_item, "content", ()) or ():
-                if getattr(content, "type", None) == "refusal":
-                    return "refusal"
-        return None
+    def _has_refusal(items: Iterable[OpenAIResponseOutputItem]) -> bool:
+        """Recognize a refusal content part in either source of completed items."""
+        return any(
+            getattr(content, "type", None) == "refusal"
+            for item in items
+            for content in getattr(item, "content", ()) or ()
+        )
 
     @staticmethod
     def _usage(response: object) -> Usage:
         """Translate non-negative token counts from an OpenAI response."""
 
         def value_of(obj: object, field: str) -> object:
+            """Read from a JSON response object or an SDK model."""
             return obj.get(field) if isinstance(obj, Mapping) else getattr(obj, field, None)
 
         usage = value_of(response, "usage")
@@ -3114,6 +3163,7 @@ class OpenAIBackend(Backend):
         output_details = value_of(usage, "output_tokens_details")
 
         def token_count(obj: object, field: str) -> int | None:
+            """Accept genuine nonnegative integers as token counts."""
             value = value_of(obj, field)
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 return value

@@ -1,6 +1,8 @@
 """Tests for provider-neutral streamed-generation protection."""
 
-from loop import AnswerDelta, ReasoningDelta
+import pytest
+
+from loop import AnswerDelta, ReasoningDelta, ResponseCompleted, ToolCall, ToolCallCompleted
 from loop.utils import GenerationWatchdog
 
 
@@ -42,3 +44,24 @@ def test_watchdog_ignores_disabled_empty_and_already_reported_patterns():
     assert watchdog.observe([AnswerDelta(text="")]) is None
     assert watchdog.observe([AnswerDelta(text="abcdabcdabcd")]) is not None
     assert watchdog.observe([AnswerDelta(text="abcd")]) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "reasoning", "expected"), [("ok", "think", None), ("yes", "", 8)]
+)
+def test_watchdog_counts_terminal_text_without_double_counting_streamed_deltas(
+    answer, reasoning, expected
+):
+    """Count a final answer alongside streamed reasoning while charging each channel once."""
+    watchdog = GenerationWatchdog(None, 7, 0, 0, 3)
+    tool = ToolCallCompleted(call=ToolCall(call_id="call", name="lookup", arguments='{"q":"x"}'))
+
+    assert watchdog.observe([ReasoningDelta(text="think"), tool, AnswerDelta(text="ok")]) is None
+    stopped = watchdog.observe([ResponseCompleted(answer=answer, reasoning=reasoning)])
+
+    if expected is None:
+        assert stopped is None
+    else:
+        assert stopped is not None
+        assert stopped.reason == "character_limit"
+        assert stopped.generated_characters == expected

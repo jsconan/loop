@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
 
-from ..models import AnswerDelta, ReasoningDelta, ResponseEvent
+from ..models import AnswerDelta, ReasoningDelta, ResponseCompleted, ResponseEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +48,7 @@ class GenerationWatchdog:
     _max_pattern_size: int
     _min_count: int
     _started_at: float
-    _characters: int
+    _characters: dict[str, int]
     _suffixes: dict[str, str]
     _repetition_observed: bool
 
@@ -66,7 +66,7 @@ class GenerationWatchdog:
         self._max_pattern_size = max_pattern_size
         self._min_count = min_count
         self._started_at = perf_counter()
-        self._characters = 0
+        self._characters = {"answer": 0, "reasoning": 0}
         self._suffixes = {"answer": "", "reasoning": ""}
         self._repetition_observed = False
 
@@ -87,6 +87,13 @@ class GenerationWatchdog:
                 stopped = self._observe_text("answer", event.text)
             elif isinstance(event, ReasoningDelta):
                 stopped = self._observe_text("reasoning", event.text)
+            elif isinstance(event, ResponseCompleted):
+                self._characters["answer"] = max(self._characters["answer"], len(event.answer))
+                self._characters["reasoning"] = max(
+                    self._characters["reasoning"],
+                    len(event.reasoning),
+                )
+                stopped = self._character_limit(None)
             else:
                 continue
             if stopped is not None:
@@ -99,9 +106,9 @@ class GenerationWatchdog:
         text: str,
     ) -> GenerationStop | None:
         """Observe newly emitted text for repetition and character limits."""
-        self._characters += len(text)
-        if self._max_chars is not None and self._characters > self._max_chars:
-            return self._stop("character_limit", channel)
+        self._characters[channel] += len(text)
+        if stopped := self._character_limit(channel):
+            return stopped
         if not self._min_pattern_size or not self._max_pattern_size:
             return None
         if not text:
@@ -116,6 +123,15 @@ class GenerationWatchdog:
             return None
         self._repetition_observed = True
         return self._stop("repetition", channel, pattern_size, count)
+
+    def _character_limit(
+        self,
+        channel: Literal["answer", "reasoning"] | None,
+    ) -> GenerationStop | None:
+        """Check the combined budget across streamed and terminal text."""
+        if self._max_chars is not None and sum(self._characters.values()) > self._max_chars:
+            return self._stop("character_limit", channel)
+        return None
 
     def _repeated_suffix(self, suffix: str) -> tuple[int | None, int | None]:
         """Find the smallest repeated exact suffix within one bounded window."""
@@ -143,7 +159,7 @@ class GenerationWatchdog:
             reason=reason,
             channel=channel,
             elapsed_seconds=round(perf_counter() - self._started_at, 3),
-            generated_characters=self._characters,
+            generated_characters=sum(self._characters.values()),
             pattern_size=pattern_size,
             repetition_count=repetition_count,
         )

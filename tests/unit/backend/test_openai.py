@@ -390,7 +390,7 @@ def isolate_backend_environment(monkeypatch):
         monkeypatch.delenv(variable, raising=False)
 
 
-def sdk_completion_event(total_tokens=12, model="served-model", output=None):
+def sdk_completion_event(total_tokens=12, model="served-model", output=None, status="completed"):
     """Build an OpenAI terminal event with optional usage and model metadata."""
     usage = None
     if total_tokens is not None:
@@ -414,7 +414,7 @@ def sdk_completion_event(total_tokens=12, model="served-model", output=None):
                 "parallel_tool_calls": True,
                 "tool_choice": "auto",
                 "tools": [],
-                "status": "completed",
+                "status": status,
                 "usage": usage,
             },
         }
@@ -2578,9 +2578,9 @@ def test_structured_response_rejects_empty_final_text():
         )
 
 
-@pytest.mark.parametrize("response_model", [None, "served-model"])
-def test_structured_response_allows_an_intermediate_tool_only_completion(response_model):
-    """Tool-only turns defer structured validation until a later answer is produced."""
+@pytest.mark.parametrize(("response_model", "comment"), [(None, ""), ("served-model", "Checking.")])
+def test_structured_response_allows_an_intermediate_tool_completion(response_model, comment):
+    """Tool rounds preserve commentary and defer structured validation to the final turn."""
     call = ResponseFunctionToolCall(
         id="fc_1",
         call_id="call_1",
@@ -2590,8 +2590,9 @@ def test_structured_response_allows_an_intermediate_tool_only_completion(respons
         status="completed",
     )
     sdk = Mock()
+    output = [sdk_output_message(comment), call] if comment else [call]
     sdk.responses.create.return_value = sdk_response(
-        output=[call], output_text="", usage=None, model=response_model
+        output=output, output_text=comment, usage=None, model=response_model
     )
 
     with patch("loop.backend.openai.OpenAI", return_value=sdk):
@@ -2602,6 +2603,9 @@ def test_structured_response_allows_an_intermediate_tool_only_completion(respons
         )
 
     assert events[-1].structured_output is None
+    assert events[-1].answer == comment
+    assert [event.call.name for event in events if isinstance(event, ToolCallCompleted)] == ["demo"]
+    sdk.responses.create.assert_called_once()
 
 
 def test_async_response_uses_default_model():
@@ -4043,6 +4047,29 @@ def test_sync_stream_stops_at_the_portable_character_limit():
     assert raised.value.details["channel"] == "answer"
 
 
+def test_terminal_only_stream_enforces_the_character_limit_before_tool_calls():
+    """Characters supplied only at the terminal still count against the output budget."""
+    call = ResponseFunctionToolCall(
+        call_id="call_1", name="demo", arguments="{}", type="function_call"
+    )
+    sdk = Mock()
+    sdk.responses.create.return_value = [
+        sdk_completion_event(output=[sdk_output_message("abcdef"), call])
+    ]
+    seen = []
+
+    with (
+        patch("loop.backend.openai.OpenAI", return_value=sdk),
+        pytest.raises(BackendGenerationLimitError) as raised,
+    ):
+        backend = OpenAIBackend(default_model="model", max_response_chars=5)
+        seen.extend(backend.get_response("Check", stream=True))
+
+    assert raised.value.details["reason"] == "character_limit"
+    assert raised.value.details["generated_characters"] == 6
+    assert seen == []
+
+
 def test_auto_repetition_detection_reports_without_cancelling_productive_output():
     """Auto records a suspicion after a server rejects its detection extension."""
     sdk = Mock()
@@ -4148,6 +4175,136 @@ def test_sync_stream_rejects_provider_failure_terminals(status, error_type):
     if status == "failed":
         assert raised.value.code == "server_error"
         assert str(raised.value) == "provider exploded"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("terminal", ["completed", "failed", "incomplete", "invalid", "duplicate"])
+def test_responses_stream_releases_calls_only_after_a_valid_terminal(asynchronous, terminal):
+    """A complete terminal-only stream delivers calls and failed streams withhold them."""
+    call = ResponseFunctionToolCall(
+        id="fc_1", call_id="call_1", name="demo", arguments="{}", type="function_call"
+    )
+    status = terminal if terminal in ("failed", "incomplete") else "completed"
+    completion = sdk_completion_event(output=[call], status=status)
+    if terminal == "invalid":
+        completion.response.output = None
+    if terminal == "completed":
+        provider_events = [completion]
+    else:
+        item = ResponseOutputItemDoneEvent(
+            item=call, output_index=0, sequence_number=1, type="response.output_item.done"
+        )
+        provider_events = [item, completion]
+        if terminal == "duplicate":
+            provider_events.append(completion)
+    sdk = Mock()
+    if asynchronous:
+        sdk.responses.create = AsyncMock(return_value=AsyncEvents(provider_events))
+    else:
+        sdk.responses.create.return_value = provider_events
+    backend = OpenAIBackend(default_model="fixture")
+    seen = []
+
+    async def consume_async():
+        """Record outward events even if the SDK stream ends in an error."""
+        async for event in backend.get_response_async("Check", stream=True):
+            seen.append(event)
+
+    def consume():
+        """Consume the selected public response stream."""
+        if asynchronous:
+            asyncio.run(consume_async())
+        else:
+            seen.extend(backend.get_response("Check", stream=True))
+
+    sdk_class = "AsyncOpenAI" if asynchronous else "OpenAI"
+    with patch(f"loop.backend.openai.{sdk_class}", return_value=sdk):
+        if terminal == "completed":
+            consume()
+            assert isinstance(seen[-1], ResponseCompleted)
+            assert [event.call.name for event in seen if isinstance(event, ToolCallCompleted)] == [
+                "demo"
+            ]
+            assert seen[-1].items[-1].call_id == "call_1"
+        else:
+            error_type, message = {
+                "failed": (BackendStatusError, "terminal state 'failed'"),
+                "incomplete": (BackendResponseError, "terminal state 'incomplete'"),
+                "invalid": (BackendResponseError, "did not include an output array"),
+                "duplicate": (BackendResponseError, "multiple completed events"),
+            }[terminal]
+            with pytest.raises(error_type, match=message):
+                consume()
+            assert seen == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    ["partial", "conflict", "duplicate_call", "duplicate_index", "invalid_index", "unfinished"],
+)
+def test_responses_stream_reconciles_completed_items(compatibility_endpoint, asynchronous, case):
+    """Recover terminal-only items while withholding unsafe or ambiguous calls."""
+    reasoning = ResponseReasoningItem.model_validate(
+        {"id": "r", "type": "reasoning", "summary": [], "encrypted_content": "replay-state"}
+    )
+    call = ResponseFunctionToolCall(
+        call_id="call_1", name="demo", arguments="{}", type="function_call", status="completed"
+    )
+    output = [reasoning.model_copy(update={"encrypted_content": None}), call]
+    streamed_index, streamed_item = 0, reasoning
+    if case == "conflict":
+        streamed_index, streamed_item = 1, call.model_copy(update={"arguments": '{"wrong":1}'})
+    elif case == "duplicate_call":
+        output.append(call)
+    elif case == "invalid_index":
+        streamed_index = -1
+    elif case == "unfinished":
+        output[1] = call.model_copy(update={"status": "incomplete"})
+    events = [
+        ResponseOutputItemDoneEvent(
+            item=streamed_item,
+            output_index=streamed_index,
+            sequence_number=1,
+            type="response.output_item.done",
+        ),
+        sdk_completion_event(output=output),
+    ]
+    if case == "duplicate_index":
+        events.insert(1, events[0])
+
+    def handle(request):
+        """Serve the partial item stream and its explicit terminal envelope."""
+        assert request.url.path.endswith("/responses")
+        frames = "".join(f"data: {event.model_dump_json()}\n\n" for event in events)
+        return httpx.Response(
+            200,
+            text=frames + "data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    backend = compatibility_endpoint(handle)
+    operation = ("get_response", ("Check",), {"stream": True})
+
+    if case == "partial":
+        [received] = run_wire_operations(backend, asynchronous, operation)
+        assert [event.call.name for event in received if isinstance(event, ToolCallCompleted)] == [
+            "demo"
+        ]
+        retained, tool = received[-1].items
+        assert retained.encrypted_content == "replay-state"
+        assert tool.call_id == "call_1"
+    else:
+        diagnostic = {
+            "conflict": "conflicting tool calls",
+            "duplicate_call": "duplicate tool call",
+            "duplicate_index": "invalid completed output index",
+            "invalid_index": "invalid completed output index",
+            "unfinished": "unfinished tool call",
+        }[case]
+        with pytest.raises(BackendResponseError, match=diagnostic) as raised:
+            run_wire_operations(backend, asynchronous, operation)
+        assert raised.value.response_started is False
 
 
 @pytest.mark.parametrize("output_format", [None, StructuredOutputFormat.from_model(Person)])
@@ -4610,6 +4767,87 @@ def test_structured_streaming_buffers_and_discards_invalid_attempts():
     )
     assert events[-1].structured_output == Person(name="Ada", age=36)
     assert events[-1].usage.total_tokens == 7
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("failure", ["budget", "extra_event"])
+def test_structured_stream_checks_limits_and_protocol_before_retry(asynchronous, failure):
+    """Malformed or over-budget streams cannot trigger a corrective generation."""
+    invalid = sdk_completion_event(output=[sdk_output_message("not-json")])
+    initial = [invalid]
+    if failure == "extra_event":
+        initial.append(invalid)
+    correction = [sdk_completion_event(output=[sdk_output_message("{}")])]
+    sdk = Mock()
+    if asynchronous:
+        sdk.responses.create = AsyncMock(
+            side_effect=[AsyncEvents(initial), AsyncEvents(correction)]
+        )
+        sdk.close = AsyncMock()
+    else:
+        sdk.responses.create.side_effect = [initial, correction]
+    backend = OpenAIBackend(
+        default_model="fixture", max_response_chars=5 if failure == "budget" else None
+    )
+    options = {"stream": True, "output_format": StructuredOutputFormat(name="record", schema={})}
+    expected_error = BackendGenerationLimitError if failure == "budget" else BackendResponseError
+
+    with (
+        patch(
+            f"loop.backend.openai.{'AsyncOpenAI' if asynchronous else 'OpenAI'}", return_value=sdk
+        ),
+        pytest.raises(expected_error) as raised,
+    ):
+        run_wire_operations(backend, asynchronous, ("get_response", ("Record",), options))
+
+    if failure == "budget":
+        assert raised.value.details["reason"] == "character_limit"
+    else:
+        assert "multiple completed events" in str(raised.value)
+    assert sdk.responses.create.call_count == 1
+
+
+@pytest.mark.parametrize("case", ["missing", "empty", "complete", "refusal"])
+def test_structured_stream_reconciles_answer_and_refusal(case):
+    """Validate the same completed message that the backend retains for history."""
+    final_answer = '{"name":"Ada","age":36}'
+    message = sdk_output_message("draft" if case == "complete" else final_answer)
+    if case == "refusal":
+        message = ResponseOutputMessage.model_validate(
+            {
+                "id": "m",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "refusal", "refusal": "I cannot answer."}],
+            }
+        )
+    terminal_output = {
+        "missing": [],
+        "empty": [sdk_output_message("")],
+        "complete": [sdk_output_message(final_answer)],
+        "refusal": [sdk_output_message(final_answer)],
+    }[case]
+    sdk = Mock()
+    sdk.responses.create.return_value = [
+        ResponseOutputItemDoneEvent(
+            item=message, output_index=0, sequence_number=1, type="response.output_item.done"
+        ),
+        sdk_completion_event(output=terminal_output),
+    ]
+    backend = OpenAIBackend(default_model="fixture", structured_output_max_retries=0)
+    options = {"stream": True, "output_format": StructuredOutputFormat.from_model(Person)}
+
+    with patch("loop.backend.openai.OpenAI", return_value=sdk):
+        if case == "refusal":
+            with pytest.raises(StructuredOutputValidationError) as raised:
+                run_wire_operations(backend, False, ("get_response", ("Record",), options))
+            assert raised.value.category == "refusal"
+        else:
+            [events] = run_wire_operations(backend, False, ("get_response", ("Record",), options))
+            assert events[-1].items[-1].content == events[-1].answer == final_answer
+            assert events[-1].structured_output == Person(name="Ada", age=36)
+    sdk.responses.create.assert_called_once()
 
 
 def test_async_structured_streaming_is_transactional():

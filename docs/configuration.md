@@ -102,6 +102,8 @@ Set `backend.base_url` to the server's OpenAI-compatible base URL, including any
 
 `backend.context_window` sets an optional upper bound. Loop discovers the selected model's active capacity from deployed metadata and uses the smaller value when both are available. When the endpoint does not expose a deployed limit, Loop uses the configured value if present.
 
+Loop validates the final answer against the schema after any requested tool rounds and after checking any streamed completion and output limits.
+
 ## Edit settings while Loop is running
 
 Loop validates settings at startup. If loading fails, it reports a redacted diagnostic and asks whether to retry after repair, use built-in defaults for this session, or halt. The defaults bypass ignores saved and environment settings, turns YOLO and direct-host execution off, and leaves saved files intact until you explicitly save replacement settings. Saving from defaults archives the original file first; a concurrent edit requires reloading before saving. Missing configuration is created from defaults. It uses the built-in backend settings, so check the destination before sending requests. On reload failure, Loop offers retry, continuing with the last valid settings, or halting. When a specific invalid file can be verified, recovery also offers to archive it in a private directory and reset that scope; environment and ambiguous failures require manual repair. Changes made through `/config` preserve comments and formatting in the configuration file.
