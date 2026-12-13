@@ -13,6 +13,8 @@ __all__ = [
     "format_run_metrics",
     "prompt_recovery",
     "prompt_recovery_async",
+    "prompt_with_context",
+    "prompt_with_context_async",
     "require_async_interaction",
 ]
 
@@ -25,6 +27,8 @@ from .interaction import (
     InteractionOutput,
     prompt_recovery,
     prompt_recovery_async,
+    prompt_with_context,
+    prompt_with_context_async,
     require_async_interaction,
 )
 from .models import ListMarker

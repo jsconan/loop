@@ -48,6 +48,7 @@ from loop import (
     constants,
 )
 from loop.command_authorities import command_authorities
+from loop.conversation.interaction import MailboxInteraction
 from loop.execution.sandbox import SandboxRequest
 from loop.interaction import ConsoleInteraction
 from loop.permissions import (
@@ -5066,9 +5067,8 @@ def test_sandbox_remembering_rechecks_policy_after_signature_preparation(
 
 def test_async_sandbox_approval_obeys_explicit_ask_rules(tmp_path):
     """An explicit command ask rule prompts even inside default workspace authority."""
-    console = Console(file=io.StringIO())
-    interaction = ConsoleInteraction(console=console, markdown=False)
-    interaction.prompt_async = AsyncMock(return_value="deny")
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt_async.return_value = "deny"
     manager = PermissionManager(
         tmp_path,
         interaction=interaction,
@@ -5082,7 +5082,7 @@ def test_async_sandbox_approval_obeys_explicit_ask_rules(tmp_path):
         manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
     )
 
-    assert "run under your command approval rule" in " ".join(console.file.getvalue().split())
+    assert "run under your command approval rule" in interaction.info.call_args.args[0]
     interaction.prompt_async.assert_awaited_once()
 
 
@@ -6371,25 +6371,49 @@ def test_legacy_read_review_refuses_stale_policy_choice(tmp_path):
     assert "readable_roots limit is hard" in manager.sandbox_scope_limit(request)
 
 
-def test_legacy_read_review_async_prompts_and_persists_only_fresh_trusted_choice(tmp_path):
-    """Native async review can migrate a legacy ceiling without approving the command."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_legacy_read_review_keeps_scope_with_its_question(tmp_path, asynchronous):
+    """The scoped review changes only the classification of an eligible legacy limit."""
     workspace = tmp_path / "workspace"
     path = workspace / ".loop" / "permissions.yaml"
     path.parent.mkdir(parents=True)
     path.write_text(_HARD_LEGACY_READ_POLICY, encoding="utf-8")
     external = tmp_path / "legacy-tool-root"
     external.mkdir()
-    interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
+    interaction = Mock(spec=MailboxInteraction)
+    interaction.prompt.return_value = "review"
     interaction.prompt_async = AsyncMock(return_value="review")
+    interaction.prompt_while = Mock(return_value="review")
+    interaction.prompt_while_async = AsyncMock(return_value="review")
     manager = PermissionManager(workspace, interaction=interaction)
     request = native_request(workspace, read_roots=(external,))
+    original_roots = manager.configuration.limits.readable_roots
+    prompt = interaction.prompt_while_async if asynchronous else interaction.prompt_while
 
-    assert asyncio.run(manager.review_legacy_sandbox_read_limit_async(request, interaction))
-    interaction.prompt_async.assert_awaited_once()
+    def review():
+        """Request the same policy decision through the selected input path."""
+        if asynchronous:
+            return asyncio.run(manager.review_legacy_sandbox_read_limit_async(request, interaction))
+        return manager.review_legacy_sandbox_read_limit(request, interaction)
+
+    assert review() is True
+    prompt.assert_called_once()
+    assert prompt.call_args.args == ("Allow scoped external-read approvals for this workspace?",)
+    assert f"Requested roots: {json.dumps([str(external)])}" in prompt.call_args.kwargs["intro"]
+    assert prompt.call_args.kwargs["choices"] == {
+        "deny": "Keep the hard limit",
+        "review": "Allow scoped read approvals",
+    }
+    assert prompt.call_args.kwargs["index"] == {"deny": "N", "review": "Y"}
+    interaction.prompt.assert_not_called()
+    interaction.prompt_async.assert_not_awaited()
+    interaction.info.assert_not_called()
     assert manager.configuration.limit_classifications.sources["readable_roots"] == "user"
+    assert manager.configuration.limits.readable_roots == original_roots
     assert manager.sandbox_scope_limit(request) is None
-    assert not asyncio.run(manager.review_legacy_sandbox_read_limit_async(request, interaction))
-    interaction.prompt_async.assert_awaited_once()
+    assert manager.sandboxed_command_rules(ApprovalChoice.WORKSPACE) == ()
+    assert not review()
+    prompt.assert_called_once()
 
 
 def test_legacy_read_review_async_preserves_denial_and_stale_choice(tmp_path):
@@ -6700,9 +6724,8 @@ def test_native_prompt_reports_exact_authority_and_escapes_model_reason(tmp_path
 
 def test_async_native_prompt_includes_model_reason(tmp_path):
     """Asynchronous approval displays the same escaped model explanation."""
-    interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
-    interaction.info = Mock()
-    interaction.prompt_async = AsyncMock(return_value="deny")
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt_async.return_value = "deny"
     manager = PermissionManager(tmp_path, interaction=interaction)
 
     assert not asyncio.run(
@@ -6718,9 +6741,8 @@ def test_async_native_prompt_includes_model_reason(tmp_path):
 
 def test_async_native_prompt_can_show_details_before_approval(tmp_path):
     """Showing the full scope does not itself approve or replace the subsequent decision."""
-    interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
-    interaction.info = Mock()
-    interaction.prompt_async = AsyncMock(side_effect=["details", "approve"])
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt_async.side_effect = ["details", "approve"]
     manager = PermissionManager(tmp_path, interaction=interaction)
     request = native_request(tmp_path, "printf text > output", read_roots=())
 
@@ -6736,8 +6758,7 @@ def test_async_native_prompt_can_show_details_before_approval(tmp_path):
 @pytest.mark.parametrize("decision", ["approve", "deny"])
 def test_sandbox_scope_can_be_toggled_before_deciding(tmp_path, asynchronous, decision):
     """Scope details follow approval choices and toggle between F and R before a decision."""
-    interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
-    interaction.info = Mock()
+    interaction = Mock(spec=ConsoleInteraction)
     manager = PermissionManager(
         tmp_path,
         user_configuration_path=tmp_path / "user.yaml",
@@ -6795,7 +6816,7 @@ def test_sandbox_scope_can_be_toggled_before_deciding(tmp_path, asynchronous, de
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_sandbox_details_do_not_bypass_policy_changes(tmp_path, asynchronous):
     """A policy change during detail review invalidates the pending decision."""
-    interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
+    interaction = Mock(spec=ConsoleInteraction)
     manager = PermissionManager(tmp_path, interaction=interaction)
 
     def show(message):
@@ -6810,7 +6831,7 @@ def test_sandbox_details_do_not_bypass_policy_changes(tmp_path, asynchronous):
                 scope=PolicyScope.SESSION,
             )
 
-    interaction.info = Mock(side_effect=show)
+    interaction.info.side_effect = show
     request = native_request(tmp_path, "printf text > output", read_roots=())
     if asynchronous:
         interaction.prompt_async = AsyncMock(side_effect=["details", "approve"])
@@ -7623,6 +7644,29 @@ def test_request_permission_forwards_index_map_to_prompt(tmp_path):
     assert index[ApprovalChoice.USER] == "U"
     interaction.info.assert_called_once_with("Approve?")
     assert interaction.prompt.call_args.args[0] == "Proceed?"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_resource_approval_keeps_context_with_the_mailbox_question(tmp_path, asynchronous):
+    """The UI owner gets scope and choices together on each view of a review."""
+    interaction = Mock(spec=MailboxInteraction)
+    interaction.prompt_while = Mock()
+    interaction.prompt_while_async = AsyncMock()
+    review = interaction.prompt_while_async if asynchronous else interaction.prompt_while
+    review.side_effect = ["details", ApprovalChoice.DENY]
+    manager = PermissionManager(tmp_path, interaction=interaction)
+
+    if asynchronous:
+        result = asyncio.run(manager.request_permission_async("Load the project skill"))
+    else:
+        result = manager.request_permission("Load the project skill")
+
+    assert result is ApprovalChoice.DENY
+    assert [request.args for request in review.call_args_list] == [("Proceed?",), ("Proceed?",)]
+    assert [request.kwargs["index"]["details"] for request in review.call_args_list] == ["F", "R"]
+    assert review.call_args_list[0].kwargs["intro"] == "Load the project skill"
+    assert "tool, actions and resources" in review.call_args_list[1].kwargs["intro"]
+    interaction.info.assert_not_called()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -13533,15 +13577,14 @@ def test_ingress_explanation_refuses_nonexact_resources(tmp_path, resource):
 
 def test_ingress_prompt_describes_attempt_and_does_not_offer_remembered_scope(tmp_path):
     """One publication approval binds the exact attempt, endpoint and bounded authority."""
-    output = io.StringIO()
-    interaction = ConsoleInteraction(console=Console(file=output, width=160), markdown=False)
-    interaction.prompt = Mock(return_value="approve")
+    interaction = Mock(spec=Interaction)
+    interaction.prompt.return_value = "approve"
     manager = PermissionManager(tmp_path, interaction=interaction)
     selected = native_request(tmp_path, "exec service", local_network=True, ingress_port=8123)
     try:
         assert manager.authorize_sandboxed_command(selected, tool_id="run_command")
         prompt = interaction.prompt.call_args
-        rendered = output.getvalue()
+        rendered = interaction.info.call_args.args[0]
         assert "tcp://127.0.0.1:8123" in rendered and selected.attempt_id in rendered
         assert "publish this service on host loopback port 8123" in " ".join(rendered.split())
         assert set(prompt.kwargs["choices"]) == {"deny", "approve", "details"}

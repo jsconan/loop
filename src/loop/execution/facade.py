@@ -25,6 +25,7 @@ from uuid import uuid4
 from .. import constants
 from ..command_authorities import command_authorities
 from ..errors import Problem, log_problem
+from ..interaction import prompt_with_context
 from ..models import SandboxOutputPath
 from ..permissions import (
     Action,
@@ -125,7 +126,6 @@ def _review_command_origin(
     policy = permissions.sandbox_origin_review_policy(tool_id, origin, revision)
     selected = None
     if policy.decision is Decision.ASK:
-        scoped_prompt = getattr(active, "prompt_while", None)
         full = False
         while not expired():
             choices, index = permissions.sandbox_origin_review_choices(policy, full=full)
@@ -136,23 +136,15 @@ def _review_command_origin(
                     "\nSaving this exact origin rule makes general network requests from this "
                     "command tool ineligible while the rule applies."
                 )
-            if scoped_prompt is None:
-                active.info(intro)
-                answer = active.prompt(
-                    "Allow this origin?",
-                    exit_commands=None,
-                    choices=choices,
-                    index=index,
-                )
-            else:
-                answer = scoped_prompt(
-                    "Allow this origin?",
-                    choices=choices,
-                    index=index,
-                    expired=expired,
-                    intro=intro,
-                    recorded_question=f"Allow access to {origin}?",
-                )
+            answer = prompt_with_context(
+                active,
+                "Allow this origin?",
+                choices=choices,
+                index=index,
+                expired=expired,
+                intro=intro,
+                recorded_question=f"Allow access to {origin}?",
+            )
             if answer == "details":
                 full = not full
                 continue

@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
+from inspect import getattr_static
 from typing import Any, Self, cast
 
 from prompt_toolkit.completion import Completer
@@ -506,6 +507,97 @@ def require_async_interaction(
             ),
         )
     return cast(AsyncInteractionInput, interaction)
+
+
+def _direct_prompt_context(interaction: Interaction, intro: str) -> AbstractContextManager[None]:
+    """Keep the scope with a direct prompt and display literal text on simple adapters."""
+    if callable(getattr_static(interaction, "prompt_context", None)):
+        return interaction.prompt_context(intro)
+    return Interaction.prompt_context(interaction, intro)
+
+
+def prompt_with_context(
+    interaction: Interaction,
+    question: str,
+    *,
+    intro: str,
+    choices: Mapping[str, str],
+    index: Mapping[str, str],
+    expired: Callable[[], bool] | None = None,
+    recorded_question: str | None = None,
+) -> object:
+    """Present a scoped synchronous question through the available input owner.
+
+    Args:
+        interaction (Interaction): Surface receiving the review and choices.
+        question (str): Question shown in the editor.
+        intro (str): Context shown before the choices.
+        choices (Mapping[str, str]): Allowed values and display labels.
+        index (Mapping[str, str]): Shortcuts by choice value.
+        expired (Callable[[], bool] | None): Optional owner-expiration check. Routed input can
+            retire while it is still waiting for a response.
+        recorded_question (str | None): Optional safe question text for the session record.
+
+    Returns:
+        object: Choice returned by the input owner, or False on exit or retirement.
+    """
+    if callable(getattr_static(interaction, "prompt_while", None)):
+        return interaction.prompt_while(
+            question,
+            choices=choices,
+            index=index,
+            expired=expired,
+            intro=intro,
+            recorded_question=recorded_question,
+        )
+    if expired is not None and expired():
+        return False
+    with _direct_prompt_context(interaction, intro):
+        answer = interaction.prompt(question, exit_commands=None, choices=choices, index=index)
+    return False if expired is not None and expired() else answer
+
+
+async def prompt_with_context_async(
+    interaction: Interaction,
+    question: str,
+    *,
+    intro: str,
+    choices: Mapping[str, str],
+    index: Mapping[str, str],
+    operation: str,
+) -> object:
+    """Present a scoped question through the available asynchronous input owner.
+
+    Args:
+        interaction (Interaction): Surface receiving the review and choices.
+        question (str): Question shown in the editor.
+        intro (str): Context shown before the choices.
+        choices (Mapping[str, str]): Allowed values and display labels.
+        index (Mapping[str, str]): Shortcuts by choice value.
+        operation (str): Operation requiring asynchronous input.
+
+    Returns:
+        object: Choice returned by the input owner, or False on exit.
+
+    Raises:
+        ProblemException: If asynchronous interaction is unavailable.
+        asyncio.CancelledError: If the input task is cancelled.
+    """
+    async_interaction = require_async_interaction(interaction, operation)
+    if callable(getattr_static(async_interaction, "prompt_while_async", None)):
+        return await async_interaction.prompt_while_async(
+            question,
+            choices=choices,
+            index=index,
+            intro=intro,
+        )
+    with _direct_prompt_context(interaction, intro):
+        return await async_interaction.prompt_async(
+            question,
+            exit_commands=None,
+            choices=choices,
+            index=index,
+        )
 
 
 def _recovery_choice(choice: object, choices: dict[str, str]) -> str:

@@ -43,7 +43,8 @@ from ..interaction import (
     Interaction,
     prompt_recovery,
     prompt_recovery_async,
-    require_async_interaction,
+    prompt_with_context,
+    prompt_with_context_async,
 )
 from ..sandbox_catalog import (
     SANDBOX_OPTIONS,
@@ -204,6 +205,7 @@ _POLICY_LOCK_POLL_SECONDS = 0.01
 _MAX_CANCELLATION_NOTES = 8
 _RESET_PENDING_SUFFIX = ".reset-pending"
 _EXPIRED_REVIEW = "This permission review expired."
+_LEGACY_READ_REVIEW_QUESTION = "Allow scoped external-read approvals for this workspace?"
 _HOST_COMMAND_TOOL_ID = "request_host_command"
 _BROAD_NETWORK_POLICY_ORIGIN = "https://loop.invalid"
 _SIMPLE_COMMAND = re.compile(r"[A-Za-z0-9_./:@+=,-]+(?: [A-Za-z0-9_./:@+=,-]+)+")
@@ -3290,15 +3292,7 @@ class PermissionManager:
                     return "A requested read root intersects protected application policy or state."
             effective = self.effective_configuration
             for name, roots in (
-                (
-                    "readable_roots",
-                    tuple(
-                        root
-                        for root in (*request.read_roots, *request.hardlink_sources)
-                        if root not in request.automatic_tool_reads
-                        or root in request.hardlink_sources
-                    ),
-                ),
+                ("readable_roots", self._sandbox_read_limit_roots(request)),
                 ("writable_roots", request.write_paths),
             ):
                 if getattr(effective.limit_classifications, name) is not LimitClassification.HARD:
@@ -3314,6 +3308,15 @@ class PermissionManager:
                         "approval-controlled before requesting this scope again."
                     )
         return None
+
+    @staticmethod
+    def _sandbox_read_limit_roots(request: SandboxRequest) -> tuple[Path, ...]:
+        """List data and metadata roots governed by the read-root ceiling."""
+        return tuple(
+            root
+            for root in (*request.read_roots, *request.hardlink_sources)
+            if root not in request.automatic_tool_reads or root in request.hardlink_sources
+        )
 
     def review_legacy_sandbox_read_limit(
         self,
@@ -3334,17 +3337,13 @@ class PermissionManager:
             return False
         if revision is None:
             return False
-        roots = tuple(
-            root for root in request.read_roots if root not in request.automatic_tool_reads
-        )
-        selected = interaction.prompt(
-            "The saved legacy policy blocks this sandboxed command's external read scope. "
-            "Allow scoped external-read approvals for this workspace? This changes the "
-            "workspace limit classification, but does not approve this command or add any roots. "
-            f"Requested roots: {json.dumps([str(root) for root in roots])}",
-            exit_commands=None,
-            choices={"deny": "Keep the hard limit", "review": "Allow scoped read approvals"},
-            index={"deny": "N", "review": "Y"},
+        intro, choices, index = self._legacy_sandbox_read_review_details(request)
+        selected = prompt_with_context(
+            interaction,
+            _LEGACY_READ_REVIEW_QUESTION,
+            intro=intro,
+            choices=choices,
+            index=index,
         )
         return selected == "review" and self._complete_legacy_sandbox_read_review(revision)
 
@@ -3376,18 +3375,14 @@ class PermissionManager:
             return False
         if revision is None:
             return False
-        roots = tuple(
-            root for root in request.read_roots if root not in request.automatic_tool_reads
-        )
-        async_interaction = require_async_interaction(interaction, "legacy sandbox read review")
-        selected = await async_interaction.prompt_async(
-            "The saved legacy policy blocks this sandboxed command's external read scope. "
-            "Allow scoped external-read approvals for this workspace? This changes the "
-            "workspace limit classification, but does not approve this command or add any roots. "
-            f"Requested roots: {json.dumps([str(root) for root in roots])}",
-            exit_commands=None,
-            choices={"deny": "Keep the hard limit", "review": "Allow scoped read approvals"},
-            index={"deny": "N", "review": "Y"},
+        intro, choices, index = self._legacy_sandbox_read_review_details(request)
+        selected = await prompt_with_context_async(
+            interaction,
+            _LEGACY_READ_REVIEW_QUESTION,
+            intro=intro,
+            choices=choices,
+            index=index,
+            operation="legacy sandbox read review",
         )
         if selected != "review":
             return False
@@ -3398,6 +3393,24 @@ class PermissionManager:
         if cancellation is not None:
             raise cancellation
         return approved
+
+    def _legacy_sandbox_read_review_details(
+        self,
+        request: SandboxRequest,
+    ) -> tuple[str, dict[str, str], dict[str, str]]:
+        """Prepare the scope and choices for a legacy read-limit review."""
+        roots = [str(root) for root in dict.fromkeys(self._sandbox_read_limit_roots(request))]
+        intro = (
+            "The saved legacy policy blocks this sandboxed command's external read scope.\n"
+            f"Requested roots: {json.dumps(roots)}\n"
+            "Allowing scoped reviews changes the workspace limit classification. The command "
+            "and its requested access are evaluated separately."
+        )
+        return (
+            intro,
+            {"deny": "Keep the hard limit", "review": "Allow scoped read approvals"},
+            {"deny": "N", "review": "Y"},
+        )
 
     def _legacy_sandbox_read_review_revision(self, request: SandboxRequest) -> int | None:
         """Return the current revision only for an eligible legacy read ceiling."""
@@ -4191,25 +4204,10 @@ class PermissionManager:
             reason=reason,
         )
         fresh_only = fresh_review or explicit_ask or request.ingress_port is not None
-        choices, index = self._sandbox_approval_choices(fresh_only=fresh_only)
-        interaction.info(message)
         full_scope = False
         while True:
-            selected = interaction.prompt(
-                "Allow this command?",
-                exit_commands=None,
-                choices=choices,
-                index=index,
-            )
-            if selected != "details":
-                break
-            full_scope = not full_scope
-            index["details"] = "R" if full_scope else "F"
-            choices = {
-                **choices,
-                "details": "Show reduced scope" if full_scope else "Show full scope",
-            }
-            interaction.info(
+            choices, index = self._sandbox_approval_choices(fresh_only=fresh_only, full=full_scope)
+            intro = (
                 self._sandbox_permission_message(
                     request,
                     scratch_roots=scratch_roots,
@@ -4219,8 +4217,18 @@ class PermissionManager:
                     full_scope=True,
                 )
                 if full_scope
-                else message,
+                else message
             )
+            selected = prompt_with_context(
+                interaction,
+                "Allow this command?",
+                intro=intro,
+                choices=choices,
+                index=index,
+            )
+            if selected != "details":
+                break
+            full_scope = not full_scope
         if selected not in choices or selected == "deny":
             return False
         if selected == "approve":
@@ -4248,7 +4256,6 @@ class PermissionManager:
         approved_revision: list[int] | None = None,
     ) -> bool:
         """Prompt asynchronously and settle any remembered approval before returning."""
-        async_interaction = require_async_interaction(interaction, "sandbox command approval")
         message = self._sandbox_permission_message(
             request,
             scratch_roots=scratch_roots,
@@ -4256,26 +4263,11 @@ class PermissionManager:
             explicit_ask=explicit_ask,
             reason=reason,
         )
-        interaction.info(message)
         fresh_only = fresh_review or explicit_ask or request.ingress_port is not None
-        choices, index = self._sandbox_approval_choices(fresh_only=fresh_only)
         full_scope = False
         while True:
-            selected = await async_interaction.prompt_async(
-                "Allow this command?",
-                exit_commands=None,
-                choices=choices,
-                index=index,
-            )
-            if selected != "details":
-                break
-            full_scope = not full_scope
-            index["details"] = "R" if full_scope else "F"
-            choices = {
-                **choices,
-                "details": "Show reduced scope" if full_scope else "Show full scope",
-            }
-            interaction.info(
+            choices, index = self._sandbox_approval_choices(fresh_only=fresh_only, full=full_scope)
+            intro = (
                 self._sandbox_permission_message(
                     request,
                     scratch_roots=scratch_roots,
@@ -4285,8 +4277,19 @@ class PermissionManager:
                     full_scope=True,
                 )
                 if full_scope
-                else message,
+                else message
             )
+            selected = await prompt_with_context_async(
+                interaction,
+                "Allow this command?",
+                intro=intro,
+                choices=choices,
+                index=index,
+                operation="sandbox command approval",
+            )
+            if selected != "details":
+                break
+            full_scope = not full_scope
         if selected not in choices or selected == "deny":
             return False
         if selected == "approve":
@@ -4522,6 +4525,7 @@ class PermissionManager:
         self,
         *,
         fresh_only: bool,
+        full: bool,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Offer only the lifetimes available for approval of this exact command scope."""
         choices = {"deny": "Deny", "approve": "Allow once"}
@@ -4532,8 +4536,8 @@ class PermissionManager:
             if self._user_configuration_path is not None:
                 choices.update(workspace="Allow in this workspace", user="Allow for this user")
                 index.update(workspace="W", user="U")
-        choices["details"] = "Show full scope"
-        index["details"] = "F"
+        choices["details"] = "Show reduced scope" if full else "Show full scope"
+        index["details"] = "R" if full else "F"
         return choices, index
 
     def _remember_sandbox_approval(
@@ -5255,27 +5259,17 @@ class PermissionManager:
         if self.confirmation_decision() is True:
             return ApprovalChoice.ONCE
         active_interaction = interaction if interaction is not None else self._interaction
-        scoped_prompt = getattr(active_interaction, "prompt_while", None) if expired else None
         full = False
         while expired is None or not expired():
             choices, index = self.permission_choices(fresh_only=fresh_only, full=full)
-            intro = self._operation_review(prompt, fresh_only, full)
-            if callable(scoped_prompt):
-                selected = scoped_prompt(
-                    "Proceed?",
-                    choices=choices,
-                    index=index,
-                    expired=expired,
-                    intro=intro,
-                )
-            else:
-                active_interaction.info(intro)
-                selected = active_interaction.prompt(
-                    "Proceed?",
-                    exit_commands=None,
-                    choices=choices,
-                    index=index,
-                )
+            selected = prompt_with_context(
+                active_interaction,
+                "Proceed?",
+                intro=self._operation_review(prompt, fresh_only, full),
+                choices=choices,
+                index=index,
+                expired=expired,
+            )
             if selected != "details":
                 return (
                     selected
@@ -5309,16 +5303,16 @@ class PermissionManager:
         if self.confirmation_decision() is True:
             return ApprovalChoice.ONCE
         active_interaction = interaction if interaction is not None else self._interaction
-        async_interaction = require_async_interaction(active_interaction, "permission approval")
         full = False
         while True:
             choices, index = self.permission_choices(fresh_only=fresh_only, full=full)
-            active_interaction.info(self._operation_review(prompt, fresh_only, full))
-            selected = await async_interaction.prompt_async(
+            selected = await prompt_with_context_async(
+                active_interaction,
                 "Proceed?",
-                exit_commands=None,
+                intro=self._operation_review(prompt, fresh_only, full),
                 choices=choices,
                 index=index,
+                operation="permission approval",
             )
             if selected != "details":
                 return (

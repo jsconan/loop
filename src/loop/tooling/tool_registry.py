@@ -2153,13 +2153,20 @@ class ToolRegistry:
     @staticmethod
     def _worker_context(context: ToolContext, portal: ToolExecutionPortal) -> ToolContext:
         """Give a worker detached values and owner-thread proxies for session services."""
+        interaction = None
+        if (source := context.interaction) is not None:
+            interaction = ToolOwnerServiceProxy(source, portal)
+            # Declare the scoped input methods when the owner can service them asynchronously.
+            if callable(inspect.getattr_static(source, "prompt_while_async", None)):
+                interaction.prompt_while = partial(portal.call, source.prompt_while_async)
+                interaction.prompt_while_async = partial(
+                    portal.call_method_async,
+                    source,
+                    "prompt_while_async",
+                )
         additional_authorizer = context.additional_authorizer_async
         return ToolContext(
-            interaction=(
-                ToolOwnerServiceProxy(context.interaction, portal)
-                if context.interaction is not None
-                else None
-            ),
+            interaction=interaction,
             tool_name=context.tool_name,
             instructions_manager=(
                 ToolOwnerServiceProxy(context.instructions_manager, portal)

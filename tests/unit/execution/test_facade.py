@@ -7305,7 +7305,7 @@ def test_command_handles_live_origin_requests_without_replaying_the_process(
     backend.run.side_effect = native
     interaction.prompt.side_effect = prompt
     if scoped:
-        interaction.prompt_while.side_effect = prompt
+        interaction.prompt_while = Mock(side_effect=prompt)
     context = ToolContext(
         interaction,
         "run_command",

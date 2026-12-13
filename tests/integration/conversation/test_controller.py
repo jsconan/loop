@@ -47,7 +47,9 @@ from loop import (
 from loop.configuration import ConfigurationCommands, ConfigurationManager
 from loop.conversation import ConversationCommands
 from loop.conversation.interaction import ApprovalInteraction
+from loop.interaction import prompt_with_context
 from loop.session import LocalSessionNameGenerator
+from loop.tooling import ToolContext
 from tests.backend_doubles import model_backend
 
 pytestmark = pytest.mark.integration
@@ -1440,6 +1442,24 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
     question = "Allow this origin?"
     tool_call = "[TOOL CALL]: run_command("
 
+    def review_scope(context: ToolContext, full: bool) -> str:
+        """Ask for a choice through the interaction relayed to the tool worker."""
+        assert context.interaction is not None
+        answer = prompt_with_context(
+            context.interaction,
+            question,
+            choices={
+                "deny": "Deny",
+                "allow": "Allow once",
+                "details": "Show reduced scope" if full else "Show full scope",
+            },
+            index={"deny": "N", "allow": "Y", "details": "R" if full else "F"},
+            expired=lambda: False,
+            intro=intro + ("\nOrigin approval is required." if full else ""),
+        )
+        assert isinstance(answer, str)
+        return answer
+
     async def scenario():
         """Switch the scope view and decide while a draft is suspended."""
         drafted, restored = asyncio.Event(), asyncio.Event()
@@ -1454,6 +1474,7 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
             )
             controller = SessionController(source)
             interaction = ApprovalInteraction(controller.interaction, Mock(spec=PermissionManager))
+            registry = ToolRegistry((review_scope,), interaction=interaction)
             submitted = False
 
             def observe_draft(app):
@@ -1481,27 +1502,23 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
                     await drafted.wait()
                     interaction.tool_call("run_command", '{"command": "printf ok"}')
                     for full in (False, True):
-                        answers.append(
-                            await asyncio.to_thread(
-                                interaction.prompt_while,
-                                question,
-                                choices={
-                                    "deny": "Deny",
-                                    "allow": "Allow once",
-                                    "details": "Show reduced scope" if full else "Show full scope",
-                                },
-                                index={"deny": "N", "allow": "Y", "details": "R" if full else "F"},
-                                expired=lambda: False,
-                                intro=intro + ("\nOrigin approval is required." if full else ""),
-                            ),
+                        output = await registry.call_async(
+                            "review_scope",
+                            json.dumps({"full": full}),
                         )
+                        result = json.loads(output)
+                        assert result["ok"], result.get("problem")
+                        answers.append(result["result"])
                         submitted = False
                     await restored.wait()
                     pipe.send_text("\n")
                     assert await receive(DummyCompleter()) == "unfinished draft"
 
-            pipe.send_text("start\n")
-            await controller.run_async(conversation)
+            try:
+                pipe.send_text("start\n")
+                await controller.run_async(conversation)
+            finally:
+                registry.close()
 
         assert answers == ["details", decision]
         assert len(first_renders) == 2

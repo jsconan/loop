@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from loop import Interaction
+from loop.interaction import prompt_with_context
 
 
 def test_default_conversation_context_uses_the_supplied_surface():
@@ -38,6 +39,26 @@ def test_default_terminal_context_preserves_synchronous_execution_and_errors():
     operation.assert_called_once_with()
     with pytest.raises(ValueError, match="operation failed"), Interaction.terminal_context(Mock()):
         raise ValueError("operation failed")
+
+
+@pytest.mark.parametrize("stage", ["before", "during", "current"])
+def test_direct_scoped_prompt_only_returns_a_current_answer(stage):
+    """The simple interaction adapter cannot approve for an expired owner."""
+    interaction = Mock(spec=Interaction)
+    interaction.prompt.return_value = "allow"
+    expired = Mock(side_effect=[True] if stage == "before" else [False, stage == "during"])
+
+    answer = prompt_with_context(
+        interaction,
+        "Allow?",
+        intro="Review scope",
+        choices={"allow": "Allow", "deny": "Deny"},
+        index={"allow": "Y", "deny": "N"},
+        expired=expired,
+    )
+
+    assert answer == ("allow" if stage == "current" else False)
+    assert interaction.prompt.call_count == (stage != "before")
 
 
 @pytest.mark.parametrize("choice", [None, "exit", "unknown", []])

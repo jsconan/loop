@@ -17,7 +17,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .. import constants
-from ..interaction import Interaction
+from ..interaction import Interaction, prompt_with_context
 from ..permissions import (
     Action,
     ApprovalChoice,
@@ -744,14 +744,14 @@ class CommandExecutionCoordinator:
             choices, index = self._permissions.host_retry_choices(reusable, trusted=grantable)
             full = False
             while True:
-                self._interaction.info(
-                    warning + f"\nWorking directory: {json.dumps(str(current_request.cwd))}"
-                    if full
-                    else warning,
-                )
-                answer = self._interaction.prompt(
+                answer = prompt_with_context(
+                    self._interaction,
                     "Run this exact command without the OS sandbox?",
-                    exit_commands=None,
+                    intro=(
+                        warning + f"\nWorking directory: {json.dumps(str(current_request.cwd))}"
+                        if full
+                        else warning
+                    ),
                     choices=choices,
                     index=index,
                 )
