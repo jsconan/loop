@@ -76,6 +76,26 @@ def test_command_inspection_collects_every_default_finding_from_nested_shell():
     assert [finding.requests_git_write for finding in findings] == [True, False]
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "time rm file && time -p git add file",
+        "time -p env DEBUG=1 rm file && time command git add file",
+        "cd . && /usr/bin/time -p sh -c 'rm file && git add file'",
+        "timeout 3s ./bin/rm file && gtimeout 2 /usr/bin/git add file",
+        "time -p timeout 3 sh -c 'rm file && git add file'",
+        "timeout 3 env FLAG=1 time -p rm file && time gtimeout 2 git add file",
+    ],
+)
+def test_timed_operations_keep_their_normal_review_requirements(source):
+    """Timing a command must preserve Git metadata and fresh destructive review."""
+    inspection = CommandInspection()
+    analysis = inspection.analyze(source)
+
+    assert analysis.git_read
+    assert analysis.findings == inspection.inspect("rm file && git add file")
+
+
 def test_command_analysis_retains_literal_path_arguments_without_granting_authority():
     """Literal path hints exclude redirects and paths requiring shell expansion."""
     analysis = CommandInspection().analyze(
@@ -85,6 +105,13 @@ def test_command_analysis_retains_literal_path_arguments_without_granting_author
 
     assert analysis.executables == ("./launcher", "sh", "other")
     assert analysis.path_arguments == ("./tools/job with space", "../nested/task", "task")
+
+
+def test_timing_preserves_script_path_hints_and_excludes_shell_source():
+    """Keep the original launcher path available for alias binding after effect inspection."""
+    analysis = CommandInspection().analyze("time ./tools/check; time sh -c 'cat ./input'")
+
+    assert analysis.path_arguments == ("./tools/check", "./input", "sh")
 
 
 def test_command_analysis_prioritizes_explicit_paths_with_many_arguments():
@@ -218,6 +245,7 @@ def test_command_analysis_identifies_inherited_path_lookup(source, inherited):
     [
         ("first; second", (("first", True), ("second", True))),
         ("command -v tool; command -V other; command second", (("second", True),)),
+        ("time env -i sh -c 'other'", (("time", True),)),
         ("PATH=/other first; second", (("second", True),)),
         ("first; PATH=/other second", (("first", True),)),
         ("PATH=/other; second", ()),
@@ -306,6 +334,7 @@ def test_command_analysis_tracks_inherited_path_candidates(source, expected):
         "env -u HOME -- /usr/bin/git clean -fd",
         "env --unset=HOME /usr/bin/git clean -fd",
         "env --unknown /bin/rm victim",
+        "time env --unknown /bin/rm victim",
         "env -u",
         "FOO=1 rm -f victim",
         "cp source existing",
@@ -335,10 +364,24 @@ def test_destructive_shell_syntax_is_classified_for_fresh_review(source):
     assert all(finding.status is CommandReviewStatus.FRESH for finding in findings)
 
 
+def test_excessive_timing_wrappers_require_review():
+    """Unbounded wrapper nesting cannot exhaust inspection or pass as a recognized read."""
+    inspection = CommandInspection()
+    analysis = inspection.analyze("time " * 129 + "echo done; runner tool")
+    (finding,) = analysis.findings
+
+    assert not inspection.inspect("time " * 128 + "echo done")
+    assert finding.status is CommandReviewStatus.FRESH
+    assert finding.context == "Review a shell wrapper"
+    assert analysis.inherited_path_executables == (("time", True),)
+
+
 @pytest.mark.parametrize(
     "source",
     [
         "printf '%s' 'rm -rf build'",
+        "time -p",
+        "timeout 2 --help",
         "printf text 2>&1",
         "printf text >&1",
         "; printf ok",
@@ -600,6 +643,7 @@ def test_command_inspection_composes_and_replaces_matchers():
         "git_change",
         "custom",
     ]
+    assert extended.inspect("time timeout 3 special") == extended.inspect("special")
     assert [
         finding.policy_id for finding in CommandInspection((match_special,)).inspect("special")
     ] == ["custom"]

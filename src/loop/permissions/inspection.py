@@ -28,6 +28,7 @@ _BOUND_PATH_ARGUMENT = re.compile(
 _READ_ONLY_BUILTINS = frozenset({":", "[", "cd", "echo", "false", "printf", "pwd", "test", "true"})
 _COMMAND_LOOKUPS = frozenset({("command", "-v"), ("command", "-V")})
 _SIMPLE_COMMAND_SEPARATORS = frozenset({";", "&&", "||", "|", "\n"})
+_MAX_COMMAND_WRAPPERS = 128
 
 
 @dataclass(frozen=True)
@@ -359,8 +360,9 @@ class CommandInspection:
     """Inspect shell source with registered finding-producing matchers.
 
     The default matchers recognize Git state changes and direct destructive workspace commands.
-    Inspection is lexical and bounded to two nested ``sh -c`` calls. Use ``with_matcher`` to
-    extend the built-ins or pass an explicit sequence to replace them.
+    Inspection is lexical and bounded to two nested ``sh -c`` calls. Excessive wrapper nesting
+    requests fresh review. Use ``with_matcher`` to extend the built-ins or pass an explicit
+    sequence to replace them.
 
     Args:
         matchers (Iterable[CommandMatcher]): Matchers to evaluate in caller-selected order.
@@ -539,6 +541,32 @@ class CommandInspection:
                 return False
         return True
 
+    @staticmethod
+    def timed_child_index(command: list[str]) -> int | None:
+        """Locate the child of a supported timing or timeout command.
+
+        Args:
+            command (list[str]): Decoded command words, including the wrapper.
+
+        Returns:
+            int | None: Child position or None for missing or ambiguous operands.
+        """
+        if len(command) < 2:
+            return None
+        wrapper, argument = command[:2]
+        if wrapper in {"time", "/usr/bin/time"}:
+            index = 2 if argument == "-p" else 1
+        elif wrapper in {"timeout", "gtimeout"} and re.fullmatch(
+            r"[0-9]+(?:\.[0-9]+)?[smhd]?",
+            argument,
+        ):
+            index = 2
+        else:
+            return None
+        if len(command) <= index or not command[index] or command[index].startswith("-"):
+            return None
+        return index
+
     def analyze(
         self,
         source: str,
@@ -675,43 +703,61 @@ class CommandInspection:
                 and cwd_stable
                 and len(literal_invocations) < 128
             )
-            if not executables or identify_invocation:
+            argument_start = len(word_tokens) - len(command) + 1
+            first = not executables
+            if first or identify_invocation:
                 prefix = []
-                argument_start = len(word_tokens) - len(command) + 1
                 for token in word_tokens[argument_start : argument_start + 128]:
                     if not literal_shell_word(token.raw):
                         break
                     prefix.append(token.value)
                 if identify_invocation:
                     literal_invocations.append((command[0], tuple(prefix)))
-            if not executables:
+            if first:
                 first_literal = literal
                 first_initial = initial and not function_syntax and valid_prefixes
                 first_path_inherited = inherited
                 first_arguments = prefix
                 first_argument = first_arguments[0] if first_arguments else None
-            name = Path(command[0]).name
             executables.append(command[0])
-            arguments = command[1:]
+            for _ in range(_MAX_COMMAND_WRAPPERS + 1):
+                for position, matcher in enumerate(self._matchers):
+                    if findings[position] is None:
+                        findings[position] = matcher(command)
+                child_index = self.timed_child_index(command)
+                if child_index is None:
+                    break
+                child, ambiguous = self._strip_shell_prefixes(command[child_index:])
+                if ambiguous:
+                    self._add_destructive_finding(findings)
+                if not child:
+                    break
+                inherited = False
+                command = child
+            else:
+                self._add_destructive_finding(findings)
+                path_stable = False
+                continue
+            name = Path(command[0]).name
             shell_source = (
-                arguments.index("-c") + 1 if name in self.SHELLS and "-c" in arguments else -1
+                len(word_tokens) - len(command) + command.index("-c") + 1
+                if name in self.SHELLS and "-c" in command
+                else -1
             )
-            path_arguments.extend(
-                word
-                for position, word in enumerate(arguments)
-                if position != shell_source
-                and word
-                and not word.startswith(("-", "~"))
-                and not any(char in word for char in "$`*?[")
-            )
+            for position, token in enumerate(word_tokens[argument_start:], argument_start):
+                if (
+                    position != shell_source
+                    and token.value
+                    and not token.value.startswith(("-", "~"))
+                    and not any(char in token.value for char in "$`*?[")
+                ):
+                    path_arguments.append(token.value)
             if name == "git" and len(command) > 1:
                 git_read = git_read or command[1] not in {"--version", "version", "help"}
-            for position, matcher in enumerate(self._matchers):
-                if findings[position] is None and (finding := matcher(command)) is not None:
-                    findings[position] = finding
-            if name in self.SHELLS and depth < 2 and 0 <= shell_source < len(arguments):
+            if depth < 2 and 0 <= shell_source < len(word_tokens):
+                script = word_tokens[shell_source]
                 nested = self._scan(
-                    arguments[shell_source],
+                    script.value,
                     temporary_roots,
                     scratch_only,
                     depth + 1,
@@ -719,8 +765,11 @@ class CommandInspection:
                 git_read = git_read or nested.git_read
                 executables.extend(nested.executables)
                 path_arguments.extend(nested.path_arguments)
-                if inherited and literal_shell_word(
-                    word_tokens[-len(command) + 1 + shell_source].raw,
+                if (
+                    inherited
+                    and literal
+                    and literal_shell_word(word_tokens[shell_source - 1].raw)
+                    and literal_shell_word(script.raw)
                 ):
                     inherited_executables.extend(
                         (name, cwd_stable and nested_cwd_stable)
