@@ -8837,6 +8837,7 @@ class PermissionManager:
 
     @staticmethod
     def _is_private_network(target: NetworkTarget | NetworkOriginTarget) -> bool:
+        """Determine if the target is part of a private network."""
         hostname = urlsplit(
             target.url if isinstance(target, NetworkTarget) else target.origin,
         ).hostname
