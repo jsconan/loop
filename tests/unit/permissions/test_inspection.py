@@ -85,6 +85,7 @@ def test_command_inspection_collects_every_default_finding_from_nested_shell():
         "timeout 3s ./bin/rm file && gtimeout 2 /usr/bin/git add file",
         "time -p timeout 3 sh -c 'rm file && git add file'",
         "timeout 3 env FLAG=1 time -p rm file && time gtimeout 2 git add file",
+        "time env -u $(name) rm file && time -p env -u $(name) git add file",
     ],
 )
 def test_timed_operations_keep_their_normal_review_requirements(source):
@@ -107,11 +108,72 @@ def test_command_analysis_retains_literal_path_arguments_without_granting_author
     assert analysis.path_arguments == ("./tools/job with space", "../nested/task", "task")
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "runner $(pwd)/input",
+        "runner prefix$(clock)mid$(other)/input",
+        "runner <$(pwd)/input",
+    ],
+)
+def test_substitution_suffix_is_not_a_literal_argument(source):
+    """A fragment of an expanded argument or redirect cannot identify a launcher."""
+    analysis = CommandInspection().analyze(source)
+
+    assert analysis.path_arguments == ()
+    assert analysis.literal_invocations == (("runner", ()),)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["git -C $(pwd)/src", "time git -C prefix$(clock)dir", "<$(pwd)/input git"],
+)
+def test_substitution_suffix_preserves_git_review(prefix):
+    """One expanded path must not shift the verb used for Git review and metadata scope."""
+    inspection = CommandInspection()
+
+    assert not inspection.inspect(f"{prefix} status")
+    assert inspection.inspect(f"{prefix} add file") == inspection.inspect("git add file")
+
+
+@pytest.mark.parametrize("source", ["git $(value)status", "time git $(value)--version"])
+def test_unknown_git_verb_cannot_be_classified_by_its_suffix(source):
+    """A read-only suffix cannot remove fresh review of an expanded Git verb."""
+    analysis = CommandInspection().analyze(source)
+
+    assert analysis.git_read
+    assert analysis.findings == CommandInspection().inspect("git $VERB")
+
+
 def test_timing_preserves_script_path_hints_and_excludes_shell_source():
     """Keep the original launcher path available for alias binding after effect inspection."""
     analysis = CommandInspection().analyze("time ./tools/check; time sh -c 'cat ./input'")
 
     assert analysis.path_arguments == ("./tools/check", "./input", "sh")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "$(true)sh -c 'cp ./a ./b; git add ./b'",
+        "sh $(true)-c 'cp ./a ./b; git add ./b'",
+        "sh -c $(true)'cp ./a ./b; git add ./b'",
+        "time -p sh -c $(true)$(true)'cp ./a ./b; git add ./b'",
+        "$(true) sh -c 'cp ./a ./b; git add ./b'",
+        "$(true)$(true) sh -c 'cp ./a ./b; git add ./b'",
+        "sh -c $(true) 'cp ./a ./b; git add ./b'",
+        "time -p sh -c $(true)$(true) 'cp ./a ./b; git add ./b'",
+    ],
+)
+def test_expanded_shell_invocation_supplies_review_but_no_nested_tool_hints(source):
+    """Review possible effects without selecting tools or paths from speculative shell source."""
+    inspection = CommandInspection()
+    analysis = inspection.analyze(source)
+
+    assert analysis.findings == inspection.inspect("cp ./a ./b; git add ./b")
+    assert analysis.git_read
+    assert not {"cp", "git"}.intersection(analysis.executables)
+    assert not {"./a", "./b"}.intersection(analysis.path_arguments)
 
 
 def test_command_analysis_prioritizes_explicit_paths_with_many_arguments():
@@ -245,7 +307,28 @@ def test_command_analysis_identifies_inherited_path_lookup(source, inherited):
     [
         ("first; second", (("first", True), ("second", True))),
         ("command -v tool; command -V other; command second", (("second", True),)),
+        ("echo $(clock) argument; second", (("clock", True), ("second", True))),
+        ("here=$(cd sub && first); second", (("first", False), ("second", True))),
+        ("(cd sub && first); second", (("first", False), ("second", True))),
+        ("echo $(PATH=/other; hidden) $(second)", (("second", True),)),
+        ("(PATH=/other; hidden); second", (("second", True),)),
+        ("cd sub; value=$(cd /; pwd); second", (("second", False),)),
+        ("PATH=/other; value=$(pwd); second", ()),
+        (
+            "echo $(cd sub; echo $(PATH=/other; hidden); first); second",
+            (("first", False), ("second", True)),
+        ),
+        ("VAR=$(clock) runner check", (("clock", True), ("runner", True))),
+        ("VAR=$(clock)runner check", (("clock", True),)),
+        ("start=$((PATH = 1)); runner check", ()),
+        ("runner $((PATH = 1)); second", ()),
+        ("value=$(echo $((PATH = 1)); hidden); second", (("second", True),)),
+        ("(count=$((PATH = 1)); hidden); second", (("second", True),)),
+        ("first; ((PATH = 1)); runner check", (("first", True),)),
+        ("echo '(('; runner check", (("runner", True),)),
         ("time env -i sh -c 'other'", (("time", True),)),
+        ("$(true)sh -c 'other'", ()),
+        ("sh $(true)-c 'other'", (("sh", True),)),
         ("PATH=/other first; second", (("second", True),)),
         ("first; PATH=/other second", (("first", True),)),
         ("PATH=/other; second", ()),
@@ -293,9 +376,94 @@ def test_command_analysis_tracks_inherited_path_candidates(source, expected):
 
 
 @pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("start=$(clock now); runner check; end=$(clock now)", (("runner", ("check",)),)),
+        ("start=$(clock $(other)); runner check", (("runner", ("check",)),)),
+        ("value=$(PATH=/other; clock); runner check", (("runner", ("check",)),)),
+        ("value=$(cd sub && pwd); ./runner check", (("./runner", ("check",)),)),
+        ("PATH=$(cd sub && pwd); runner check", ()),
+        ("cd sub; value=$(pwd); ./runner check", ()),
+        ("runner $(clock() { :; }; clock) a b", (("runner", ()),)),
+        ("PATH=$(lookup); runner check", ()),
+        ("start=$((PATH = 1)); runner check", ()),
+        ("cd $(location); runner check", ()),
+        ("out=$(runner check)", ()),
+        ("out=$(clock)runner check", ()),
+        ("out=$(clock; runner check", ()),
+        ("out=$(clock); runner check <<EOF\nother\nEOF", ()),
+    ],
+)
+def test_literal_invocations_after_command_substitution(source, expected):
+    """Only independent top-level invocations with stable cwd and PATH suggest project tools."""
+    assert CommandInspection().analyze(source).literal_invocations == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "printf '%s' $(clock) git add file",
+        "echo $(clock) rm file",
+        "echo $(true)$(true) git add file",
+        "sh -c $((1)) 'git add file'",
+        "sh -c $((1))'git add file'",
+        "sh -c $(true)$((1)) 'git add file'",
+        """sh -c "$(true)" 'git add file'""",
+        "echo $(clock $(other) git add file) rm file",
+        "echo $(clock) cd other; runner tool",
+    ],
+)
+def test_command_substitution_keeps_trailing_arguments_in_their_command(source):
+    """Arguments after expansions cannot cause Git access or change the working directory."""
+    analysis = CommandInspection().analyze(source)
+
+    assert not analysis.findings
+    assert not analysis.git_read
+    assert "git" not in analysis.executables
+    if "runner" in source:
+        assert analysis.literal_invocations == (("runner", ("tool",)),)
+
+
+@pytest.mark.parametrize(
     "source",
     [
         "rm -rf build",
+        "time -p find $(location) -delete",
+        "echo $(rm file) done",
+        "value=$(PATH=/other; rm file); runner check",
+        "echo $(clock) >file",
+        "FLAG=$(clock) git add file",
+        "FLAG=$(clock)suffix git add file",
+        "FLAG=$(clock)mid$(other)suffix git add file",
+        "dd if=$(location) of=file",
+        "printf done $(clock); git add file",
+        "echo $(clock) $(rm file)",
+        "$(true) rm file",
+        "$(true)$(true) cp source target",
+        "time -p $(true)$(true) git add file",
+        "time $(true) -p cp source target",
+        "$(true) env -u $(name) cp source target",
+        "case x in x)rm file;; esac",
+        "command $(true) rm file",
+        "time $(true) rm file",
+        "echo $(clock; rm file) done",
+        "env VALUE=$(clock) rm file",
+        "env VALUE=$(clock)suffix rm file",
+        "time -p env VALUE=prefix$(clock)mid$(other)suffix git add file",
+        "$(true)rm file",
+        "time $(true)$(true)rm file",
+        "find . $(true)-delete",
+        "time sed $(true)-i x file",
+        "git diff $(true)--output=report",
+        "$(true)env -i rm file",
+        "$(true)env --unsupported tool",
+        "sh $(true)-c 'rm file'",
+        "<$(pwd)/input rm file",
+        "command <$(pwd)/input rm file",
+        "echo $(clock) $(git add file)",
+        "NOTE='a\nb' git add file",
+        "time env NOTE='a\nb' rm file",
+        "time $(true) git add file",
         "cd $WORKSPACE_ROOT && /bin/rm -rf build",
         "command rm build",
         "exec rmdir empty",
@@ -380,6 +548,10 @@ def test_excessive_timing_wrappers_require_review():
     "source",
     [
         "printf '%s' 'rm -rf build'",
+        "$(true)$(true)",
+        "$(true)command -v rm",
+        "env VALUE=$(clock)rm printf done",
+        "VALUE=$(clock)$(other)rm printf done",
         "time -p",
         "timeout 2 --help",
         "printf text 2>&1",

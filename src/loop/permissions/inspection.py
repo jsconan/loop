@@ -6,6 +6,7 @@ import re
 import shlex
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import islice, pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -27,6 +28,7 @@ _BOUND_PATH_ARGUMENT = re.compile(
 )
 _READ_ONLY_BUILTINS = frozenset({":", "[", "cd", "echo", "false", "printf", "pwd", "test", "true"})
 _COMMAND_LOOKUPS = frozenset({("command", "-v"), ("command", "-V")})
+_ASSIGNMENT_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _SIMPLE_COMMAND_SEPARATORS = frozenset({";", "&&", "||", "|", "\n"})
 _MAX_COMMAND_WRAPPERS = 128
 
@@ -371,7 +373,7 @@ class CommandInspection:
     """
 
     SHELLS = frozenset({"sh", "bash", "zsh"})
-    SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")"})
+    SEPARATORS = _SIMPLE_COMMAND_SEPARATORS | {"&", "(", ")"}
     PATH_CONTEXT_MUTATORS = frozenset(
         {
             ".",
@@ -567,6 +569,22 @@ class CommandInspection:
             return None
         return index
 
+    @classmethod
+    def _review_child_index(cls, command: list[str], offset: int, omitted: set[int]) -> int | None:
+        """Find a possible child when unquoted substitutions produce no words."""
+        if not omitted:
+            return cls.timed_child_index(command)
+        # Skip empty words only when locating the program and timing options.
+        # Preserve the child's operands, including those of env -u and git -C.
+        visible = (i for i in range(len(command)) if offset + i not in omitted)
+        prefix = list(islice(visible, 3))
+        if not prefix:
+            return None
+        if prefix[0] != 0:
+            return prefix[0]
+        child = cls.timed_child_index([command[i] for i in prefix])
+        return prefix[child] if child is not None else None
+
     def analyze(
         self,
         source: str,
@@ -603,6 +621,50 @@ class CommandInspection:
             tuple(scan.literal_invocations),
             scan.has_pipeline,
         )
+
+    @classmethod
+    def _command_segments(
+        cls,
+        tokens: list[ShellToken],
+    ) -> tuple[list[tuple[int, list[ShellToken]] | ShellToken], set[int]]:
+        """Group command words, retaining shell parentheses and joined suffix offsets."""
+        segments = []
+        parents = []
+        words = []
+        suffixes = set()
+
+        def assignment(word: ShellToken) -> bool:
+            """Recognize a leading assignment even across successive substitutions."""
+            return word.start in suffixes or _ASSIGNMENT_PREFIX.match(word.raw) is not None
+
+        for index, token in enumerate(tokens):
+            if not token.operator or token.value not in cls.SEPARATORS:
+                if not words:
+                    segments.append((index, words))
+                words.append(token)
+                continue
+            if token.value == "(":
+                # The unexpanded '$' stays in the parent word. Inspect the inner command
+                # separately, then resume the parent to retain later arguments and redirects.
+                interrupted = words and words[-1].raw.endswith("$") and words[-1].end == token.start
+                parents.append(words if interrupted else None)
+                segments.append(token)
+            elif token.value == ")" and parents:
+                segments.append(token)
+                parent = parents.pop()
+                if parent:
+                    # A joined suffix continues the same argument, assignment or redirect.
+                    if (
+                        index + 1 < len(tokens)
+                        and not tokens[index + 1].operator
+                        and tokens[index + 1].start == token.end
+                    ):
+                        suffixes.add(token.end)
+                    if not all(map(assignment, parent)):
+                        words = parent
+                        continue
+            words = []
+        return segments, suffixes
 
     def _scan(
         self,
@@ -643,32 +705,55 @@ class CommandInspection:
                 False,
             )
         operators = {token.value for token in tokens if token.operator}
-        simple_source = not operators.intersection({"<<", "<<-", "(", ")"})
-        start = 0
-        for index in range(len(tokens) + 1):
-            if index < len(tokens) and not (
-                tokens[index].operator and tokens[index].value in self.SEPARATORS | {"\n"}
-            ):
+        has_heredoc = bool(operators.intersection({"<<", "<<-"}))
+        simple_source = not has_heredoc and not operators.intersection({"(", ")"})
+        # Arithmetic can change PATH in the enclosing shell before command lookup.
+        arithmetic_starts = {
+            token.start
+            for token in tokens
+            if token.raw == "(" and source.startswith("((", token.start)
+        }
+        # Only an unquoted command substitution can disappear. Arithmetic produces a value.
+        substitutions = {
+            token.start
+            for token in tokens
+            if token.raw == "$"
+            and token.end not in arithmetic_starts
+            and source.startswith("(", token.end)
+        }
+        segments, suffixes = self._command_segments(tokens)
+        scopes = []
+        for item in segments:
+            if isinstance(item, ShellToken):
+                # Restore lookup state at subshell exit, keeping all review findings.
+                if item.value == "(":
+                    if item.start in arithmetic_starts:
+                        path_stable = False
+                    scopes.append((path_stable, cwd_stable))
+                else:
+                    path_stable, cwd_stable = scopes.pop()
                 continue
-            segment = tokens[start:index]
+            start, segment = item
             initial = start == 0
-            start = index + 1
+            top_level = not scopes and not has_heredoc
             word_tokens, review = self.strip_redirections(
-                segment,
+                [word for word in segment if word.start not in suffixes] if suffixes else segment,
                 temporary_roots,
                 scratch_only=scratch_only,
             )
             if review:
                 self._add_destructive_finding(findings, redirection=True)
-            command, ambiguous = self._strip_shell_prefixes([token.value for token in word_tokens])
+            words = [word.value for word in word_tokens]
+            command, ambiguous = self._strip_shell_prefixes(words)
             if ambiguous:
                 self._add_destructive_finding(findings)
                 path_stable = False
                 continue
-            expansion_changes_path = any(
-                _path_mutating_expansion(token.raw) for token in segment if not token.operator
-            )
-            if expansion_changes_path:
+            if any(
+                token.end in arithmetic_starts or _path_mutating_expansion(token.raw)
+                for token in segment
+                if not token.operator
+            ):
                 path_stable = False
             if not command:
                 if any(token.value.startswith("PATH=") for token in word_tokens):
@@ -676,17 +761,24 @@ class CommandInspection:
                 continue
             prefixes = word_tokens[: -len(command)]
             valid_prefixes = all(
-                token.value in {"command", "exec"}
-                or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token.raw) is not None
+                token.value in {"command", "exec"} or _ASSIGNMENT_PREFIX.match(token.raw)
                 for token in prefixes
             )
             inherited = (
                 path_stable
+                and segment[0].start not in suffixes
                 and valid_prefixes
                 and not any(token.value.startswith("PATH=") for token in prefixes)
             )
             literal = literal_shell_word(word_tokens[-len(command)].raw)
-            function_syntax = index < len(tokens) and tokens[index].value == "("
+            end = start + len(segment)
+            # Resumed words can straddle a nested command with its own parentheses.
+            function_syntax = (
+                end + 1 < len(tokens)
+                and tokens[end - 1] is segment[-1]
+                and tokens[end].raw == "("
+                and tokens[end + 1].raw == ")"
+            )
             inherited_executable = (
                 inherited
                 and literal
@@ -698,7 +790,7 @@ class CommandInspection:
                 inherited_executables.append((command[0], cwd_stable))
             identify_invocation = (
                 depth == 0
-                and (simple_source or not executables and initial)
+                and (initial or top_level)
                 and inherited_executable
                 and cwd_stable
                 and len(literal_invocations) < 128
@@ -720,11 +812,38 @@ class CommandInspection:
                 first_arguments = prefix
                 first_argument = first_arguments[0] if first_arguments else None
             executables.append(command[0])
+            # A substitution can leave a joined suffix or remove an entire unquoted
+            # word. Keep the original positions for matching arguments and discovery.
+            remainders = {}
+            if suffixes:
+                for suffix, previous in pairwise(reversed(segment)):
+                    if suffix.start in suffixes and previous.start in substitutions:
+                        remainders[previous.start] = remainders.get(suffix.start, suffix)
+            omitted = {
+                index
+                for index, word in enumerate(word_tokens)
+                if remainders.get(word.start, word).start in substitutions
+            }
+            if remainders:
+                command, ambiguous = self._strip_shell_prefixes(
+                    [
+                        remainders.get(word.start, word).value
+                        for word in word_tokens[-len(command) :]
+                    ],
+                )
+                if ambiguous:
+                    self._add_destructive_finding(findings)
+                if not command:
+                    path_stable = False
+                    continue
             for _ in range(_MAX_COMMAND_WRAPPERS + 1):
-                for position, matcher in enumerate(self._matchers):
-                    if findings[position] is None:
-                        findings[position] = matcher(command)
-                child_index = self.timed_child_index(command)
+                original = words[-len(command) :] if remainders else command
+                candidates = (original, command) if original != command else (command,)
+                for candidate in candidates:
+                    for position, matcher in enumerate(self._matchers):
+                        if findings[position] is None:
+                            findings[position] = matcher(candidate)
+                child_index = self._review_child_index(command, len(words) - len(command), omitted)
                 if child_index is None:
                     break
                 child, ambiguous = self._strip_shell_prefixes(command[child_index:])
@@ -744,6 +863,8 @@ class CommandInspection:
                 if name in self.SHELLS and "-c" in command
                 else -1
             )
+            while shell_source in omitted:
+                shell_source += 1
             for position, token in enumerate(word_tokens[argument_start:], argument_start):
                 if (
                     position != shell_source
@@ -753,28 +874,33 @@ class CommandInspection:
                 ):
                     path_arguments.append(token.value)
             if name == "git" and len(command) > 1:
-                git_read = git_read or command[1] not in {"--version", "version", "help"}
+                git_read = git_read or original[1] not in {"--version", "version", "help"}
             if depth < 2 and 0 <= shell_source < len(word_tokens):
                 script = word_tokens[shell_source]
                 nested = self._scan(
-                    script.value,
+                    remainders.get(script.start, script).value,
                     temporary_roots,
                     scratch_only,
                     depth + 1,
                 )
                 git_read = git_read or nested.git_read
-                executables.extend(nested.executables)
-                path_arguments.extend(nested.path_arguments)
-                if (
-                    inherited
-                    and literal
-                    and literal_shell_word(word_tokens[shell_source - 1].raw)
-                    and literal_shell_word(script.raw)
+                # A speculative shell invocation supplies effects only.
+                if not any(
+                    word.start in substitutions
+                    for word in word_tokens[argument_start - 1 : shell_source + 1]
                 ):
-                    inherited_executables.extend(
-                        (name, cwd_stable and nested_cwd_stable)
-                        for name, nested_cwd_stable in nested.inherited_executables
-                    )
+                    executables.extend(nested.executables)
+                    path_arguments.extend(nested.path_arguments)
+                    if (
+                        inherited
+                        and literal
+                        and literal_shell_word(word_tokens[shell_source - 1].raw)
+                        and literal_shell_word(script.raw)
+                    ):
+                        inherited_executables.extend(
+                            (name, cwd_stable and nested_cwd_stable)
+                            for name, nested_cwd_stable in nested.inherited_executables
+                        )
                 for nested_position, finding in enumerate(nested.findings):
                     if findings[nested_position] is None:
                         findings[nested_position] = finding
@@ -910,7 +1036,7 @@ class CommandInspection:
             token = command[0]
             if tuple(command[:2]) in _COMMAND_LOOKUPS:
                 return [], False
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token) or token in {"command", "exec"}:
+            if _ASSIGNMENT_PREFIX.match(token) or token in {"command", "exec"}:
                 command = command[1:]
             elif token == "env":
                 command = command[1:]
@@ -928,7 +1054,7 @@ class CommandInspection:
                     elif (
                         (option.startswith("--unset=") and option[8:])
                         or (option.startswith("-u") and len(option) > 2)
-                        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", option)
+                        or _ASSIGNMENT_PREFIX.match(option)
                     ):
                         command = command[1:]
                     elif option.startswith("-"):
