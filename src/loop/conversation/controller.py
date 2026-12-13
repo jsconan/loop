@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, replace
@@ -36,7 +36,7 @@ from ..session.models import (
     SessionExecutionConflictError,
 )
 from ..telemetry import telemetry_activity
-from ..utils import ChoiceItem, choice_items
+from ..utils import ChoiceItem, choice_items, settle_future_async
 from .commands import EDIT_COMMAND, RECALL_COMMAND, ConversationCommands
 from .interaction import MailboxInteraction
 from .mailbox import InputMailbox
@@ -47,7 +47,6 @@ from .models import (
     EVENT_TERMINAL,
     EVENT_TERMINAL_EXIT,
     AdmittedConversationInput,
-    ConversationCompletion,
     ConversationRunState,
     ConversationStatus,
     InputAdmission,
@@ -369,11 +368,10 @@ class SessionController:
         request = self._pending
         if request is not None:
             if not request.result.done():
-                request.result.set_exception(RunInterrupted())
+                with suppress(InvalidStateError):
+                    request.result.set_exception(RunInterrupted())
             if self._pending is request:
                 self._pending = None
-        if self._answer_input is not None and self._loop is not None:
-            self._loop.call_soon_threadsafe(self._answer_input.cancel)
         return True
 
     def request_pause(self) -> bool:
@@ -399,7 +397,7 @@ class SessionController:
         return True
 
     def request_response(self, answer: str | None = None) -> ResponseOutcome:
-        """Submit a direct answer when the native prompt does not own input.
+        """Route scoped requests to their editor and submit other eligible direct answers.
 
         Args:
             answer (str | None): Text to submit, or ``None`` to keep the active native prompt.
@@ -410,37 +408,33 @@ class SessionController:
         request = self._pending
         if request is None:
             return ResponseOutcome.NO_REQUEST
-        if request.result.done():
+        if self._interaction_revoked(request):
             if self._pending is request:
                 self._pending = None
             return ResponseOutcome.NO_REQUEST
         if answer is None:
             return ResponseOutcome.PROMPTED
-        if request.kind == EVENT_TERMINAL:
-            return ResponseOutcome.PROMPT_REQUIRED
         if request.kind == EVENT_PROMPT and request.kwargs.get("secret", False):
             return ResponseOutcome.MASKED_INPUT_REQUIRED
-        if self._answer_input is not None:
+        if (
+            request.kind == EVENT_TERMINAL
+            or request.intro is not None
+            or self._answer_input is not None
+        ):
             return ResponseOutcome.PROMPT_REQUIRED
         if not answer.strip() and request.kind == EVENT_CONFIRM:
-            request.result.set_result(request.kwargs.get("default", False))
-            self._pending = None
-            return ResponseOutcome.ANSWERED
+            return self._publish_direct_response(request, request.kwargs.get("default", False))
         if not answer.strip() and request.kind == EVENT_PROMPT:
             default = request.kwargs.get("default")
             if default is None:
                 return ResponseOutcome.INVALID
-            request.result.set_result(default)
-            self._pending = None
-            return ResponseOutcome.ANSWERED
+            return self._publish_direct_response(request, default)
 
         if request.kind == EVENT_CONFIRM:
             choices = choice_items({True: "Yes", False: "No"}, index=("y", "n"))
         elif request.kind == EVENT_PROMPT:
             if request.kwargs.get("choices") is None:
-                request.result.set_result(answer)
-                self._pending = None
-                return ResponseOutcome.ANSWERED
+                return self._publish_direct_response(request, answer)
             try:
                 choices = self._pending_response_choices(request)
             except ValueError:
@@ -455,9 +449,22 @@ class SessionController:
         )
         if choice is None:
             return ResponseOutcome.INVALID
-        request.result.set_result(choice.value)
-        self._pending = None
-        return ResponseOutcome.ANSWERED
+        return self._publish_direct_response(request, choice.value)
+
+    def _publish_direct_response(self, request: InteractionCall, value: object) -> ResponseOutcome:
+        """Recheck the request at publication, including concurrent cancellation."""
+        if self._answer_input is not None:
+            return ResponseOutcome.PROMPT_REQUIRED
+        try:
+            if self._pending is not request or self._interaction_revoked(request):
+                return ResponseOutcome.NO_REQUEST
+            request.result.set_result(value)
+            return ResponseOutcome.ANSWERED
+        except InvalidStateError:
+            return ResponseOutcome.NO_REQUEST
+        finally:
+            if self._pending is request:
+                self._pending = None
 
     def response_completions(self) -> tuple[CompletionValue, ...]:
         """Return accepted choices for the current response request.
@@ -1225,21 +1232,7 @@ class SessionController:
                     await self._drive_async(worker, route_idle_commands=route_idle_commands)
                 except BaseException as error:
                     primary = error
-                    self._stop()
-                    cleanup = asyncio.create_task(self._settle_async(worker))
-                    while not cleanup.done():
-                        try:
-                            await asyncio.shield(cleanup)
-                        except asyncio.CancelledError:
-                            continue
-                    command_failure = cleanup.result()
-                    if command_failure is not None and command_failure is not error:
-                        error.add_note(
-                            f"Command also stopped with {type(command_failure).__name__}.",
-                        )
-                    failure = worker.exception()
-                    if failure is not None and failure is not error:
-                        error.add_note(f"Conversation also stopped with {type(failure).__name__}.")
+                    await self._settle_after_failure_async(worker, error)
                     raise
         finally:
             self._interaction.bind(None)
@@ -1299,21 +1292,7 @@ class SessionController:
                     await self._drive_async(worker, route_idle_commands=route_idle_commands)
                 except BaseException as error:
                     primary = error
-                    self._stop()
-                    cleanup = asyncio.create_task(self._settle_async(worker))
-                    while not cleanup.done():
-                        try:
-                            await asyncio.shield(cleanup)
-                        except asyncio.CancelledError:
-                            continue
-                    command_failure = cleanup.result()
-                    if command_failure is not None and command_failure is not error:
-                        error.add_note(
-                            f"Command also stopped with {type(command_failure).__name__}.",
-                        )
-                    failure = worker.exception()
-                    if failure is not None and failure is not error:
-                        error.add_note(f"Conversation also stopped with {type(failure).__name__}.")
+                    await self._settle_after_failure_async(worker, error)
                     raise
         finally:
             self._interaction.bind(None)
@@ -1469,6 +1448,7 @@ class SessionController:
         typing = None
         active_waiter = None
         worker_done = False
+        primary: BaseException | None = None
         try:
             while True:
                 if (
@@ -1513,7 +1493,6 @@ class SessionController:
                 done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
                 if incoming in done:
                     event = incoming.result()
-                    incoming = asyncio.create_task(events.get())
                     if (
                         isinstance(event, RunStateChanged)
                         and event.state is ConversationRunState.IDLE
@@ -1525,6 +1504,7 @@ class SessionController:
                         isinstance(event, InteractionCall)
                         and event.kind not in _OUTPUT_EVENTS
                         and typing is not None
+                        and not self._interaction_revoked(event)
                     ):
                         if typing.done():
                             submitted = typing
@@ -1540,10 +1520,14 @@ class SessionController:
                             if isinstance(draft, str):
                                 self._draft = draft
                             self._input.set_current_input("")
-                            typing.cancel()
-                            await asyncio.gather(typing, return_exceptions=True)
+                            self._cancel_message_input()
+                            await asyncio.wait((typing,))
+                            if not typing.cancelled():
+                                # Propagate cleanup failures before granting input to another editor
+                                typing.result()
                             typing = None
-                            self._message_input = None
+                    # Keep the dequeued request reachable until the editor handoff completes.
+                    incoming = asyncio.create_task(events.get())
                     await self._deliver_async(event)
                 if typing is not None and typing in done:
                     submitted = typing
@@ -1555,11 +1539,7 @@ class SessionController:
                             route_idle_commands=route_idle_commands,
                         )
                 if worker in done:
-                    completion = ConversationCompletion(
-                        asyncio.CancelledError() if worker.cancelled() else worker.exception(),
-                    )
-                    if completion.error is not None:
-                        raise completion.error
+                    worker.result()
                     worker_done = True
                     self._abandon_waiting_rewind()
                 if active_waiter is not None and active_waiter in done:
@@ -1574,24 +1554,45 @@ class SessionController:
                         self._source.info("Stopping after the active operation settles...")
                 if worker_done and self._command_task is None:
                     return
-        except BaseException:
+        except BaseException as error:
+            primary = error
             self._stop()
             raise
         finally:
             incoming.cancel()
             if not incoming.cancelled() and incoming.done():
                 await self._deliver_async(incoming.result())
-            if typing is not None:
-                typing.cancel()
+            self._cancel_message_input()
             if active_waiter is not None:
                 active_waiter.cancel()
-            await asyncio.gather(
+            closing = asyncio.gather(
                 incoming,
                 *([typing] if typing is not None else []),
                 *([active_waiter] if active_waiter is not None else []),
                 return_exceptions=True,
             )
-            self._message_input = None
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError as cancellation:
+                await settle_future_async(closing)
+                if primary is None:
+                    primary = cancellation
+                    raise
+            finally:
+                if typing is not None and not typing.cancelled():
+                    failure = typing.exception()
+                    if failure is not None and failure is not primary:
+                        if primary is None:
+                            raise failure
+                        primary.add_note(
+                            f"Chat editor cleanup also failed with {type(failure).__name__}.",
+                        )
+
+    def _cancel_message_input(self) -> None:
+        """Request chat editor cancellation once so native cleanup can finish."""
+        editor, self._message_input = self._message_input, None
+        if editor is not None:
+            editor.cancel()
 
     async def _deliver_async(self, event: InteractionCall | RunStateChanged) -> None:
         """Apply one UI event or await its blocking request through the native input surface."""
@@ -1654,8 +1655,12 @@ class SessionController:
                         return
                 self._pending = event
                 answered, result = await self._answer_async()
-            if answered and not event.result.done():
-                event.result.set_result(result)
+            # Recording the interaction may yield before the waiting owner gets its result.
+            if answered and not self._interaction_revoked(event):
+                with suppress(InvalidStateError):
+                    event.result.set_result(result)
+                    if event.kind == EVENT_TERMINAL:
+                        self._terminal_owned = True
             return
         self._deliver_output(event)
 
@@ -2142,19 +2147,27 @@ class SessionController:
         )
 
     def _interaction_revoked(self, request: InteractionCall) -> bool:
-        """Refuse completed requests and revoke input after shutdown or run interruption."""
+        """Refuse completed requests and revoke input on shutdown, interruption, or expiry."""
         if request.result.done():
             return True
-        if request.expired is not None and request.expired():
+        if self._control.stopped:
+            error = KeyboardInterrupt()
+        elif self._control.interrupted:
+            error = RunInterrupted()
+        else:
+            try:
+                if request.expired is None or not request.expired():
+                    return False
+            except BaseException as failure:
+                # Release the waiting owner even when the editor has not opened.
+                with suppress(InvalidStateError):
+                    request.result.set_exception(failure)
+                raise
             request.result.cancel()
             return True
-        if self._control.stopped:
-            request.result.set_exception(KeyboardInterrupt())
-            return True
-        if self._control.interrupted:
-            request.result.set_exception(RunInterrupted())
-            return True
-        return False
+        with suppress(InvalidStateError):
+            request.result.set_exception(error)
+        return True
 
     async def _answer_async(self) -> tuple[bool, object]:
         """Settle the pending request and return its answer before the caller releases ownership."""
@@ -2169,40 +2182,46 @@ class SessionController:
                 return False, None
             if request.kind == EVENT_TERMINAL:
                 result = request.function(*request.args, **request.kwargs)
-                self._terminal_owned = True
             else:
-                function = (
-                    self._input.confirm_async
-                    if request.kind == EVENT_CONFIRM
-                    else self._input.prompt_async
-                )
-                with (
-                    self._source.prompt_context(request.intro)
-                    if request.intro is not None
-                    else nullcontext()
-                ):
-                    answer_input = asyncio.create_task(function(*request.args, **request.kwargs))
-                    self._answer_input = answer_input
-                    loop = asyncio.get_running_loop()
 
-                    def cancel_input(future: Future) -> None:
-                        """Cancel only this request's input when its waiting owner abandons it."""
-                        if future.cancelled() and not answer_input.done():
-                            loop.call_soon_threadsafe(answer_input.cancel)
+                async def read_answer_async() -> object:
+                    """Enter the editor's scope only while its request owns input."""
+                    if self._interaction_revoked(request):
+                        return None
+                    function = (
+                        self._input.confirm_async
+                        if request.kind == EVENT_CONFIRM
+                        else self._input.prompt_async
+                    )
+                    with (
+                        self._source.prompt_context(request.intro)
+                        if request.intro is not None
+                        else nullcontext()
+                    ):
+                        return await function(*request.args, **request.kwargs)
 
-                    request.result.add_done_callback(cancel_input)
-                    if request.expired is not None:
-                        while not answer_input.done() and not request.result.done():
-                            if request.expired():
-                                request.result.cancel()
-                                break
-                            await asyncio.wait((answer_input,), timeout=0.1)
-                    result = await answer_input
+                answer_input = asyncio.create_task(read_answer_async())
+                self._answer_input = answer_input
+                loop = asyncio.get_running_loop()
+
+                def cancel_input(_future: Future) -> None:
+                    """Close this editor if the request settles while it is still open."""
+                    if not answer_input.done():
+                        loop.call_soon_threadsafe(answer_input.cancel)
+
+                request.result.add_done_callback(cancel_input)
+                if request.expired is not None:
+                    while not answer_input.done() and not self._interaction_revoked(request):
+                        await asyncio.wait((answer_input,), timeout=0.1)
+                result = await asyncio.shield(answer_input)
+                if self._interaction_revoked(request):
+                    return False, None
             resolved_result = result
             answered = True
         except asyncio.CancelledError as error:
             if self._pending is request and not request.result.done():
-                request.result.set_exception(KeyboardInterrupt())
+                with suppress(InvalidStateError):
+                    request.result.set_exception(KeyboardInterrupt())
             interrupted = (
                 not request.result.cancelled()
                 and request.result.done()
@@ -2210,14 +2229,36 @@ class SessionController:
             )
             revoked = self._stopping or interrupted or request.result.cancelled()
             outcome = "revoked" if revoked else "failed"
-            if self._pending is request and not revoked:
+            if asyncio.current_task().cancelling() or (self._pending is request and not revoked):
                 primary = error
         except BaseException as error:  # noqa: BLE001 - return all UI failures to the owner
             outcome = "failed"
             if self._pending is request and not request.result.done():
-                request.result.set_exception(error)
+                with suppress(InvalidStateError):
+                    request.result.set_exception(error)
+            if (
+                request.result.done()
+                and not request.result.cancelled()
+                and request.result.exception() is error
+            ):
                 primary = error
         finally:
+            if answer_input is not None:
+                # The request can be revoked while its editor is still releasing the terminal.
+                await settle_future_async(answer_input)
+                if not answer_input.cancelled():
+                    failure = answer_input.exception()
+                    if (
+                        self._answer_input is answer_input
+                        and failure is not None
+                        and failure is not primary
+                    ):
+                        if primary is None:
+                            primary = failure
+                        else:
+                            primary.add_note(
+                                f"Modal editor cleanup also failed with {type(failure).__name__}.",
+                            )
             if self._pending is request:
                 self._pending = None
             if self._answer_input is answer_input:
@@ -2280,15 +2321,13 @@ class SessionController:
         self._stopping = True
         self._control.stop()
         self._abandon_waiting_rewind()
-        if self._answer_input is not None:
-            self._answer_input.cancel()
-        if self._message_input is not None:
-            self._message_input.cancel()
+        self._cancel_message_input()
         telemetry_activity("conversation.stopping", component=_STATUS_COMPONENT)
         request = self._pending
         if request is not None:
             if not request.result.done():
-                request.result.set_exception(KeyboardInterrupt())
+                with suppress(InvalidStateError):
+                    request.result.set_exception(KeyboardInterrupt())
             if self._pending is request:
                 self._pending = None
         discarded = self._inbox.stop_and_replace(
@@ -2302,6 +2341,23 @@ class SessionController:
                 loop.call_soon_threadsafe(self._input_signal.set)
         self._discarded += discarded
         return discarded
+
+    async def _settle_after_failure_async(
+        self,
+        worker: asyncio.Future,
+        primary: BaseException,
+    ) -> None:
+        """Stop execution and attach secondary failures after the owners settle."""
+        self._stop()
+        cleanup = asyncio.create_task(self._settle_async(worker))
+        await settle_future_async(cleanup)
+        command_failure = cleanup.result()
+        if command_failure is not None and command_failure is not primary:
+            primary.add_note(f"Command also stopped with {type(command_failure).__name__}.")
+        if not worker.cancelled():
+            failure = worker.exception()
+            if failure is not None and failure is not primary:
+                primary.add_note(f"Conversation also stopped with {type(failure).__name__}.")
 
     async def _settle_async(self, worker: asyncio.Future) -> BaseException | None:
         """Drain acknowledged UI work until execution and command owners release resources."""

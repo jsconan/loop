@@ -234,12 +234,15 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
     ) -> Generator[None]:
         """Marshal context entry and exception-aware cleanup to the UI owner."""
         scope = self._call(function, kind=kind)
-        self._call(scope.__enter__)
+        # A failed entry still needs to release the UI reservation.
+        exit_scope = nullcontext().__exit__
         try:
+            self._call(scope.__enter__)
+            exit_scope = scope.__exit__
             yield
         except BaseException as error:
             if not self._call(
-                scope.__exit__,
+                exit_scope,
                 type(error),
                 error,
                 error.__traceback__,
@@ -247,7 +250,7 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             ):
                 raise
         else:
-            self._call(scope.__exit__, None, None, None, kind=exit_kind)
+            self._call(exit_scope, None, None, None, kind=exit_kind)
 
     def prompt(
         self,
@@ -344,7 +347,7 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         *,
         choices: Mapping[str, str],
         index: Mapping[str, str],
-        expired: Callable[[], bool],
+        expired: Callable[[], bool] | None = None,
         intro: str | None = None,
         recorded_question: str | None = None,
     ) -> object:
@@ -354,7 +357,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             message (str): Question to show in the UI.
             choices (Mapping[str, str]): Allowed choice values and labels.
             index (Mapping[str, str]): Shortcuts by choice value.
-            expired (Callable[[], bool]): Thread-safe check for loss of this input's owner.
+            expired (Callable[[], bool] | None): Optional thread-safe check for loss of this
+                input's owner.
             intro (str | None): Text to display before the choices within the modal prompt.
             recorded_question (str | None): Safe question text to use in the session record.
 
@@ -373,7 +377,7 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
                 intro=intro,
                 recorded_question=recorded_question,
             )
-        if expired():
+        if expired is not None and expired():
             return False
         request = self._scoped_prompt_request(
             self._source.prompt,
@@ -386,13 +390,9 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         )
         if self._dispatch is None:
             with self._source.prompt_context(intro) if intro is not None else nullcontext():
-                return request.function(*request.args, **request.kwargs)
-        try:
-            return self._dispatch(request)
-        except CancelledError:
-            if expired():
-                return False
-            raise
+                answer = request.function(*request.args, **request.kwargs)
+            return False if expired is not None and expired() else answer
+        return self._dispatch_scoped_prompt(self._dispatch, request)
 
     async def prompt_while_async(
         self,
@@ -400,7 +400,7 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         *,
         choices: Mapping[str, str],
         index: Mapping[str, str],
-        expired: Callable[[], bool],
+        expired: Callable[[], bool] | None = None,
         intro: str | None = None,
         recorded_question: str | None = None,
     ) -> object:
@@ -410,7 +410,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             message (str): Question to show in the UI.
             choices (Mapping[str, str]): Allowed choice values and labels.
             index (Mapping[str, str]): Shortcuts by choice value.
-            expired (Callable[[], bool]): Thread-safe check for loss of this input's owner.
+            expired (Callable[[], bool] | None): Optional thread-safe check for loss of this
+                input's owner.
             intro (str | None): Text to display before the choices within the modal prompt.
             recorded_question (str | None): Safe question text to use in the session record.
 
@@ -421,7 +422,11 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             ProblemException: The source does not support asynchronous input.
             CancelledError: The caller or a still-current input request is cancelled.
         """
-        if self._dispatch_async is None and isinstance(self._source, MailboxInteraction):
+        if (
+            self._dispatch_async is None
+            and self._dispatch is None
+            and isinstance(self._source, MailboxInteraction)
+        ):
             return await self._source.prompt_while_async(
                 message,
                 choices=choices,
@@ -430,7 +435,7 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
                 intro=intro,
                 recorded_question=recorded_question,
             )
-        if expired():
+        if expired is not None and expired():
             return False
         source = require_async_interaction(self._source, "scoped mailbox input")
         request = self._scoped_prompt_request(
@@ -443,13 +448,28 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             recorded_question=recorded_question,
         )
         if self._dispatch_async is None:
+            if self._dispatch is not None:
+                return self._dispatch_scoped_prompt(self._dispatch, request)
             with self._source.prompt_context(intro) if intro is not None else nullcontext():
                 answer = await request.function(*request.args, **request.kwargs)
-            return False if expired() else answer
+            return False if expired is not None and expired() else answer
         try:
             return await self._dispatch_async(request)
         except asyncio.CancelledError:
-            if expired() and not asyncio.current_task().cancelling():
+            if expired is not None and not asyncio.current_task().cancelling() and expired():
+                return False
+            raise
+
+    @staticmethod
+    def _dispatch_scoped_prompt(
+        dispatch: Callable[[InteractionCall], Any],
+        request: InteractionCall,
+    ) -> object:
+        """Treat owner expiry as denial through the synchronous relay."""
+        try:
+            return dispatch(request)
+        except CancelledError:
+            if request.expired is not None and request.expired():
                 return False
             raise
 
@@ -460,7 +480,7 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         *,
         choices: Mapping[str, str],
         index: Mapping[str, str],
-        expired: Callable[[], bool],
+        expired: Callable[[], bool] | None,
         intro: str | None,
         recorded_question: str | None,
     ) -> InteractionCall:

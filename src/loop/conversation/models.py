@@ -183,14 +183,3 @@ class RunStateChanged:
     completer: Completer
     state: ConversationRunState = ConversationRunState.IDLE
     result: Future = field(default_factory=Future)
-
-
-@dataclass
-class ConversationCompletion:
-    """Carry the settled outcome of the conversation owner task.
-
-    Args:
-        error (BaseException | None): Failure raised by the owner, or ``None`` after success.
-    """
-
-    error: BaseException | None = None

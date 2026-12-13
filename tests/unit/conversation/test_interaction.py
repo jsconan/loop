@@ -506,13 +506,14 @@ def test_mailbox_async_request_carries_scoped_correlation_identity():
     assert request.operation_id == "tool-call-b"
 
 
-@pytest.mark.parametrize("mode", ["direct", "expired", "cancelled"])
+@pytest.mark.parametrize("mode", ["direct", "expired", "late", "cancelled"])
 def test_scoped_sync_prompt_preserves_an_independent_cancellation(mode):
-    """An expired request declines without asking and other cancellations keep their meaning."""
+    """Only a current answer survives, and independent cancellations propagate."""
     source = MagicMock(spec=ConsoleInteraction)
     source.prompt.return_value = "answer"
     interaction = MailboxInteraction(source)
-    expired = Mock(return_value=mode == "expired")
+    expired = Mock(side_effect=[False, True] if mode == "late" else None)
+    expired.return_value = mode == "expired"
     options = {"choices": {"y": "Allow"}, "index": {"y": "y"}, "expired": expired}
     if mode == "cancelled":
         interaction.bind(Mock(side_effect=CancelledError))
@@ -550,6 +551,31 @@ def test_scoped_async_prompt_uses_native_input_and_preserves_cancellation(mode):
     source.prompt.assert_not_called()
 
 
+def test_scoped_async_prompt_does_not_recheck_expiry_after_caller_cancels():
+    """The caller's cancellation takes precedence over its retired expiry check."""
+    interaction = MailboxInteraction(MagicMock(spec=ConsoleInteraction))
+    expired = Mock(side_effect=[False, LookupError("approval owner shut down")])
+
+    async def cancel_caller(_request):
+        """Cancel the task while it is waiting for its scoped answer."""
+        asyncio.current_task().cancel("approval cancelled")
+        await asyncio.Future()
+
+    interaction.bind(None, cancel_caller)
+
+    with pytest.raises(asyncio.CancelledError, match="approval cancelled"):
+        asyncio.run(
+            interaction.prompt_while_async(
+                "Question?",
+                choices={"deny": "Deny", "allow": "Allow"},
+                index={"deny": "N", "allow": "Y"},
+                expired=expired,
+            ),
+        )
+
+    expired.assert_called_once_with()
+
+
 @pytest.mark.parametrize("exit_commands", [None, "stop", ["q", "quit"]])
 def test_mailbox_preserves_explicit_prompt_exit_terms(exit_commands):
     """Explicit exit terms, including disabling them, survive mailbox forwarding."""
@@ -583,6 +609,29 @@ def test_scoped_question_presents_context_without_changing_adapter_input():
         index=options["index"],
         exit_commands=None,
     )
+
+
+def test_scoped_async_prompt_uses_the_bound_sync_dispatcher():
+    """A sync-only dispatcher retains ownership of an asynchronous scoped request."""
+    source = MagicMock(spec=ConsoleInteraction)
+    interaction = MailboxInteraction(source)
+    dispatch = Mock(return_value="deny")
+    interaction.bind(dispatch)
+
+    result = asyncio.run(
+        interaction.prompt_while_async(
+            "Continue?",
+            intro="Review context",
+            choices={"deny": "Deny"},
+            index={"deny": "N"},
+        ),
+    )
+
+    assert result == "deny"
+    (request,) = dispatch.call_args.args
+    assert request.intro == "Review context"
+    assert request.function is source.prompt_async
+    source.prompt_async.assert_not_awaited()
 
 
 @pytest.mark.parametrize("failure", [None, RuntimeError("failed")])

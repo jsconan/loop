@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import json
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from functools import partial
 from queue import Empty
 from threading import Event, Thread, get_ident
@@ -59,7 +59,7 @@ from tests.scheduling import deliver_callbacks
 
 @pytest.fixture
 def ui(monkeypatch):
-    """Provide async input and output doubles without global terminal patching."""
+    """Provide async input and output doubles."""
     monkeypatch.setattr(controller_module, "patch_stdout", lambda **_kwargs: nullcontext())
     source = MagicMock(spec=ConsoleInteraction)
     source.response_context.side_effect = nullcontext
@@ -434,7 +434,7 @@ def test_async_controller_routes_a_scoped_prompt_from_a_tool_worker(ui, tmp_path
     )
 
 
-@pytest.mark.parametrize("stage", ["before", "during", "answered"])
+@pytest.mark.parametrize("stage", ["before", "during", "expired_with_answer", "answered"])
 @pytest.mark.parametrize("async_owner", [False, True])
 def test_owned_question_retires_when_its_operation_ends(ui, stage, async_owner):
     """Approval wrappers preserve the whole owned prompt and retire it on expiry."""
@@ -461,6 +461,8 @@ def test_owned_question_retires_when_its_operation_ends(ui, stage, async_owner):
             if stage == "answered":
                 return "answer"
             expires.return_value = True
+            if stage == "expired_with_answer":
+                return "answer"
             await asyncio.Future()
         return "next answer"
 
@@ -488,6 +490,111 @@ def test_owned_question_retires_when_its_operation_ends(ui, stage, async_owner):
         if event.type == "interaction_requested" and event.question is not None
     ]
     assert questions == ([] if stage == "before" else [options["recorded_question"]])
+
+
+def test_expired_queued_prompt_keeps_the_ordinary_editor_open(ui):
+    """An expired approval leaves the current draft and its editor in place."""
+    controller = SessionController(ui)
+    ui.current_input.return_value = "unfinished draft"
+
+    async def scenario():
+        """Expire a scoped request when it reaches the UI during ordinary input."""
+        opened = asyncio.Event()
+        inputs = asyncio.Queue()
+        inputs.put_nowait("start")
+        admission = iter((False,))
+
+        async def edit(**_kwargs):
+            """Read the first submission, then signal that a draft is open."""
+            if inputs.empty():
+                opened.set()
+            return await inputs.get()
+
+        async def conversation(receive):
+            """Wait for the draft, retire a queued request, and keep accepting input."""
+            assert await receive(DummyCompleter()) == "start"
+            await opened.wait()
+            assert (
+                await controller.interaction.prompt_while_async(
+                    "Allow this origin?",
+                    choices={"allow": "Allow"},
+                    index={"allow": "Y"},
+                    expired=lambda: next(admission, True),
+                    intro="Review context",
+                )
+                is False
+            )
+            inputs.put_nowait("continued")
+            assert await receive(DummyCompleter()) == "continued"
+
+        ui.prompt_async.side_effect = edit
+        async with asyncio.timeout(5):
+            await controller.run_async(conversation)
+
+    asyncio.run(scenario())
+    ui.set_current_input.assert_not_called()
+    ui.prompt_context.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["queued", "open"])
+def test_failed_expiry_check_settles_the_approval_before_shutdown(ui, stage):
+    """A failed review ownership check reaches the waiting caller before shutdown finishes."""
+    controller = SessionController(ui)
+
+    async def scenario():
+        """Fail the expiry check before terminal ownership or during the review."""
+        inputs = asyncio.Queue()
+        inputs.put_nowait("start")
+        editor_open, review_open, review_closed = (asyncio.Event() for _ in range(3))
+        owner_failed = asyncio.Event()
+        failure = LookupError("review owner unavailable")
+        requested = False
+
+        def expired():
+            """Accept submission, then fail while the UI checks the review owner."""
+            nonlocal requested
+            if requested and (stage == "queued" or review_open.is_set()):
+                raise failure
+            requested = True
+            return False
+
+        async def edit(message=None, **_kwargs):
+            """Hold the approval editor open until the failed request releases it."""
+            if message == "Allow this origin?":
+                review_open.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    review_closed.set()
+            if inputs.empty():
+                editor_open.set()
+            return await inputs.get()
+
+        async def conversation(receive):
+            """Observe the original error while waiting for the approval."""
+            assert await receive(DummyCompleter()) == "start"
+            await editor_open.wait()
+            async with asyncio.timeout(5):
+                with pytest.raises(LookupError) as caught:
+                    await controller.interaction.prompt_while_async(
+                        "Allow this origin?",
+                        choices={"allow": "Allow"},
+                        index={"allow": "Y"},
+                        expired=expired,
+                        intro="Review context",
+                    )
+                assert caught.value is failure
+                owner_failed.set()
+
+        ui.prompt_async.side_effect = edit
+        with pytest.raises(LookupError) as caught:
+            await controller.run_async(conversation)
+        assert caught.value is failure
+        assert owner_failed.is_set()
+        assert review_open.is_set() == (stage == "open")
+        assert review_closed.is_set() == (stage == "open")
+
+    asyncio.run(scenario())
 
 
 def test_sync_controller_run_rejects_an_active_event_loop_without_claiming_controller(ui):
@@ -2950,6 +3057,44 @@ def test_successful_registration_rechecks_revocation_before_presenting_input(ui,
     manager.new_session()
 
 
+@pytest.mark.parametrize("expires", [False, True])
+def test_modal_editor_rechecks_ownership_before_opening(ui, expires):
+    """An editor scheduled for a retired request displays neither scope nor input."""
+    manager = SessionManager(session_store=MemorySessionStore())
+    controller = SessionController(ui)
+    controller.bind_session_manager(manager)
+    register = manager.record_interaction_requested_async
+    expired = asyncio.Event()
+    ui.prompt_async.return_value = "allow"
+
+    async def register_before_revocation(*args, **kwargs):
+        """Schedule revocation after registration, before the editor task starts."""
+        await register(*args, **kwargs)
+        revoke = expired.set if expires else controller.request_interrupt
+        asyncio.get_running_loop().call_soon(revoke)
+
+    async def conversation(_receive):
+        """Observe retirement of a scoped approval without consuming a decision."""
+        expected = nullcontext() if expires else pytest.raises(RunInterrupted)
+        with controller.control.execution(), expected:
+            answer = await controller.interaction.prompt_while_async(
+                "Proceed?",
+                intro="Review scope",
+                choices={"deny": "Deny", "allow": "Allow"},
+                index={"deny": "N", "allow": "Y"},
+                expired=expired.is_set if expires else None,
+            )
+            assert answer is False
+
+    manager.record_interaction_requested_async = register_before_revocation
+    asyncio.run(controller.run_async(conversation))
+
+    ui.prompt_async.assert_not_awaited()
+    ui.prompt_context.assert_not_called()
+    assert manager.session.pending_interactions == ()
+    assert manager.session.events[-1].outcome == "revoked"
+
+
 @pytest.mark.parametrize("late_value", [False, True])
 def test_requester_cancellation_settles_its_open_input_without_an_answer(ui, late_value):
     """Cancelling an owner cancels its matching input and ignores any stale value it returns."""
@@ -4201,6 +4346,97 @@ def test_direct_response_does_not_bypass_an_active_native_prompt(ui, kind, kwarg
     asyncio.run(scenario())
 
 
+def test_direct_response_requires_the_native_prompt_for_a_scoped_review(ui):
+    """A scoped approval requires its review editor even while that editor is opening."""
+    controller = SessionController(ui)
+    request = InteractionCall(
+        ui.prompt,
+        ("Proceed?",),
+        {"choices": {"deny": "Deny", "approve": "Allow"}, "index": {"deny": "N", "approve": "Y"}},
+        kind=EVENT_PROMPT,
+        intro="Review scope",
+    )
+    controller._pending = request
+
+    assert controller.request_response("Y") is ResponseOutcome.PROMPT_REQUIRED
+    assert not request.result.done()
+
+
+@pytest.mark.parametrize("already_expired", [True, False])
+def test_direct_response_cannot_publish_an_expired_answer(ui, already_expired):
+    """Revocation wins when an owner expires before or during a direct response."""
+    controller = SessionController(ui)
+    request = InteractionCall(
+        ui.prompt,
+        ("Question?",),
+        {},
+        kind=EVENT_PROMPT,
+        expired=Mock(side_effect=[True] if already_expired else [False, True]),
+    )
+    controller._pending = request
+
+    assert controller.request_response("answer") is ResponseOutcome.NO_REQUEST
+    assert request.result.cancelled()
+
+
+def test_direct_response_keeps_an_editor_that_started_during_selection(ui):
+    """An editor that takes input ownership during validation keeps the request."""
+    controller = SessionController(ui)
+
+    def choices():
+        """Model the editor starting while the allowed responses are normalized."""
+        controller._answer_input = Mock()
+        yield "Allow"
+
+    request = InteractionCall(ui.prompt, ("Question?",), {"choices": choices()}, kind=EVENT_PROMPT)
+    controller._pending = request
+
+    assert controller.request_response("1") is ResponseOutcome.PROMPT_REQUIRED
+    assert controller._pending is request
+    assert not request.result.done()
+
+
+def test_direct_response_keeps_a_replacement_request_during_selection(ui):
+    """Publish a response only to the same question that supplied the choices."""
+    controller = SessionController(ui)
+    replacement = InteractionCall(ui.prompt, ("New question?",), {}, kind=EVENT_PROMPT)
+
+    def choices():
+        """Replace the request while the allowed responses are normalized."""
+        controller._pending = replacement
+        yield "Allow"
+
+    request = InteractionCall(
+        ui.prompt,
+        ("Old question?",),
+        {"choices": choices()},
+        kind=EVENT_PROMPT,
+    )
+    controller._pending = request
+
+    assert controller.request_response("1") is ResponseOutcome.NO_REQUEST
+    assert controller._pending is replacement
+    assert not request.result.done()
+
+
+def test_direct_response_rejects_concurrent_cancellation_at_result_publication(ui):
+    """When cancellation wins the result race, a direct answer leaves it cancelled."""
+    controller = SessionController(ui)
+    request = InteractionCall(ui.prompt, ("Question?",), {}, kind=EVENT_PROMPT)
+    controller._pending = request
+    set_result = request.result.set_result
+
+    def publish(value):
+        """Cancel after validation, at the result publication boundary."""
+        request.result.cancel()
+        set_result(value)
+
+    request.result.set_result = publish
+
+    assert controller.request_response("answer") is ResponseOutcome.NO_REQUEST
+    assert request.result.cancelled()
+
+
 def test_request_response_without_value_keeps_the_native_prompt_active(ui):
     """A bare response request leaves an unanswered question active for its native prompt."""
     controller = SessionController(ui)
@@ -4348,6 +4584,68 @@ def test_late_prompt_value_cannot_complete_a_revoked_interaction(ui):
     assert controller._pending is None
 
 
+@pytest.mark.parametrize("revocation", ["interrupt", "stop", "cancel", "interrupt_then_cancel"])
+def test_revoked_prompt_keeps_input_until_the_native_editor_closes(ui, revocation):
+    """Revocation waits for native cleanup and preserves conversation cancellation."""
+    controller = SessionController(ui)
+    interrupt = revocation in ("interrupt", "interrupt_then_cancel")
+    cancel = revocation in ("cancel", "interrupt_then_cancel")
+    expected = RunInterrupted if interrupt else KeyboardInterrupt
+
+    async def scenario():
+        """Revoke a visible question while its editor has asynchronous cleanup to do."""
+        opened, closing, release, closed = (asyncio.Event() for _ in range(4))
+
+        async def prompt(*_args, **_kwargs):
+            """Release the input only after asynchronous native cleanup completes."""
+            opened.set()
+            try:
+                await asyncio.Future()
+            finally:
+                closing.set()
+                await release.wait()
+                assert asyncio.current_task().cancelling() == 1
+                closed.set()
+
+        async def conversation(_receive):
+            """Check that the request owner sees the authoritative revocation."""
+            with controller.control.execution(), pytest.raises(expected):
+                await controller.interaction.prompt_while_async(
+                    "Proceed?",
+                    intro="Permission details",
+                    choices={"allow": "Allow", "deny": "Deny"},
+                    index={"allow": "Y", "deny": "N"},
+                    expired=lambda: False,
+                )
+
+        ui.prompt_async.side_effect = prompt
+        task = asyncio.create_task(controller.run_async(conversation))
+        try:
+            async with asyncio.timeout(5):
+                await opened.wait()
+                if interrupt:
+                    assert controller.request_interrupt()
+                elif revocation == "stop":
+                    controller.stop()
+                if cancel:
+                    task.cancel()
+                await closing.wait()
+                if cancel:
+                    task.cancel()
+                await deliver_callbacks()
+                assert not task.done()
+        finally:
+            release.set()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await task
+        assert closed.is_set()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("late_error", [False, True])
 def test_late_prompt_completion_preserves_a_replacement_answer_task(ui, late_error):
     """A late prompt value or error cannot clear a newer answer task."""
@@ -4358,7 +4656,8 @@ def test_late_prompt_completion_preserves_a_replacement_answer_task(ui, late_err
     async def late_prompt(*_args, **_kwargs):
         """Wait through cancellation until the test releases a stale completion."""
         started.set()
-        await release.wait()
+        with suppress(asyncio.CancelledError):
+            await release.wait()
         if late_error:
             raise ValueError("stale prompt failure")
         return "stale answer"
@@ -4894,6 +5193,189 @@ def test_stop_discards_input_completed_at_the_shutdown_boundary(ui):
     assert messages == [False]
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+def test_cancelling_a_prompt_handoff_releases_the_editor_and_waiting_request(ui, scoped):
+    """Shutdown completes editor cleanup and revokes a request already taken from the queue."""
+    controller = SessionController(ui)
+
+    async def scenario():
+        """Cancel the conversation while chat input is closing for a pending confirmation."""
+        editing, closing, release, closed, revoked = (asyncio.Event() for _ in range(5))
+        owner = None
+        started = False
+
+        def expired():
+            """Permit live review while the operation's expiry check is still available."""
+            if controller.control.stopped:
+                raise LookupError("approval owner shut down")
+            return False
+
+        async def prompt(*_args, **_kwargs):
+            """Submit the first message and hold cleanup for the following draft."""
+            nonlocal started
+            if not started:
+                started = True
+                return "start"
+            editing.set()
+            try:
+                await asyncio.Future()
+            finally:
+                closing.set()
+                await release.wait()
+                assert asyncio.current_task().cancelling() == 1
+                closed.set()
+
+        async def conversation(receive):
+            """Wait for the approval to be revoked before the execution owner can exit."""
+            nonlocal owner
+            assert await receive(DummyCompleter()) == "start"
+            owner = asyncio.current_task()
+            await editing.wait()
+            with pytest.raises(KeyboardInterrupt):
+                if scoped:
+                    await controller.interaction.prompt_while_async(
+                        "Proceed?",
+                        choices={"deny": "Deny", "allow": "Allow"},
+                        index={"deny": "N", "allow": "Y"},
+                        intro="Review scope",
+                        expired=expired,
+                    )
+                else:
+                    await controller.interaction.confirm_async("Proceed?")
+            revoked.set()
+
+        ui.prompt_async.side_effect = prompt
+        task = asyncio.create_task(controller.run_async(conversation))
+        try:
+            async with asyncio.timeout(5):
+                await closing.wait()
+                task.cancel("conversation shutdown")
+                await deliver_callbacks()
+                task.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError, match="conversation shutdown"):
+                    await task
+        finally:
+            release.set()
+            if not revoked.is_set() and owner is not None:
+                owner.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert revoked.is_set()
+        assert closed.is_set()
+
+    asyncio.run(scenario())
+    ui.confirm_async.assert_not_awaited()
+    ui.prompt_context.assert_not_called()
+
+
+def test_failed_chat_editor_cleanup_aborts_approval_handoff(ui):
+    """The native editor must release input successfully before an approval can open."""
+    controller = SessionController(ui)
+    failure = OSError("chat editor cleanup failed")
+    ui.confirm_async.return_value = True
+
+    async def scenario():
+        """Fail native editor cleanup after an approval is dequeued, before it can read."""
+        editing = asyncio.Event()
+        first_input = iter(("start",))
+        revoked = asyncio.Event()
+
+        async def edit(**_kwargs):
+            """Submit the first message and fail when the next editor is cancelled."""
+            if (message := next(first_input, None)) is not None:
+                return message
+            editing.set()
+            try:
+                await asyncio.Future()
+            finally:
+                raise failure
+
+        async def conversation(receive):
+            """Observe revocation when the editor cannot hand its input to the approval."""
+            assert await receive(DummyCompleter()) == "start"
+            await editing.wait()
+            async with asyncio.timeout(5):
+                try:
+                    await controller.interaction.confirm_async("Proceed?")
+                except KeyboardInterrupt:
+                    revoked.set()
+
+        ui.prompt_async.side_effect = edit
+        with pytest.raises(OSError) as caught:
+            await controller.run_async(conversation)
+        assert caught.value is failure
+        assert revoked.is_set()
+
+    asyncio.run(scenario())
+    ui.confirm_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize("conversation_fails", [False, True])
+@pytest.mark.parametrize("cancel_during_cleanup", [False, True])
+def test_shutdown_preserves_chat_editor_cleanup_failure(
+    ui,
+    conversation_fails,
+    cancel_during_cleanup,
+):
+    """Report an editor cleanup error while preserving the conversation's earlier failure."""
+    controller = SessionController(ui)
+    cleanup_error = OSError("chat editor cleanup failed")
+    conversation_error = LookupError("conversation failed")
+
+    async def scenario():
+        """Let the owner finish while a native editor still has cleanup to do."""
+        editing, closing, release = (asyncio.Event() for _ in range(3))
+        first_input = iter(("start",))
+
+        async def edit(**_kwargs):
+            """Submit the first message and fail during cleanup of the next editor."""
+            if (message := next(first_input, None)) is not None:
+                return message
+            editing.set()
+            try:
+                await asyncio.Future()
+            finally:
+                closing.set()
+                await release.wait()
+                raise cleanup_error
+
+        async def conversation(receive):
+            """Finish the conversation while its ordinary editor is waiting for input."""
+            assert await receive(DummyCompleter()) == "start"
+            await editing.wait()
+            if conversation_fails:
+                raise conversation_error
+
+        ui.prompt_async.side_effect = edit
+        task = asyncio.create_task(controller.run_async(conversation))
+        try:
+            async with asyncio.timeout(5):
+                await closing.wait()
+                if cancel_during_cleanup:
+                    task.cancel()
+                    await deliver_callbacks()
+                    assert not task.done()
+        finally:
+            release.set()
+            if conversation_fails:
+                expected = LookupError
+            elif cancel_during_cleanup:
+                expected = asyncio.CancelledError
+            else:
+                expected = OSError
+            with pytest.raises(expected) as caught:
+                await task
+
+        if conversation_fails:
+            assert caught.value is conversation_error
+        elif not cancel_during_cleanup:
+            assert caught.value is cleanup_error
+        if conversation_fails or cancel_during_cleanup:
+            assert caught.value.__notes__ == ["Chat editor cleanup also failed with OSError."]
+
+    asyncio.run(scenario())
+
+
 def test_interrupt_cancels_a_modal_prompt_and_restores_the_editor_draft(ui):
     """Interruption closes masked prompts without losing the suspended chat draft."""
     controller = SessionController(ui)
@@ -4952,6 +5434,60 @@ def test_interrupt_cancels_a_modal_prompt_and_restores_the_editor_draft(ui):
 
     asyncio.run(scenario())
     assert messages == ["later"]
+
+
+@pytest.mark.parametrize("cancel_driver", [False, True])
+def test_revoked_modal_editor_cleanup_failure_stops_input(ui, cancel_driver):
+    """Keep the approval revoked and stop before accepting input on a failed terminal."""
+    controller = SessionController(ui)
+    failure = OSError("approval editor cleanup failed")
+
+    async def scenario():
+        """Revoke an open approval and fail its native teardown."""
+        opened, revoked = asyncio.Event(), asyncio.Event()
+
+        async def edit(*_args, **_kwargs):
+            """Hold the approval editor open until revocation cancels input."""
+            opened.set()
+            try:
+                await asyncio.Future()
+            finally:
+                raise failure
+
+        async def conversation(receive):
+            """Observe revocation before seeking ordinary conversation input again."""
+            expected_revocation = KeyboardInterrupt if cancel_driver else RunInterrupted
+            with controller.control.execution(), pytest.raises(expected_revocation):
+                await controller.interaction.confirm_async("Proceed?")
+            revoked.set()
+            if not cancel_driver:
+                await receive(DummyCompleter())
+
+        ui.confirm_async.side_effect = edit
+        ui.prompt_async.return_value = False
+        task = asyncio.create_task(controller.run_async(conversation))
+        try:
+            async with asyncio.timeout(5):
+                await opened.wait()
+                if cancel_driver:
+                    task.cancel()
+                else:
+                    assert controller.request_interrupt() is True
+                expected = asyncio.CancelledError if cancel_driver else OSError
+                with pytest.raises(expected) as caught:
+                    await task
+        finally:
+            controller.stop()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert revoked.is_set()
+        if cancel_driver:
+            assert caught.value.__notes__ == ["Modal editor cleanup also failed with OSError."]
+        else:
+            assert caught.value is failure
+
+    asyncio.run(scenario())
+    ui.prompt_async.assert_not_awaited()
 
 
 def test_submitted_chat_remains_queued_when_a_modal_question_arrives(ui):
@@ -5330,6 +5866,96 @@ def test_controller_hands_off_exclusive_terminal_without_starting_another_editor
 
     asyncio.run(scenario())
     assert decisions == [False]
+
+
+def test_terminal_entry_failure_restores_chat_input(ui):
+    """A failed native context entry releases its reservation without exiting that context."""
+    controller = SessionController(ui)
+    scope = MagicMock()
+    scope.__enter__.side_effect = OSError("terminal unavailable")
+    ui.terminal_context.side_effect = lambda: scope
+    messages = []
+
+    def reserve_terminal():
+        """Request terminal ownership from outside the UI loop."""
+        with controller.interaction.terminal_context():
+            pytest.fail("A failed terminal entry must prevent the operation from running")
+
+    async def scenario():
+        """Resume the ordinary editor after a terminal operation fails to enter."""
+        inputs = asyncio.Queue()
+        failed = asyncio.Event()
+        read_inputs(ui, inputs)
+
+        async def conversation(receive):
+            """Observe the entry error and read another chat message."""
+            assert await receive(DummyCompleter()) == "start"
+            with pytest.raises(OSError, match="terminal unavailable"):
+                await asyncio.to_thread(reserve_terminal)
+            failed.set()
+            messages.append(await receive(DummyCompleter()))
+
+        task = asyncio.create_task(controller.run_async(conversation))
+        try:
+            async with asyncio.timeout(5):
+                inputs.put_nowait("start")
+                await failed.wait()
+                inputs.put_nowait("continued")
+                await asyncio.shield(task)
+        finally:
+            controller.stop()
+            await task
+
+    asyncio.run(scenario())
+
+    assert messages == ["continued"]
+    scope.__exit__.assert_not_called()
+
+
+def test_controller_rechecks_terminal_ownership_before_handoff(ui, monkeypatch):
+    """An interruption during durable settlement revokes the waiting terminal handoff."""
+    controller = SessionController(ui)
+    sessions = SessionManager(session_store=MemorySessionStore())
+    controller.bind_session_manager(sessions)
+    granted = Mock()
+
+    async def scenario():
+        """Interrupt the active owner while it is still waiting for the terminal."""
+        waiting, release = asyncio.Event(), asyncio.Event()
+        settle = sessions.record_interaction_settled_async
+
+        async def record(*args):
+            """Hold the handoff while the outcome is recorded."""
+            waiting.set()
+            await release.wait()
+            await settle(*args)
+
+        def reserve_terminal():
+            """Attempt to enter the direct terminal scope from a synchronous worker."""
+            with pytest.raises(RunInterrupted), controller.interaction.terminal_context():
+                granted()
+
+        async def conversation(_receive):
+            """Keep the run active until the terminal request settles."""
+            with controller.control.execution():
+                await asyncio.to_thread(reserve_terminal)
+
+        monkeypatch.setattr(sessions, "record_interaction_settled_async", record)
+        task = asyncio.create_task(controller.run_async(conversation))
+        try:
+            async with asyncio.timeout(5):
+                await waiting.wait()
+                assert controller.request_interrupt()
+                release.set()
+                await task
+        finally:
+            release.set()
+            await task
+
+    asyncio.run(scenario())
+
+    ui.terminal_context.assert_called_once_with()
+    granted.assert_not_called()
 
 
 def test_controller_rejects_blocking_mailbox_calls_from_its_ui_thread(ui):
@@ -5716,6 +6342,46 @@ def test_async_controller_preserves_primary_and_secondary_failures(ui):
 
     assert any("Command also stopped with RuntimeError" in note for note in error.value.__notes__)
     assert any("Conversation also stopped with OSError" in note for note in error.value.__notes__)
+
+
+def test_approval_editor_failure_survives_cancelling_the_async_owner(ui):
+    """Shutting down the bound execution owner preserves the original editor error."""
+    controller = SessionController(ui)
+    failure = OSError("approval editor unavailable")
+    cancelled = asyncio.Event()
+    ui.confirm_async.side_effect = failure
+
+    async def conversation(_receive):
+        """Keep the active owner alive until the controller cancels it."""
+        with controller.control.execution(async_owner=True):
+            try:
+                try:
+                    await controller.interaction.confirm_async("Proceed?")
+                except OSError as error:
+                    assert error is failure
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    with pytest.raises(OSError) as caught:
+        asyncio.run(controller.run_async(conversation))
+
+    assert caught.value is failure
+    assert cancelled.is_set()
+
+
+def test_async_controller_preserves_the_owners_original_cancellation(ui):
+    """A conversation that cancels itself preserves its original cancellation reason."""
+    controller = SessionController(ui)
+
+    async def conversation(_receive):
+        """Cancel the owner task before submitting any input request."""
+        asyncio.current_task().cancel("owner cancelled")
+        await asyncio.Future()
+
+    with pytest.raises(asyncio.CancelledError, match="owner cancelled"):
+        asyncio.run(controller.run_async(conversation))
 
 
 def test_async_controller_reports_discarded_input_failure_without_primary_error(ui):
