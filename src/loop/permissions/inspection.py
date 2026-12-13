@@ -26,6 +26,7 @@ _BOUND_PATH_ARGUMENT = re.compile(
     r"\{(?:WORKSPACE_ROOT|TMPDIR|LOOP_OUTPUT_DIR)\})(?:/[A-Za-z0-9._/-]+)?(?P=quote)",
 )
 _READ_ONLY_BUILTINS = frozenset({":", "[", "cd", "echo", "false", "printf", "pwd", "test", "true"})
+_COMMAND_LOOKUPS = frozenset({("command", "-v"), ("command", "-V")})
 _SIMPLE_COMMAND_SEPARATORS = frozenset({";", "&&", "||", "|", "\n"})
 
 
@@ -528,10 +529,12 @@ class CommandInspection:
                 for token in words
             ):
                 return False
+            argv = tuple(token.value for token in words)
             if (
-                words
-                and words[0].value not in _READ_ONLY_BUILTINS
-                and not read_only_program(tuple(token.value for token in words))
+                argv
+                and argv[0] not in _READ_ONLY_BUILTINS
+                and argv[:2] not in _COMMAND_LOOKUPS
+                and not read_only_program(argv)
             ):
                 return False
         return True
@@ -856,6 +859,8 @@ class CommandInspection:
         """Remove supported shell prefixes; flag ambiguous wrappers for fresh review."""
         while command:
             token = command[0]
+            if tuple(command[:2]) in _COMMAND_LOOKUPS:
+                return [], False
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token) or token in {"command", "exec"}:
                 command = command[1:]
             elif token == "env":

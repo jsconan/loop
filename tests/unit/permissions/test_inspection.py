@@ -45,6 +45,9 @@ def test_shell_inspection_exposes_exact_tokens_and_literal_classification():
         ("printf $value", False),
         ("test -e '$TMPDIR/report'", True),
         ("[ -e source ]", True),
+        ("command -v tool; command -V other", True),
+        ("command -v tool > report", False),
+        ("command tool", False),
         ("./build", False),
     ],
 )
@@ -214,6 +217,7 @@ def test_command_analysis_identifies_inherited_path_lookup(source, inherited):
     ("source", "expected"),
     [
         ("first; second", (("first", True), ("second", True))),
+        ("command -v tool; command -V other; command second", (("second", True),)),
         ("PATH=/other first; second", (("second", True),)),
         ("first; PATH=/other second", (("first", True),)),
         ("PATH=/other; second", ()),
