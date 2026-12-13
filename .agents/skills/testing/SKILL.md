@@ -1,11 +1,21 @@
 ---
 name: testing
-description: Write, update, reorganize, diagnose, and verify isolated pytest architecture, unit, and integration tests. Activate whenever a change adds, modifies, or removes tests or test fixtures, or when the task verifies behavior, mocks, fixtures, edge and error cases, or the repository's 100% statement-and-branch coverage requirement, including running the suite or coverage to validate any other change.
+description: Run tests and report coverage, or write, update, reorganize and diagnose isolated pytest architecture, unit and integration tests. For a unit test report, activate this skill first to get the complete command and prerequisites. Also use it for changes to tests or fixtures, behavior verification, mocks, edge and error cases, and the repository's 100% statement and branch coverage requirement.
 ---
 
 # Testing
 
 Preserve 100% statement and branch coverage for active source code. Test supported behavior, edge cases, error paths, and branches. Never lower, bypass, exclude, or weaken coverage requirements to make checks pass. Do not test passive `__init__.py` barrel files unless they contain active behavior.
+
+## Run and report unit tests
+
+For a request just to run the unit suite or report its coverage, run this check once from the workspace root with the checkout explicitly read-only. It runs the strict `make test-unit` check with the prepared interpreter. The isolated launcher loads the checkout and writes only to private scratch. No setup or download is needed.
+
+```shell
+.venv/bin/python -I -B tests/run_checks.py tests/unit -n auto --maxprocesses=8 --cov=loop --cov-report=term-missing:skip-covered
+```
+
+Honor any command, scope or environment specified by the user. Run the check directly without preliminary probes. Report the test result, coverage gate and any issues, then stop. If execution is denied or a prerequisite fails, report the blocker and stop. Leave setup, repair and performance analysis to tasks that call for them.
 
 ## Place tests by ownership
 
@@ -49,7 +59,7 @@ Fix unexpected warnings and errors at their cause. Capture intended warnings wit
 
 ## Keep tests fast and isolated
 
-Keep the full unit suite under 30 seconds wall-clock. Use pytest's `--durations` output to find slow cases and fixture setup. Minimize setup and reuse immutable inputs where useful so each case still owns its mutable state.
+Use pytest's `--durations` output to find slow cases and fixture setup. Minimize setup and reuse immutable inputs where useful so each case still owns its mutable state.
 
 Make each test deterministic, idempotent, and repeatable on its own and in any execution order. Create fresh registries, clients, mocks, payloads, and temporary paths per case. Use `tmp_path` for filesystem behavior and `monkeypatch` or scoped mocks for environment variables, user input, SDK clients, and other external boundaries. Restore patched state automatically with fixtures or scoped context managers.
 
@@ -57,17 +67,17 @@ Keep all suites independent of external systems and production resources. Unit t
 
 Do not use real timers, sleeps, or fixed waiting periods in tests. Use controlled clocks or schedulers for time-dependent behavior and explicit signals or futures for coordination.
 
-## Verify in increasing scope
+## Verify changes in increasing scope
 
 In addition to automated unit and regression checks, perform an ad-hoc smoke test of changed behavior in a realistic application flow. Use the real application composition, supported configuration layout, user interaction, and relevant native or dependency boundaries; isolated mocks and contract assertions alone do not establish that a feature works. Own disposable test data, preserve user configuration, and inspect observable output and effects. Exercise the requested positive behavior and relevant denial or failure behavior. Report the smoke-test evidence separately from automated checks; if the real prerequisite is unavailable, report the behavior as unverified rather than claiming completion.
 
-Prepare a Python 3.14 or later test environment with `uv sync --locked --no-install-project`. If `.venv` serves the app, set `UV_PROJECT_ENVIRONMENT` to a separate test environment. Run the affected module through the isolated launcher first and pass pytest options as arguments.
+Reuse prepared Python 3.14 or later test dependencies. When setup is needed for development, use `uv sync --locked --no-install-project` in a fresh environment. Set `UV_PROJECT_ENVIRONMENT` to a separate test environment for setup and subsequent commands if `.venv` already exists. Never sync over an existing app installation. Run the affected module through the isolated launcher first and pass pytest options as arguments.
 
 ```shell
 uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/path/to/test_module.py
 ```
 
-Measure the complete unit run, including collection, against the 30-second budget. Run the strict statement and branch coverage check separately with `make test-unit`.
+For performance work, keep the full unit suite within the [unit performance budget](../../../tests/README.md#unit-performance-budget). Measure wall-clock time including collection in a separate run without coverage.
 
 ```shell
 /usr/bin/time -p uv --no-cache run --no-sync python -I -B tests/run_checks.py tests/unit -n auto --maxprocesses=8 --durations=10

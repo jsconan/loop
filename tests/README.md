@@ -71,7 +71,7 @@ Use the isolated launcher from the prepared environment in a terminal or editor 
 .venv/bin/python -I -B tests/run_checks.py tests/unit -n auto --maxprocesses=8
 ```
 
-Add `--cov=loop --cov-report=term-missing:skip-covered` to check the full unit suite with strict coverage.
+Add `--cov=loop --cov-report=term-missing:skip-covered` to check the full unit suite with strict coverage in one run. For a test report in Loop, run the launcher directly with the prepared interpreter and a read-only checkout. It writes to private scratch. If the interpreter or dependencies are unavailable, report the blocker and preserve the existing environment.
 
 The Make targets use the prepared environment through `uv --no-cache run --no-sync` and import Loop from `src/`. Coverage reports are printed to the terminal and the database is removed with launcher scratch. Within Loop, set `COVERAGE_FILE` to a fresh file directly inside `LOOP_OUTPUT_DIR` to keep the database as an attempt artifact.
 
@@ -84,6 +84,10 @@ Set `LOOP_NATIVE_MACOS_BASH` to the absolute path of an installed stock Bash 5 e
 Run native cleanup checks without other running sandbox jobs in the Linux test installation or other Loop RAM-attachment tests on macOS. The Linux assertions observe the installation generation's cgroups, and the macOS attachment assertions compare the host attachment set.
 
 The Linux native application check uses owned POSIX semaphore names to verify Python spawn, isolation from host and previous attempts, and cleanup on namespace teardown. Refresh an installation built before private `/dev/shm` support when qualifying this check.
+
+### Unit performance budget
+
+Keep the full unit suite under 30 seconds of wall-clock time, including collection. Measure the isolated launcher without coverage, using the same worker limit as `make test-unit`. Coverage instrumentation adds overhead, so coverage timings cannot establish whether the suite meets the budget.
 
 ### Running pytest inside Loop on macOS
 
