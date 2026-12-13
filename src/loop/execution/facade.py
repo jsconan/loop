@@ -2921,6 +2921,13 @@ class CommandExecutionService:
             )
             trusted_system_path = _backend_method(self._backend, "trusted_system_path")
 
+            def advisory_selection(name: str) -> tuple[Path, Path] | None:
+                """Skip unsupported or unavailable executables during optional discovery."""
+                try:
+                    return _selected_executable(name, path_value, command_cwd)
+                except OSError, RuntimeError, ValueError:
+                    return None
+
             def may_read_project(path: Path) -> bool:
                 """Apply current command read policy to an advisory workspace inspection."""
                 return context.permission_manager.can_inspect_command_path(
@@ -2965,8 +2972,7 @@ class CommandExecutionService:
             child_analysis = (
                 context.permission_manager.analyze_command(child_source)
                 if child_source is not None
-                and _selected_executable(discovery_analysis.executables[0], path_value, command_cwd)
-                is not None
+                and advisory_selection(discovery_analysis.executables[0]) is not None
                 else None
             )
             if child_analysis is None:
@@ -3118,7 +3124,7 @@ class CommandExecutionService:
                 selected_system_roots = ()
             if trusted_system_path is not None:
                 for name in indirect_names:
-                    selection = _selected_executable(name, path_value, command_cwd)
+                    selection = advisory_selection(name)
                     if selection is not None:
                         try:
                             trusted = all(trusted_system_path(path) for path in selection)
@@ -3126,11 +3132,7 @@ class CommandExecutionService:
                             trusted = False
                         if trusted:
                             candidate = Path(name).name if "/" in name else name
-                            path_selection = _selected_executable(
-                                candidate,
-                                path_value,
-                                command_cwd,
-                            )
+                            path_selection = advisory_selection(candidate)
                             same_spelling = "/" not in name or (
                                 path_selection is not None
                                 and path_selection[0].name == selection[0].name
@@ -3784,7 +3786,7 @@ class CommandExecutionService:
                             continue
                         runner = runners.get(name)
                         if runner is None and reviewed_roots:
-                            selected = _selected_executable(name, path_value, command_cwd)
+                            selected = advisory_selection(name)
                             if selected is not None and any(
                                 selected[1].is_relative_to(root) for root in reviewed_roots
                             ):

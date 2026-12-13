@@ -3903,6 +3903,54 @@ def test_makefile_candidate_requests_scoped_authority_in_original_call(
         assert "including neighboring files" in request.read_context
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "'two words' check",
+        "true; ./gone check",
+    ],
+)
+def test_unavailable_advisory_selection_preserves_shell_execution(
+    tmp_path,
+    command_operation,
+    monkeypatch,
+    command,
+):
+    """Unsupported names and disappearing executables preserve the scope and shell status."""
+    tools = tmp_path.parent / f"{tmp_path.name}-tools"
+    tools.mkdir()
+    access = os.access
+
+    def accessible_before_lookup(path, mode, **kwargs):
+        """Simulate a file disappearing between the access check and strict resolution."""
+        return path == tmp_path / "gone" or access(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "access", accessible_before_lookup)
+    manager = automatic_process_policy(tmp_path)
+    manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(tools): Decision.ALLOW})
+    backend = Mock(system_read_roots=())
+    monkeypatch.setattr(type(backend), "trusted_system_path", lambda *_: False, raising=False)
+    backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=127)
+    context = ToolContext(
+        Mock(),
+        "run_command",
+        operations=(command_operation,),
+        permission_manager=manager,
+        instructions_manager=InstructionsManager(
+            runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory),
+        ),
+        settings=ToolRuntimeSettings(sandbox_environment={"PATH": str(tools)}),
+    )
+
+    result = CommandExecutionService(backend, Mock()).run_command(context, command)
+
+    assert result.code == "process.nonzero_exit"
+    assert result.metadata["exit_code"] == 127
+    request = backend.run.call_args.args[0]
+    assert request.source == command
+    assert request.read_roots == request.policy_read_roots == (tools,)
+
+
 @pytest.mark.parametrize("decision", ["approve", "deny", "retarget", "retarget-wrapper"])
 def test_timeout_child_requires_scoped_approval_and_stable_identity(
     tmp_path,
