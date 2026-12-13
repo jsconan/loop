@@ -211,6 +211,24 @@ class CommandAnalysis:
     literal_invocations: tuple[tuple[str, tuple[str, ...]], ...] = ()
     has_pipeline: bool = False
 
+    def stable_executables(self, *, absolute_path: bool) -> tuple[str, ...]:
+        """Return unique executable names still selectable from the original directory.
+
+        Args:
+            absolute_path (bool): Whether every directory on the inherited PATH is absolute.
+
+        Returns:
+            tuple[str, ...]: Literal candidates in order. After a directory change, an absolute
+            PATH preserves bare names, but cannot preserve a relative executable path.
+        """
+        return tuple(
+            dict.fromkeys(
+                name
+                for name, unchanged in self.inherited_path_executables
+                if unchanged or (absolute_path and "/" not in name) or Path(name).is_absolute()
+            ),
+        )
+
 
 class CommandScanResult(NamedTuple):
     """Carry one shell level's provisional findings and invocation hints.

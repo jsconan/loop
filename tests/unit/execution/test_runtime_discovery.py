@@ -1086,6 +1086,20 @@ def test_workspace_tool_links_follows_named_launcher_and_its_own_installation(
     ("command", "script", "allowed", "expected"),
     [
         ("./check", b"#!/bin/sh\nproject-tool --check", True, ("project-tool",)),
+        ("./check", b"#!/bin/sh\nPATH=/other; project-tool", True, ()),
+        (
+            "./check",
+            b"#!/bin/sh\nvalue=$(PATH=/other; probe)\nproject-tool",
+            True,
+            ("project-tool",),
+        ),
+        ("./check", b"#!/bin/sh\nPATH=/other project-tool; next", True, ("next",)),
+        ("./check", b"#!/bin/sh\ncommand -v tool; echo done", True, ()),
+        ("./check", b"#!/bin/sh\ncd sub; project-tool", True, ("project-tool",)),
+        ("./check", b"#!/usr/bin/env -S sh\nproject-tool", True, ("project-tool",)),
+        ("./check", b"#!/usr/bin/env -S PATH=/other sh\nproject-tool", True, ()),
+        ("./check", b"#!/usr/bin/env -S -i sh\nproject-tool", True, ()),
+        ("sh ./check", b"#!/usr/bin/env -S -i sh\nproject-tool", True, ("project-tool",)),
         (
             'cd "$WORKSPACE_ROOT" && RESULT="$TMPDIR/result" ./check',
             b"#!/bin/sh\nproject-tool",
@@ -1132,9 +1146,28 @@ def test_project_launcher_only_suggests_programs_from_readable_shell_source(
     """Use no-follow source selection and never execute shell text during tool discovery."""
     (project / "check").write_bytes(script)
     assert (
-        runtime_discovery.workspace_shell_programs(command, project, project, lambda _path: allowed)
+        runtime_discovery.workspace_shell_programs(
+            command,
+            project,
+            project,
+            lambda _path: allowed,
+            absolute_path=True,
+        )
         == expected
     )
+
+
+def test_shell_option_cannot_select_a_same_named_workspace_script(project):
+    """A shell source option must not make a local file part of a reviewed command."""
+    (project / "-c").write_text("#!/bin/sh\nproject-tool")
+    programs = runtime_discovery.workspace_shell_programs(
+        "sh -c 'echo ok'",
+        project,
+        project,
+        lambda _path: True,
+        absolute_path=True,
+    )
+    assert programs is None
 
 
 def test_linked_installations_skip_changed_or_shared_executables(project, monkeypatch):

@@ -173,6 +173,7 @@ def test_expanded_shell_invocation_supplies_review_but_no_nested_tool_hints(sour
     assert analysis.findings == inspection.inspect("cp ./a ./b; git add ./b")
     assert analysis.git_read
     assert not {"cp", "git"}.intersection(analysis.executables)
+    assert not {"cp", "git"}.intersection(analysis.stable_executables(absolute_path=True))
     assert not {"./a", "./b"}.intersection(analysis.path_arguments)
 
 
@@ -373,6 +374,19 @@ def test_command_analysis_identifies_inherited_path_lookup(source, inherited):
 def test_command_analysis_tracks_inherited_path_candidates(source, expected):
     """Known PATH changes never authorize lookup using an unrelated inherited search path."""
     assert CommandInspection().analyze(source).inherited_path_executables == expected
+
+
+@pytest.mark.parametrize("absolute_path", [False, True])
+def test_stable_executables_distinguish_search_names_from_relative_paths(absolute_path):
+    """Changing directory invalidates relative paths even with a fully absolute PATH."""
+    analysis = CommandInspection().analyze(
+        "first; cd sub; ./relative; helper; /bin/tool; first; PATH=/other; unknown",
+    )
+
+    selected = analysis.stable_executables(absolute_path=absolute_path)
+
+    expected = ("first", "helper", "/bin/tool") if absolute_path else ("first", "/bin/tool")
+    assert selected == expected
 
 
 @pytest.mark.parametrize(

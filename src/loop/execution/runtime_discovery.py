@@ -150,17 +150,20 @@ def workspace_shell_programs(
     workspace: Path,
     cwd: Path,
     may_read: Callable[[Path], bool],
+    *,
+    absolute_path: bool,
 ) -> tuple[str, ...] | None:
-    """Suggest command names mentioned in a directly selected readable project shell script.
+    """Suggest literal programs selected by a readable project shell script.
 
     Suggestions only label possible installed executables for human review. Shell text can
     mention programs it never runs and it can choose other programs dynamically.
 
     Args:
-        source (str): Original shell source, used only for discovery.
+        source (str): Direct or unwrapped command source, used only for discovery.
         workspace (Path): Canonical checkout root.
         cwd (Path): Native command working directory.
         may_read (Callable[[Path], bool]): Current permission to read the proposed script.
+        absolute_path (bool): Whether every directory on the inherited PATH is absolute.
 
     Returns:
         tuple[str, ...] | None: Suggested names for a selected project script, or None
@@ -190,8 +193,14 @@ def workspace_shell_programs(
         if not tokens or tokens[0].operator or not literal_shell_word(tokens[0].raw):
             return None
         selected = tokens[0].value
-        if Path(selected).name in CommandInspection.SHELLS:
-            if len(tokens) < 2 or tokens[1].operator or not literal_shell_word(tokens[1].raw):
+        explicit_shell = Path(selected).name in CommandInspection.SHELLS
+        if explicit_shell:
+            if (
+                len(tokens) < 2
+                or tokens[1].operator
+                or tokens[1].value.startswith("-")
+                or not literal_shell_word(tokens[1].raw)
+            ):
                 return None
             selected = tokens[1].value
         elif "/" not in selected:
@@ -210,9 +219,14 @@ def workspace_shell_programs(
         words = header[2:].decode().split()
         if not words or Path(words[-1]).name not in CommandInspection.SHELLS:
             return None
-        if not inherited_lookup:
+        # An explicit shell reads the script directly. Otherwise only a plain shell or
+        # a simple env launcher preserves the search environment we inspected.
+        if not inherited_lookup or (
+            not explicit_shell and words[:-1] not in ([], ["/usr/bin/env"], ["/usr/bin/env", "-S"])
+        ):
             return ()
-        names = CommandInspection().analyze(commands.decode()).executables
+        analysis = CommandInspection().analyze(commands.decode())
+        names = analysis.stable_executables(absolute_path=absolute_path)
         return tuple(name for name in names if _MAKE_WORD.fullmatch(name))[
             : constants.MAX_COMMAND_PATH_COUNT
         ]

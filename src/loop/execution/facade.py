@@ -2958,23 +2958,15 @@ class CommandExecutionService:
             )
             if child_analysis is None:
                 child_source = None
-            eligible_executables = tuple(
-                dict.fromkeys(
-                    name
-                    for name, cwd_unchanged in discovery_analysis.inherited_path_executables
-                    if cwd_unchanged or absolute_path
-                ),
+            eligible_executables = discovery_analysis.stable_executables(
+                absolute_path=absolute_path,
             )
             if scratch_analysis is not None:
                 combined = tuple(
                     dict.fromkeys(
                         (
                             *eligible_executables,
-                            *(
-                                name
-                                for name, unchanged in scratch_analysis.inherited_path_executables
-                                if unchanged or absolute_path
-                            ),
+                            *scratch_analysis.stable_executables(absolute_path=absolute_path),
                         ),
                     ),
                 )
@@ -3025,8 +3017,7 @@ class CommandExecutionService:
                         *(
                             name
                             for item in make_analyses
-                            for name, unchanged in item.inherited_path_executables
-                            if unchanged or absolute_path
+                            for name in item.stable_executables(absolute_path=absolute_path)
                         ),
                         *(
                             tuple(
@@ -3759,6 +3750,7 @@ class CommandExecutionService:
                     workspace,
                     command_cwd,
                     may_read_project,
+                    absolute_path=absolute_path,
                 )
                 project = project or programs is not None
                 launchers = set()
