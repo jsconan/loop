@@ -4021,6 +4021,7 @@ def test_timeout_child_requires_scoped_approval_and_stable_identity(
     )
     if decision == "deny":
         assert result.code == "tool.denied"
+        assert "Do not retry" in result.detail
         backend.run.assert_not_called()
     elif decision in {"retarget", "retarget-wrapper"}:
         assert result.code == "sandbox.stale"

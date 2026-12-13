@@ -1907,7 +1907,7 @@ class CommandExecutionService:
             return Problem(
                 code="tool.denied",
                 title="Tool call denied",
-                detail="Native command was not approved.",
+                detail="Command approval was denied. The command did not run. Do not retry.",
                 operation=context.tool_name,
             )
         result = attempt.result
