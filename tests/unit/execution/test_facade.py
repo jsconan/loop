@@ -2086,11 +2086,11 @@ def enrolled_command_permissions(tmp_path):
     "enrolled",
     [(), ("account_lookup",), ("process_pools",), ("account_lookup", "process_pools")],
 )
-@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("launcher", ["script", "link", "denied-link"])
 def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
     enrolled_command_permissions,
     enrolled,
-    linked,
+    launcher,
     monkeypatch,
 ):
     """Prepare owner-enabled services within the selected command's filesystem scope."""
@@ -2098,13 +2098,15 @@ def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
     for name in enrolled:
         permissions.set_sandbox_option(name, True)
     program = workspace / "checks"
-    if linked:
+    if launcher != "script":
         target = workspace.parent / "runtime" / "checks"
         target.parent.mkdir()
         target.write_bytes(b"\x7fELF")
         target.chmod(0o700)
         program.symlink_to(target)
         system_read_roots = (target.parent,)
+        if launcher == "denied-link":
+            permissions.update_sandbox_paths(ApprovalChoice.SESSION, {str(program): Decision.DENY})
     else:
         program.write_text("#!/bin/sh\nexit 0\n")
         program.chmod(0o700)
@@ -2147,9 +2149,9 @@ def test_project_launcher_prepares_owner_enabled_services_in_one_approval(
     service = CommandExecutionService(backend, Mock())
     assert service.run_command(context, "./checks 2>&1; echo done")["exit_code"] == 0
     request = backend.run.call_args.args[0]
-    assert request.backend_options == enrolled
+    assert request.backend_options == (() if launcher == "denied-link" else enrolled)
     assert request.write_roots == () and not request.network and not request.git_create
-    if linked:
+    if launcher != "script":
         discover_installations.assert_not_called()
     assert len(choices) == 1 and set(choices[0]) == {
         "deny",
@@ -2908,6 +2910,9 @@ def test_indirect_executable_alias_respects_approved_scope_and_path_order(
         "nested",
         "launcher-nested",
         "launcher-duplicate",
+        "launcher-interpreter-argument",
+        "launcher-interpreter-denied",
+        "launcher-interpreter-only",
         "nested-cycle",
         "nested-hardlink",
         "nested-protected",
@@ -2964,6 +2969,9 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
     elif case == "launcher-duplicate":
         script = workspace / "task"
         command = f"./launcher ./task {workspace / 'nested'}"
+    elif case.startswith("launcher-interpreter-"):
+        script = workspace / "task"
+        command = f"./launcher ./task {shlex.quote(str(interpreter))}"
     else:
         script = workspace / "task"
         command = (
@@ -2998,6 +3006,7 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
         line = f"#!{nested}".encode()
     content = {
         "plain": b"ordinary file\n",
+        "launcher-interpreter-only": b"ordinary file\n",
         "partial": b"#!" + b"x" * execution_facade._MAX_INTERPRETER_LINE_BYTES,
         "relative": b"#!relative/engine\n",
         "nul": b"#!/fixture\x00engine\n",
@@ -3081,11 +3090,14 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
             boundary=ProcessBoundary.SANDBOXED,
         ),
     )
+    permissions = automatic_process_policy(workspace)
+    if case == "launcher-interpreter-denied":
+        permissions.update_sandbox_paths(ApprovalChoice.SESSION, {str(interpreter): Decision.DENY})
     context = ToolContext(
         interaction,
         "run_command",
         operations=(operation,),
-        permission_manager=automatic_process_policy(workspace),
+        permission_manager=permissions,
     )
 
     requested = (
@@ -3136,6 +3148,7 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
             "nested",
             "launcher-nested",
             "launcher-duplicate",
+            "launcher-interpreter-argument",
             "nested-extra-approved",
         }
         else ()
@@ -4683,6 +4696,9 @@ def test_workspace_env_shebang_uses_only_unambiguous_inherited_selection(
         "system",
         "covered",
         "workspace-requested",
+        "denied-script-directory",
+        "denied-script-target",
+        "denied-interpreter-directory",
         "extra-requested",
         "extra-denied",
         "extra-broad-context",
@@ -4706,7 +4722,7 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
     monkeypatch,
     case,
 ):
-    """A selected script may request its interpreter's directory, never an argument's."""
+    """Only a readable, selected script and interpreter can suggest a runtime directory."""
     tmp_path, private_name = shebang_policy_root
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -4813,6 +4829,14 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         script = workspace / "task's"
     script.write_text(f"#!{interpreter}\n", encoding="utf-8")
     script.chmod(0o755)
+    restricted = workspace / "restricted"
+    if case in {"denied-script-directory", "denied-script-target"}:
+        restricted.mkdir()
+        if case == "denied-script-directory":
+            (restricted / "alias").symlink_to(script)
+        else:
+            target = script.rename(restricted / script.name)
+            script.symlink_to(target)
     launcher = workspace / "launcher"
     launcher.write_text("launcher", encoding="utf-8")
     launcher.chmod(0o755)
@@ -4884,6 +4908,8 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         if case == "single-glob"
         else "'./ta?k'"
         if case == "single-quoted-glob"
+        else "./restricted/alias"
+        if case == "denied-script-directory"
         else "./task"
     )
     backend = Mock()
@@ -4925,6 +4951,12 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         operations=(operation,),
         permission_manager=automatic_process_policy(workspace),
     )
+    if case.startswith("denied-"):
+        denied = tools if case == "denied-interpreter-directory" else restricted
+        context.permission_manager.update_sandbox_paths(
+            ApprovalChoice.SESSION,
+            {str(denied): Decision.DENY},
+        )
     if case == "extra-broad-context":
         monkeypatch.setattr(
             PermissionManager,
@@ -5000,6 +5032,9 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
         "interpreter-hardlink",
         "interpreter-protected",
         "interpreter-disappeared",
+        "denied-script-directory",
+        "denied-script-target",
+        "denied-interpreter-directory",
     }:
         assert result["exit_code"] == 0
         assert backend.run.call_args.args[0].read_roots == ()

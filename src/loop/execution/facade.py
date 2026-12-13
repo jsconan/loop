@@ -565,9 +565,11 @@ def _workspace_script_interpreters(
     may_read: Callable[[Path], bool],
     first_arguments: tuple[str, ...] = (),
     allow_path_lookup: bool = True,
+    links_only: bool = False,
 ) -> WorkspaceScriptInterpreters:
     """Find bounded workspace selections, interpreter chains, and forwarded arguments."""
     interpreters = []
+    eligible = set()
     workspace_links = []
     followed_argument = False
     pending = deque(
@@ -584,18 +586,23 @@ def _workspace_script_interpreters(
             match = _selected_executable(name, path_value, cwd)
             if match is None:
                 continue
-            if (
-                ".." not in match[0].parts
-                and match[0].is_relative_to(workspace)
-                and not match[1].is_relative_to(workspace)
-            ):
-                details = match[1].stat()
+            spelling, script = match
+            local = spelling.is_relative_to(workspace)
+            workspace_file = script.is_relative_to(workspace)
+            # A permitted target cannot make a denied launcher or interpreter eligible.
+            if local and (".." in spelling.parts or not may_read(spelling)):
+                continue
+            if workspace_file and spelling != script and not may_read(script):
+                continue
+            # A script can name an interpreter already checked as a launcher argument.
+            eligible.add(name)
+            if local and not workspace_file:
+                details = script.stat()
                 if stat.S_ISREG(details.st_mode) and details.st_nlink == 1:
                     workspace_links.append(
                         WorkspaceExecutableLink(name, *match, details.st_dev, details.st_ino),
                     )
-            _, script = match
-            if not script.is_relative_to(workspace) or not may_read(script):
+            if links_only or not workspace_file:
                 continue
             before = script.lstat()
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
@@ -704,17 +711,19 @@ def _workspace_script_interpreters(
                 continue
             interpreter = line.lstrip(b" \t").split(b" ", 1)[0].split(b"\t", 1)[0]
             if interpreter.startswith(b"/") and b"\0" not in interpreter:
-                spelling = os.fsdecode(interpreter)
-                interpreters.append(spelling)
-                if Path(spelling).is_relative_to(workspace):
-                    pending.append((spelling, ()))
+                absolute = os.fsdecode(interpreter)
+                interpreters.append(absolute)
+                if Path(absolute).is_relative_to(workspace):
+                    pending.append((absolute, ()))
+                else:
+                    eligible.add(absolute)
                 if selected_interpreter is not None:
                     interpreters.append(selected_interpreter)
                     pending.append((selected_interpreter, ()))
         except OSError, RuntimeError, ValueError:
             continue
     return WorkspaceScriptInterpreters(
-        tuple(dict.fromkeys(interpreters)),
+        tuple(name for name in dict.fromkeys(interpreters) if name in eligible),
         followed_argument,
         tuple(workspace_links),
     )
@@ -3354,7 +3363,8 @@ class CommandExecutionService:
                     path_value,
                     command_cwd,
                     workspace,
-                    may_read=lambda _: False,
+                    may_read=may_read_project,
+                    links_only=True,
                 ).workspace_links
                 workspace_links = tuple(dict.fromkeys((*workspace_links, *later_links)))
             runtime_reader = getattr(type(self._backend), "automatic_tool_read_roots", None)
