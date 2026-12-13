@@ -3906,7 +3906,9 @@ def test_makefile_candidate_requests_scoped_authority_in_original_call(
 @pytest.mark.parametrize(
     "command",
     [
+        "time -p 'two words' check",
         "'two words' check",
+        "time -p ./gone check",
         "true; ./gone check",
     ],
 )
@@ -3919,6 +3921,8 @@ def test_unavailable_advisory_selection_preserves_shell_execution(
     """Unsupported names and disappearing executables preserve the scope and shell status."""
     tools = tmp_path.parent / f"{tmp_path.name}-tools"
     tools.mkdir()
+    timer = tools / "time"
+    timer.touch(mode=0o700)
     access = os.access
 
     def accessible_before_lookup(path, mode, **kwargs):
@@ -4722,8 +4726,13 @@ def test_workspace_env_shebang_uses_only_unambiguous_inherited_selection(
         "changed",
         "argument",
         "multiple",
-        "forwarded-operand",
-        "forwarded-discarded",
+        "timed-path",
+        "timed-forwarded",
+        "timed-forwarded-cd",
+        "timed-forwarded-status",
+        "timed-forwarded-reused",
+        "timed-forwarded-operand",
+        "timed-forwarded-discarded",
         "first-chain",
         "first-wrapper-chain",
         "first-assignment-chain",
@@ -4975,9 +4984,10 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
     )
     backend = Mock()
     backend.system_read_roots = (installation,) if case == "system" else ()
-    if case.startswith("forwarded-"):
+    if case.startswith("timed-"):
         programs = workspace / "bin"
         programs.mkdir()
+        (programs / "time").touch(mode=0o755)
         other = links / "other"
         other.symlink_to(installation, target_is_directory=True)
         # A local namesake can also be a script operand of the selected program.
@@ -4986,12 +4996,26 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
             task.write_text(f"#!{link / executable.name}\n")
             task.chmod(0o755)
         monkeypatch.setenv("PATH", str(programs))
-        backend.system_read_roots = (Path("/bin"), Path("/usr/bin"))
-        launcher.write_text('#!/bin/sh\nexec "$1"\n')
-        command = "./launcher task task input"
-        if case == "forwarded-operand":
-            launcher.write_text('#!/bin/sh\nexec "$@"\n')
-            expected_aliases = (alias, other)
+        command = "time -p task input"
+        if case.startswith("timed-forwarded"):
+            backend.system_read_roots = (Path("/bin"), Path("/usr/bin"))
+            launcher.write_text('#!/bin/sh\nexec "$1"\n')
+            command = "time -p ./launcher task input"
+            if case == "timed-forwarded-cd":
+                command = f'cd "$WORKSPACE_ROOT" && {command}'
+            elif case == "timed-forwarded-status":
+                command += " && printf done"
+            elif case == "timed-forwarded-reused":
+                reader = workspace / "reader"
+                reader.write_text('#!/bin/sh\n"./$1"\n')
+                reader.chmod(0o755)
+                command += " && ./reader task"
+                expected_aliases = (alias, other)
+            elif case in {"timed-forwarded-operand", "timed-forwarded-discarded"}:
+                command = "time -p ./launcher task task input"
+                if case == "timed-forwarded-operand":
+                    launcher.write_text('#!/bin/sh\nexec "$@"\n')
+                    expected_aliases = (alias, other)
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     if case == "runtime-overlap":
         runtime = installation / "other-runtime"
@@ -8033,9 +8057,19 @@ def test_project_launcher_prepares_only_active_eligible_installations(
         ("ambiguous", False),
         ("linked-runner", True),
         ("native-launcher", True),
+        ("timed", True),
+        ("timed-explicit", True),
+        ("timed-denied", False),
+        ("timed-local", True),
+        ("timed-script", True),
+        ("timed-script-denied", False),
+        ("timed-list", True),
+        ("timed-builtin", True),
+        ("timed-lookup", True),
         ("explicit-link", True),
         ("workspace-read", True),
         ("workspace-read-denied", False),
+        ("wrapped", True),
     ],
 )
 def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
@@ -8044,7 +8078,7 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
     selection,
     include_runtime,
 ):
-    """A literal installed entry point can identify its external runtime for command review."""
+    """An eligible launcher can identify its runtime directly or through a supported wrapper."""
     runtime = tmp_path.parent / f"{tmp_path.name}-runtime"
     interpreter = runtime / "bin" / "tool"
     interpreter.parent.mkdir(parents=True)
@@ -8089,17 +8123,21 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
         runner.rename(physical)
         runner.symlink_to(physical)
         manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(installation): Decision.ALLOW})
-    if selection == "denied":
+    if selection in {"denied", "timed-denied"}:
         manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(runtime): Decision.DENY})
-    if selection in {"direct-later-denied", "workspace-read-denied"}:
+    if selection in {"direct-later-denied", "workspace-read-denied", "timed-script-denied"}:
         manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(local): Decision.DENY})
     interaction = Mock()
     interaction.prompt.return_value = "approve"
     backend = Mock(system_read_roots=())
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     path = str(external)
-    if selection == "explicit-link":
-        path = os.pathsep.join((str(local), path))
+    if selection.startswith("timed") or selection in {"wrapped", "explicit-link"}:
+        wrapper = tmp_path / "bin" / ("timeout" if selection == "wrapped" else "time")
+        wrapper.parent.mkdir()
+        wrapper.write_text("wrapper")
+        wrapper.chmod(0o700)
+        path = os.pathsep.join((str(wrapper.parent), str(local), path))
         backend.installed_tool_roots.side_effect = lambda program: ((program.parent,), ())
     context = ToolContext(
         interaction,
@@ -8132,15 +8170,29 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
         source = f'cd "$WORKSPACE_ROOT/local-installation" && runner --flag run {name} 2>&1'
     elif selection == "changed-path":
         source = f'cd "$WORKSPACE_ROOT" && PATH=/no-tools; runner --flag run {name} 2>&1'
+    elif selection == "timed-local":
+        source = "time -p ./local-installation/bin/tool --flag"
+    elif selection.startswith("timed-script"):
+        source = "time -p ./local-installation/bin/check --flag"
+    elif selection == "timed-list":
+        source = "start=$(clock now); runner --flag run tool; rc=$?; end=$(clock now); exit $rc"
+    elif selection == "timed-builtin":
+        source = "time true; runner --flag run tool"
+    elif selection == "timed-lookup":
+        source = "time command -v runner; runner --flag run tool"
     elif selection == "explicit-link":
         source = "tool --version"
     elif selection == "workspace-read-denied":
         source = "./local-installation/bin/tool"
+    elif selection.startswith("timed"):
+        source = "time -p runner --flag run tool"
+    elif selection == "wrapped":
+        source = "timeout 15 runner --flag run check"
     scope = {"read_roots": [str(stable)]} if selection == "explicit" else {}
     if selection in {"workspace-read", "workspace-read-denied"}:
         scope["read_roots"] = ["."]
     service = CommandExecutionService(backend, Mock())
-    if selection == "explicit-link":
+    if selection in {"timed-explicit", "explicit-link"}:
         grant = service.resolve_executable(context, "tool")
         scope["executable_grant"] = grant["grant_reference"]
     result = service.run_command(context, source, **scope)
@@ -8149,24 +8201,39 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
     assert approved.source == source
     expected = (runtime,) if include_runtime else ()
     roots = ()
-    if selection == "linked-runner":
+    if selection in {"timed", "timed-explicit", "timed-denied", "wrapped"}:
+        roots = (external,)
+    elif selection == "linked-runner":
         roots = (installation,)
-    if selection == "explicit-link":
+    if selection in {"timed-explicit", "explicit-link"}:
         roots = (runtime / "bin", *roots)
     assert approved.read_roots == (*roots, *expected)
+    if selection in {"timed", "timed-explicit", "wrapped"}:
+        assert "including neighboring files" in approved.read_context
+        assert "project tool installation" in approved.read_context
     assert approved.read_aliases == ((stable,) if expected else ())
     assert not approved.write_roots
     assert not manager.configuration.workspace_command_writes
 
 
-@pytest.mark.parametrize("directory, narrow", [("bin", False), ("personal", False), ("bin", True)])
+@pytest.mark.parametrize(
+    "command, directory, narrow",
+    [
+        ("./verify", "bin", False),
+        ("./verify", "personal", False),
+        ("./verify", "bin", True),
+        ("time -p ./verify", "bin", True),
+        ('cd "$WORKSPACE_ROOT" && timeout 5 ./verify', "bin", False),
+    ],
+)
 def test_project_launcher_program_gets_a_reviewed_installed_directory(
     tmp_path,
     command_operation,
+    command,
     directory,
     narrow,
 ):
-    """A script's user-installed child is offered through ordinary scope review and identity binding."""
+    """Direct and timed scripts offer the same reviewed, identity-bound helper directory."""
     bin_dir = tmp_path.parent / "installation" / directory
     bin_dir.mkdir(parents=True)
     program = bin_dir / "project-helper"
@@ -8175,6 +8242,8 @@ def test_project_launcher_program_gets_a_reviewed_installed_directory(
     launcher = tmp_path / "verify"
     launcher.write_text('#!/bin/sh\nproject-helper "$@"\n')
     launcher.chmod(0o700)
+    (tmp_path / "time").touch(mode=0o700)
+    (tmp_path / "timeout").touch(mode=0o700)
     manager = PermissionManager(tmp_path)
     manager.set_workspace_command_writes(True)
     interaction = Mock()
@@ -8192,19 +8261,25 @@ def test_project_launcher_program_gets_a_reviewed_installed_directory(
         "run_command",
         operations=(command_operation,),
         permission_manager=manager,
-        settings=ToolRuntimeSettings(sandbox_environment={"PATH": str(bin_dir)}),
+        settings=ToolRuntimeSettings(
+            sandbox_environment={"PATH": os.pathsep.join((str(tmp_path), str(bin_dir)))},
+        ),
         instructions_manager=InstructionsManager(
             runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory),
         ),
     )
-    result = CommandExecutionService(backend, Mock()).run_command(context, "./verify", **extra)
+    result = CommandExecutionService(backend, Mock()).run_command(context, command, **extra)
     assert result["exit_code"] == 0
     request = backend.run.call_args.args[0]
+    assert request.source == command
     assert request.read_roots == ((bin_dir,) if directory == "bin" else ())
+    expected = []
+    if command != "./verify":
+        timer = tmp_path / ("timeout" if "timeout" in command else "time")
+        expected.append((timer.name, timer, timer))
     if directory == "bin":
-        assert request.executable_identities[0][:3] == (program.name, program, program)
-    else:
-        assert not request.executable_identities
+        expected.append((program.name, program, program))
+    assert [item[:3] for item in request.executable_identities] == expected
     assert request.write_roots == (() if narrow else (tmp_path,))
     assert request.write_files == () and not request.git_create
     assert execution_facade.SandboxRequest.from_wire(request.to_wire()) == request

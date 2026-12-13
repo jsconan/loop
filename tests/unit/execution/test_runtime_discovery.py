@@ -11,7 +11,7 @@ from loop.execution.runtime_discovery import (
     discover_makefile_commands,
     discover_scratch_shell_source,
     selected_workspace_executable,
-    timeout_child_source,
+    wrapped_command_source,
 )
 from loop.permissions import CommandInspection
 
@@ -102,6 +102,18 @@ def test_selected_workspace_executable_rejects_stale_or_invalid_source(tmp_path,
         ("timeout 180 uv run pytest | tail -20", "uv run pytest | tail -20"),
         ("gtimeout 1.5m make test 2>&1", "make test 2>&1"),
         ("'timeout' '2s' uv run pytest", "uv run pytest"),
+        ("time builder check", "builder check"),
+        ("/usr/bin/time -p runner exec tool", "runner exec tool"),
+        ("time -p ./local/bin/tool --flag", "./local/bin/tool --flag"),
+        ("/usr/bin/time -p local/bin/tool", "local/bin/tool"),
+        ("time -p ./../other/tool", None),
+        ("time -p", None),
+        ("time -o output runner", None),
+        ("time -p $TOOL", None),
+        ("time -p PATH=/other runner", None),
+        ("/usr/bin/time -p command runner", None),
+        ("timeout 3 exec runner", None),
+        ("time ; runner", None),
         ("timeout --preserve-status 180 uv run pytest", None),
         ("timeout -- 180 uv run pytest", None),
         ("timeout $DEADLINE uv run pytest", None),
@@ -113,9 +125,9 @@ def test_selected_workspace_executable_rejects_stale_or_invalid_source(tmp_path,
         ("'unterminated", None),
     ],
 )
-def test_timeout_child_requires_a_simple_literal_invocation(source, expected):
-    """Only an unambiguous timeout child becomes an advisory approval candidate."""
-    assert timeout_child_source(source) == expected
+def test_wrapped_command_requires_a_simple_literal_invocation(source, expected):
+    """Only an unambiguous timing or timeout child becomes an advisory approval candidate."""
+    assert wrapped_command_source(source) == expected
 
 
 @pytest.mark.parametrize("spelling", ["$TMPDIR/job.sh", '"$TMPDIR/job.sh"', '"${TMPDIR}/job.sh"'])

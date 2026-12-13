@@ -465,8 +465,8 @@ def selected_workspace_executable(
     return str(workspace / relative)
 
 
-def timeout_child_source(source: str) -> str | None:
-    """Identify a literal child of a simple timeout invocation for approval discovery.
+def wrapped_command_source(source: str) -> str | None:
+    """Identify a literal child of a simple timing or timeout command for approval discovery.
 
     Args:
         source (str): Unmodified shell source after any verified no-op workspace change.
@@ -478,19 +478,15 @@ def timeout_child_source(source: str) -> str | None:
         tokens = shell_tokens(source)
     except ValueError:
         return None
-    if len(tokens) < 3:
+    index = CommandInspection.timed_child_index([token.value for token in tokens[:3]])
+    if index is None:
         return None
-    wrapper, duration, child = tokens[:3]
+    child = tokens[index]
     if (
-        wrapper.operator
-        or duration.operator
-        or child.operator
-        or not all(literal_shell_word(token.raw) for token in (wrapper, duration, child))
-        or wrapper.value not in {"timeout", "gtimeout"}
-        or re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[smhd]?", duration.value) is None
-        or not child.value
-        or "/" in child.value
-        or child.value.startswith("-")
+        any(token.operator or not literal_shell_word(token.raw) for token in tokens[: index + 1])
+        or child.value in {"command", "exec"}
+        or Path(child.value).is_absolute()
+        or ".." in Path(child.value).parts
         or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", child.value) is not None
     ):
         return None

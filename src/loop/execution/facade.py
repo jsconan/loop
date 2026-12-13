@@ -70,9 +70,9 @@ from .runtime_discovery import (
     discover_scratch_shell_source,
     linked_project_installations,
     selected_workspace_executable,
-    timeout_child_source,
     workspace_command_source,
     workspace_shell_programs,
+    wrapped_command_source,
 )
 from .sandbox import (
     CommandProcessResult,
@@ -2962,7 +2962,7 @@ class CommandExecutionService:
                 else None
             )
             child_source = (
-                timeout_child_source(discovery_source)
+                wrapped_command_source(discovery_source)
                 if prelaunch_failure is None
                 and discovery_analysis.first_executable_initial
                 and discovery_analysis.first_executable_literal
@@ -2975,7 +2975,18 @@ class CommandExecutionService:
                 and advisory_selection(discovery_analysis.executables[0]) is not None
                 else None
             )
-            if child_analysis is None:
+            invocations = discovery_analysis.literal_invocations
+            child_names = ()
+            # A builtin or lookup must not make a later command the wrapper's child.
+            if (
+                child_analysis is not None
+                and child_analysis.first_executable_initial
+                and child_analysis.literal_invocations
+                and child_analysis.literal_invocations[0][0] == child_analysis.executables[0]
+            ):
+                invocations = child_analysis.literal_invocations
+                child_names = child_analysis.executables[:1]
+            else:
                 child_source = None
             eligible_executables = discovery_analysis.stable_executables(
                 absolute_path=absolute_path,
@@ -3038,15 +3049,7 @@ class CommandExecutionService:
                             for item in make_analyses
                             for name in item.stable_executables(absolute_path=absolute_path)
                         ),
-                        *(
-                            tuple(
-                                name
-                                for name, unchanged in child_analysis.inherited_path_executables[:1]
-                                if unchanged or absolute_path
-                            )
-                            if child_analysis is not None
-                            else ()
-                        ),
+                        *child_names,
                     ),
                 ),
             )
@@ -3318,6 +3321,7 @@ class CommandExecutionService:
                 if direct_names
                 else WorkspaceScriptInterpreters((), frozenset(), ())
             )
+            wrapped_scripts = child_names if not context.sandbox_output_only else ()
             recipe_names = tuple(
                 dict.fromkeys(
                     item.executables[0]
@@ -3328,24 +3332,29 @@ class CommandExecutionService:
                     and item.first_path_inherited
                 ),
             )
-            if recipe_names:
-                recipe_script = _workspace_script_interpreters(
-                    recipe_names,
+            if wrapped_scripts or recipe_names:
+                indirect_scripts = _workspace_script_interpreters(
+                    (*wrapped_scripts, *recipe_names),
                     path_value,
                     command_cwd,
                     workspace,
                     may_read=may_read_project,
+                    first_arguments=child_analysis.first_executable_arguments
+                    if wrapped_scripts
+                    else (),
                 )
                 script_discovery = WorkspaceScriptInterpreters(
                     tuple(
                         dict.fromkeys(
-                            (*script_discovery.interpreters, *recipe_script.interpreters),
+                            (*script_discovery.interpreters, *indirect_scripts.interpreters),
                         ),
                     ),
-                    script_discovery.handled_arguments,
+                    indirect_scripts.handled_arguments
+                    if wrapped_scripts
+                    else script_discovery.handled_arguments,
                     tuple(
                         dict.fromkeys(
-                            (*script_discovery.workspace_links, *recipe_script.workspace_links),
+                            (*script_discovery.workspace_links, *indirect_scripts.workspace_links),
                         ),
                     ),
                 )
@@ -3353,8 +3362,9 @@ class CommandExecutionService:
             if not context.sandbox_output_only:
                 later_paths = tuple(
                     name
-                    for name, _ in discovery_analysis.literal_invocations
+                    for name, _ in invocations
                     if name not in direct_names
+                    and name not in wrapped_scripts
                     and "/" in name
                     and (spelling := command_cwd / name).is_relative_to(workspace)
                     and ".." not in spelling.parts
@@ -3413,10 +3423,10 @@ class CommandExecutionService:
                     for runtime in runtime_reads
                 )
             )
-            # Keep the selected interpreter chain. A forwarded name alone does not
-            # identify a same-named script in the current directory.
+            # Keep the selected interpreter chain. Neither a wrapper's child nor a forwarded
+            # executable name is a hint to inspect a same-named file in the current directory.
             script_interpreters = script_discovery.interpreters
-            hints = discovery_analysis
+            hints = child_analysis if wrapped_scripts else discovery_analysis
             handled = script_discovery.handled_arguments & hints.first_only_path_arguments
             path_arguments = tuple(word for word in hints.path_arguments if word not in handled)
             if alias_roots and (len(discovery_analysis.executables) > 1 or path_arguments):
@@ -3589,13 +3599,6 @@ class CommandExecutionService:
                 tuple(grant.name for grant in grants),
                 False,
             )
-            if identified_reads:
-                read_context = (
-                    f"{read_context}; identified executable folder, including neighboring files"
-                )
-            if indirect_grants:
-                detail = "identified indirect tool folder, including neighboring files"
-                read_context = f"{read_context}; {detail}" if read_context else f"Read {detail}"
             selected_identities = tuple(
                 tuple(identity)
                 for identity in workspace_links
@@ -3671,6 +3674,19 @@ class CommandExecutionService:
                 program_ids = tuple(
                     identity for root in additional for identity in launcher_tools.get(root, ())
                 )
+                details = [read_context] if read_context else []
+                if identified_reads:
+                    details.append(
+                        "Read the identified executable folder, including neighboring files",
+                    )
+                if indirect_grants:
+                    details.append(
+                        "Read the identified indirect tool folder, including neighboring files",
+                    )
+                if additional:
+                    details.append(
+                        "Read the selected project tool installation, including its libraries",
+                    )
                 bound = SandboxRequest.create(
                     source=command,
                     execution_source=(
@@ -3725,11 +3741,7 @@ class CommandExecutionService:
                     deadline=time.monotonic() + context.settings.command_job_runtime_limit_seconds,
                     workspace_id=str(workspace),
                     git_create=git_create,
-                    read_context=(
-                        "Read the selected project tool installation, including its libraries"
-                        if additional
-                        else read_context
-                    ),
+                    read_context=". ".join(details) or None,
                     read_aliases=tuple(dict.fromkeys((*read_aliases, *tool_aliases))),
                     executable_identities=tuple(
                         dict.fromkeys((*executable_identities, *program_ids)),
@@ -3764,7 +3776,7 @@ class CommandExecutionService:
                 and (ordinary or policy_reads or extra_reads)
             ):
                 programs = workspace_shell_programs(
-                    command,
+                    child_source if wrapped_scripts else command,
                     workspace,
                     command_cwd,
                     may_read_project,
@@ -3781,7 +3793,7 @@ class CommandExecutionService:
                     )
                     runners = {name: resolved for name, _, resolved, _, _ in executable_identities}
                     reviewed_roots = (*policy_reads, *grant_reads, *runtime_reads)
-                    for name, arguments in discovery_analysis.literal_invocations:
+                    for name, arguments in invocations:
                         if not arguments:
                             continue
                         runner = runners.get(name)

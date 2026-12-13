@@ -244,6 +244,7 @@ def _permission_manager_mock():
     permissions.requestable_sandbox_options.return_value = ()
     permissions.sandbox_default_write_scope.return_value = ((), None)
     permissions.sandbox_path_read_roots.return_value = ((), 0)
+    permissions.describe_sandbox_reads.side_effect = PermissionManager.describe_sandbox_reads
     permissions.sandbox_write_root_limit.return_value = None
     permissions.sandbox_network_limit.return_value = None
     permissions.temporary_directory_allows_private_names = False
