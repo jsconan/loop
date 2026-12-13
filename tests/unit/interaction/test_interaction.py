@@ -1,10 +1,28 @@
 """Verify optional interaction scopes for existing synchronous adapters."""
 
+import asyncio
 from unittest.mock import Mock
 
 import pytest
 
 from loop import Interaction
+
+
+def test_default_conversation_context_uses_the_supplied_surface():
+    """An adapter without a presentation lifecycle can host a conversation directly."""
+    interaction = Mock()
+    show = Mock()
+
+    async def conversation():
+        """Run the supplied output operation through the default interaction lifecycle."""
+        async with Interaction.conversation_context_async(interaction):
+            show()
+            await Interaction.flush_output_async(interaction)
+
+    asyncio.run(conversation())
+
+    show.assert_called_once_with()
+    assert interaction.mock_calls == []
 
 
 def test_unspecified_interaction_does_not_claim_fresh_host_approval():
@@ -25,7 +43,6 @@ def test_default_terminal_context_preserves_synchronous_execution_and_errors():
 @pytest.mark.parametrize("choice", [None, "exit", "unknown", []])
 def test_recovery_prompt_requires_explicit_supported_choice(choice):
     """Exit and invalid input halt rather than implicitly selecting a recovery action."""
-    import asyncio
     from unittest.mock import AsyncMock
 
     from loop.interaction import ConsoleInteraction, prompt_recovery_async
@@ -45,7 +62,6 @@ def test_recovery_prompt_requires_explicit_supported_choice(choice):
 
 def test_recovery_prompt_returns_selected_action():
     """A listed recovery action is returned without implying any side effect."""
-    import asyncio
     from unittest.mock import AsyncMock
 
     from loop.interaction import ConsoleInteraction, prompt_recovery_async

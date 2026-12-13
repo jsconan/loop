@@ -1347,7 +1347,7 @@ def test_pending_approval_uses_native_confirmation_ui_and_preserves_the_draft():
         async def scenario():
             """Answer the editor approval prompt, then submit the restored chat draft."""
             processed = asyncio.Event()
-            ready, drafted = asyncio.Event(), asyncio.Event()
+            ready, drafted, restored = asyncio.Event(), asyncio.Event(), asyncio.Event()
             ask = Event()
             original_info = source.info
 
@@ -1359,12 +1359,12 @@ def test_pending_approval_uses_native_confirmation_ui_and_preserves_the_draft():
                 elif text == "ready for request":
                     ready.set()
 
-            def changed(buffer):
-                """Observe a real unsent draft before the request is announced."""
-                if buffer.text == "unfinished draft":
-                    drafted.set()
+            def observe_draft(_app):
+                """Observe the unsent draft when the normal editor paints it."""
+                if prompt.default_buffer.text == "unfinished draft":
+                    (restored if decision_open.is_set() else drafted).set()
 
-            prompt.default_buffer.on_text_changed += changed
+            prompt.app.after_render += observe_draft
             source.info = info
             original_prompt_async = choices.prompt_async
 
@@ -1408,7 +1408,9 @@ def test_pending_approval_uses_native_confirmation_ui_and_preserves_the_draft():
                 assert "Press Enter or use /respond" not in output.getvalue()
                 assert approvals == []
                 assert prompt.default_buffer.text == ""
-                pipe.send_text("n\n\n")
+                pipe.send_text("n\nbuffered review text\n")
+                await asyncio.wait_for(restored.wait(), timeout=5)
+                pipe.send_text("\n")
                 await asyncio.wait_for(processed.wait(), timeout=5)
                 pipe.send_text("/exit\n")
                 await task
@@ -1426,7 +1428,7 @@ def test_pending_approval_uses_native_confirmation_ui_and_preserves_the_draft():
 @pytest.mark.parametrize(("reply", "decision"), [("y", "allow"), ("n", "deny")])
 @pytest.mark.parametrize("rows", [6, 30])
 def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, decision, rows):
-    """Native rendering keeps context and choices with the question, even on a quick reply."""
+    """Display intent and scope before the first prompt render, even on a quick reply."""
     transcript = StringIO()
     output = Vt100_Output(
         transcript,
@@ -1436,11 +1438,12 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
     )
     intro = "Command requests access to https://packages.example."
     question = "Allow this origin?"
+    tool_call = "[TOOL CALL]: run_command("
 
     async def scenario():
         """Switch the scope view and decide while a draft is suspended."""
         drafted, restored = asyncio.Event(), asyncio.Event()
-        answers = []
+        answers, first_renders = [], []
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
             editor = PromptSession(output=output)
             choices = PromptSession(output=output)
@@ -1453,19 +1456,16 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
             interaction = ApprovalInteraction(controller.interaction, Mock(spec=PermissionManager))
             submitted = False
 
-            def observe_draft(_app):
-                """Signal when the draft is visible in the ordinary editor."""
-                if editor.default_buffer.text == "unfinished draft":
-                    (restored if len(answers) == 2 else drafted).set()
+            def observe_draft(app):
+                """Signal a live draft render before or after the two review views."""
+                if not app.is_done and editor.default_buffer.text == "unfinished draft":
+                    (restored if len(first_renders) == 2 else drafted).set()
 
             def answer_review(app):
                 """Respond as soon as the approval editor renders."""
                 nonlocal submitted
                 if not app.is_done and not submitted:
-                    rendered = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", transcript.getvalue())
-                    prelude = rendered.split(intro)[-1].replace("\r", "")
-                    expected = "(R) Show reduced scope" if answers else "(F) Show full scope"
-                    assert f"(N) Deny\n(Y) Allow once\n{expected}" in prelude
+                    first_renders.append(transcript.getvalue())
                     submitted = True
                     pipe.send_text((reply if answers else "f") + "\n")
 
@@ -1479,6 +1479,7 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
                     assert await receive(DummyCompleter()) == "start"
                     pipe.send_text("unfinished draft")
                     await drafted.wait()
+                    interaction.tool_call("run_command", '{"command": "printf ok"}')
                     for full in (False, True):
                         answers.append(
                             await asyncio.to_thread(
@@ -1503,5 +1504,61 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
             await controller.run_async(conversation)
 
         assert answers == ["details", decision]
+        assert len(first_renders) == 2
+        for first_render, toggle in zip(
+            first_renders,
+            ("(F) Show full scope", "(R) Show reduced scope"),
+            strict=True,
+        ):
+            rendered = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", first_render).replace("\r", "")
+            intent, scope, prompt = (
+                rendered.find(tool_call),
+                rendered.rfind(intro),
+                rendered.rfind(question),
+            )
+            assert 0 <= intent < scope < prompt
+            assert "You:" not in rendered[scope:prompt]
+            assert f"(N) Deny\n(Y) Allow once\n{toggle}" in rendered[scope:prompt]
+
+    asyncio.run(scenario())
+
+
+def test_scoped_approval_reads_a_fresh_choice_after_showing_details():
+    """A pasted selection from the first review cannot answer the next view."""
+
+    async def scenario():
+        """Switch views with a pasted choice, then deny on the second visible question."""
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            choices = PromptSession()
+            source = ConsoleInteraction(console=Console(file=StringIO()), choices_session=choices)
+            controller = SessionController(source)
+            decisions = []
+            questions = []
+
+            def answer(app):
+                """Supply one answer when each new review becomes visible."""
+                if not app.is_done and len(questions) == len(decisions):
+                    questions.append(choices.message)
+                    pipe.send_text("n\n" if decisions else "f\ny\n")
+
+            choices.app.after_render += answer
+
+            async def conversation(_receive):
+                """Request two reviews without admitting an ordinary editor between them."""
+                for scope in ("Reduced scope", "Full scope"):
+                    decisions.append(
+                        await controller.interaction.prompt_while_async(
+                            f"Review {scope}?",
+                            intro=scope,
+                            choices={"details": "Details", "allow": "Allow", "deny": "Deny"},
+                            index={"details": "F", "allow": "Y", "deny": "N"},
+                        ),
+                    )
+
+            async with asyncio.timeout(5):
+                await controller.run_async(conversation)
+
+        assert decisions == ["details", "deny"]
+        assert questions == ["Review Reduced scope? ", "Review Full scope? "]
 
     asyncio.run(scenario())

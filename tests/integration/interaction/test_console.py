@@ -1,16 +1,20 @@
-"""Exercise native prompt-toolkit async input with owned pipes and captured output."""
+"""Exercise native prompt-toolkit async input with owned terminal devices and captured output."""
 
 import asyncio
 import os
+import termios
 from contextlib import aclosing
 from io import StringIO
 from unittest.mock import Mock
 
 import pytest
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.history import DummyHistory, FileHistory
 from prompt_toolkit.input import create_input, create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
 
 from loop import (
@@ -22,6 +26,7 @@ from loop import (
     SessionManager,
 )
 from loop.execution.sandbox import SandboxRequest
+from tests.scheduling import deliver_callbacks
 
 pytestmark = pytest.mark.integration
 
@@ -42,7 +47,7 @@ async def submit_prompt(prompt, pipe, interaction, keys, **kwargs):
 
 
 def test_masked_native_prompt_cannot_read_or_write_chat_history(tmp_path):
-    """Arrow keys leave the masked input empty and accepted secrets stay out of history."""
+    """A masked input cannot access chat history or send leftover keys to chat."""
     history_path = tmp_path / "prompts"
     history = FileHistory(history_path)
     history.append_string("Existing command")
@@ -60,7 +65,7 @@ def test_masked_native_prompt_cannot_read_or_write_chat_history(tmp_path):
                     prompt,
                     pipe,
                     interaction,
-                    "\x1b[Afixture-secret\n",
+                    "\x1b[Afixture-secret\nunused-secret\n",
                     secret=True,
                 )
                 == "fixture-secret"
@@ -72,6 +77,65 @@ def test_masked_native_prompt_cannot_read_or_write_chat_history(tmp_path):
         asyncio.run(scenario())
 
     assert list(history.load_history_strings()) == ["Existing command"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_masked_native_prompt_defers_output_that_would_restore_terminal_echo(cancel):
+    """Keep the terminal in masked mode until input ends, then print queued output."""
+    master, slave = os.openpty()
+    try:
+        with os.fdopen(slave, "r", closefd=False) as stream:
+            terminal_input = create_input(stdin=stream)
+            transcript = StringIO()
+            output = Vt100_Output(transcript, lambda: Size(rows=8, columns=80), enable_cpr=False)
+            prompt = PromptSession(input=terminal_input, output=output)
+            interaction = ConsoleInteraction(session=prompt, choices_session=prompt)
+            observed_echo = []
+            original_write = output.write_raw
+            initial_echo = bool(termios.tcgetattr(slave)[3] & termios.ECHO)
+
+            def observe_write(text):
+                """Observe the native echo setting when the background notice is written."""
+                if "Background notice" in text:
+                    observed_echo.append(bool(termios.tcgetattr(slave)[3] & termios.ECHO))
+                original_write(text)
+
+            output.write_raw = observe_write
+
+            async def scenario():
+                """Queue output from a worker while the masked terminal is accepting input."""
+                started = asyncio.Event()
+                prompt.app.pre_run_callables.append(started.set)
+                with create_app_session(input=terminal_input, output=output):
+                    async with interaction.conversation_context_async():
+                        pending = asyncio.create_task(
+                            interaction.prompt_async("Masked input", secret=True),
+                        )
+                        try:
+                            async with asyncio.timeout(5):
+                                await started.wait()
+                                assert not (termios.tcgetattr(slave)[3] & termios.ECHO)
+                                await asyncio.to_thread(print, "Background notice", flush=True)
+                                await deliver_callbacks()
+                                assert observed_echo == []
+                                if cancel:
+                                    pending.cancel()
+                                    with pytest.raises(asyncio.CancelledError):
+                                        await pending
+                                else:
+                                    os.write(master, b"\x04")
+                                    assert await pending is False
+                                await interaction.flush_output_async()
+                                assert observed_echo == [initial_echo]
+                        finally:
+                            if not pending.done():
+                                pending.cancel()
+                                await asyncio.gather(pending, return_exceptions=True)
+
+            asyncio.run(scenario())
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 def test_native_restoration_scopes_recall_with_a_supplied_file_history(tmp_path):
@@ -250,10 +314,22 @@ def test_sandbox_prompt_displays_details_only_when_requested(tmp_path):
             deadline=130.0,
             workspace_id="test",
         )
+        replies = iter(("F\n", "R\n", "N\n"))
+        submitted = False
+
+        def answer(app):
+            """Respond separately to each visible scope view."""
+            nonlocal submitted
+            if app.is_done:
+                submitted = False
+            elif not submitted:
+                submitted = True
+                pipe.send_text(next(replies))
+
+        prompt.app.after_render += answer
 
         async def scenario():
             """Toggle details twice, then deny through the same prompt session."""
-            pipe.send_text("F\nR\nN\n")
             return await asyncio.wait_for(
                 manager.authorize_sandboxed_command_async(request, tool_id="run_command"),
                 5,
@@ -333,9 +409,11 @@ def test_async_response_presentation_keeps_native_input_available():
 
 @pytest.mark.parametrize("secret", [False, True])
 def test_cancelled_native_async_prompt_releases_input_for_the_next_prompt(secret):
-    """Cancellation cleans up the native reader and restores the caller's history."""
+    """Cancellation erases the unsubmitted editor and restores the caller's history."""
+    transcript = StringIO()
+    output = Vt100_Output(transcript, lambda: Size(rows=8, columns=80), enable_cpr=False)
     with create_pipe_input() as pipe:
-        prompt = PromptSession(input=pipe, output=DummyOutput())
+        prompt = PromptSession(input=pipe, output=output)
         original_history = prompt.history
         interaction = ConsoleInteraction(session=prompt, choices_session=prompt)
 
@@ -343,17 +421,59 @@ def test_cancelled_native_async_prompt_releases_input_for_the_next_prompt(secret
             """Cancel at native startup, then reuse the owned input session."""
             started = asyncio.Event()
             prompt.app.pre_run_callables.append(started.set)
-            task = asyncio.create_task(interaction.prompt_async(secret=secret))
+            task = asyncio.create_task(
+                interaction.prompt_async("Unsubmitted question?", secret=secret),
+            )
             try:
                 await started.wait()
+                boundary = len(transcript.getvalue())
+                assert "Unsubmitted question?" in transcript.getvalue()
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            assert "Unsubmitted question?" not in transcript.getvalue()[boundary:]
             assert prompt.history is prompt.default_buffer.history is original_history
             pipe.send_text("next\n")
             return await interaction.prompt_async()
 
         assert asyncio.run(scenario()) == "next"
+
+
+def test_native_confirmation_shows_multiline_context_before_small_pane_input():
+    """A short pane still presents the complete context and a visible confirmation question."""
+    transcript = StringIO()
+    output = Vt100_Output(transcript, lambda: Size(rows=3, columns=48), enable_cpr=False)
+    context = "Reason one\nReason two\nReason three\nReason four"
+    question = "Proceed?"
+
+    async def scenario():
+        """Capture the first confirmation render before sending a denial."""
+        first_render = []
+        with create_pipe_input() as pipe:
+            session = PromptSession(input=pipe, output=output)
+            interaction = ConsoleInteraction(
+                console=Console(file=transcript, width=48),
+                session=session,
+                choices_session=session,
+            )
+
+            def answer(app):
+                """Send a denial when the native editor starts reading."""
+                if not app.is_done and not first_render:
+                    first_render.append(transcript.getvalue())
+                    pipe.send_text("n\n")
+
+            session.app.after_render += answer
+            async with asyncio.timeout(5):
+                assert not await interaction.confirm_async(f"{context}\n{question}")
+
+        (rendered,) = first_render
+        assert "Window too small" not in rendered
+        assert all(line in rendered for line in context.splitlines())
+        assert question in rendered
+        assert rendered.index("Reason four") < rendered.index(question)
+
+    asyncio.run(scenario())

@@ -5,12 +5,14 @@ import json
 import os
 import sys
 import termios
+from contextlib import asynccontextmanager
 from functools import partial
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
+from prompt_toolkit.application import create_app_session
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, DummyCompleter
 from prompt_toolkit.document import Document
@@ -18,7 +20,7 @@ from prompt_toolkit.history import DummyHistory, InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.patch_stdout import StdoutProxy
+from prompt_toolkit.output import Output
 from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import Markdown
@@ -37,6 +39,7 @@ from loop import (
 from loop.interaction import AsyncInteractionInput, ConsoleInteraction, EditDraft
 from loop.interaction import console as console_module
 from loop.models import SteeringMessage, Usage
+from tests.scheduling import deliver_callbacks
 
 
 def test_console_interaction_does_not_claim_worker_calls_are_routed():
@@ -58,6 +61,182 @@ def test_default_message_editor_uses_the_completers_own_limits(monkeypatch):
     assert editor.default_buffer.max_number_of_completions == sys.maxsize
     assert choices.default_buffer.max_number_of_completions == 10_000
     assert supplied.default_buffer.max_number_of_completions == 250
+
+
+@pytest.mark.parametrize("tty", [False, True])
+@pytest.mark.parametrize("secret", [False, True])
+def test_conversation_publishes_worker_and_console_output_before_reading_input(
+    tty,
+    secret,
+    monkeypatch,
+):
+    """The active terminal stream drains in order before a review and on exceptional exit."""
+    rendered = StringIO()
+    output = Mock(spec=Output)
+    output.stdout = Mock(isatty=Mock(return_value=True)) if tty else None
+    output.encoding.return_value = "utf-8"
+    output.fileno.return_value = 42
+    output.write_raw.side_effect = rendered.write
+    session = Mock()
+    console = Console(width=100, force_terminal=False)
+    interaction = ConsoleInteraction(console=console, session=session, choices_session=session)
+    stdout, stderr = sys.stdout, sys.stderr
+
+    async def read(message, **_options):
+        """Accept only after the terminal already contains the full review."""
+        assert message == "Proceed? "
+        assert rendered.getvalue() == (
+            "Worker output\n\n[TOOL CALL]: example()\nReview context\n(N) Deny\n(Y) Allow\n"
+        )
+        return "n"
+
+    async def conversation():
+        """Present a scoped review while worker and console output share the terminal."""
+        rendering, release = asyncio.Event(), asyncio.Event()
+
+        @asynccontextmanager
+        async def hold_terminal():
+            """Model an editor that has yet to yield the terminal for pending output."""
+            rendering.set()
+            await release.wait()
+            yield
+
+        monkeypatch.setattr(console_module, "in_terminal", hold_terminal)
+        session.prompt_async = AsyncMock(side_effect=read)
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                assert sys.stdout.fileno() == 42
+                assert sys.stdout.isatty() is tty
+                assert sys.stdout.encoding == "utf-8"
+                assert sys.stdout.errors == "strict"
+                await asyncio.to_thread(sys.stderr.write, "Worker ")
+                await deliver_callbacks()
+                assert not rendering.is_set()
+                await asyncio.to_thread(print, "output", file=sys.stderr, flush=True)
+                await rendering.wait()
+                interaction.tool_call("example", "{}")
+                with interaction.prompt_context("Review context"):
+                    review = asyncio.create_task(
+                        interaction.prompt_async(
+                            "Proceed?",
+                            choices={"deny": "Deny", "allow": "Allow"},
+                            index={"deny": "N", "allow": "Y"},
+                            secret=secret,
+                        ),
+                    )
+                    try:
+                        await deliver_callbacks()
+                        await deliver_callbacks()
+                        session.prompt_async.assert_not_awaited()
+                    finally:
+                        release.set()
+                        result = await review
+                assert result == "deny"
+                sys.stdout.write("Finishing")
+                raise LookupError("conversation failed")
+
+    with pytest.raises(LookupError, match="conversation failed"):
+        asyncio.run(conversation())
+
+    assert rendered.getvalue().endswith("Finishing")
+    assert (sys.stdout, sys.stderr) == (stdout, stderr)
+
+
+@pytest.mark.parametrize(
+    ("body_fails", "render_fails"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_conversation_exit_settles_its_terminal_output_before_propagating_cancellation(
+    monkeypatch,
+    body_fails,
+    render_fails,
+):
+    """Cancellation waits for terminal cleanup and preserves the first failure."""
+    rendered = StringIO()
+    output = Mock(spec=Output)
+    output.write_raw.side_effect = rendered.write
+    if render_fails:
+        output.flush.side_effect = BrokenPipeError("terminal closed")
+    interaction = ConsoleInteraction()
+
+    async def scenario():
+        """Cancel the conversation while its exit is waiting for output."""
+        rendering, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        @asynccontextmanager
+        async def hold_terminal():
+            """Keep the queued terminal render busy until the scenario releases it."""
+            rendering.set()
+            await release.wait()
+            yield
+
+        async def conversation():
+            """Queue output then leave the conversation while it is still pending."""
+            async with interaction.conversation_context_async():
+                print("Finishing", flush=True)
+                await rendering.wait()
+                closing.set()
+                if body_fails:
+                    raise LookupError("conversation failed")
+
+        monkeypatch.setattr(console_module, "in_terminal", hold_terminal)
+        with create_app_session(output=output):
+            task = asyncio.create_task(conversation())
+            try:
+                await closing.wait()
+                task.cancel()
+                await deliver_callbacks()
+                assert not task.done()
+                task.cancel()
+                await deliver_callbacks()
+                assert not task.done()
+            finally:
+                release.set()
+                expected = LookupError if body_fails else asyncio.CancelledError
+                with pytest.raises(expected) as caught:
+                    await task
+
+        assert rendered.getvalue() == "Finishing\n"
+        expected_notes = (
+            ["Terminal output also failed with BrokenPipeError."] if render_fails else []
+        )
+        assert getattr(caught.value, "__notes__", []) == expected_notes
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", ["body", "render", "exit"])
+def test_conversation_exit_reports_terminal_failures_without_replacing_the_primary(stage):
+    """Terminal cleanup preserves a primary failure and reports each output error once."""
+    output = Mock(spec=Output)
+    output.flush.side_effect = BrokenPipeError("terminal closed")
+    interaction = ConsoleInteraction()
+
+    async def conversation():
+        """Raise the conversation error with terminal output queued for cleanup."""
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                print("Finishing", flush=True)
+                if stage == "body":
+                    raise LookupError("conversation failed")
+                if stage == "render":
+                    await interaction.flush_output_async()
+
+    failure = (
+        (LookupError, "conversation failed")
+        if stage == "body"
+        else (
+            BrokenPipeError,
+            "terminal closed",
+        )
+    )
+    with pytest.raises(failure[0], match=failure[1]) as caught:
+        asyncio.run(conversation())
+
+    expected_notes = (
+        ["Terminal output also failed with BrokenPipeError."] if stage == "body" else []
+    )
+    assert getattr(caught.value, "__notes__", []) == expected_notes
 
 
 def test_replacing_input_history_updates_only_the_primary_prompt_session():
@@ -353,15 +532,14 @@ def test_prompt_displays_large_choice_catalogs_in_columns(capsys):
     assert len(output.splitlines()) < len(choices)
 
 
-@pytest.mark.parametrize("with_choices,proxied", [(False, False), (True, False), (True, True)])
-def test_prompt_displays_its_introduction_before_requesting_input(with_choices, proxied):
+@pytest.mark.parametrize("with_choices", [False, True])
+def test_prompt_displays_its_introduction_before_requesting_input(with_choices):
     """A described prompt publishes literal context and choices before reading an answer."""
     session = Mock()
     session.prompt.return_value = "y" if with_choices else "message"
     output = StringIO()
-    stream = Mock(spec=StdoutProxy, original_stdout=output) if proxied else output
     interaction = ConsoleInteraction(
-        console=Console(file=stream, width=80, force_terminal=False),
+        console=Console(file=output, width=80, force_terminal=False),
         session=session,
         choices_session=session,
     )
@@ -589,7 +767,7 @@ def test_prompt_highlights_exact_indexes_only_in_its_active_editor(custom_bindin
         )
         == "approve"
     )
-    event.remove_handler.assert_called_once_with(event.add_handler.call_args.args[0])
+    assert event.remove_handler.call_args_list == list(reversed(event.add_handler.call_args_list))
     assert session.key_bindings is original_bindings
 
 
@@ -609,7 +787,40 @@ def test_prompt_masks_choice_input_without_showing_its_selection():
     options = session.prompt.call_args.kwargs
     assert options["is_password"] is True
     assert list(options["completer"].get_completions(Document("allow"), CompleteEvent())) == []
-    session.app.before_render.add_handler.assert_not_called()
+    session.app.before_render.add_handler.assert_called_once()
+
+
+def test_prompt_fits_completion_space_to_the_visible_input_rows():
+    """Resize the editor and erase its cancelled frame without changing the saved layout."""
+    session = Mock()
+    session.reserve_space_for_menu = 8
+    session.app.erase_when_done = False
+    session.app.output.get_size.side_effect = [
+        SimpleNamespace(rows=6),
+        SimpleNamespace(rows=1),
+        SimpleNamespace(rows=30),
+    ]
+    observed = []
+
+    def read(*_args, **_kwargs):
+        """Redraw one question at each terminal height."""
+        (layout,) = session.app.before_render.add_handler.call_args.args
+        for future in (
+            None,
+            Mock(cancelled=Mock(return_value=False)),
+            Mock(cancelled=Mock(return_value=True)),
+        ):
+            session.app.future = future
+            layout(session.app)
+            observed.append((session.reserve_space_for_menu, session.app.erase_when_done))
+        return "response"
+
+    session.prompt.side_effect = read
+
+    assert ConsoleInteraction(session=session).prompt("Review\nProceed?") == "response"
+    assert observed == [(5, False), (0, False), (8, True)]
+    assert session.reserve_space_for_menu == 8
+    assert session.app.erase_when_done is False
 
 
 def test_prompt_rejects_an_explicit_index_without_choices():
@@ -1884,6 +2095,25 @@ def test_confirm_async_reprompts_with_rich_validation_after_an_invalid_answer():
     console.print.assert_called_once_with(Confirm.validate_error_message, markup=True)
 
 
+def test_confirm_async_publishes_literal_context_before_opening_the_input():
+    """Confirmation context is visible before a separate, editable question."""
+    events = []
+    session = Mock()
+    interaction = ConsoleInteraction(choices_session=session)
+    interaction.info = Mock(side_effect=lambda message: events.append(message))
+    interaction.flush_output_async = AsyncMock(side_effect=lambda: events.append("render"))
+
+    async def read(message, **_kwargs):
+        """Record the question once its preceding text has been published."""
+        events.append(message)
+        return "no"
+
+    session.prompt_async = AsyncMock(side_effect=read)
+
+    assert not asyncio.run(interaction.confirm_async("Review\x1b context\nProceed?"))
+    assert events == ["Review␛ context", "render", "Proceed? [y/n] (n): "]
+
+
 @pytest.mark.parametrize("error", [KeyboardInterrupt, EOFError])
 def test_confirm_async_declines_when_terminal_input_is_interrupted(error):
     """An interrupted async approval never grants permission, even with a true default."""
@@ -1898,15 +2128,16 @@ def test_confirm_async_declines_when_terminal_input_is_interrupted(error):
     )
 
 
-def test_confirm_async_flushes_typeahead_before_reading_a_fresh_decision(monkeypatch):
-    """Async approval discards pending terminal input before reading the exact new prompt."""
+@pytest.mark.parametrize("terminal", [False, True])
+def test_confirm_async_flushes_typeahead_before_reading_a_fresh_decision(monkeypatch, terminal):
+    """Async approval finishes rendering, discards pending input, then opens the question."""
     events = []
-    stdin = Mock()
-    stdin.isatty.return_value = True
-    stdin.fileno.return_value = 42
-    monkeypatch.setattr(sys, "stdin", stdin)
-    monkeypatch.setattr(termios, "tcflush", lambda fd, queue: events.append(("flush", fd, queue)))
     session = Mock()
+    session.input.fileno.return_value = 42
+    session.input.flush_keys.side_effect = lambda: events.append("parser")
+    monkeypatch.setattr(console_module, "clear_typeahead", lambda _: events.append("typeahead"))
+    monkeypatch.setattr(os, "isatty", lambda fd: terminal and fd == 42)
+    monkeypatch.setattr(termios, "tcflush", lambda fd, queue: events.append(("flush", fd, queue)))
 
     async def read(*_args, **_kwargs):
         """Record the approval read after the terminal queue has been flushed."""
@@ -1914,9 +2145,25 @@ def test_confirm_async_flushes_typeahead_before_reading_a_fresh_decision(monkeyp
         return "yes"
 
     session.prompt_async = AsyncMock(side_effect=read)
+    interaction = ConsoleInteraction(choices_session=session)
+    interaction.flush_output_async = AsyncMock(side_effect=lambda: events.append("render"))
 
-    assert (
-        asyncio.run(ConsoleInteraction(choices_session=session).confirm_async("Continue?")) is True
-    )
-    assert events == [("flush", 42, termios.TCIFLUSH), "read"]
+    assert asyncio.run(interaction.confirm_async("Continue?")) is True
+    tty_flush = [("flush", 42, termios.TCIFLUSH)] if terminal else []
+    boundary = ["typeahead", "parser", *tty_flush]
+    assert events == ["render", *boundary, "read", *boundary]
     session.prompt.assert_not_called()
+
+
+def test_confirm_async_cannot_open_an_editor_when_terminal_input_flush_fails(monkeypatch):
+    """A terminal failure cannot turn previously buffered keys into an approval."""
+    session = Mock()
+    session.input.fileno.return_value = 42
+    session.prompt_async = AsyncMock(return_value="yes")
+    monkeypatch.setattr(os, "isatty", lambda fd: fd == 42)
+    monkeypatch.setattr(termios, "tcflush", Mock(side_effect=termios.error("input flush failed")))
+
+    with pytest.raises(termios.error, match="input flush failed"):
+        asyncio.run(ConsoleInteraction(choices_session=session).confirm_async("Continue?"))
+
+    session.prompt_async.assert_not_awaited()

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from typing import Any, Self, cast
 
 from prompt_toolkit.completion import Completer
@@ -428,6 +428,18 @@ class InteractionOutput(ABC):
 
 class Interaction(InteractionInput, InteractionOutput):
     """Combine synchronous input and output for existing interaction adapters."""
+
+    @asynccontextmanager
+    async def conversation_context_async(self) -> AsyncGenerator[None]:
+        """Own the presentation surface for the lifetime of a conversation.
+
+        Yields:
+            None: Control while the conversation is using the surface.
+        """
+        yield
+
+    async def flush_output_async(self) -> None:
+        """Finish presenting pending output before handing the surface to another operation."""
 
     @property
     def worker_calls_routed(self) -> bool:

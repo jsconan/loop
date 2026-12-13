@@ -58,9 +58,8 @@ from tests.scheduling import deliver_callbacks
 
 
 @pytest.fixture
-def ui(monkeypatch):
+def ui():
     """Provide async input and output doubles."""
-    monkeypatch.setattr(controller_module, "patch_stdout", lambda **_kwargs: nullcontext())
     source = MagicMock(spec=ConsoleInteraction)
     source.response_context.side_effect = nullcontext
     source.terminal_context.side_effect = nullcontext
@@ -5912,8 +5911,9 @@ def test_terminal_entry_failure_restores_chat_input(ui):
     scope.__exit__.assert_not_called()
 
 
-def test_controller_rechecks_terminal_ownership_before_handoff(ui, monkeypatch):
-    """An interruption during durable settlement revokes the waiting terminal handoff."""
+@pytest.mark.parametrize("stage", ["output", "settlement"])
+def test_controller_rechecks_terminal_ownership_before_handoff(ui, stage, monkeypatch):
+    """An interruption during output or durable settlement revokes the waiting handoff."""
     controller = SessionController(ui)
     sessions = SessionManager(session_store=MemorySessionStore())
     controller.bind_session_manager(sessions)
@@ -5924,10 +5924,17 @@ def test_controller_rechecks_terminal_ownership_before_handoff(ui, monkeypatch):
         waiting, release = asyncio.Event(), asyncio.Event()
         settle = sessions.record_interaction_settled_async
 
+        async def flush():
+            """Hold the output barrier in the first review case."""
+            if stage == "output":
+                waiting.set()
+                await release.wait()
+
         async def record(*args):
-            """Hold the handoff while the outcome is recorded."""
-            waiting.set()
-            await release.wait()
+            """Hold durable settlement in the second review case."""
+            if stage == "settlement":
+                waiting.set()
+                await release.wait()
             await settle(*args)
 
         def reserve_terminal():
@@ -5940,6 +5947,7 @@ def test_controller_rechecks_terminal_ownership_before_handoff(ui, monkeypatch):
             with controller.control.execution():
                 await asyncio.to_thread(reserve_terminal)
 
+        ui.flush_output_async.side_effect = flush
         monkeypatch.setattr(sessions, "record_interaction_settled_async", record)
         task = asyncio.create_task(controller.run_async(conversation))
         try:
@@ -5954,7 +5962,8 @@ def test_controller_rechecks_terminal_ownership_before_handoff(ui, monkeypatch):
 
     asyncio.run(scenario())
 
-    ui.terminal_context.assert_called_once_with()
+    ui.flush_output_async.assert_awaited_once_with()
+    assert ui.terminal_context.call_count == (stage == "settlement")
     granted.assert_not_called()
 
 

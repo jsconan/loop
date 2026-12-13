@@ -21,7 +21,6 @@ from prompt_toolkit.completion import (
     Completion,
 )
 from prompt_toolkit.document import Document
-from prompt_toolkit.patch_stdout import patch_stdout
 
 from ..commands import CommandManager
 from ..completion import CompletionManager, CompletionValue
@@ -1215,25 +1214,23 @@ class SessionController:
         telemetry_activity("conversation.started", component=_STATUS_COMPONENT)
         primary = None
         try:
-            with (
-                patch_stdout(raw=True),
-                ThreadPoolExecutor(
-                    max_workers=1,
-                    thread_name_prefix="loop-conversation",
-                ) as executor,
-            ):
-                worker = self._loop.run_in_executor(
-                    executor,
-                    copy_context().run,
-                    self._execute,
-                    conversation,
-                )
-                try:
-                    await self._drive_async(worker, route_idle_commands=route_idle_commands)
-                except BaseException as error:
-                    primary = error
-                    await self._settle_after_failure_async(worker, error)
-                    raise
+            with ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="loop-conversation",
+            ) as executor:
+                async with self._source.conversation_context_async():
+                    worker = self._loop.run_in_executor(
+                        executor,
+                        copy_context().run,
+                        self._execute,
+                        conversation,
+                    )
+                    try:
+                        await self._drive_async(worker, route_idle_commands=route_idle_commands)
+                    except BaseException as error:
+                        primary = error
+                        await self._settle_after_failure_async(worker, error)
+                        raise
         finally:
             self._interaction.bind(None)
             self._loop = None
@@ -1286,7 +1283,7 @@ class SessionController:
         telemetry_activity("conversation.started", component=_STATUS_COMPONENT)
         primary = None
         try:
-            with patch_stdout(raw=True):
+            async with self._source.conversation_context_async():
                 worker = asyncio.create_task(self._execute_async(conversation))
                 try:
                     await self._drive_async(worker, route_idle_commands=route_idle_commands)
@@ -2181,6 +2178,9 @@ class SessionController:
             if self._interaction_revoked(request):
                 return False, None
             if request.kind == EVENT_TERMINAL:
+                await self._source.flush_output_async()
+                if self._interaction_revoked(request):
+                    return False, None
                 result = request.function(*request.args, **request.kwargs)
             else:
 

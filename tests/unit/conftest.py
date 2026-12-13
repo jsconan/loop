@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.input import DummyInput
 
 import loop.utils.asyncio as asyncio_utils
 from loop.permissions import PermissionPreset
@@ -304,10 +305,13 @@ def isolated_prompt_sessions(unit_patch):
         """Fail unconfigured input immediately instead of touching the host terminal."""
         buffer = Buffer(history=kwargs.get("history"))
         return SimpleNamespace(
+            app=Mock(),
             default_buffer=buffer,
             history=buffer.history,
+            input=DummyInput(),
             prompt=Mock(side_effect=forbidden_resource),
             prompt_async=AsyncMock(side_effect=forbidden_resource),
+            reserve_space_for_menu=kwargs.get("reserve_space_for_menu", 8),
         )
 
     unit_patch.setattr("loop.interaction.console.PromptSession", create_session)

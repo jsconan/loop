@@ -315,11 +315,10 @@ def test_idle_export_confirmation_excludes_concurrent_recovery(tmp_path, mode, o
     destination.write_text("original export")
     source = r"""
 import asyncio,json,logging,shlex,sys
-from contextlib import nullcontext
 from logging.handlers import BufferingHandler
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock,patch
+from unittest.mock import MagicMock
 from loop import (ConsoleInteraction,Loop,PermissionManager,SessionController,SessionManager,
                   SQLiteSessionStore,ToolRegistry)
 from loop.session import LocalSessionNameGenerator
@@ -371,12 +370,11 @@ controller.bind_session_manager(manager)
 controller.bind_command_manager(loop.command_manager)
 inputs.put_nowait("/session export "+shlex.quote(sys.argv[2]))
 try:
-    with patch("loop.conversation.controller.patch_stdout",lambda **kwargs:nullcontext()):
-        if sys.argv[3]=="sync":
-            controller.run(lambda receive:loop.run(input_source=receive),route_idle_commands=True)
-        else:
-            asyncio.run(controller.run_async(
-                lambda receive:loop.run_async(input_source=receive),route_idle_commands=True))
+    if sys.argv[3]=="sync":
+        controller.run(lambda receive:loop.run(input_source=receive),route_idle_commands=True)
+    else:
+        asyncio.run(controller.run_async(
+            lambda receive:loop.run_async(input_source=receive),route_idle_commands=True))
     if sys.argv[4]=="registration-stop":
         assert ui.confirm_async.await_count==0
 except OSError as error:
@@ -474,8 +472,7 @@ def test_requester_cancellation_retains_ownership_through_revocation(
     database = tmp_path / "sessions.db"
     source = """
 import asyncio,json,sys
-from contextlib import nullcontext
-from unittest.mock import MagicMock,patch
+from unittest.mock import MagicMock
 from loop import ConsoleInteraction,SessionController,SessionManager,SQLiteSessionStore
 async def main():
     ui=MagicMock(spec=ConsoleInteraction)
@@ -509,14 +506,13 @@ async def main():
         await settle(*args,**kwargs)
     ui.confirm_async.side_effect=confirm
     manager.record_interaction_settled_async=settle_after_gate
-    with patch("loop.conversation.controller.patch_stdout",lambda **kwargs:nullcontext()):
-        task=asyncio.create_task(controller.run_async(conversation))
-        await ready.wait()
-        print(json.dumps({"id":manager.session.id}),flush=True)
-        await asyncio.to_thread(sys.stdin.readline)
-        owners[0].cancel()
-        await owners[0]
-        await task
+    task=asyncio.create_task(controller.run_async(conversation))
+    await ready.wait()
+    print(json.dumps({"id":manager.session.id}),flush=True)
+    await asyncio.to_thread(sys.stdin.readline)
+    owners[0].cancel()
+    await owners[0]
+    await task
     assert manager.session.pending_interactions==()
     assert manager.session.events[-1].outcome=="revoked"
     print("done",flush=True)

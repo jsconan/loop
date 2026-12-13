@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 import termios
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import (
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+    redirect_stderr,
+    redirect_stdout,
+)
+from contextvars import Context, copy_context
 from dataclasses import dataclass
 from itertools import islice
 from pprint import pformat
-from typing import Any, Literal
+from typing import Any, Literal, TextIO, cast
 
 from markdown_it import MarkdownIt
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, get_app_session, in_terminal
 from prompt_toolkit.buffer import Buffer, CompletionState
 from prompt_toolkit.completion import (
     CompleteEvent,
@@ -27,9 +35,10 @@ from prompt_toolkit.completion import (
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.history import DummyHistory, History, InMemoryHistory
+from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bindings
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.patch_stdout import StdoutProxy
+from prompt_toolkit.output import Output
 from rich.columns import Columns
 from rich.console import Console
 from rich.constrain import Constrain
@@ -51,7 +60,13 @@ from ..models import (
     ToolResultPresentation,
     ToolResultPresentationSpec,
 )
-from ..utils import ChoiceItem, choice_items, format_tool_call_arguments, render_terminal_text
+from ..utils import (
+    ChoiceItem,
+    choice_items,
+    format_tool_call_arguments,
+    render_terminal_text,
+    settle_future_async,
+)
 from .interaction import AsyncInteractionInput, EditDraft, Interaction
 from .models import ListMarker
 from .response import format_run_metrics
@@ -103,6 +118,100 @@ class MarkdownStream:
         return sum(len(line) for line in lines[:final_start])
 
 
+class _TerminalOutput:
+    """Publish stdout and stderr in order on the loop that owns the terminal editor."""
+
+    _loop: asyncio.AbstractEventLoop
+    _context: Context
+    _output: Output
+    _line: list[str]
+    _pending: list[str]
+    _render: asyncio.Task[None] | None
+    _render_allowed: asyncio.Event
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._context = copy_context()
+        self._output = get_app_session().output
+        self._line = []
+        self._pending = []
+        self._render = None
+        self._render_allowed = asyncio.Event()
+        self._render_allowed.set()
+
+    def write(self, text: str) -> int:
+        """Schedule terminal text from the UI or a synchronous worker."""
+        self._loop.call_soon_threadsafe(self._buffer_write, text, context=self._context)
+        return len(text)
+
+    def flush(self) -> None:
+        """Queue any partial line for rendering on the terminal loop."""
+        self._loop.call_soon_threadsafe(self._queue_line, context=self._context)
+
+    @property
+    def encoding(self) -> str:
+        """Report the terminal stream encoding."""
+        return self._output.encoding()
+
+    @property
+    def errors(self) -> str:
+        """Report the stream's strict encoding policy."""
+        return "strict"
+
+    def fileno(self) -> int:
+        """Return the terminal stream descriptor."""
+        return self._output.fileno()
+
+    def isatty(self) -> bool:
+        """Report whether the active output stream is a terminal."""
+        return self._output.stdout is not None and self._output.stdout.isatty()
+
+    @contextmanager
+    def defer_rendering(self) -> Generator[None]:
+        """Keep queued output off the terminal while the editor needs echo disabled."""
+        self._render_allowed.clear()
+        try:
+            yield
+        finally:
+            self._render_allowed.set()
+
+    def _buffer_write(self, text: str) -> None:
+        """Keep partial writes together until a newline or flush can publish them."""
+        complete, newline, partial = text.rpartition("\n")
+        if newline:
+            self._line.append(complete + newline)
+            self._queue_line()
+        self._line.append(partial)
+
+    def _queue_line(self) -> None:
+        """Batch displayable output until the terminal is available."""
+        text = "".join(self._line)
+        self._line.clear()
+        if text:
+            self._pending.append(text)
+            if self._render is None:
+                self._render = self._loop.create_task(self._render_pending_async())
+
+    async def _render_pending_async(self) -> None:
+        """Publish a batch above any active editor and let it redraw."""
+        await self._render_allowed.wait()
+        async with in_terminal():
+            self._output.enable_autowrap()
+            self._output.write_raw("".join(self._pending))
+            self._pending.clear()
+            self._output.flush()
+        self._render = None
+
+    async def drain_async(self) -> None:
+        """Wait for the render including all writes scheduled before this boundary."""
+        self.flush()
+        scheduled = self._loop.create_future()
+        self._loop.call_soon(scheduled.set_result, None)
+        await asyncio.shield(scheduled)
+        if self._render is not None:
+            await asyncio.shield(self._render)
+
+
 @dataclass(frozen=True)
 class ConsolePrompt:
     """Keep validated prompt state shared by synchronous and asynchronous readers."""
@@ -113,6 +222,7 @@ class ConsolePrompt:
     choices: tuple[ChoiceItem, ...] | None
     exit_commands: tuple[str, ...]
     is_user_command: Callable[[str], bool] | None
+    scoped: bool
 
     def is_command(self, text: str) -> bool:
         """Match a submission against editor exits and conversation command syntax.
@@ -381,6 +491,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
     _stream: MarkdownStream | None
     _plain_stream_has_output: bool
     _prompt_intro: str | None
+    _terminal_output: _TerminalOutput | None
 
     def __init__(
         self,
@@ -402,6 +513,51 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         self._stream = None
         self._plain_stream_has_output = False
         self._prompt_intro = None
+        self._terminal_output = None
+
+    @asynccontextmanager
+    async def conversation_context_async(self) -> AsyncGenerator[None]:
+        """Route process output through the terminal editor's event loop.
+
+        Yields:
+            None: Control while the conversation owns the terminal.
+        """
+        output = _TerminalOutput()
+        stream = cast(TextIO, output)
+        self._terminal_output = output
+        primary: BaseException | None = None
+        try:
+            with redirect_stdout(stream), redirect_stderr(stream):
+                yield
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            drain = asyncio.create_task(output.drain_async())
+            try:
+                await asyncio.wait((drain,))
+            except asyncio.CancelledError as cancellation:
+                await settle_future_async(drain)
+                if primary is None:
+                    primary = cancellation
+                    raise
+            finally:
+                try:
+                    drain.result()
+                except (Exception, asyncio.CancelledError) as error:
+                    if primary is None:
+                        raise
+                    if error is not primary:
+                        primary.add_note(
+                            f"Terminal output also failed with {type(error).__name__}.",
+                        )
+                finally:
+                    self._terminal_output = None
+
+    async def flush_output_async(self) -> None:
+        """Wait until earlier conversation output is visible at the terminal."""
+        if self._terminal_output is not None:
+            await self._terminal_output.drain_async()
 
     def replace_input_history(
         self,
@@ -570,6 +726,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         Raises:
             ValueError: If ``choices`` or ``index`` are invalid, or choices are used with a custom
                 ``completer``.
+            termios.error: If the terminal input boundary cannot be cleared for isolated input.
         """
         prompt = self._prepare_prompt(
             message,
@@ -614,7 +771,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
 
         Preserve synchronous prompt choices, completion, defaults, and exit behavior.
         Task cancellation propagates to the caller. Terminal interruption returns ``False``
-        during ordinary input and an empty string during an edit.
+        during ordinary input and an empty string during an edit. Background output waits
+        until the masked editor closes.
 
         Args:
             message (str | None): Prompt message displayed before reading input.
@@ -645,6 +803,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             ValueError: If ``choices`` or ``index`` are invalid, or choices are used with a custom
                 ``completer``.
             asyncio.CancelledError: If the input task is cancelled.
+            termios.error: If the terminal input boundary cannot be cleared for isolated input.
         """
         edit = initial if isinstance(initial, EditDraft) else None
         if edit is not None:
@@ -662,8 +821,15 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             self.info(f"\nOnly one choice available: {choice.name}")
             approved = await self.confirm_async(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
+        modal = message is not None or choices is not None or secret or prompt.scoped
+        output = self._terminal_output
         while True:
-            with self._prompt_editor(prompt, secret=secret, initial=initial):
+            if modal:
+                await self.flush_output_async()
+            with (
+                output.defer_rendering() if secret and output is not None else nullcontext(),
+                self._prompt_editor(prompt, secret=secret, initial=initial),
+            ):
                 try:
                     text = await prompt.session.prompt_async(
                         prompt.message,
@@ -709,7 +875,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             if completer is not None:
                 raise ValueError("choices cannot be combined with a custom completer.")
         intro = self._prompt_intro
-        with self._console.capture() if intro is not None else nullcontext() as header:
+        with self._console:
             if intro is not None:
                 self.info(render_terminal_text(intro))
             if normalized_choices is not None and len(normalized_choices) > 1:
@@ -724,14 +890,6 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 else:
                     self.columns(displayed_choices)
                 completer = DummyCompleter() if secret else _ChoiceCompleter(normalized_choices)
-        if header is not None:
-            # The input owner has suspended chat. Publish the entire prelude synchronously
-            # before starting the choice editor, including in a short terminal pane.
-            output = self._console.file
-            if isinstance(output, StdoutProxy) and output.original_stdout is not None:
-                output = output.original_stdout
-            output.write(header.get())
-            output.flush()
         conversation_prompt = message is None and normalized_choices is None
         if message is None:
             message = "\nYou:"
@@ -745,6 +903,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             choices=normalized_choices,
             exit_commands=exits,
             is_user_command=self._is_user_command if conversation_prompt else None,
+            scoped=intro is not None,
         )
 
     def _prompt_value(
@@ -782,7 +941,32 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
 
     @staticmethod
     @contextmanager
+    def _editor_layout(session: PromptSession[str], message: str) -> Generator[None]:
+        """Fit the completion menu and erase the editor when input is cancelled."""
+        app = session.app
+        reserved = session.reserve_space_for_menu
+        prefix_rows = message.count("\n")
+        erase_when_done = app.erase_when_done
+
+        def layout(app: Application[str]) -> None:
+            """Leave room for the prompt and discard a cancelled final frame."""
+            available = max(0, app.output.get_size().rows - prefix_rows)
+            session.reserve_space_for_menu = min(reserved, available)
+            if app.future is not None and app.future.cancelled():
+                app.erase_when_done = True
+
+        app.before_render.add_handler(layout)
+        try:
+            yield
+        finally:
+            app.before_render.remove_handler(layout)
+            app.erase_when_done = erase_when_done
+            session.reserve_space_for_menu = reserved
+
+    @classmethod
+    @contextmanager
     def _prompt_editor(
+        cls,
         prompt: ConsolePrompt,
         *,
         secret: bool,
@@ -792,23 +976,27 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         session = prompt.session
         buffer = session.default_buffer
         history = buffer.history
-        if not secret:
-            if isinstance(history, _ConversationHistory):
-                history.start_prompt(initial, prompt.is_command)
-            if isinstance(prompt.completer, _ChoiceCompleter):
-                with prompt.completer.highlight_indexes(session):
+        with (
+            cls._editor_layout(session, prompt.message),
+            cls._isolated_editor_input(session) if secret or prompt.scoped else nullcontext(),
+        ):
+            if not secret:
+                if isinstance(history, _ConversationHistory):
+                    history.start_prompt(initial, prompt.is_command)
+                if isinstance(prompt.completer, _ChoiceCompleter):
+                    with prompt.completer.highlight_indexes(session):
+                        yield
+                else:
                     yield
-            else:
-                yield
-            return
+                return
 
-        session_history = session.history
-        session.history = buffer.history = DummyHistory()
-        try:
-            yield
-        finally:
-            session.history, buffer.history = session_history, history
-            buffer.reset()
+            session_history = session.history
+            session.history = buffer.history = DummyHistory()
+            try:
+                yield
+            finally:
+                session.history, buffer.history = session_history, history
+                buffer.reset()
 
     def user(self, message: str) -> None:
         """Write a completed user message to the terminal.
@@ -1262,9 +1450,9 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
     async def confirm_async(self, message: str, *, default: bool = False) -> bool:
         """Request an explicit yes-or-no answer without blocking the event loop.
 
-        Use Rich's confirmation prompt rendering with the asynchronous editor and response
-        completion. Discard pending terminal input before asking, as synchronous confirmation
-        does. Empty input uses the stated default; interruption or end-of-file declines.
+        Write any leading context above a single editable question. Clear buffered terminal
+        input at the editor boundary. Empty input uses the stated default. Terminal interruption
+        or end-of-file declines.
 
         Args:
             message (str): Confirmation question to display.
@@ -1275,19 +1463,29 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
 
         Raises:
             asyncio.CancelledError: If the input task is cancelled.
+            termios.error: If the terminal input boundary cannot be cleared.
         """
-        self._discard_pending_terminal_input()
+        session = self._choices_session
         confirmation = Confirm(message, console=self._console)
-        prompt = confirmation.make_prompt(default).plain
+        context, separator, prompt = render_terminal_text(
+            confirmation.make_prompt(default).plain,
+        ).rpartition("\n")
+        if separator:
+            self.info(context)
+        await self.flush_output_async()
         completer = WordCompleter(("yes", "no"), ignore_case=True)
         while True:
             try:
-                answer = await self._choices_session.prompt_async(
-                    prompt,
-                    completer=completer,
-                    complete_in_thread=True,
-                    default="",
-                )
+                with (
+                    self._editor_layout(session, prompt),
+                    self._isolated_editor_input(session),
+                ):
+                    answer = await session.prompt_async(
+                        prompt,
+                        completer=completer,
+                        complete_in_thread=True,
+                        default="",
+                    )
             except KeyboardInterrupt, EOFError:
                 return False
             normalized_answer = answer.strip().casefold()
@@ -1298,6 +1496,31 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             if normalized_answer in ("n", "no"):
                 return False
             self._console.print(Confirm.validate_error_message, markup=True)
+            await self.flush_output_async()
+
+    @classmethod
+    @contextmanager
+    def _isolated_editor_input(cls, session: PromptSession[str]) -> Generator[None]:
+        """Prevent a scoped or masked input from sharing keys with an adjacent editor."""
+        cls._discard_editor_typeahead(session)
+        try:
+            yield
+        finally:
+            cls._discard_editor_typeahead(session)
+
+    @staticmethod
+    def _discard_editor_typeahead(session: PromptSession[str]) -> None:
+        """Clear the editor's buffered keys and any unread input on its terminal."""
+        editor_input = session.input
+        clear_typeahead(editor_input)
+        editor_input.flush_keys()
+        try:
+            descriptor = editor_input.fileno()
+            terminal = os.isatty(descriptor)
+        except NotImplementedError, OSError, TypeError, ValueError:
+            return
+        if terminal:
+            termios.tcflush(descriptor, termios.TCIFLUSH)
 
     @staticmethod
     def _discard_pending_terminal_input() -> None:

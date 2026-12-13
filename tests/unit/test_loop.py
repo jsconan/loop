@@ -1161,11 +1161,10 @@ def test_controller_restores_history_once_with_wrapped_interaction(
         await loop.run_async(input_source=lambda completer: receive(completer))
 
     interaction.prompt_async.side_effect = prompt
-    with patch("loop.conversation.controller.patch_stdout", lambda **_kwargs: nullcontext()):
-        if asynchronous:
-            asyncio.run(controller.run_async(run_async))
-        else:
-            controller.run(run)
+    if asynchronous:
+        asyncio.run(controller.run_async(run_async))
+    else:
+        controller.run(run)
 
     interaction.prompt_async.assert_awaited_once()
 
@@ -2553,11 +2552,10 @@ def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
 
     loop.agent_runner.run = stop_run
     loop.agent_runner.run_async = stop_run_async
-    with patch("loop.conversation.controller.patch_stdout", lambda **kwargs: nullcontext()):
-        if synchronous:
-            controller.run(conversation, route_idle_commands=True)
-        else:
-            asyncio.run(controller.run_async(conversation_async, route_idle_commands=True))
+    if synchronous:
+        controller.run(conversation, route_idle_commands=True)
+    else:
+        asyncio.run(controller.run_async(conversation_async, route_idle_commands=True))
 
     assert recovery_inputs == ["first"]
     saved = store.load(session_id)
@@ -4711,12 +4709,8 @@ def test_query_rejects_missing_model_selection(tmp_path):
     backend.get_response.assert_not_called()
 
 
-def test_mailbox_rejects_session_change_and_preserves_conversation_order(tmp_path, monkeypatch):
+def test_mailbox_rejects_session_change_and_preserves_conversation_order(tmp_path):
     """A session replacement is rejected during a run while queued input stays ordered."""
-    monkeypatch.setattr(
-        "loop.conversation.controller.patch_stdout",
-        lambda **_kwargs: nullcontext(),
-    )
     source = MagicMock(spec=ConsoleInteraction)
     source.response_context.side_effect = nullcontext
     controller = SessionController(source)
@@ -4840,14 +4834,9 @@ def test_mailbox_rejects_session_change_and_preserves_conversation_order(tmp_pat
 @pytest.mark.parametrize("correction", [None, "/new", "use @context.txt"])
 def test_mailbox_steers_or_interrupts_active_generation_without_losing_queued_messages(
     tmp_path,
-    monkeypatch,
     correction,
 ):
     """Controls discard unfinished generation, validate corrections, and preserve queued history."""
-    monkeypatch.setattr(
-        "loop.conversation.controller.patch_stdout",
-        lambda **_kwargs: nullcontext(),
-    )
     (tmp_path / "context.txt").write_text("verified attachment", encoding="utf-8")
     source = MagicMock(spec=ConsoleInteraction)
     source.response_context.side_effect = nullcontext
