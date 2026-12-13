@@ -2910,6 +2910,8 @@ def test_indirect_executable_alias_respects_approved_scope_and_path_order(
         "nested",
         "launcher-nested",
         "launcher-duplicate",
+        "launcher-pass-through",
+        "launcher-discard",
         "launcher-interpreter-argument",
         "launcher-interpreter-denied",
         "launcher-interpreter-only",
@@ -2981,9 +2983,19 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
             if case.startswith("launcher")
             else "./task"
         )
+    backend = Mock(system_read_roots=())
     if case.startswith("launcher"):
         launcher = workspace / "launcher"
-        launcher.write_text("launcher", encoding="utf-8")
+        if case in {"launcher-pass-through", "launcher-discard"}:
+            backend.system_read_roots = (Path("/bin"), Path("/usr/bin"))
+            suffix = ' "$@"' if case == "launcher-pass-through" else ""
+            launcher.write_text(f"#!/bin/sh\nexec ./consumer{suffix}\n")
+            consumer = workspace / "consumer"
+            consumer.write_text('#!/bin/sh\n[ "$#" -eq 0 ] || "$1"\n')
+            consumer.chmod(0o755)
+            command += " input"
+        else:
+            launcher.write_text("launcher", encoding="utf-8")
         launcher.chmod(0o755)
     line = f"#! \t{interpreter} --fixture-option".encode()
     if case.startswith("nested") or case in {"launcher-nested", "launcher-duplicate"}:
@@ -3076,8 +3088,6 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
         monkeypatch.setattr(execution_facade, "open_selected_file", open_file)
         monkeypatch.setattr(execution_facade.os, "fstat", changed_fstat)
     monkeypatch.setenv("PATH", str(empty_path))
-    backend = Mock()
-    backend.system_read_roots = ()
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     interaction = Mock()
     interaction.prompt.return_value = "deny" if case == "nested-extra-denied" else "approve"
@@ -3148,6 +3158,7 @@ def test_workspace_script_interpreter_discovery_respects_existing_scope(
             "nested",
             "launcher-nested",
             "launcher-duplicate",
+            "launcher-pass-through",
             "launcher-interpreter-argument",
             "nested-extra-approved",
         }
@@ -3234,6 +3245,7 @@ def test_nested_forwarders_discover_only_literal_selected_targets(
     ("body", "argument", "expected"),
     [
         ('exec "$1"', "./task", True),
+        ('exec "$1"', './task "$OPTION"', True),
         ('exec "$@"', "./task", True),
         ('exec "./$1"', "task", True),
         ('exec  "$1"', "./task", True),
@@ -3278,7 +3290,6 @@ def test_nested_forwarders_discover_only_literal_selected_targets(
         ("oversized", "./task", False),
         ("changed", "./task", False),
         ("forward-with-extra", "./task", True),
-        ("legacy", "./task", True),
         ("env-shell", "./task", True),
         ("env-split-shell", "./task", True),
         ("env-safe-shell-options", "./task", True),
@@ -3383,7 +3394,6 @@ def test_forwarded_workspace_script_requests_identified_runtime_scope(
         in {
             "forward-with-extra",
             "changed",
-            "legacy",
             "path-forward",
             "path-earlier",
             "forwarded-path-override",
@@ -3483,13 +3493,6 @@ def test_forwarded_workspace_script_requests_identified_runtime_scope(
         operations=(operation,),
         permission_manager=automatic_process_policy(workspace),
     )
-    if body == "legacy":
-        analysis = replace(
-            context.permission_manager.analyze_command(command),
-            first_executable_arguments=(),
-        )
-        monkeypatch.setattr(PermissionManager, "analyze_command", lambda _self, _source: analysis)
-
     result = CommandExecutionService(backend, Mock()).run_command(context, command)
 
     assert result["boundary"] == "sandbox"
@@ -4671,6 +4674,8 @@ def test_workspace_env_shebang_uses_only_unambiguous_inherited_selection(
         "changed",
         "argument",
         "multiple",
+        "forwarded-operand",
+        "forwarded-discarded",
         "first-chain",
         "first-wrapper-chain",
         "first-assignment-chain",
@@ -4752,6 +4757,7 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
     executable.chmod(0o755)
     alias = workspace / "selected" if case == "workspace-link" else links / "selected"
     alias.symlink_to(installation, target_is_directory=True)
+    expected_aliases = () if case in {"workspace-link", "file-link"} else (alias,)
     interpreter = tools / "engine"
     if case == "multiple-links":
         (installation / "current").symlink_to(engine_directory, target_is_directory=True)
@@ -4921,6 +4927,23 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
     )
     backend = Mock()
     backend.system_read_roots = (installation,) if case == "system" else ()
+    if case.startswith("forwarded-"):
+        programs = workspace / "bin"
+        programs.mkdir()
+        other = links / "other"
+        other.symlink_to(installation, target_is_directory=True)
+        # A local namesake can also be a script operand of the selected program.
+        for directory, link in ((programs, alias), (workspace, other)):
+            task = directory / "task"
+            task.write_text(f"#!{link / executable.name}\n")
+            task.chmod(0o755)
+        monkeypatch.setenv("PATH", str(programs))
+        backend.system_read_roots = (Path("/bin"), Path("/usr/bin"))
+        launcher.write_text('#!/bin/sh\nexec "$1"\n')
+        command = "./launcher task task input"
+        if case == "forwarded-operand":
+            launcher.write_text('#!/bin/sh\nexec "$@"\n')
+            expected_aliases = (alias, other)
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     if case == "runtime-overlap":
         runtime = installation / "other-runtime"
@@ -5066,7 +5089,7 @@ def test_direct_workspace_script_requests_identified_runtime_scope(
             if case in {"extra-requested", "extra-broad-context"}
             else (installation,)
         )
-        assert request.read_aliases == (() if case in {"workspace-link", "file-link"} else (alias,))
+        assert request.read_aliases == expected_aliases
         interaction.prompt.assert_called_once()
         scope = json.loads(
             interaction.info.call_args.args[0].split("\nScope: ", 1)[1].split("\n", 1)[0],

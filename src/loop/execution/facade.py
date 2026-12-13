@@ -234,12 +234,13 @@ class WorkspaceScriptInterpreters(NamedTuple):
 
     Args:
         interpreters (tuple[str, ...]): Selected interpreter spellings.
-        followed_argument (bool): Whether shell forwarding followed a literal first argument.
+        handled_arguments (frozenset[str]): Names used only as programs or discarded by
+            a literal launcher, excluded from local script hints.
         workspace_links (tuple[WorkspaceExecutableLink, ...]): Bound selected links.
     """
 
     interpreters: tuple[str, ...]
-    followed_argument: bool
+    handled_arguments: frozenset[str]
     workspace_links: tuple[WorkspaceExecutableLink, ...]
 
 
@@ -571,7 +572,7 @@ def _workspace_script_interpreters(
     interpreters = []
     eligible = set()
     workspace_links = []
-    followed_argument = False
+    handled_arguments = set()
     pending = deque(
         (name, first_arguments if index == 0 else ())
         for index, name in enumerate(dict.fromkeys(names[: constants.MAX_COMMAND_PATH_COUNT]))
@@ -679,6 +680,9 @@ def _workspace_script_interpreters(
                             forwarded = argument
                             if body in {b'exec "$@"', b'exec "${@}"'}:
                                 forwarded_arguments = arguments[1:]
+                            # The same word can still name a script passed to that program.
+                            if argument not in forwarded_arguments:
+                                handled_arguments.add(argument)
                         elif (
                             argument
                             and not argument.startswith("-")
@@ -689,22 +693,22 @@ def _workspace_script_interpreters(
                             }
                         ):
                             forwarded = f"./{argument}"
+                            handled_arguments.add(argument)
                         else:
                             literal = _LITERAL_FORWARDING_EXEC.fullmatch(body)
                             if literal:
                                 words = shlex.split(os.fsdecode(literal.group(1)))
                                 if words[0] and not words[0].startswith("-"):
                                     forwarded = words[0]
-                                    forwarded_arguments = (
-                                        (*words[1:], *arguments)
-                                        if literal.group(2)
-                                        else tuple(words[1:])
-                                    )
+                                    if literal.group(2):
+                                        forwarded_arguments = (*words[1:], *arguments)
+                                    else:
+                                        forwarded_arguments = tuple(words[1:])
+                                        handled_arguments.update(arguments)
             finally:
                 os.close(descriptor)
             if forwarded is not None and ("/" in forwarded or allow_path_lookup):
                 pending.append((forwarded, forwarded_arguments))
-                followed_argument = True
             if not content.startswith(b"#!"):
                 continue
             if not separator and len(content) == _MAX_INTERPRETER_LINE_BYTES:
@@ -724,7 +728,7 @@ def _workspace_script_interpreters(
             continue
     return WorkspaceScriptInterpreters(
         tuple(name for name in dict.fromkeys(interpreters) if name in eligible),
-        followed_argument,
+        frozenset(handled_arguments),
         tuple(workspace_links),
     )
 
@@ -3307,15 +3311,10 @@ class CommandExecutionService:
                     workspace,
                     may_read=may_read_project,
                     allow_path_lookup=discovery_analysis.first_path_inherited,
-                    first_arguments=discovery_analysis.first_executable_arguments
-                    or (
-                        (discovery_analysis.first_executable_argument,)
-                        if discovery_analysis.first_executable_argument is not None
-                        else ()
-                    ),
+                    first_arguments=discovery_analysis.first_executable_arguments,
                 )
                 if direct_names
-                else WorkspaceScriptInterpreters((), False, ())
+                else WorkspaceScriptInterpreters((), frozenset(), ())
             )
             recipe_names = tuple(
                 dict.fromkeys(
@@ -3341,7 +3340,7 @@ class CommandExecutionService:
                             (*script_discovery.interpreters, *recipe_script.interpreters),
                         ),
                     ),
-                    script_discovery.followed_argument,
+                    script_discovery.handled_arguments,
                     tuple(
                         dict.fromkeys(
                             (*script_discovery.workspace_links, *recipe_script.workspace_links),
@@ -3412,26 +3411,27 @@ class CommandExecutionService:
                     for runtime in runtime_reads
                 )
             )
-            if not alias_roots:
-                script_interpreters = ()
-            elif len(analysis.executables) == 1 and (
-                not analysis.path_arguments
-                or script_discovery.followed_argument
-                and analysis.path_arguments == (analysis.first_executable_argument,)
-            ):
-                script_interpreters = script_discovery.interpreters
-            else:
-                script_interpreters = _workspace_script_interpreters(
+            # Keep the selected interpreter chain. A forwarded name alone does not
+            # identify a same-named script in the current directory.
+            script_interpreters = script_discovery.interpreters
+            hints = discovery_analysis
+            handled = script_discovery.handled_arguments & hints.first_only_path_arguments
+            path_arguments = tuple(word for word in hints.path_arguments if word not in handled)
+            if alias_roots and (len(discovery_analysis.executables) > 1 or path_arguments):
+                extra_scripts = _workspace_script_interpreters(
                     (
-                        *analysis.executables,
-                        *(word if "/" in word else f"./{word}" for word in analysis.path_arguments),
+                        *discovery_analysis.executables,
+                        *(word if "/" in word else f"./{word}" for word in path_arguments),
                     ),
                     path_value,
                     command_cwd,
                     workspace,
                     may_read=may_read_project,
-                    allow_path_lookup=analysis.first_path_inherited,
-                ).interpreters
+                    allow_path_lookup=discovery_analysis.first_path_inherited,
+                )
+                script_interpreters = tuple(
+                    dict.fromkeys((*script_interpreters, *extra_scripts.interpreters)),
+                )
             selected_alias_names = (
                 *workspace_link_names,
                 *eligible_executables,

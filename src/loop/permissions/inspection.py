@@ -187,12 +187,12 @@ class CommandAnalysis:
         path_arguments (tuple[str, ...]): Bounded literal path and name hints, not authority.
         first_executable_literal (bool): Whether the first parsed executable is a literal word.
         first_executable_initial (bool): Whether it is in the initial simple command.
-        first_executable_argument (str | None): Literal first argument, or None when unknown.
         first_path_inherited (bool): Whether supported prefixes preserve inherited PATH lookup.
         inherited_path_executables (tuple[tuple[str, bool], ...]): Literal executables with known
             inherited PATH, paired with whether their working directory is unchanged.
         first_executable_arguments (tuple[str, ...]): Literal argument prefix before any
             expansion, bounded independently of later shell commands.
+        first_only_path_arguments (frozenset[str]): Path hints occurring only in that prefix.
         literal_invocations (tuple[tuple[str, tuple[str, ...]], ...]): Bounded top-level
             executable and argument prefixes with known inherited PATH and working directory.
         has_pipeline (bool): Whether a simple top-level shell command list contains a pipeline.
@@ -204,10 +204,10 @@ class CommandAnalysis:
     path_arguments: tuple[str, ...] = ()
     first_executable_literal: bool = False
     first_executable_initial: bool = False
-    first_executable_argument: str | None = None
     first_path_inherited: bool = False
     inherited_path_executables: tuple[tuple[str, bool], ...] = ()
     first_executable_arguments: tuple[str, ...] = ()
+    first_only_path_arguments: frozenset[str] = frozenset()
     literal_invocations: tuple[tuple[str, tuple[str, ...]], ...] = ()
     has_pipeline: bool = False
 
@@ -237,10 +237,10 @@ class CommandScanResult(NamedTuple):
         findings (list[CommandFinding | None]): Matcher-aligned provisional findings.
         git_read (bool): Whether this level may read Git metadata.
         executables (list[str]): Candidate executable spellings.
-        path_arguments (list[str]): Literal path hints without authority.
+        path_arguments (dict[str, bool]): Path hints and whether they occur only in the
+            first executable's literal argument prefix.
         first_literal (bool): Whether the first executable is literal.
         first_initial (bool): Whether it belongs to the initial simple command.
-        first_argument (str | None): First literal argument, when known.
         first_path_inherited (bool): Whether the first command retains inherited PATH lookup.
         inherited_executables (list[tuple[str, bool]]): Literal inherited-PATH candidates and
             whether their working directory is unchanged.
@@ -252,10 +252,9 @@ class CommandScanResult(NamedTuple):
     findings: list[CommandFinding | None]
     git_read: bool
     executables: list[str]
-    path_arguments: list[str]
+    path_arguments: dict[str, bool]
     first_literal: bool
     first_initial: bool
-    first_argument: str | None
     first_path_inherited: bool
     inherited_executables: list[tuple[str, bool]]
     first_arguments: list[str]
@@ -623,19 +622,18 @@ class CommandInspection:
             CommandAnalysis: Bounded advisory classification; absence never proves safety.
         """
         scan = self._scan(source, temporary_roots, scratch_only)
+        paths = tuple(sorted(scan.path_arguments, key=lambda word: "/" not in word)[:128])
         return CommandAnalysis(
             tuple(finding for finding in scan.findings if finding is not None),
             scan.git_read,
             tuple(dict.fromkeys(scan.executables))[:128],
-            tuple(sorted(dict.fromkeys(scan.path_arguments), key=lambda word: "/" not in word))[
-                :128
-            ],
+            paths,
             scan.first_literal,
             scan.first_initial,
-            scan.first_argument,
             scan.first_path_inherited,
             tuple(dict.fromkeys(scan.inherited_executables))[:128],
             tuple(scan.first_arguments),
+            frozenset(word for word in paths if scan.path_arguments[word]),
             tuple(scan.literal_invocations),
             scan.has_pipeline,
         )
@@ -695,10 +693,9 @@ class CommandInspection:
         findings = [None] * len(self._matchers)
         git_read = False
         executables = []
-        path_arguments = []
+        path_arguments = {}
         first_literal = False
         first_initial = False
-        first_argument = None
         first_arguments = []
         first_path_inherited = False
         inherited_executables = []
@@ -715,7 +712,6 @@ class CommandInspection:
                 path_arguments,
                 first_literal,
                 first_initial,
-                None,
                 first_path_inherited,
                 inherited_executables,
                 first_arguments,
@@ -828,7 +824,6 @@ class CommandInspection:
                 first_initial = initial and not function_syntax and valid_prefixes
                 first_path_inherited = inherited
                 first_arguments = prefix
-                first_argument = first_arguments[0] if first_arguments else None
             executables.append(command[0])
             # A substitution can leave a joined suffix or remove an entire unquoted
             # word. Keep the original positions for matching arguments and discovery.
@@ -883,6 +878,8 @@ class CommandInspection:
             )
             while shell_source in omitted:
                 shell_source += 1
+            # A later use of the same word is independent of the first launcher's selection.
+            prefix_end = argument_start + len(first_arguments) if first else 0
             for position, token in enumerate(word_tokens[argument_start:], argument_start):
                 if (
                     position != shell_source
@@ -890,7 +887,7 @@ class CommandInspection:
                     and not token.value.startswith(("-", "~"))
                     and not any(char in token.value for char in "$`*?[")
                 ):
-                    path_arguments.append(token.value)
+                    path_arguments[token.value] = position < prefix_end
             if name == "git" and len(command) > 1:
                 git_read = git_read or original[1] not in {"--version", "version", "help"}
             if depth < 2 and 0 <= shell_source < len(word_tokens):
@@ -908,7 +905,7 @@ class CommandInspection:
                     for word in word_tokens[argument_start - 1 : shell_source + 1]
                 ):
                     executables.extend(nested.executables)
-                    path_arguments.extend(nested.path_arguments)
+                    path_arguments.update(dict.fromkeys(nested.path_arguments, False))
                     if (
                         inherited
                         and literal
@@ -941,7 +938,6 @@ class CommandInspection:
             path_arguments,
             first_literal,
             first_initial,
-            first_argument,
             first_path_inherited,
             inherited_executables,
             first_arguments,

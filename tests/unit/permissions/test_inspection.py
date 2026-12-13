@@ -108,6 +108,16 @@ def test_command_analysis_retains_literal_path_arguments_without_granting_author
     assert analysis.path_arguments == ("./tools/job with space", "../nested/task", "task")
 
 
+def test_path_hints_distinguish_the_first_literal_prefix_from_other_uses():
+    """Keep names used by another command or beyond the launcher's literal prefix."""
+    analysis = CommandInspection().analyze(
+        "launcher first repeated nested $option later; reader repeated; sh -c 'readfile nested'",
+    )
+
+    assert analysis.path_arguments == ("first", "repeated", "nested", "later")
+    assert analysis.first_only_path_arguments == {"first"}
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -242,27 +252,16 @@ def test_command_analysis_identifies_initial_simple_command(source, initial):
 
 
 @pytest.mark.parametrize(
-    ("source", "argument"),
-    [
-        ("./launcher ./task", "./task"),
-        ("./launcher './task with space'", "./task with space"),
-        ("./launcher $TASK", None),
-        ('./launcher "$TASK"', None),
-        ("./launcher ./task*", None),
-        ("./launcher '$TASK'", "$TASK"),
-        ("./launcher >/dev/null ./task", "./task"),
-        ("./launcher", None),
-        ("'", None),
-    ],
-)
-def test_command_analysis_retains_only_a_literal_first_argument(source, argument):
-    """A first argument requiring shell expansion cannot identify a selected file."""
-    assert CommandInspection().analyze(source).first_executable_argument == argument
-
-
-@pytest.mark.parametrize(
     ("source", "arguments"),
     [
+        ("./launcher ./task", ("./task",)),
+        ("./launcher './task with space'", ("./task with space",)),
+        ("./launcher $TASK", ()),
+        ('./launcher "$TASK"', ()),
+        ("./launcher ./task*", ()),
+        ("./launcher '$TASK'", ("$TASK",)),
+        ("./launcher >/dev/null ./task", ("./task",)),
+        ("./launcher '' ./task", ("", "./task")),
         ("./outer ./inner ./tool --flag", ("./inner", "./tool", "--flag")),
         ("./outer './inner with space' '$NAME'", ("./inner with space", "$NAME")),
         ("./outer ./inner $TOOL ./later", ("./inner",)),
@@ -274,7 +273,7 @@ def test_command_analysis_retains_only_a_literal_first_argument(source, argument
     ],
 )
 def test_command_analysis_retains_the_literal_argument_prefix(source, arguments):
-    """Later words are not treated as positional arguments after an expansion."""
+    """Only literal arguments before the first expansion can identify selected files."""
     assert CommandInspection().analyze(source).first_executable_arguments == arguments
 
 
