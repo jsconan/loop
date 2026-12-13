@@ -5,6 +5,7 @@ import shlex
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -19,7 +20,6 @@ from loop.execution.sandbox import (
 from loop.execution.sandbox.macos.backend import MacOSSeatbeltBackend
 from loop.permissions import PolicyLimits
 from loop.utils.yaml import dump_yaml
-from tests.scheduling import receive_fifo_byte
 
 pytestmark = pytest.mark.integration
 _NATIVE_PLATFORM = "MACOS" if sys.platform == "darwin" else "LINUX"
@@ -59,8 +59,14 @@ def native_hard_policy(native_directory):
     manager = PermissionManager(workspace, yolo=True, configuration_path=policy)
     coordinator = CommandExecutionCoordinator(backend, RefusingHost(), manager, None)
 
-    def run(source, **changes):
+    def run(source, *, ready=None, **changes):
         """Launch opaque source through real coordinator admission and native confinement."""
+
+        def observe(stream, chunk):
+            """Use live output because a mounted workspace need not share host FIFO state."""
+            if stream == "stdout" and chunk == "R":
+                ready.set()
+
         values = {
             "source": source,
             "workspace": workspace,
@@ -81,7 +87,11 @@ def native_hard_policy(native_directory):
             "workspace_id": "hard-policy-fixture",
         }
         values.update(changes)
-        attempt = coordinator.run_sandboxed(SandboxRequest.create(**values), "run_command")
+        attempt = coordinator.run_sandboxed(
+            SandboxRequest.create(**values),
+            "run_command",
+            output_observer=observe if ready is not None else None,
+        )
         assert attempt.offer is None
         assert attempt.result is not None
         return attempt.result
@@ -278,29 +288,26 @@ def test_native_cross_root_copy_and_shared_publication_preserve_hard_denials(nat
     outside.mkdir()
     (outside / "ordinary").write_text("approved-source")
     (outside / ".env").write_text("hard-canary")
-    ready, release = workspace / "ready", workspace / "release"
-    os.mkfifo(ready)
-    os.mkfifo(release)
+    ready = Event()
+    release = workspace / "release"
     source = shlex.quote(str(outside / "ordinary"))
     writer = (
-        f"printf R > ready; read line < release; ln {source} published || cp {source} published"
+        "printf R; while [ ! -f release ]; do :; done; "
+        f"ln {source} published || cp {source} published"
     )
     with ThreadPoolExecutor(max_workers=1) as workers:
-        future = workers.submit(run, writer, read_roots=(outside,))
+        future = workers.submit(run, writer, ready=ready, read_roots=(outside,))
         try:
-            assert receive_fifo_byte(ready) == b"R"
+            assert ready.wait(timeout=30), future.result(timeout=40)
             reader = run(
                 f"cat {shlex.quote(str(outside / '.env'))}; printf reader",
                 read_roots=(outside,),
             )
             assert reader.exit_code == 0, reader.detail
             assert reader.stdout == "reader"
+            assert not future.done()
         finally:
-            descriptor = os.open(release, os.O_WRONLY | os.O_NONBLOCK)
-            try:
-                os.write(descriptor, b"go\n")
-            finally:
-                os.close(descriptor)
+            release.touch()
         completed = future.result(timeout=40)
     assert completed.exit_code == 0, completed.detail
     # Read-only source authority and Linux bind boundaries can require copy fallback.
@@ -317,12 +324,11 @@ def test_native_policy_tightening_cancels_owned_attempt_and_guards_fresh_launch(
     """A trusted hard-policy reload cancels active execution and binds the fresh native grant."""
     workspace, run, manager = native_hard_policy
     (workspace / "ordinary").write_text("previously-readable")
-    ready = workspace / "ready"
-    os.mkfifo(ready)
+    ready = Event()
     with ThreadPoolExecutor(max_workers=1) as workers:
-        future = workers.submit(run, "printf R > ready; while :; do sleep 1; done")
+        future = workers.submit(run, "printf R; while :; do sleep 1; done", ready=ready)
         try:
-            assert receive_fifo_byte(ready) == b"R"
+            assert ready.wait(timeout=30), future.result(timeout=40)
             policy = PermissionConfiguration(
                 limits=PolicyLimits(
                     hard_denied_paths=(str(workspace / "designated"), str(workspace / "ordinary")),
