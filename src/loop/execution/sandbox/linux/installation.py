@@ -88,7 +88,7 @@ _MAX_RESERVATION_RECORD_BYTES = 256
 
 
 def retirement_unit_digests(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     service: HostFile | None,
 ) -> dict[str, str]:
     """Authenticate retirement against installed units or a fresh generation's fixed sources.
@@ -158,7 +158,7 @@ class GenerationLifecycle:
         boot_marker (HostFile | None): Authenticated volatile bindings for the current boot.
     """
 
-    config: "GenerationAdmission"
+    config: GenerationAdmission
     files: dict[str, HostFile]
     lock: HostFile
     compiler_lock: HostFile
@@ -467,7 +467,7 @@ _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,127}")
 
 
 @contextmanager
-def _administration(lock: HostFile) -> Generator[None, None, None]:
+def _administration(lock: HostFile) -> Generator[None]:
     """Serialize explicitly authorized initial-host-root installation operations."""
     if os.getuid() != 0 or PROC_UID_MAP_PATH.read_text(encoding="ascii").split() != [
         "0",
@@ -827,7 +827,7 @@ def reserve_generation(directory: Path, lock: HostFile, generation: str) -> Host
 
 
 def provision_generation_units(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     lock: HostFile,
 ) -> dict[str, HostFile]:
     """Publish or exactly reuse fixed immutable runtime fragments under the management lock.
@@ -858,7 +858,7 @@ def provision_generation_units(
 
 
 def _provision_generation_units(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     lock: HostFile,
     scope,
     *,
@@ -1142,7 +1142,7 @@ def _removed_artifact(bound: HostFile, path: Path, device: int, mode: int) -> No
 
 @contextmanager
 def drained_generation(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     deadline: float,
@@ -1150,7 +1150,7 @@ def drained_generation(
     removed_receiver: HostFile | None = None,
     recovery: RetirementState = RetirementState.COMPLETE,
     tracking_absent: bool = False,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Close authenticated admission and hold the installation lock over an idle generation.
 
     Args:
@@ -1189,7 +1189,7 @@ def drained_generation(
 
 @contextmanager
 def _drained_generation(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     deadline: float,
@@ -1198,7 +1198,7 @@ def _drained_generation(
     recovery: RetirementState = RetirementState.COMPLETE,
     tracking_absent: bool = False,
     scope=None,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Close authenticated admission and hold the installation lock over an idle generation.
 
     Args:
@@ -1528,7 +1528,7 @@ def _policy_tree(
 
 
 def remove_generation_policy(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     namespace_identity: tuple[int, int],
@@ -1584,7 +1584,7 @@ def remove_generation_policy(
 
 
 def generation_policy_cache(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     namespace_identity: tuple[int, int],
     policies: dict[str, dict[str, bytes]],
     helper: HostFile,
@@ -1652,7 +1652,7 @@ def generation_policy_cache(
 
 
 def _remove_generation_policy(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     namespace_identity: tuple[int, int],
@@ -1737,7 +1737,7 @@ def _attest_attachment(policy, device, name, helper, compiled):
 
 
 def remove_generation_attachment(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     helper: HostFile,
@@ -1796,7 +1796,7 @@ def remove_generation_attachment(
 
 
 def _remove_generation_attachment(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     helper: HostFile,
@@ -1882,7 +1882,7 @@ def _load_policy_data(path: Path, policy: Path, device: int, data: bytes, deadli
 
 
 def load_generation_policy(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     lock: HostFile,
     helper: HostFile,
     sources: dict[str, dict[str, bytes]],
@@ -2062,7 +2062,7 @@ def _recover_generation_policy(
 
 
 def activate_generation(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     lock: HostFile,
     helper: HostFile,
     namespace_identity: tuple[int, int],
@@ -2071,7 +2071,7 @@ def activate_generation(
     source: bytes,
     compiler_lock: HostFile,
     deadline: float,
-) -> tuple["GenerationAdmission", dict[str, HostFile]]:
+) -> tuple[GenerationAdmission, dict[str, HostFile]]:
     """Publish fixed admission and activate only an authenticated idle installed generation.
 
     The explicitly authorized root installer supplies already loaded, reviewed policy authority.
@@ -2258,7 +2258,7 @@ def _retired_properties(
 
 def attest_idle_generation_instances(
     tool: HostFile,
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     service: HostFile,
     deadline: float,
     *,
@@ -2387,7 +2387,7 @@ def _retired_records_absent(
 
 
 def reclaim_generation(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     compiler_lock: HostFile,
@@ -2464,7 +2464,7 @@ def _remove_boot_marker(generation: str, marker: HostFile | None, deadline: floa
 
 
 def _reclaim_generation(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     compiler_lock: HostFile,
@@ -2862,7 +2862,7 @@ def _reclaim_generation(
 
 
 def retire_generation(
-    config: "GenerationAdmission",
+    config: GenerationAdmission,
     files: dict[str, HostFile],
     lock: HostFile,
     namespace_identity: tuple[int, int],

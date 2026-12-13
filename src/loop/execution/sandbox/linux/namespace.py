@@ -244,7 +244,7 @@ def namespace_arguments(
     observe_ignore_guards: Callable[[OutputIgnoreGuards | None], None] | None = None,
     projected_workspace: bool = False,
     closing_links: LinkBatchVerifier | None = None,
-) -> Generator[tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int], None, None]:
+) -> Generator[tuple[tuple[str, ...], tuple[int, ...], SandboxRequest, int]]:
     """Keep fixed isolated setup arguments and inherited source/filter descriptors owned.
 
     Use the fixed launcher arguments and environment to measure the mount budget. Resolve live

@@ -147,7 +147,7 @@ class AliasDirectoryHints:
         cls,
         workspace: Path,
         sources: tuple[Path, ...],
-    ) -> Generator[AliasDirectoryHints | None, None, None]:
+    ) -> Generator[AliasDirectoryHints | None]:
         """Use a private per-user runtime cache when Linux supplies that directory.
 
         Args:

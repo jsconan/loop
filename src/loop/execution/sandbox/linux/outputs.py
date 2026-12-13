@@ -278,7 +278,7 @@ def _output_backing_parent(
 def prepare_output_view(
     request: SandboxRequest,
     scratch: Path,
-) -> Generator[tuple[bool, OutputStage | None], None, None]:
+) -> Generator[tuple[bool, OutputStage | None]]:
     """Prepare a projected write guard and provision output backing when eligible.
 
     Args:
@@ -349,7 +349,7 @@ def prepare_output_view(
 
 
 @contextmanager
-def output_transaction(descriptor: int, deadline: float) -> Generator[None, None, None]:
+def output_transaction(descriptor: int, deadline: float) -> Generator[None]:
     """Serialize writer admission and generated-root publication.
 
     Args:
@@ -407,7 +407,7 @@ def _other_writer(descriptor: int, start: int, length: int = 1) -> bool:
 def publication_registry(
     generation_lock: int,
     deadline: float,
-) -> Generator[int | None, None, None]:
+) -> Generator[int | None]:
     """Bind the shared published-directory inventory for one guarded view.
 
     All guarded writers keep a lease on the same inventory inode. A substituted or

@@ -182,7 +182,7 @@ RUNTIME_READ_FILES = tuple(
 
 
 @contextmanager
-def native_runtime_directory() -> Generator[int | None, None, None]:
+def native_runtime_directory() -> Generator[int | None]:
     """Open Loop's owner-only directory in the Linux user runtime filesystem.
 
     Yields:
@@ -608,7 +608,7 @@ class HostFile:
             return {"path": str(self.path), "identity": list(self.identity), "sha256": self.digest}
 
     @contextmanager
-    def open_verified(self, *, deadline: float | None = None) -> Generator[int, None, None]:
+    def open_verified(self, *, deadline: float | None = None) -> Generator[int]:
         """Pin and revalidate the exact prepared inode, including in a mapped child.
 
         Args:

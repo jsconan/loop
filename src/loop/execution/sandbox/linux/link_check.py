@@ -21,7 +21,7 @@ _MAX_WORKERS = 4
 def link_batch_verifier(
     authority: HostFile | None,
     deadline: float,
-) -> Generator[LinkBatchVerifier | None, None, None]:
+) -> Generator[LinkBatchVerifier | None]:
     """Keep the original installed verifier bound through its last exact metadata batch.
 
     Args:

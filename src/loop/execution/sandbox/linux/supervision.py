@@ -45,7 +45,7 @@ def _control_watcher(
     watch: Callable[[int], None],
     stopped: threading.Event,
     failure: str,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Wake a control watcher on teardown without waiting for the next socket poll."""
     reader, writer = os.pipe()
     try:
