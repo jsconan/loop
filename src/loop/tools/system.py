@@ -43,7 +43,7 @@ def resolve_executable(
         str | list[str],
         Field(
             description=f"One executable name or up to {constants.MAX_COMMAND_PATH_COUNT} "
-            "names to check on the host PATH without running them. A default_read result "
+            "simple names on the host PATH, without paths or shell syntax. A default_read result "
             "is ready to use. Pass a returned grant_reference to run_command to bind the "
             "selected system alias or external installation.",
         ),
@@ -166,15 +166,14 @@ def _run_command_definition(
     properties = definition.parameters["properties"]
     definition.instructions = (
         "Check the project's documented command and configuration before substituting options. "
-        'Use `"write_roots": null` for ordinary commands so Loop can apply the workspace policy '
-        "and include any eligible write scope in the command review. "
-        'Use `"write_roots": []` when the checkout must stay read-only. '
+        "The workspace is already readable. For a read-only checkout or scratch-only check, "
+        'set `"write_roots": []`. Use JSON null for other unused scopes and executable_grant. '
+        'Use `"write_roots": null` to request workspace writes under the workspace policy. '
         "Use the program's supported output settings to put "
         f'generated files under "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}". '
-        'Use "$TMPDIR" for temporary files. Before running an unfamiliar verification wrapper, '
-        "check whether it fetches or installs inputs. With a prepared environment, prefer the "
-        "documented offline or reuse-installed invocation. A lockfile alone does not stop "
-        "downloads. If discovery hits a protected path, use the program's own path exclusions. "
+        'Use "$TMPDIR" for temporary files. Run documented prepared commands directly. '
+        "A lockfile alone does not stop downloads. If discovery hits a protected path, use "
+        "the program's own path exclusions. "
         "Git hooks use the same sandbox. Include any checkout files or directories they need "
         "to write in the command's write scope and keep the hooks enabled. "
         "For a missing Git identity, use an owner-configured repository identity or supply "
@@ -364,17 +363,16 @@ def run_command(
             "use resolve_executable and executable_grant when it cannot be identified. "
             "Unused PATH entries grant lookup metadata only; a safe executable named directly "
             "may receive access to that exact file without its neighbors. "
-            "When no extra read roots are needed, use JSON null (unquoted).",
+            "The workspace is already readable. Use JSON null (unquoted) for no extra roots.",
         ),
         BeforeValidator(_command_path_roots),
     ] = None,
     write_roots: Annotated[
         list[str] | None | SkipJsonSchema[Literal["scratch"]],
         Field(
-            description="Write scope for the command. JSON null (unquoted) applies the default "
-            "workspace policy when no exact files are requested. Loop can include eligible "
-            "checkout writes in the command review. "
-            "Use [] for private scratch and a read-only workspace. "
+            description="Use [] for private scratch and a read-only workspace. "
+            "JSON null (unquoted) can request checkout writes under the default workspace "
+            "policy when no exact files are requested. "
             f'Configure generated outputs under "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}". '
             "A nonempty list names existing directories subject to filesystem policy.",
         ),
