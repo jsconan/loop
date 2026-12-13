@@ -111,8 +111,8 @@ def linked_project_installations(
         system_roots (tuple[Path, ...]): Already visible native system paths.
         may_inspect (Callable[[Path, bool], bool]): Current permission to inspect a path.
             The second argument selects directory listing or file reading.
-        launchers (Collection[str] | None): Literal child-command hints. When supplied, offer
-            only links identified by those named launchers or by their own installation.
+        launchers (Collection[str] | None): Literal child-command names or exact workspace
+            executable paths. When supplied, offer only links identified by those launchers.
 
     Returns:
         dict[Path, list[WorkspaceExecutableLink]]: Candidate bin/lib installations with
@@ -285,8 +285,8 @@ def workspace_tool_links(
         workspace (Path): Canonical active checkout.
         may_inspect (Callable[[Path, bool], bool]): Current permission to inspect a path.
             The second argument selects directory listing or file reading.
-        launchers (Collection[str] | None): When supplied, select links named directly, used
-            as interpreters, or belonging to the installation of a named executable.
+        launchers (Collection[str] | None): When supplied, select links named directly by
+            name or absolute path, used as interpreters, or beside a named executable.
 
     Returns:
         tuple[str, ...]: Absolute executable link spellings in deterministic order.
@@ -295,7 +295,7 @@ def workspace_tool_links(
     if not may_inspect(workspace, True):
         return ()
     links: set[str] = set()
-    identified: set[str] = set()
+    identified = set(launchers or ())
 
     def may_read(path: Path) -> bool:
         """Check workspace file policy before reading a candidate launcher."""
@@ -350,9 +350,10 @@ def workspace_tool_links(
             links.update(installation_links)
             if installation_selected:
                 identified.update(installation_links)
+        selected = links if launchers is None else links & identified
+        return tuple(sorted(link for link in selected if may_read(Path(link))))
     except OSError, RuntimeError:
         return ()
-    return tuple(sorted(links if launchers is None else links & identified))
 
 
 def workspace_command_source(source: str, workspace: Path, cwd: Path) -> str:

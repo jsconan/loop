@@ -991,6 +991,30 @@ def test_workspace_tool_links_are_bounded_and_stay_within_project(project, monke
     assert result == ((str(folder / "linked"),) if case == "eligible" else ())
 
 
+@pytest.mark.parametrize("selection", ["inventory", "name", "path"])
+def test_workspace_tool_links_require_file_read_permission(project, selection):
+    """Listing an installation cannot authorize inspecting a denied launcher link."""
+    folder = project / "tools" / "bin"
+    folder.mkdir(parents=True)
+    allowed = folder / "allowed"
+    denied = folder / "denied"
+    allowed.symlink_to("/allowed")
+    denied.symlink_to("/denied")
+    launchers = {
+        "inventory": None,
+        "name": {allowed.name, denied.name},
+        "path": {str(allowed), str(denied)},
+    }[selection]
+
+    links = runtime_discovery.workspace_tool_links(
+        project,
+        lambda path, directory: directory or path != denied,
+        launchers=launchers,
+    )
+
+    assert links == (str(allowed),)
+
+
 @pytest.mark.parametrize(
     "case",
     [

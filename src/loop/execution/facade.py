@@ -3073,6 +3073,8 @@ class CommandExecutionService:
 
             read_spellings = tuple(directory_spelling(root) for root in read_roots or ())
             manual_reads = tuple(path.resolve(strict=True) for path in read_spellings)
+            # A request for the workspace alone can still identify a literal launcher for review.
+            workspace_only = not context.sandbox_output_only and set(read_spellings) == {workspace}
             scope_policy_revision = None
             if write_roots is None and write_files is None:
                 manual_writes, scope_policy_revision = (
@@ -3382,7 +3384,11 @@ class CommandExecutionService:
                 system_roots = ()
             workspace_link_names = tuple(item.name for item in workspace_links)
             selected_runtimes = (
-                *(() if manual_reads else workspace_link_names),
+                *(
+                    name
+                    for name in workspace_link_names
+                    if not manual_reads or workspace_only and "/" in name
+                ),
                 *script_discovery.interpreters,
             )
             identified_reads = (
@@ -3764,7 +3770,13 @@ class CommandExecutionService:
                 )
                 project = project or programs is not None
                 launchers = set()
-                if not project and ordinary and read_roots is None:
+                if not project and ordinary and (read_roots is None or workspace_only):
+                    # A grant can cover the binary but omit a linked runtime directory.
+                    launchers.update(
+                        str(grant.spelling)
+                        for grant in grants
+                        if grant.spelling.is_relative_to(workspace)
+                    )
                     runners = {name: resolved for name, _, resolved, _, _ in executable_identities}
                     reviewed_roots = (*policy_reads, *grant_reads, *runtime_reads)
                     for name, arguments in discovery_analysis.literal_invocations:

@@ -3514,6 +3514,7 @@ def test_forwarded_workspace_script_requests_identified_runtime_scope(
         "expanded",
         "external",
         "outside-relative",
+        "workspace-read",
         "covered",
         "deny",
         "direct-file",
@@ -3625,10 +3626,15 @@ def test_workspace_executable_link_requests_identified_scope(tmp_path, monkeypat
         permission_manager=automatic_process_policy(workspace),
     )
 
+    read_roots = None
+    if case in {"covered", "covered-retarget"}:
+        read_roots = [str(installation)]
+    elif case == "workspace-read":
+        read_roots = ["."]
     result = CommandExecutionService(backend, Mock()).run_command(
         context,
         command,
-        read_roots=[str(installation)] if case in {"covered", "covered-retarget"} else None,
+        read_roots=read_roots,
     )
 
     if case in {"deny", "retarget", "covered-retarget", "removed-during-approval"}:
@@ -3639,6 +3645,7 @@ def test_workspace_executable_link_requests_identified_scope(tmp_path, monkeypat
     assert result["boundary"] == "sandbox"
     expected = case in {
         "direct",
+        "workspace-read",
         "direct-file",
         "path",
         "covered",
@@ -7936,31 +7943,35 @@ def test_project_launcher_prepares_only_active_eligible_installations(
 
 
 @pytest.mark.parametrize(
-    "selection",
+    ("selection", "include_runtime"),
     [
-        "literal",
-        "compound",
-        "direct-later",
-        "direct-later-changed-directory",
-        "direct-later-denied",
-        "direct-later-other-root",
-        "direct-later-parent-traversal",
-        "changed-directory",
-        "changed-path",
-        "expanded",
-        "unrelated",
-        "denied",
-        "saved",
-        "explicit",
-        "ambiguous",
-        "linked-runner",
-        "native-launcher",
+        ("literal", True),
+        ("compound", True),
+        ("direct-later", True),
+        ("direct-later-changed-directory", False),
+        ("direct-later-denied", False),
+        ("direct-later-other-root", False),
+        ("direct-later-parent-traversal", False),
+        ("changed-directory", False),
+        ("changed-path", False),
+        ("expanded", False),
+        ("unrelated", False),
+        ("denied", False),
+        ("saved", False),
+        ("explicit", True),
+        ("ambiguous", False),
+        ("linked-runner", True),
+        ("native-launcher", True),
+        ("explicit-link", True),
+        ("workspace-read", True),
+        ("workspace-read-denied", False),
     ],
 )
 def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
     tmp_path,
     command_operation,
     selection,
+    include_runtime,
 ):
     """A literal installed entry point can identify its external runtime for command review."""
     runtime = tmp_path.parent / f"{tmp_path.name}-runtime"
@@ -8009,12 +8020,16 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
         manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(installation): Decision.ALLOW})
     if selection == "denied":
         manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(runtime): Decision.DENY})
-    if selection == "direct-later-denied":
+    if selection in {"direct-later-denied", "workspace-read-denied"}:
         manager.update_sandbox_paths(ApprovalChoice.SESSION, {str(local): Decision.DENY})
     interaction = Mock()
     interaction.prompt.return_value = "approve"
     backend = Mock(system_read_roots=())
     backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+    path = str(external)
+    if selection == "explicit-link":
+        path = os.pathsep.join((str(local), path))
+        backend.installed_tool_roots.side_effect = lambda program: ((program.parent,), ())
     context = ToolContext(
         interaction,
         "run_command",
@@ -8023,7 +8038,7 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
         instructions_manager=InstructionsManager(
             runtime_environment=RuntimeEnvironment(tmp_path, manager.temporary_directory),
         ),
-        settings=ToolRuntimeSettings(sandbox_environment={"PATH": str(external)}),
+        settings=ToolRuntimeSettings(sandbox_environment={"PATH": path}),
         sandbox_output_only=selection == "saved",
     )
     name = '"$TEST_ENTRY"' if selection == "expanded" else "check"
@@ -8046,20 +8061,28 @@ def test_opaque_runner_only_prepares_a_runtime_witnessed_by_a_local_launcher(
         source = f'cd "$WORKSPACE_ROOT/local-installation" && runner --flag run {name} 2>&1'
     elif selection == "changed-path":
         source = f'cd "$WORKSPACE_ROOT" && PATH=/no-tools; runner --flag run {name} 2>&1'
+    elif selection == "explicit-link":
+        source = "tool --version"
+    elif selection == "workspace-read-denied":
+        source = "./local-installation/bin/tool"
     scope = {"read_roots": [str(stable)]} if selection == "explicit" else {}
-    result = CommandExecutionService(backend, Mock()).run_command(context, source, **scope)
+    if selection in {"workspace-read", "workspace-read-denied"}:
+        scope["read_roots"] = ["."]
+    service = CommandExecutionService(backend, Mock())
+    if selection == "explicit-link":
+        grant = service.resolve_executable(context, "tool")
+        scope["executable_grant"] = grant["grant_reference"]
+    result = service.run_command(context, source, **scope)
     assert result["exit_code"] == 0
     approved = backend.run.call_args.args[0]
     assert approved.source == source
-    expected = (
-        (runtime,)
-        if selection
-        in {"literal", "compound", "direct-later", "explicit", "linked-runner", "native-launcher"}
-        else ()
-    )
-    assert approved.read_roots == (
-        (installation, *expected) if selection == "linked-runner" else expected
-    )
+    expected = (runtime,) if include_runtime else ()
+    roots = ()
+    if selection == "linked-runner":
+        roots = (installation,)
+    if selection == "explicit-link":
+        roots = (runtime / "bin", *roots)
+    assert approved.read_roots == (*roots, *expected)
     assert approved.read_aliases == ((stable,) if expected else ())
     assert not approved.write_roots
     assert not manager.configuration.workspace_command_writes
