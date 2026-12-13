@@ -357,20 +357,11 @@ def test_library_candidates_rejects_caller_selected_names(host, stem):
 
 
 @pytest.fixture
-def binding(tmp_path, monkeypatch):
+def binding(tmp_path, protected_host_metadata):
     """Model protected ownership around a real disposable inode and descriptor."""
     path = tmp_path / "library"
     path.write_bytes(b"native library bytes")
     path.chmod(0o600)
-    real_lstat = Path.lstat
-
-    def protected_metadata(candidate):
-        """Keep real inode metadata while presenting administrator-only ownership."""
-        details = real_lstat(candidate)
-        return SimpleNamespace(st_uid=0, st_mode=details.st_mode & ~0o6022)
-
-    monkeypatch.setattr(Path, "lstat", protected_metadata)
-    monkeypatch.setattr(linux_host.os, "listxattr", lambda path: [], raising=False)
     return path
 
 

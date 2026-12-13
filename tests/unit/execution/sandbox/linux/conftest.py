@@ -18,6 +18,20 @@ from ..helpers import logical_private_name
 
 
 @pytest.fixture
+def protected_host_metadata(monkeypatch):
+    """Model administrator-only ownership while checking real file types and links."""
+    real_lstat = Path.lstat
+
+    def protected_metadata(candidate):
+        """Retain real file types with protected ownership and modes."""
+        details = real_lstat(candidate)
+        return SimpleNamespace(st_uid=0, st_mode=details.st_mode & ~0o6022)
+
+    monkeypatch.setattr(Path, "lstat", protected_metadata)
+    monkeypatch.setattr(os, "listxattr", lambda path: [], raising=False)
+
+
+@pytest.fixture
 def logical_alias_private_names(monkeypatch, tmp_path):
     """Apply private-name rules to synthetic aliases independently of scratch ancestry."""
     monkeypatch.setattr(

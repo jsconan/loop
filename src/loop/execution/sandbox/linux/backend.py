@@ -311,6 +311,9 @@ class LinuxNativeBackend:
     def trusted_system_path(self, path: Path, *, directory: bool = False) -> bool:
         """Authenticate a root-owned system path and its ancestry for executable selection.
 
+        Shared program inodes qualify only within the protected system runtime, under the
+        same ownership, mode and capability checks as native executable alias binding.
+
         Args:
             path (Path): Absolute system path to validate.
             directory (bool): Require a directory instead of a regular executable file.
@@ -322,9 +325,13 @@ class LinuxNativeBackend:
             OSError: Protected host metadata cannot be inspected.
             ValueError: The path or its ancestry is not protected.
         """
-        del self
         if not in_initial_host_user_namespace():
             return False
+        if not directory and path.stat().st_nlink > 1:
+            resolved = path.resolve(strict=True)
+            roots = self.system_read_roots
+            if all(any(item.is_relative_to(root) for root in roots) for item in (path, resolved)):
+                return protected_path(path, allow_root_owned_hardlinks=True) == resolved
         return protected_path(path, directory=directory) == path.resolve(strict=True)
 
     def system_executable_requires_alias(

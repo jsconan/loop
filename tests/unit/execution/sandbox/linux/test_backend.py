@@ -142,13 +142,16 @@ def test_trusted_system_path_uses_protected_host_authority(
     directory,
 ):
     """System selections require initial-host and protected path validation."""
+    path = tmp_path if directory else tmp_path / "program"
+    if not directory:
+        path.touch()
     monkeypatch.setattr(linux, "in_initial_host_user_namespace", lambda: initial)
-    protected = Mock(return_value=tmp_path)
+    protected = Mock(return_value=path)
     monkeypatch.setattr(linux, "protected_path", protected)
 
-    assert backend.trusted_system_path(tmp_path, directory=directory) is initial
+    assert backend.trusted_system_path(path, directory=directory) is initial
     if initial:
-        protected.assert_called_once_with(tmp_path, directory=directory)
+        protected.assert_called_once_with(path, directory=directory)
     else:
         protected.assert_not_called()
 
@@ -159,13 +162,43 @@ def test_trusted_system_path_rejects_changed_or_unverifiable_authority(
     tmp_path,
 ):
     """Changed canonical identity is refused and host inspection errors propagate."""
+    path = tmp_path / "program"
+    path.touch()
     monkeypatch.setattr(linux, "in_initial_host_user_namespace", lambda: True)
     protected = Mock(return_value=tmp_path / "other")
     monkeypatch.setattr(linux, "protected_path", protected)
-    assert not backend.trusted_system_path(tmp_path)
+    assert not backend.trusted_system_path(path)
     protected.side_effect = PermissionError("system path veto")
     with pytest.raises(PermissionError, match="system path veto"):
-        backend.trusted_system_path(tmp_path)
+        backend.trusted_system_path(path)
+
+
+@pytest.mark.parametrize("location", ["runtime", "outside", "link-in", "link-out"])
+def test_system_program_hardlinks_require_both_paths_in_runtime(
+    backend,
+    monkeypatch,
+    tmp_path,
+    location,
+    protected_host_metadata,
+):
+    """Only already mounted system programs can use the protected multi-link file check."""
+    runtime = tmp_path / "system"
+    runtime.mkdir()
+    target = (runtime if location in {"runtime", "link-in"} else tmp_path) / "tool"
+    target.write_text("shared program")
+    (target.parent / "other").hardlink_to(target)
+    path = target
+    if location.startswith("link-"):
+        path = (tmp_path if location == "link-in" else runtime) / "alias"
+        path.symlink_to(target)
+    monkeypatch.setattr(linux, "in_initial_host_user_namespace", lambda: True)
+    monkeypatch.setattr(linux, "runtime_read_roots", lambda: (runtime,))
+
+    if location == "runtime":
+        assert backend.trusted_system_path(path)
+    else:
+        with pytest.raises(ValueError, match="Unsafe native host file"):
+            backend.trusted_system_path(path)
 
 
 @pytest.mark.parametrize("needed", [False, True])
