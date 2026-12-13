@@ -243,18 +243,23 @@ class _ChoiceCompleter(WordCompleter):
 
     Args:
         choices (tuple[ChoiceItem, ...]): Validated choices with unique indexes and names.
+        displayed_choices (Mapping[object, str]): Rendered review labels by choice value.
     """
 
     _choices: tuple[ChoiceItem, ...]
     _positions: dict[str, int]
 
-    def __init__(self, choices: tuple[ChoiceItem, ...]) -> None:
+    def __init__(
+        self,
+        choices: tuple[ChoiceItem, ...],
+        displayed_choices: Mapping[object, str],
+    ) -> None:
         super().__init__(
             [choice.name for choice in choices],
             ignore_case=True,
             sentence=True,
             match_middle=True,
-            display_dict={choice.name: choice.label for choice in choices},
+            display_dict={choice.name: displayed_choices[choice.value] for choice in choices},
         )
         self._choices = choices
         self._positions = {
@@ -311,7 +316,7 @@ class _ChoiceCompleter(WordCompleter):
                         Completion(
                             text if row == position else choice.index,
                             start_position=-len(text),
-                            display=choice.label,
+                            display=self.display_dict[choice.name],
                         )
                         for row, choice in enumerate(self._choices)
                     ],
@@ -738,7 +743,6 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         )
         if prompt.choices is not None and len(prompt.choices) == 1:
             choice = prompt.choices[0]
-            self.info(f"\nOnly one choice available: {choice.name}")
             approved = self.confirm(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
         while True:
@@ -818,7 +822,6 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         )
         if prompt.choices is not None and len(prompt.choices) == 1:
             choice = prompt.choices[0]
-            self.info(f"\nOnly one choice available: {choice.name}")
             approved = await self.confirm_async(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
         modal = message is not None or choices is not None or secret or prompt.scoped
@@ -878,18 +881,27 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         with self._console:
             if intro is not None:
                 self.info(render_terminal_text(intro))
-            if normalized_choices is not None and len(normalized_choices) > 1:
+            if normalized_choices is not None and len(normalized_choices) == 1:
+                label = render_terminal_text(normalized_choices[0].name)
+                self.info(f"\nOnly one choice available: {label}")
+            elif normalized_choices is not None:
                 displayed_choices = {
                     choice.value: render_terminal_text(choice.label)
                     if intro is not None
                     else choice.label
                     for choice in normalized_choices
                 }
-                if len(normalized_choices) < constants.COLUMNS_THRESHOLD:
-                    self.list(displayed_choices)
-                else:
+                if len(normalized_choices) >= constants.COLUMNS_THRESHOLD:
                     self.columns(displayed_choices)
-                completer = DummyCompleter() if secret else _ChoiceCompleter(normalized_choices)
+                elif intro is not None:
+                    self.info("\n".join(displayed_choices.values()))
+                else:
+                    self.list(displayed_choices)
+                completer = (
+                    DummyCompleter()
+                    if secret
+                    else _ChoiceCompleter(normalized_choices, displayed_choices)
+                )
         conversation_prompt = message is None and normalized_choices is None
         if message is None:
             message = "\nYou:"
@@ -1110,7 +1122,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         """
         if isinstance(message, Markdown) and not self._markdown:
             message = message.markup
-        self._console.print(message, markup=False, highlight=False)
+        self._console.print(message, markup=False, highlight=False, emoji=False)
 
     def table(
         self,
@@ -1278,6 +1290,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             f"\n[TOOL CALL]: {display_name}({display_arguments})",
             style="dim magenta",
             markup=False,
+            emoji=False,
         )
 
     def tool_result(
@@ -1438,14 +1451,15 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         """Ask for a yes-or-no answer and apply an empty-answer default.
 
         Args:
-            message (str): Confirmation question to display.
+            message (str): Literal confirmation question to display.
             default (bool): Answer to use when the user enters no response.
 
         Returns:
             bool: Whether the user approved the operation.
         """
         self._discard_pending_terminal_input()
-        return Confirm.ask(message, default=default, console=self._console)
+        prompt = Text(render_terminal_text(message), style="prompt")
+        return Confirm.ask(prompt, default=default, console=self._console)
 
     async def confirm_async(self, message: str, *, default: bool = False) -> bool:
         """Request an explicit yes-or-no answer without blocking the event loop.
@@ -1455,7 +1469,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         or end-of-file declines.
 
         Args:
-            message (str): Confirmation question to display.
+            message (str): Literal confirmation question to display.
             default (bool): Answer to use for empty input. Defaults to ``False``.
 
         Returns:
@@ -1466,10 +1480,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             termios.error: If the terminal input boundary cannot be cleared.
         """
         session = self._choices_session
-        confirmation = Confirm(message, console=self._console)
-        context, separator, prompt = render_terminal_text(
-            confirmation.make_prompt(default).plain,
-        ).rpartition("\n")
+        confirmation = Confirm(Text(render_terminal_text(message)), console=self._console)
+        context, separator, prompt = confirmation.make_prompt(default).plain.rpartition("\n")
         if separator:
             self.info(context)
         await self.flush_output_async()

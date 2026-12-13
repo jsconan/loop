@@ -8852,10 +8852,11 @@ class PermissionManager:
         )
 
     def _prompt(self, operations: Operations) -> str:
+        """Describe each operation with its resource as one quoted value."""
         lines = ["Agent requests approval for the following operations:"]
         for operation in operations:
             resource = self._display_resource(operation)
-            target = f" on '{resource}'" if resource else ""
+            target = f" on {resource!r}" if resource else ""
             reason = f" — {operation.reason}" if operation.reason else ""
             lines.append(
                 f"{operation.action.icon} {operation.tool_id}: "

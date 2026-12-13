@@ -290,6 +290,48 @@ def test_native_choice_accepts_an_arrow_without_waiting_for_a_redraw():
         )
 
 
+def test_native_scoped_choice_menu_keeps_review_labels_literal():
+    """Index browsing shows the same literal labels as the initial scoped review."""
+    transcript = StringIO()
+    output = Vt100_Output(transcript, lambda: Size(rows=8, columns=80), enable_cpr=False)
+    renders = []
+
+    async def scenario():
+        """Open the index menu and select its alternate choice with the keyboard."""
+        with create_pipe_input() as pipe:
+            prompt = PromptSession(input=pipe, output=output)
+            interaction = ConsoleInteraction(
+                console=Console(file=transcript, width=80),
+                session=prompt,
+                choices_session=prompt,
+            )
+
+            def browse(app):
+                """Capture the initial review and the visible menu before selecting."""
+                if app.is_done:
+                    return
+                if not renders:
+                    renders.append(transcript.getvalue())
+                    pipe.send_text("y")
+                elif len(renders) == 1 and app.current_buffer.complete_state is not None:
+                    renders.append(transcript.getvalue())
+                    pipe.send_text("\x1b[A\n")
+
+            prompt.app.after_render += browse
+            with interaction.prompt_context("Review scope"):
+                async with asyncio.timeout(5):
+                    return await interaction.prompt_async(
+                        "Proceed?",
+                        choices={"deny": "Deny\x07 [red]:warning:[/red]", "allow": "Allow"},
+                        index={"deny": "N", "allow": "Y"},
+                    )
+
+    assert asyncio.run(scenario()) == "deny"
+    initial, menu = renders
+    assert "(N) Deny␇ [red]:warning:[/red]" in initial
+    assert "(N) Deny␇ [red]:warning:[/red]" in menu[len(initial) :]
+
+
 def test_sandbox_prompt_displays_details_only_when_requested(tmp_path):
     """Actual choice input can show and hide full scope before denying the command."""
     output = StringIO()

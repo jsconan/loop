@@ -10861,6 +10861,23 @@ def test_approval_prompt_displays_targets_outside_the_workspace(tmp_path):
     assert str(outside) in result.prompt
 
 
+def test_approval_prompt_quotes_line_breaks_in_resource_names(tmp_path):
+    """A multiline resource name occupies a single line of the permission review."""
+    interaction = Mock(spec=Interaction)
+    interaction.prompt.return_value = ApprovalChoice.DENY
+    manager = PermissionManager(tmp_path, interaction=interaction)
+    target = file_operation(Action.FILESYSTEM_CREATE, tmp_path / "two's\nlines.txt")
+
+    result = manager.authorize((target,))
+
+    assert result.decision is Decision.DENY
+    lines = interaction.info.call_args.args[0].splitlines()
+    assert len(lines) == 2
+    assert lines[0] == "Agent requests approval for the following operations:"
+    assert lines[1].endswith('filesystem.create on "two\'s\\nlines.txt"')
+    assert interaction.prompt.call_args.args == ("Proceed?",)
+
+
 @pytest.mark.parametrize(
     "url",
     (

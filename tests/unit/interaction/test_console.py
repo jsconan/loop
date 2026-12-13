@@ -534,7 +534,7 @@ def test_prompt_displays_large_choice_catalogs_in_columns(capsys):
 
 @pytest.mark.parametrize("with_choices", [False, True])
 def test_prompt_displays_its_introduction_before_requesting_input(with_choices):
-    """A described prompt publishes literal context and choices before reading an answer."""
+    """A described prompt publishes literal context and reuses the visible choice labels."""
     session = Mock()
     session.prompt.return_value = "y" if with_choices else "message"
     output = StringIO()
@@ -543,17 +543,24 @@ def test_prompt_displays_its_introduction_before_requesting_input(with_choices):
         session=session,
         choices_session=session,
     )
-    labels = {"allow": "Allow", "deny": "Deny\x07"} if with_choices else None
-    expected_choices = "(Y) Allow\n(N) Deny␇\n" if with_choices else ""
+    labels = {"allow": "Allow", "deny": "Deny\x07 [red]:warning:[/red]"} if with_choices else None
+    expected_denial = "(N) Deny␇ [red]:warning:[/red]"
+    expected_choices = f"(Y) Allow\n{expected_denial}\n" if with_choices else ""
 
-    def answer(message, **_options):
+    def answer(message, **options):
         """Check the prelude is already visible when the editor starts."""
         assert message == "Continue␇? "
-        assert output.getvalue() == f"Review␇ context\n{expected_choices}"
+        assert output.getvalue() == f"Review␇ :warning: context\n{expected_choices}"
+        if with_choices:
+            (denial,) = options["completer"].get_completions(
+                Document("De"),
+                CompleteEvent(completion_requested=True),
+            )
+            assert denial.display_text == expected_denial
         return "y" if with_choices else "message"
 
     session.prompt.side_effect = answer
-    with interaction.prompt_context("Review\x07 context"):
+    with interaction.prompt_context("Review\x07 :warning: context"):
         result = interaction.prompt(
             "Continue\x07?",
             choices=labels,
@@ -563,17 +570,20 @@ def test_prompt_displays_its_introduction_before_requesting_input(with_choices):
 
 
 def test_prompt_confirms_a_single_choice_without_opening_an_input_session(monkeypatch, capsys):
-    """A described singleton retains its introduction and uses the existing confirmation."""
+    """A described singleton shows its literal label before asking for confirmation."""
     session = Mock()
     confirm = Mock(return_value=True)
     monkeypatch.setattr(ConsoleInteraction, "confirm", confirm)
 
     interaction = ConsoleInteraction(choices_session=session)
     with interaction.prompt_context("Selection context"):
-        assert interaction.prompt(choices={"model-id": "Model label"}) == "model-id"
-    confirm.assert_called_once_with("Use 'Model label'?", default=False)
+        assert interaction.prompt(choices={"model-id": "Model :warning:\x07"}) == "model-id"
+    confirm.assert_called_once_with("Use 'Model :warning:\x07'?", default=False)
     session.prompt.assert_not_called()
-    assert capsys.readouterr().out.startswith("Selection context\n")
+    assert (
+        capsys.readouterr().out
+        == "Selection context\n\nOnly one choice available: Model :warning:␇\n"
+    )
 
 
 def test_prompt_returns_false_when_its_single_choice_is_declined(monkeypatch):
@@ -1547,10 +1557,10 @@ def test_table_rejects_invalid_limits(limits, message):
 
 
 def test_tool_call_displays_its_name_and_arguments(capsys):
-    """Tool calls receive a dedicated terminal presentation."""
-    ConsoleInteraction().tool_call("search", '{"query":"term"}')
+    """Tool calls display their arguments without expanding terminal formatting."""
+    ConsoleInteraction().tool_call("search", '{"query":"[red]:fire:"}')
 
-    assert capsys.readouterr().out == '\n[TOOL CALL]: search(query="term")\n'
+    assert capsys.readouterr().out == '\n[TOOL CALL]: search(query="[red]:fire:")\n'
 
 
 @pytest.mark.parametrize(
@@ -1972,16 +1982,16 @@ def test_response_scope_terminates_streamed_output_after_an_error(capsys):
     assert trimmed_rendered_lines(capsys.readouterr().out) == ["", "Answer:", "partial"]
 
 
-@pytest.mark.parametrize(("default", "expected"), [(False, True), (True, False)])
-def test_confirm_uses_rich_with_the_configured_default(monkeypatch, default, expected):
-    """Confirmation delegates its question and default to Rich."""
-    ask = Mock(return_value=expected)
-    console = Mock()
-    monkeypatch.setattr(Confirm, "ask", ask)
+@pytest.mark.parametrize("default", [False, True])
+def test_confirm_displays_its_question_literally_and_uses_the_configured_default(default):
+    """Synchronous confirmation renders the exact destination and uses its default."""
+    console = Mock(spec=Console)
+    console.input.return_value = ""
     interaction = ConsoleInteraction(console=console)
 
-    assert interaction.confirm("Continue?", default=default) is expected
-    ask.assert_called_once_with("Continue?", default=default, console=console)
+    assert interaction.confirm("Replace [red]:warning:.txt\x07?", default=default) is default
+    (prompt,) = console.input.call_args.args
+    assert prompt.plain == f"Replace [red]:warning:.txt␇? [y/n] ({'y' if default else 'n'}): "
 
 
 def test_confirm_discards_terminal_input_before_asking_its_question(monkeypatch):
@@ -2020,9 +2030,8 @@ def test_confirm_does_not_flush_redirected_input(monkeypatch):
 
 def test_confirm_reads_input_when_the_terminal_cannot_be_flushed(monkeypatch):
     """Confirmation remains usable when its terminal does not support queue flushing."""
-    console = Mock()
-    ask = Mock(return_value=True)
-    monkeypatch.setattr(Confirm, "ask", ask)
+    console = Mock(spec=Console)
+    console.input.return_value = "y"
     stdin = Mock()
     stdin.isatty.return_value = True
     stdin.fileno.return_value = 42
@@ -2030,7 +2039,7 @@ def test_confirm_reads_input_when_the_terminal_cannot_be_flushed(monkeypatch):
     monkeypatch.setattr(termios, "tcflush", Mock(side_effect=OSError("unsupported")))
 
     assert ConsoleInteraction(console=console).confirm("Continue?") is True
-    ask.assert_called_once_with("Continue?", default=False, console=console)
+    console.input.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -2110,8 +2119,10 @@ def test_confirm_async_publishes_literal_context_before_opening_the_input():
 
     session.prompt_async = AsyncMock(side_effect=read)
 
-    assert not asyncio.run(interaction.confirm_async("Review\x1b context\nProceed?"))
-    assert events == ["Review␛ context", "render", "Proceed? [y/n] (n): "]
+    assert not asyncio.run(
+        interaction.confirm_async("Review\x1b context\nReplace [red]:fire:.txt?"),
+    )
+    assert events == ["Review␛ context", "render", "Replace [red]:fire:.txt? [y/n] (n): "]
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, EOFError])
