@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .. import constants
 from ..backend import (
     Backend,
     BackendCompactionInputLimitError,
+    CompactionHeadroom,
     GenerationHyperparameters,
     estimate_context,
 )
+from ..instructions import InstructionBudgetExceededError
 from ..interaction import Interaction
 from ..models import (
     CompactionContextItem,
@@ -37,7 +39,7 @@ from ..utils import PathHolder, PathReference, new_uuid, utc_now
 from .planning import CompactionLimitError, PortableBatch, RetainedContext, portable_batches
 
 if TYPE_CHECKING:
-    from ..agent import AgentContext
+    from ..agent import AgentContext, AgentRequest
 
 _UNDECLARED_CAPACITY = 32_768
 _INITIAL_CHECKPOINT_ALLOWANCE = 1024
@@ -99,26 +101,37 @@ class _FitEstimate:
     guidance: int
 
 
+@dataclass(frozen=True, slots=True)
+class _SummaryMeasurement:
+    """Keep the last provider count for the selected history in an active run."""
+
+    scope: tuple[object, ...]
+    source: tuple[ModelContextItem, ...]
+    headroom: int
+
+
 class ContextCompaction:
-    """Compact active model context according to a configurable utilization policy.
+    """Compact active model context when generation or the planned summary needs room.
 
     Args:
         session_manager (SessionManager): Active session context and checkpoint persistence.
         context (AgentContext): Owner of the candidate model window and its backend.
         interaction (Interaction): Service used to report compaction progress and outcomes.
         working_directory (str | Path | PathReference): Current working-directory reference.
-        threshold (float): Context-window utilization that triggers automatic compaction.
-            Defaults to ``0.8``.
+        reserve_tokens (int | None): Optional additional minimum headroom for the generation
+            request. None uses the generation and compaction request budgets. Overrides that
+            would consume the window also use those budgets.
 
     Raises:
-        ValueError: If ``threshold`` is outside the supported range of (0, 1].
+        ValueError: If an explicit reserve is not a positive integer.
     """
 
     _session_manager: SessionManager
     _context: AgentContext
     _interaction: Interaction
     _working_directory: PathReference
-    _threshold: float
+    _reserve_tokens: int | None
+    _summary_measurement: _SummaryMeasurement | None
 
     def __init__(
         self,
@@ -127,36 +140,42 @@ class ContextCompaction:
         interaction: Interaction,
         working_directory: str | Path | PathReference,
         *,
-        threshold: float = constants.DEFAULT_COMPACTION_THRESHOLD,
+        reserve_tokens: int | None = None,
     ) -> None:
         self._session_manager = session_manager
         self._context = context
         self._interaction = interaction
         self._working_directory = PathHolder.from_value(working_directory)
-        self.threshold = threshold
+        self._summary_measurement = None
+        self.reserve_tokens = reserve_tokens
 
     @property
-    def threshold(self) -> float:
-        """Return the automatic compaction utilization threshold.
+    def reserve_tokens(self) -> int | None:
+        """Return the configured reserve for automatic compaction.
 
         Returns:
-            float: Utilization ratio that triggers compaction.
+            int | None: Explicit token reserve, or None to use the request budgets.
         """
-        return self._threshold
+        return self._reserve_tokens
 
-    @threshold.setter
-    def threshold(self, threshold: float) -> None:
-        """Set the automatic compaction utilization threshold.
+    @reserve_tokens.setter
+    def reserve_tokens(self, reserve_tokens: int | None) -> None:
+        """Set the token reserve for subsequent automatic compaction checks.
 
         Args:
-            threshold (float): Utilization ratio greater than zero and at most one.
+            reserve_tokens (int | None): Positive number of tokens to keep free, or None to use
+                the request budgets.
 
         Raises:
-            ValueError: If the threshold is outside the supported range.
+            ValueError: If the reserve is not a positive integer.
         """
-        if not 0 < threshold <= 1:
-            raise ValueError("Compaction threshold must be greater than zero and at most one.")
-        self._threshold = threshold
+        if reserve_tokens is not None and (
+            not isinstance(reserve_tokens, int)
+            or isinstance(reserve_tokens, bool)
+            or reserve_tokens <= 0
+        ):
+            raise ValueError("Compaction reserve must be a positive integer.")
+        self._reserve_tokens = reserve_tokens
 
     def can_compact(self, window: ModelWindow | None = None) -> bool:
         """Check whether canonical history has new context beyond the last checkpoint.
@@ -171,55 +190,202 @@ class ContextCompaction:
         checkpoint = session.checkpoint(window)
         return len(session.messages) > (checkpoint.boundary if checkpoint is not None else 0)
 
-    def needed(self, occupied: int | None = None, *, window: ModelWindow | None = None) -> bool:
-        """Check the compaction threshold against the estimated occupied context.
+    def needed(
+        self,
+        occupied: int | None = None,
+        *,
+        request: AgentRequest | None = None,
+    ) -> bool:
+        """Check the generation and planned compaction requests against their budgets.
 
         Args:
             occupied (int | None): Estimated occupied tokens, or the last observed usage.
-            window (ModelWindow | None): Staged window, or the active window by default.
+            request (AgentRequest | None): Prepared generation, or None to use the active window.
 
         Returns:
             bool: Whether automatic compaction could make room for the next request.
+
+        Raises:
+            ProblemException: If the model route is unauthorized or the previewed request changed.
         """
-        limit = self._context.compaction_capacity(window)
-        if limit is None or not self.can_compact(window):
+        decision = self._automatic_candidate(occupied, request)
+        if not isinstance(decision, _Attempt):
+            return decision
+        source = decision.summary_source
+        cached = self._measured_summary_headroom(decision, source)
+        if cached is not None:
+            return cached <= 0
+        try:
+            history = self._session_manager.hydrate_context(list(source))
+        except ValueError:
+            return self._preview_unavailable()
+        if request is not None:
+            self._context.verify(request)
+        with decision.backend.file_projection(decision.window.settings.file_input_mode):
+            headroom = decision.backend.compaction_headroom(
+                history,
+                capacity=decision.capacity,
+                model=decision.window.model,
+                prefix=decision.has_prefix,
+            )
+        if request is not None:
+            self._context.verify(request)
+        self._remember_summary_measurement(decision, source, headroom)
+        return headroom.tokens <= 0
+
+    @staticmethod
+    def _preview_unavailable() -> bool:
+        """Keep a fitting generation request when its speculative summary source is unreadable."""
+        telemetry_activity("compaction.preview_unavailable", component="compaction")
+        return False
+
+    def _automatic_candidate(
+        self,
+        occupied: int | None,
+        request: AgentRequest | None,
+    ) -> bool | _Attempt:
+        """Resolve the trigger or return the summary candidate that needs sizing."""
+        window = request.window if request is not None else self._session_manager.session.window
+        capacity = self._context.compaction_capacity(window)
+        if capacity is None or not self.can_compact(window):
             return False
+        limit = self._generation_input_budget(capacity)
+        reserve = self.reserve_tokens
+        if reserve is not None and reserve < capacity:
+            limit = min(limit, capacity - reserve)
         tokens = self._session_manager.tokens if occupied is None else occupied
-        return tokens >= limit * self._threshold
+        if tokens >= limit:
+            return True
+        if window is None:
+            return False
+        try:
+            attempt = next(
+                self._plan(self._context.preview_rebuild(), retry=False, request=request),
+            )
+        except CompactionLimitError, InstructionBudgetExceededError:
+            return False
+        if not attempt.uncovered:
+            return False
+        if attempt.has_opaque_checkpoint:
+            return (
+                attempt.previous_context_tokens is not None
+                and self._native_summary_tokens(attempt, attempt.uncovered) >= capacity
+            )
+        return attempt
+
+    def _summary_scope(self, attempt: _Attempt) -> tuple[object, ...] | None:
+        """Scope a count to the run, budget, compaction route, and backend format."""
+        run_id = self._session_manager.session.active_run_id
+        if run_id is None:
+            return None
+        window = attempt.window
+        return (
+            attempt.session_id,
+            run_id,
+            attempt.backend,
+            window.model,
+            window.settings.file_input_mode,
+            attempt.has_prefix,
+            attempt.native_support,
+            attempt.capacity,
+            attempt.available,
+            attempt.backend.token_count_scope(window.model),
+        )
+
+    def _measured_summary_headroom(
+        self,
+        attempt: _Attempt,
+        source: tuple[ModelContextItem, ...] | None = None,
+    ) -> int | None:
+        """Reuse a measured plan before loading its unchanged immutable attachments."""
+        previous = self._summary_measurement
+        if (
+            previous is not None
+            and previous.scope == self._summary_scope(attempt)
+            and previous.source == (attempt.summary_source if source is None else source)
+        ):
+            return previous.headroom
+        return None
+
+    def _remember_summary_measurement(
+        self,
+        attempt: _Attempt,
+        source: tuple[ModelContextItem, ...],
+        headroom: CompactionHeadroom,
+    ) -> None:
+        """Keep provider evidence for the same source without retaining hydrated artifacts."""
+        if headroom.measured and (scope := self._summary_scope(attempt)) is not None:
+            self._summary_measurement = _SummaryMeasurement(
+                scope,
+                deepcopy(source),
+                headroom.tokens,
+            )
 
     def compact_if_needed(
         self,
         occupied: int | None = None,
         *,
-        window: ModelWindow | None = None,
+        request: AgentRequest | None = None,
     ) -> bool:
-        """Rebuild the session if observed or projected context crosses the threshold.
+        """Rebuild the session if observed or projected context reaches the compaction budget.
 
         Args:
             occupied (int | None): Estimated occupied tokens, or the last observed usage.
-            window (ModelWindow | None): Window whose projected input supplied the estimate.
+            request (AgentRequest | None): Prepared generation, or None to use the active window.
 
         Returns:
             bool: Whether a checkpoint was committed.
+
+        Raises:
+            ProblemException: If the model route is unauthorized or the previewed request changed.
+            ValueError: If a required rebuild cannot hydrate a source attachment.
         """
-        return self.needed(occupied, window=window) and self.compact()
+        return self.needed(occupied, request=request) and self.compact()
 
     async def compact_if_needed_async(
         self,
         occupied: int | None = None,
         *,
-        window: ModelWindow | None = None,
+        request: AgentRequest | None = None,
     ) -> bool:
-        """Rebuild the session asynchronously after crossing the utilization threshold.
+        """Rebuild the session asynchronously when context reaches the compaction budget.
 
         Args:
             occupied (int | None): Estimated occupied tokens, or the last observed usage.
-            window (ModelWindow | None): Window whose projected input supplied the estimate.
+            request (AgentRequest | None): Prepared generation, or None to use the active window.
 
         Returns:
             bool: Whether a checkpoint was committed.
+
+        Raises:
+            ProblemException: If the model route is unauthorized or the previewed request changed.
+            ValueError: If a required rebuild cannot hydrate a source attachment.
+            asyncio.CancelledError: If preview or compaction is cancelled.
         """
-        return self.needed(occupied, window=window) and await self.compact_async()
+        decision = self._automatic_candidate(occupied, request)
+        if not isinstance(decision, _Attempt):
+            return decision and await self.compact_async()
+        source = decision.summary_source
+        cached = self._measured_summary_headroom(decision, source)
+        if cached is not None:
+            return cached <= 0 and await self.compact_async()
+        try:
+            history = await self._session_manager.hydrate_context_async(list(source))
+        except ValueError:
+            return self._preview_unavailable()
+        if request is not None:
+            self._context.verify(request)
+        with decision.backend.file_projection(decision.window.settings.file_input_mode):
+            headroom = await decision.backend.compaction_headroom_async(
+                history,
+                capacity=decision.capacity,
+                model=decision.window.model,
+                prefix=decision.has_prefix,
+            )
+        if request is not None:
+            self._context.verify(request)
+        self._remember_summary_measurement(decision, source, headroom)
+        return headroom.tokens <= 0 and await self.compact_async()
 
     def has_generation_headroom(self, occupied: int | None, window: ModelWindow) -> bool:
         """Check whether a measured rebuilt request leaves room to generate.
@@ -392,6 +558,7 @@ class ContextCompaction:
         window: ModelWindow,
         *,
         retry: bool,
+        request: AgentRequest | None = None,
     ) -> Iterator[_Attempt]:
         """Apply the same retention rules to previews and rebuilds at the captured frontier."""
         session = self._session_manager.session
@@ -409,7 +576,7 @@ class ContextCompaction:
             instructions=window.leading_instructions(rebuilt=True),
             tools=window.tools,
         )
-        guidance_tokens = self._context.rebuild_guidance_tokens(window)
+        guidance_tokens = self._context.rebuild_guidance_tokens(window, request=request)
         retain_budget = available - overhead - guidance_tokens
         if retain_budget < 0:
             raise CompactionLimitError("Instructions and tools exceed the available context limit.")
@@ -497,7 +664,10 @@ class ContextCompaction:
         """Summarize only the middle and retain an eligible prior compacted range."""
         if not attempt.middle or (attempt.previous_items and not attempt.uncovered):
             return CompactionResult(items=attempt.previous_items)
-        middle = self._summary_input(attempt)
+        measured = self._measured_summary_headroom(attempt)
+        if measured is not None and measured < 0:
+            return self._split_portable(attempt)
+        middle = self._summary_input(attempt, measured=measured is not None)
         if middle is None:
             return self._portable(attempt)
         hydrated = self._session_manager.hydrate_context(middle)
@@ -506,7 +676,7 @@ class ContextCompaction:
                 hydrated,
                 model=attempt.window.model,
                 capacity=attempt.capacity,
-                native=attempt.native_support is not False,
+                native=attempt.native_support is not False and measured is None,
                 prefix=attempt.has_prefix,
             )
         except BackendCompactionInputLimitError:
@@ -519,7 +689,10 @@ class ContextCompaction:
         """Summarize the captured middle via async hydration and provider APIs."""
         if not attempt.middle or (attempt.previous_items and not attempt.uncovered):
             return CompactionResult(items=attempt.previous_items)
-        middle = self._summary_input(attempt)
+        measured = self._measured_summary_headroom(attempt)
+        if measured is not None and measured < 0:
+            return await self._split_portable_async(attempt)
+        middle = self._summary_input(attempt, measured=measured is not None)
         if middle is None:
             return await self._portable_async(attempt)
         hydrated = await self._session_manager.hydrate_context_async(middle)
@@ -528,7 +701,7 @@ class ContextCompaction:
                 hydrated,
                 model=attempt.window.model,
                 capacity=attempt.capacity,
-                native=attempt.native_support is not False,
+                native=attempt.native_support is not False and measured is None,
                 prefix=attempt.has_prefix,
             )
         except BackendCompactionInputLimitError:
@@ -537,13 +710,15 @@ class ContextCompaction:
             return await self._portable_async(attempt)
         return result
 
-    def _summary_input(self, attempt: _Attempt) -> list[ModelContextItem] | None:
+    def _summary_input(self, attempt: _Attempt, *, measured: bool) -> list[ModelContextItem] | None:
         """Preflight native or undeclared windows and let the backend size portable input."""
-        if not attempt.capacity_known:
+        if not attempt.capacity_known and not measured:
             return None
         middle = [*attempt.previous_items, *attempt.uncovered]
-        if attempt.native_support is not False and (
-            self._native_summary_tokens(attempt, middle) > attempt.capacity
+        if (
+            attempt.native_support is not False
+            and not measured
+            and (self._native_summary_tokens(attempt, middle) > attempt.capacity)
         ):
             return None
         return middle

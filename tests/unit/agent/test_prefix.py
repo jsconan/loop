@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from loop import Message, Reasoning, ResponseCompleted, Session, ToolRegistry, tool
-from loop.backend import BackendConnectionError
+from loop.backend import BackendConnectionError, CompactionHeadroom
 from loop.configuration import ApplicationSettings, ContextSettings
 from loop.errors import ProblemException
 from loop.instructions import InstructionsManager
@@ -240,8 +240,8 @@ def test_uncertain_dispatch_reuses_committed_positions_after_reopen(tmp_path):
     assert after[: len(sent)] == sent
 
 
-@pytest.mark.parametrize("lower_threshold", [False, True])
-def test_live_effort_change_preserves_the_admitted_retry(tmp_path, monkeypatch, lower_threshold):
+@pytest.mark.parametrize("larger_reserve", [False, True])
+def test_live_effort_change_preserves_the_admitted_retry(tmp_path, monkeypatch, larger_reserve):
     """A retry keeps its instructions and environment while applying the current effort."""
     now = datetime(2026, 11, 24, 23, 59, tzinfo=UTC)
     monkeypatch.setattr("loop.agent.context.utc_now", lambda: now)
@@ -282,12 +282,12 @@ def test_live_effort_change_preserves_the_admitted_retry(tmp_path, monkeypatch, 
         {
             "app": {
                 "reasoning_effort": "high",
-                "compaction_threshold": 0.2 if lower_threshold else 0.8,
+                "compaction_reserve_tokens": 26_000 if larger_reserve else None,
             },
         },
     )
     loop.apply_runtime_settings("app.reasoning_effort", settings)
-    loop.apply_runtime_settings("app.compaction_threshold", settings)
+    loop.apply_runtime_settings("app.compaction_reserve_tokens", settings)
     backend.get_response.side_effect = respond
     runner.session_manager.add_response(runner.query())
 
@@ -299,7 +299,7 @@ def test_live_effort_change_preserves_the_admitted_retry(tmp_path, monkeypatch, 
     _turn(loop, "New request")
     next_request = backend.get_response.call_args.kwargs
     assert "current_date: 2026-11-25" in next_request["instructions"]
-    if lower_threshold:
+    if larger_reserve:
         backend.compact.assert_called_once()
         assert "Later rules." in next_request["input"][0].content
     else:
@@ -701,7 +701,7 @@ def test_shorter_leading_instructions_release_context_before_automatic_compactio
         _turn(loop, f"Turn {index}")
     window = loop.session.window
     previous = backend.get_response.call_args.kwargs["input"]
-    loop.agent_runner.compaction.threshold = (usage.total_tokens + 10) / 32768
+    loop.agent_runner.compaction.reserve_tokens = 32768 - usage.total_tokens - 10
     policy.write_text("Keep this shorter instruction.")
     backend.count_generation = Mock(return_value=7800)
 
@@ -713,6 +713,81 @@ def test_shorter_leading_instructions_release_context_before_automatic_compactio
     request = backend.get_response.call_args.kwargs
     assert request["input"][: len(previous)] == previous
     assert "Keep this shorter instruction." in request["instructions"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("grows", [False, True])
+def test_automatic_summary_uses_the_rebuild_instruction_budget(tmp_path, asynchronous, grows):
+    """Count the history that fits around the instructions a rebuild would actually adopt."""
+    policy = tmp_path / "AGENTS.md"
+    shorter = "Preserve the release record."
+    longer = "Preserve approved release records for every synthetic test item. " * 140
+    policy.write_text(shorter if grows else longer, encoding="utf-8")
+    backend = _backend(layout="leading")
+    backend.get_context_window.return_value = backend.get_context_window_async.return_value = 8192
+    backend.count_generation = Mock(return_value=1000)
+    backend.count_generation_async = AsyncMock(return_value=1000)
+    backend.compact.return_value = backend.compact_async.return_value = _portable("Saved release.")
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    for index in range(6):
+        _turn(loop, f"Settled request {index}")
+    marker = "Release record at the retention boundary."
+    _turn(loop, marker + "=" * 9000)
+    policy.write_text(longer if grows else shorter, encoding="utf-8")
+    summaries = []
+
+    def measure(items, **kwargs):
+        """Report a full summary budget when the release record needs archiving."""
+        archives_record = any(
+            isinstance(item, Message) and marker in item.content for item in items
+        )
+        summaries.append(archives_record)
+        return CompactionHeadroom(0 if archives_record else 1, measured=True)
+
+    backend.compaction_headroom.side_effect = measure
+    backend.compaction_headroom_async.side_effect = measure
+
+    if asynchronous:
+        asyncio.run(_turn_async(loop, "Continue."))
+    else:
+        _turn(loop, "Continue.")
+
+    assert summaries == [grows]
+    assert bool(loop.session.compactions) is grows
+
+
+def test_unfit_rebuild_instructions_allow_fitting_generation(tmp_path):
+    """New settings that cannot fit a rebuild leave the admitted request usable."""
+    backend = _backend(layout="leading")
+    backend.get_context_window.return_value = 32_768
+    backend.count_generation = Mock(return_value=1000)
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        instructions_manager=InstructionsManager(
+            project_instructions="Keep the record.",
+            max_bytes=12_000,
+        ),
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    _turn(loop, "First request")
+    loop.configure_context(
+        ApplicationSettings.model_validate(
+            {"app": {"agent_name": "x" * 12_000}, "context": {"mode": "off"}},
+        ),
+    )
+
+    _turn(loop, "Continue.")
+
+    assert backend.get_response.call_count == 2
+    backend.compact.assert_not_called()
+    assert not loop.session.compactions
 
 
 @pytest.mark.parametrize("retained", ["history", "tools", "opaque"])
@@ -744,7 +819,7 @@ def test_shorter_leading_instructions_keep_retained_context_in_budget(tmp_path, 
         backend.count_generation.side_effect = [None, 30000, 30000]
     previous = loop.session.checkpoint()
     backend.compact.return_value = _portable("Previous decisions")
-    compaction.threshold = (loop.session.tokens + 80) / capacity
+    compaction.reserve_tokens = capacity - loop.session.tokens - 80
     policy.write_text("Keep these markers. Keep this marker too.")
 
     _turn(loop, "Next sample. " + "Preserve this label in the synthetic note. " * 50)
@@ -792,7 +867,7 @@ def test_provider_count_decides_threshold_after_leading_instruction_rewrite(
     for index in range(7):
         _turn(loop, f"Turn {index}.")
     compaction = loop.agent_runner.compaction
-    compaction.threshold = (observed + 80) / 32768
+    compaction.reserve_tokens = 32768 - observed - 80
     policy.write_text(substantive if grows else padded, encoding="utf-8")
     measured = 2913 if grows else 2038
     backend.count_generation = Mock(return_value=measured)
@@ -841,7 +916,7 @@ def test_leading_rewrite_reestimates_the_replay_when_counting_is_unavailable(tmp
     for index in range(7):
         _turn(loop, f"Turn {index}.")
     assert loop.session.tokens == observed
-    loop.agent_runner.compaction.threshold = 3100 / capacity
+    loop.agent_runner.compaction.reserve_tokens = capacity - 3100
     policy.write_text(long if grows else short, encoding="utf-8")
 
     _turn(loop, "Continue.")

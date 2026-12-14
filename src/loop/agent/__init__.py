@@ -7,6 +7,7 @@ __all__ = [
     "AgentIdentity",
     "AgentInstructions",
     "AgentRecoveryStatus",
+    "AgentRequest",
     "AgentRunRecoveryRequired",
     "AgentRunResult",
     "AgentRunStopReason",
@@ -22,5 +23,5 @@ from .models import (
     AgentRunResult,
     AgentRunStopReason,
 )
-from .prefix import WINDOW_SETTING_PATHS, AgentContext
+from .prefix import WINDOW_SETTING_PATHS, AgentContext, AgentRequest
 from .runner import AgentRunner

@@ -519,7 +519,7 @@ def test_loop_consumes_workspace_owned_path_reference(tmp_path):
         working_directory=directory,
         stream=False,
         debug=False,
-        compaction_threshold=0.8,
+        compaction_reserve_tokens=16384,
         prompt_on_recoverable_error=True,
         max_agent_turns=25,
     )
@@ -555,7 +555,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
                 "stream": False,
                 "max_agent_turns": 7,
                 "prompt_on_recoverable_error": False,
-                "compaction_threshold": 0.7,
+                "compaction_reserve_tokens": 4096,
                 "model": "configured",
                 "temperature": 0.2,
                 "reasoning_effort": "medium",
@@ -579,7 +579,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
         "app.stream",
         "app.max_agent_turns",
         "app.prompt_on_recoverable_error",
-        "app.compaction_threshold",
+        "app.compaction_reserve_tokens",
         "app.model",
         "app.temperature",
         "app.reasoning_effort",
@@ -600,6 +600,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
     assert loop.permission_manager.yolo is True
     assert loop.agent_runner.max_turns == 7
     assert loop.agent_runner.prompt_on_recoverable_error is False
+    assert loop.agent_runner.compaction.reserve_tokens == 4096
     assert loop.model == "configured"
     assert loop.agent.hyperparameters.temperature == 0.2
     assert loop.agent.hyperparameters.reasoning_effort == "medium"
@@ -778,13 +779,13 @@ def test_loop_reports_presets_excluded_by_permission_manager(tmp_path, monkeypat
         )
 
 
-def test_loop_rejects_an_invalid_compaction_threshold(tmp_path):
+def test_loop_rejects_an_invalid_compaction_reserve(tmp_path):
     """Loop construction validates automatic compaction policy at its composition boundary."""
-    with pytest.raises(ValueError, match="greater than zero and at most one"):
+    with pytest.raises(ValueError, match="Compaction reserve must be a positive integer"):
         Loop.create_default(
             backend=loop_backend(),
             working_directory=tmp_path,
-            compaction_threshold=1.1,
+            compaction_reserve_tokens=0,
         )
 
 
@@ -4256,7 +4257,7 @@ def test_loop_aligns_injected_session_capacity_with_backend(tmp_path):
     assert session.context_window == 128000
 
 
-def test_query_compacts_above_threshold_and_retains_the_active_request(tmp_path):
+def test_query_compacts_when_generation_needs_room_and_retains_the_active_request(tmp_path):
     """The runner uses the rebuilt baseline and canonical retained request for generation."""
     messages = [
         Message(role="user", content="Opening request"),
@@ -4271,7 +4272,7 @@ def test_query_compacts_above_threshold_and_retains_the_active_request(tmp_path)
         ),
         Message(role="user", content="Active request"),
     ]
-    session = Session(messages=messages, tokens=29000)
+    session = Session(messages=messages, tokens=31_000)
     compacted = Message(role="user", content="Middle summary")
     backend = loop_backend(
         get_context_window=Mock(return_value=32768),

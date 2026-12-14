@@ -388,6 +388,47 @@ def test_named_environment_fields_precede_saved_values_and_session_overrides(tmp
     assert manager.source_for("app.model") == "session"
 
 
+def test_compaction_reserve_replaces_legacy_threshold(tmp_path):
+    """Old percentages are removed at the config boundary and only the token setting applies."""
+    path = tmp_path / "config.toml"
+    path.write_text("[app]\ncompaction_threshold = 0.65\n", encoding="utf-8")
+    manager = ConfigurationManager(path)
+
+    settings = manager.load(
+        {"LOOP_COMPACTION_RESERVE_TOKENS": "8192", "LOOP_COMPACTION_THRESHOLD": "0.9"},
+    )
+    manager.save()
+
+    assert "compaction_threshold" not in settings.app.model_dump()
+    assert settings.app.compaction_reserve_tokens == 8192
+    assert manager.source_for("app.compaction_reserve_tokens") == "environment"
+    assert "compaction_threshold" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("reserve", [None, 8500])
+def test_legacy_file_uses_only_the_saved_token_override(tmp_path, reserve):
+    """The saved token value survives migration and legacy-only files use window defaults."""
+    path = tmp_path / "config.toml"
+    configured = f"compaction_reserve_tokens = {reserve}\n" if reserve is not None else ""
+    path.write_text(f"[loop]\ncompaction_threshold = 0.8\n{configured}", encoding="utf-8")
+    manager = ConfigurationManager(path)
+
+    settings = manager.load({"LOOP_COMPACTION_THRESHOLD": "0.99"})
+
+    assert settings.app.compaction_reserve_tokens == reserve
+    assert "app.compaction_threshold" not in {entry.path for entry in manager.entries}
+
+
+def test_compaction_reserve_rejects_a_boolean_override(tmp_path):
+    """A Boolean reserve cannot be silently converted into a one-token policy."""
+    path = tmp_path / "config.toml"
+    path.write_text("[app]\ncompaction_reserve_tokens = true\n", encoding="utf-8")
+    manager = ConfigurationManager(path)
+
+    with pytest.raises(ValidationError, match="compaction_reserve_tokens"):
+        manager.load({"LOOP_COMPACTION_RESERVE_TOKENS": "8192"})
+
+
 def test_persistent_yolo_requires_stable_private_user_storage(tmp_path, monkeypatch):
     """Startup refuses aliased, writable, ACL-exposed, and changing activation sources."""
     path = tmp_path / "config" / "config.toml"

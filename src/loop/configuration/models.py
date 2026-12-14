@@ -5,7 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    SecretStr,
+    model_validator,
+)
 from pydantic_core import PydanticCustomError
 
 from .. import constants
@@ -23,6 +31,13 @@ from ..models import (
 from ..utils import validate_timezone
 
 CONFIGURATION_VERSION = 1
+
+
+def _validate_compaction_reserve(value: object) -> object:
+    """Accept integer input and decimal strings from the environment."""
+    if value is not None and type(value) not in (int, str):
+        raise ValueError("Compaction reserve must be a positive integer.")
+    return value
 
 
 class BackendSettings(BaseModel):
@@ -117,10 +132,13 @@ class AppSettings(BaseModel):
         "host commands can bypass the sandbox.",
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
-    compaction_threshold: float = Field(
-        default=constants.DEFAULT_COMPACTION_THRESHOLD,
+    compaction_reserve_tokens: Annotated[
+        int | None,
+        BeforeValidator(_validate_compaction_reserve),
+    ] = Field(
+        default=None,
         gt=0,
-        le=1,
+        description="Optional minimum context headroom before automatic compaction.",
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
     prompt_on_recoverable_error: bool = Field(

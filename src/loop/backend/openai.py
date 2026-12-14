@@ -134,6 +134,7 @@ from .utils import estimate_context, project_context
 
 _ReasoningChannel = Literal["content", "summary"]
 type _StructuredRequest = tuple[str, bool, frozenset[str]]
+type _CompactionCount = tuple[tuple[object, str], int, float]
 
 
 _GPT_VERSION = re.compile(r"gpt-([0-9]+)(?:\.([0-9]+))?(?:-|$)")
@@ -249,6 +250,7 @@ class OpenAIBackend(Backend):
     _endpoint_capabilities: EndpointCapabilities
     _endpoint_capabilities_expire: float
     _chat_only: set[str]
+    _compaction_counts: dict[FileInputMode, tuple[_CompactionCount, ...]]
     _native_compaction_observations: dict[str, tuple[float, bool]]
     _unavailable_chat: dict[str, float]
     _chat_schema: set[tuple[str, bool]]
@@ -323,6 +325,7 @@ class OpenAIBackend(Backend):
         self._endpoint_capabilities = _UNKNOWN_CAPABILITIES
         self._endpoint_capabilities_expire = 0.0
         self._chat_only = set()
+        self._compaction_counts = {}
         self._native_compaction_observations = {}
         self._unavailable_chat = {}
         self._chat_schema = set()
@@ -484,6 +487,56 @@ class OpenAIBackend(Backend):
             capabilities.tokenizer_tools,
             self._model_metadata_contracts.get(model),
         )
+
+    def _count_compaction_prompt(self, prompt: list[Message], model: str) -> int | None:
+        """Reuse a recent count for the same portable wire request."""
+        mode, digest, count = self._cached_compaction_count(prompt, model)
+        if count is None:
+            count = super()._count_compaction_prompt(prompt, model)
+            self._remember_compaction_count(mode, digest, model, count)
+        return count
+
+    async def _count_compaction_prompt_async(self, prompt: list[Message], model: str) -> int | None:
+        """Reuse a recent count across asynchronous scheduling and compaction."""
+        mode, digest, count = self._cached_compaction_count(prompt, model)
+        if count is None:
+            count = await super()._count_compaction_prompt_async(prompt, model)
+            self._remember_compaction_count(mode, digest, model, count)
+        return count
+
+    def _cached_compaction_count(
+        self,
+        prompt: list[Message],
+        model: str,
+    ) -> tuple[FileInputMode, str, int | None]:
+        """Key the portable count to the payload, render contract, and file projection."""
+        mode = self._file_projection.get() or self._file_input_mode
+        digest = payload_digest((model, [project_context(item) for item in prompt]))
+        key = self.token_count_scope(model), digest
+        now = monotonic()
+        for cached_key, count, expires in self._compaction_counts.get(mode, ()):
+            if cached_key == key and now < expires:
+                return mode, digest, count
+        return mode, digest, None
+
+    def _remember_compaction_count(
+        self,
+        mode: FileInputMode,
+        digest: str,
+        model: str,
+        count: int | None,
+    ) -> None:
+        """Keep two counts per file projection so an older preview can size the first batch."""
+        if count is not None:
+            key = self.token_count_scope(model), digest
+            current = key, count, monotonic() + _CAPABILITY_CACHE_SECONDS
+            previous = next(
+                (entry for entry in self._compaction_counts.get(mode, ()) if entry[0] != key),
+                None,
+            )
+            self._compaction_counts[mode] = (
+                (current, previous) if previous is not None else (current,)
+            )
 
     def can_replay_checkpoint(
         self,

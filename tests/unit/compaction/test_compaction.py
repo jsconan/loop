@@ -8,9 +8,10 @@ import pytest
 
 from loop import Agent, MemorySessionStore, Message, ModelSelection, Session, SessionManager
 from loop.agent import AgentContext
-from loop.backend import BackendCompactionInputLimitError, estimate_context
+from loop.backend import BackendCompactionInputLimitError, CompactionHeadroom, estimate_context
 from loop.compaction import ContextCompaction
 from loop.configuration import ApplicationSettings, AppSettings, ContextSettings
+from loop.errors import ProblemException
 from loop.instructions import InstructionsManager
 from loop.interaction import Interaction
 from loop.models import (
@@ -64,7 +65,7 @@ def _result(*, native=False):
     )
 
 
-def _feature(tmp_path, *, session=None, session_store=None, threshold=0.8):
+def _feature(tmp_path, *, session=None, session_store=None, **policy):
     """Compose a compactor around an isolated session and backend transport."""
     owner = SessionManager(session=session, session_store=session_store)
     backend = model_backend(
@@ -85,44 +86,697 @@ def _feature(tmp_path, *, session=None, session_store=None, threshold=0.8):
         PathHolder(tmp_path),
         settings=ContextSettings(),
     )
-    feature = ContextCompaction(owner, context, interaction, tmp_path, threshold=threshold)
+    feature = ContextCompaction(owner, context, interaction, tmp_path, **policy)
     return feature, owner, backend, interaction, instructions, agent, context
 
 
-@pytest.mark.parametrize("threshold", [0, -0.1, 1.1])
-def test_rejects_invalid_thresholds(tmp_path, threshold):
-    """Automatic utilization must be in the same range as configuration."""
-    with pytest.raises(ValueError, match="greater than zero and at most one"):
-        _feature(tmp_path, threshold=threshold)
+def _summary_headroom(backend, tokens):
+    """Provide one measured summary budget on both backend transports."""
+    headroom = CompactionHeadroom(tokens, measured=True)
+    backend.compaction_headroom.return_value = headroom
+    backend.compaction_headroom_async.return_value = headroom
 
 
-def test_threshold_accepts_full_capacity(tmp_path):
-    """A threshold of one compacts only when context reaches the reported limit."""
+@pytest.mark.parametrize("reserve_tokens", [0, -1, True, 1.5])
+def test_rejects_invalid_token_reserves(tmp_path, reserve_tokens):
+    """The compaction reserve requires a positive whole number of tokens."""
+    with pytest.raises(ValueError, match="Compaction reserve must be a positive integer"):
+        _feature(tmp_path, reserve_tokens=reserve_tokens)
+
+
+def test_explicit_reserve_applies_when_it_fits_the_window(tmp_path):
+    """An explicit reserve starts compaction earlier when it fits the window."""
     session = Session(messages=[Message(role="user", content="request")])
-    feature, manager, *_ = _feature(tmp_path, session=session, threshold=1)
+    feature, manager, *_ = _feature(tmp_path, session=session, reserve_tokens=40)
     manager.context_window = 100
 
-    assert not feature.needed(99)
-    assert feature.needed(100)
+    assert not feature.needed(59)
+    assert feature.needed(60)
+    feature.reserve_tokens = 100
+    assert not feature.needed(87)
+    assert feature.needed(88)
 
 
-def test_threshold_counts_projected_input_and_requires_known_capacity(tmp_path):
-    """A projected request can trigger policy before the last observed usage crosses it."""
-    session = Session(messages=[Message(role="user", content="hello")], tokens=79)
+def test_reserve_counts_projected_input_and_requires_known_capacity(tmp_path):
+    """Projected input can use the reserve before the last observed usage reaches it."""
+    session = Session(messages=[Message(role="user", content="hello")], tokens=87)
     feature, manager, *_ = _feature(tmp_path, session=session)
     manager.context_window = 100
-    assert feature.threshold == 0.8
+    assert feature.reserve_tokens is None
     assert feature.can_compact() is True
     assert feature.needed() is False
-    assert feature.needed(80) is True
-    session.tokens = 80
+    assert feature.needed(88) is True
+    session.tokens = 88
     assert feature.needed() is True
     manager.context_window = None
     assert feature.needed(100) is False
-    feature.threshold = 0.7
-    assert feature.threshold == 0.7
-    feature.threshold = 1
-    assert feature.threshold == 1
+
+
+@pytest.mark.parametrize(
+    ("capacity", "generation_reserve", "trigger"),
+    [(131_072, 2048, 129_024), (8192, 1024, 7168), (12_288, 4096, 8192)],
+    ids=["wide-window", "small-window", "larger-output-budget"],
+)
+def test_automatic_compaction_honors_the_generation_budget(
+    tmp_path,
+    capacity,
+    generation_reserve,
+    trigger,
+):
+    """Reserve model output space even when a summary request would be small."""
+    session = Session(messages=[Message(role="user", content="request")])
+    feature, manager, backend, *_ = _feature(tmp_path, session=session)
+    manager.context_window = capacity
+    backend.generation_reserve = lambda capacity: generation_reserve
+
+    assert not feature.needed(trigger - 1)
+    assert feature.needed(trigger)
+
+
+def test_token_reserve_can_change_for_the_next_request(tmp_path):
+    """A live reserve edit is subject to the backend's minimum generation headroom."""
+    session = Session(messages=[Message(role="user", content="request")])
+    feature, manager, *_ = _feature(tmp_path, session=session, reserve_tokens=20_000)
+    manager.context_window = 65_536
+
+    assert feature.needed(50_000)
+    feature.reserve_tokens = 1
+    assert not feature.needed(63_487)
+    assert feature.needed(63_488)
+
+
+def _quoted_attachment():
+    """Build a snapshot whose portable representation needs extra space for escaped text."""
+    data = b'"' * 50_000
+    handle, version = content_identity(data)
+    return ContextReference(
+        kind="file",
+        path="table.csv",
+        content=data.decode(),
+        size_bytes=len(data),
+        included_bytes=len(data),
+        truncated=False,
+        handle=handle,
+        version=version,
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_automatic_schedule_uses_the_projected_summary_history(tmp_path, asynchronous):
+    """The same generation occupancy triggers only if the large attachment needs summarizing."""
+    pending = Message(role="assistant", content="Recorded rows", context=(_quoted_attachment(),))
+    older, recent = _history(), _history()
+    older[2] = recent[-2] = pending
+    old_history, old_owner, old_backend, *_, old_context = _feature(
+        tmp_path,
+        session=Session(messages=older),
+    )
+    new_history, new_owner, new_backend, *_, new_context = _feature(
+        tmp_path,
+        session=Session(messages=recent),
+    )
+    old_backend.compact.return_value = old_backend.compact_async.return_value = _result()
+    _summary_headroom(old_backend, 0)
+
+    if asynchronous:
+        assert asyncio.run(
+            old_history.compact_if_needed_async(23_000, request=old_context.prepare(None)),
+        )
+        assert not asyncio.run(
+            new_history.compact_if_needed_async(23_000, request=new_context.prepare(None)),
+        )
+    else:
+        assert old_history.compact_if_needed(23_000, request=old_context.prepare(None))
+        assert not new_history.compact_if_needed(23_000, request=new_context.prepare(None))
+
+    assert len(old_owner.session.compactions) == 1
+    assert not new_owner.session.compactions
+    measure = "compaction_headroom_async" if asynchronous else "compaction_headroom"
+    old_preview = getattr(old_backend, measure)
+    new_preview = getattr(new_backend, measure)
+    assert pending in old_preview.call_args.args[0]
+    assert pending not in new_preview.call_args.args[0]
+    new_backend.compact.assert_not_called()
+    new_backend.compact_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_missing_archived_attachment_does_not_block_a_fitting_checkpoint(
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+):
+    """An optional summary preview cannot stop generation from a self-contained checkpoint."""
+    history = [
+        item.model_copy(update={"content": item.content + " archive" * 250})
+        if item.role == "assistant"
+        else item
+        for item in _history(turns=8)
+    ]
+    contents = "Old captured material"
+    handle, version = content_identity(contents)
+    reference = ContextReference(
+        kind="file",
+        path="old.txt",
+        content=contents,
+        size_bytes=len(contents),
+        included_bytes=len(contents),
+        truncated=False,
+        handle=handle,
+        version=version,
+    )
+    history[2] = Message(role="assistant", content="Snapshot captured", context=(reference,))
+    store = MemorySessionStore()
+    feature, owner, backend, *_, context = _feature(
+        tmp_path,
+        session=Session(messages=history),
+        session_store=store,
+    )
+    owner.begin_run()
+    owner.context_window = 3900
+    backend.compact.return_value = _result()
+    backend.count_generation = Mock(return_value=100)
+    assert feature.compact()
+    checkpoint = owner.session.checkpoint()
+    owner.context_window = 32768
+    owner.add_messages(
+        (Message(role="assistant", content="Finished"), Message(role="user", content="Follow up")),
+    )
+    missing = Mock(return_value=None)
+    monkeypatch.setattr(store, "load_reference", missing)
+    assert checkpoint.context[0] in owner.model_context
+    backend.compact.reset_mock()
+
+    request = context.prepare(None)
+    if asynchronous:
+        compacted = asyncio.run(feature.compact_if_needed_async(1000, request=request))
+    else:
+        compacted = feature.compact_if_needed(1000, request=request)
+
+    assert not compacted
+    assert owner.session.checkpoint() == checkpoint
+    missing.assert_called_once_with(version)
+    backend.compaction_headroom.assert_not_called()
+    backend.compaction_headroom_async.assert_not_awaited()
+    backend.compact.assert_not_called()
+    backend.compact_async.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("headroom", "expected"), [(1, False), (0, True)])
+@pytest.mark.parametrize("attachment", [False, True], ids=["text", "large attachment"])
+def test_automatic_schedule_confirms_portable_summary_pressure(
+    tmp_path,
+    asynchronous,
+    headroom,
+    expected,
+    attachment,
+):
+    """The provider's count of the selected summary decides whether to compact early."""
+    messages = _history()
+    messages[2] = Message(
+        role="assistant",
+        content="Recorded rows",
+        context=(_quoted_attachment(),) if attachment else (),
+    )
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=messages))
+    owner.begin_run()
+    backend.compact.return_value = backend.compact_async.return_value = _result()
+
+    _summary_headroom(backend, headroom)
+    counter = backend.compaction_headroom_async if asynchronous else backend.compaction_headroom
+
+    request = context.prepare(None)
+    if asynchronous:
+        compacted = asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+    else:
+        compacted = feature.compact_if_needed(23_000, request=request)
+
+    assert compacted is expected
+    assert bool(owner.session.compactions) is expected
+    counter.assert_called_once()
+    assert messages[2:7] == counter.call_args.args[0]
+    assert counter.call_args.kwargs["prefix"]
+    method = backend.compact_async if asynchronous else backend.compact
+    assert method.call_count == int(expected)
+    if expected:
+        assert method.call_args.kwargs["native"] is False
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("occupied", [23_000, 31_000], ids=["summary-budget", "generation-budget"])
+def test_automatic_dispatch_honors_fit_when_the_local_estimate_exceeds_capacity(
+    tmp_path,
+    asynchronous,
+    occupied,
+):
+    """Let the provider measure the full portable request even after a generation trigger."""
+    messages = _history()
+    messages[2] = Message(role="assistant", content="saved report " * 12_000)
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=messages))
+    owner.begin_run()
+    backend.native_compaction_support = Mock(return_value=False)
+    _summary_headroom(backend, 0)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    dispatch.return_value = _result()
+    request = context.prepare(None)
+
+    if asynchronous:
+        compacted = asyncio.run(feature.compact_if_needed_async(occupied, request=request))
+    else:
+        compacted = feature.compact_if_needed(occupied, request=request)
+
+    assert compacted
+    dispatch.assert_called_once()
+    assert dispatch.call_args.args[0] == messages[2:7]
+    assert dispatch.call_args.kwargs["native"] is False
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_oversized_portable_plan_splits_only_the_uncovered_history(
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+):
+    """Split the measured source with its previous summary and avoid reloading covered history."""
+    messages = _history()
+    reference = _quoted_attachment()
+    messages[2] = Message(role="assistant", content="Archived report", context=(reference,))
+    store = MemorySessionStore()
+    feature, owner, backend, *_, context = _feature(
+        tmp_path,
+        session=Session(messages=messages),
+        session_store=store,
+    )
+    backend.compact.return_value = _result()
+    assert feature.compact()
+    checkpoint = owner.session.checkpoint()
+    owner.add_messages(
+        (Message(role="assistant", content="Finished"), Message(role="user", content="Follow up")),
+    )
+    owner.begin_run()
+    missing = Mock(return_value=None)
+    monkeypatch.setattr(store, "load_reference", missing)
+    _summary_headroom(backend, -1)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    dispatch.reset_mock()
+    first = CompactionResult(
+        items=(Message(role="user", content="Previously covered and request 3"),),
+    )
+    dispatch.side_effect = [first, _result()]
+    request = context.prepare(None)
+
+    if asynchronous:
+        compacted = asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+    else:
+        compacted = feature.compact_if_needed(23_000, request=request)
+
+    assert compacted
+    missing.assert_not_called()
+    assert [call.args[0] for call in dispatch.call_args_list] == [
+        [*checkpoint.context, Message(role="user", content="request 3")],
+        [*first.items, Message(role="assistant", content="answer 3")],
+    ]
+    assert all(call.kwargs["native"] is False for call in dispatch.call_args_list)
+    assert owner.session.checkpoint().boundary > checkpoint.boundary
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("limit", [False, True])
+def test_overflow_falls_back_to_canonical_history_if_checkpoint_update_fails(
+    tmp_path,
+    asynchronous,
+    limit,
+):
+    """Retain canonical replay when a smaller update beside the checkpoint cannot finish."""
+    history = _history()
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=history))
+    backend.compact.return_value = _result()
+    assert feature.compact()
+    checkpoint = owner.session.checkpoint()
+    owner.add_messages(
+        (Message(role="assistant", content="Finished"), Message(role="user", content="Follow up")),
+    )
+    owner.begin_run()
+    _summary_headroom(backend, -1)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    dispatch.reset_mock()
+    rejected = BackendCompactionInputLimitError("Summary too large") if limit else None
+    dispatch.side_effect = [rejected, _result()]
+    request = context.prepare(None)
+
+    if asynchronous:
+        compacted = asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+    else:
+        compacted = feature.compact_if_needed(23_000, request=request)
+
+    assert compacted
+    first, fallback = dispatch.call_args_list
+    assert first.args[0] == [*checkpoint.context, Message(role="user", content="request 3")]
+    assert fallback.args[0] == history[2:9]
+    assert owner.session.checkpoint().boundary > checkpoint.boundary
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_automatic_dispatch_splits_the_measured_overflow_before_sending(tmp_path, asynchronous):
+    """An oversized preview goes straight to smaller requests and keeps tool rounds whole."""
+    messages = _history()
+    messages[2:2] = [
+        ToolCall(name="read_report", call_id="archive", arguments="{}"),
+        ToolResult(call_id="archive", output="The archive seal is saved in this result."),
+    ]
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=messages))
+    owner.begin_run()
+    _summary_headroom(backend, -1)
+    method = backend.compact_async if asynchronous else backend.compact
+    last_archived = Message(role="assistant", content="answer 2")
+
+    def compact(items, **kwargs):
+        """Reject the full preview if dispatch tries to submit it."""
+        if any(isinstance(item, ToolCall) for item in items) and last_archived in items:
+            raise BackendCompactionInputLimitError("Summary too large")
+        return _result()
+
+    method.side_effect = compact
+    request = context.prepare(None)
+
+    if asynchronous:
+        outcome = asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+    else:
+        outcome = feature.compact_if_needed(23_000, request=request)
+
+    assert outcome
+    assert method.call_count == 2
+    first, second = method.call_args_list
+    assert first.kwargs["native"] is second.kwargs["native"] is False
+    call, tool_result, answer = first.args[0]
+    assert isinstance(call, ToolCall) and call.name == "read_report"
+    assert isinstance(tool_result, ToolResult) and tool_result.call_id == call.call_id
+    assert tool_result.output == messages[3].output
+    assert answer == messages[4]
+    assert second.args[0] == [*_result().items, *messages[5:9]]
+    assert owner.session.checkpoint().context == _result().items
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_automatic_dispatch_splits_the_large_items_in_a_measured_overflow(tmp_path, asynchronous):
+    """Split the measured request before a smaller tail can mask its two oversized rounds."""
+    messages = _history()
+    messages[2:2] = [
+        ToolCall(name="read_first", call_id="first", arguments="{}"),
+        ToolResult(call_id="first", output="first record\n" + "\n" * 7000),
+        ToolCall(name="read_second", call_id="second", arguments="{}"),
+        ToolResult(call_id="second", output="second record\n" + "\n" * 7000),
+    ]
+    messages[6] = Message(role="assistant", content="The results were recorded. " * 20)
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=messages))
+    owner.begin_run()
+    backend.portable_compaction_budget = Mock(return_value=estimate_context(messages[2:6]) + 40)
+    _summary_headroom(backend, -1)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+
+    def compact(items, **kwargs):
+        """Accept only one large round alongside a rolling checkpoint."""
+        if sum(isinstance(item, ToolResult) for item in items) > 1:
+            raise BackendCompactionInputLimitError("Both reports exceed the summary budget.")
+        return _result()
+
+    dispatch.side_effect = compact
+    request = context.prepare(None)
+
+    if asynchronous:
+        completed = asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+    else:
+        completed = feature.compact_if_needed(23_000, request=request)
+
+    assert completed
+    assert [
+        [item.name for item in call.args[0] if isinstance(item, ToolCall)]
+        for call in dispatch.call_args_list
+    ] == [["read_first"], ["read_second"]]
+    assert owner.session.checkpoint().context == _result().items
+
+
+def test_automatic_dispatch_keeps_an_indivisible_measured_overflow(tmp_path):
+    """An oversized tool round leaves the previous window intact without a summary request."""
+    messages = [
+        Message(role="user", content="First request"),
+        ToolCall(name="read_report", call_id="archive", arguments="{}"),
+        ToolResult(call_id="archive", output="A large report"),
+        *_history(turns=5)[3:],
+    ]
+    feature, owner, backend, interaction, *_, context = _feature(
+        tmp_path,
+        session=Session(messages=messages),
+    )
+    owner.begin_run()
+    _summary_headroom(backend, -1)
+
+    assert not feature.compact_if_needed(23_000, request=context.prepare(None))
+
+    backend.compaction_headroom.assert_called_once()
+    backend.compact.assert_not_called()
+    assert not owner.session.compactions
+    interaction.warning.assert_called_once_with(
+        "A historical tool round or message exceeds the summary limit.",
+    )
+
+
+@pytest.mark.parametrize("change", ["renderer", "native"])
+def test_dispatch_does_not_split_from_a_stale_measurement(tmp_path, change):
+    """An overflow measured for another render format or compaction route cannot force a split."""
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=_history()))
+    owner.begin_run()
+    _summary_headroom(backend, -1)
+    backend.token_count_scope = Mock(return_value="original renderer")
+    backend.native_compaction_support = Mock(return_value=None if change == "native" else True)
+    backend.compact.return_value = _result()
+
+    assert feature.needed(23_000, request=context.prepare(None))
+    if change == "renderer":
+        backend.token_count_scope.return_value = "new renderer"
+    else:
+        backend.native_compaction_support.return_value = True
+    assert feature.compact()
+
+    backend.compact.assert_called_once()
+    assert backend.compact.call_args.kwargs["native"] is True
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_summary_measurement_reuses_the_middle_across_tool_rounds(tmp_path, asynchronous):
+    """An unchanged middle skips hydration and counting while a different middle is measured."""
+    messages = _history()
+    messages[2] = Message(role="assistant", content="Saved report", context=(_quoted_attachment(),))
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=messages))
+    owner.begin_run()
+    _summary_headroom(backend, 1)
+    owner.hydrate_context = Mock(wraps=owner.hydrate_context)
+    owner.hydrate_context_async = AsyncMock(wraps=owner.hydrate_context_async)
+
+    def check():
+        """Check the planned summary before a continuation that fits."""
+        request = context.prepare(None)
+        if asynchronous:
+            return asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+        return feature.compact_if_needed(23_000, request=request)
+
+    assert not check()
+    for call_id in ("first", "second"):
+        items = (
+            ToolCall(call_id=call_id, name="read_report", arguments="{}"),
+            ToolResult(call_id=call_id, output="New result retained in the active turn"),
+        )
+        for item in items:
+            if asynchronous:
+                asyncio.run(owner.add_message_async(item))
+            else:
+                owner.add_message(item)
+        assert not check()
+
+    counter = backend.compaction_headroom_async if asynchronous else backend.compaction_headroom
+    hydrate = owner.hydrate_context_async if asynchronous else owner.hydrate_context
+    assert counter.call_count == hydrate.call_count == 1
+
+    owner.add_messages(
+        (Message(role="assistant", content="Settled"), Message(role="user", content="Next task")),
+    )
+    assert not check()
+    assert counter.call_count == hydrate.call_count == 2
+    assert Message(role="user", content="request 3") in counter.call_args.args[0]
+
+    backend.token_count_scope = Mock(return_value="different renderer")
+    assert not check()
+    assert counter.call_count == hydrate.call_count == 3
+
+
+def test_unavailable_summary_count_is_retried_with_the_same_history(tmp_path):
+    """A fitting local estimate cannot suppress a later provider count of the same summary."""
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=_history()))
+    owner.begin_run()
+    backend.compaction_headroom.side_effect = [
+        CompactionHeadroom(1),
+        CompactionHeadroom(0, measured=True),
+    ]
+    request = context.prepare(None)
+
+    assert not feature.needed(23_000, request=request)
+    assert feature.needed(23_000, request=request)
+    assert backend.compaction_headroom.call_count == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("change_during", ["hydration", "count"])
+def test_summary_preview_rechecks_a_changed_generation_request(
+    tmp_path,
+    asynchronous,
+    change_during,
+):
+    """A changed request cannot start a stale summary count or rebuild."""
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=_history()))
+    owner.begin_run()
+    request = context.prepare(None)
+    hydrate = owner.hydrate_context
+
+    def hydrate_then_change(items):
+        """Complete hydration before applying a live generation setting."""
+        hydrated = hydrate(items)
+        if change_during == "hydration":
+            context.agent.hyperparameters.temperature = 0.5
+        return hydrated
+
+    def count_then_change(*args, **kwargs):
+        """Return an overflowing count after a live generation setting may have changed."""
+        if change_during == "count":
+            context.agent.hyperparameters.temperature = 0.5
+        return CompactionHeadroom(-1, measured=True)
+
+    owner.hydrate_context = Mock(side_effect=hydrate_then_change)
+    owner.hydrate_context_async = AsyncMock(side_effect=hydrate_then_change)
+    backend.compaction_headroom.side_effect = count_then_change
+    backend.compaction_headroom_async.side_effect = count_then_change
+    backend.compact.return_value = backend.compact_async.return_value = _result()
+
+    with pytest.raises(ProblemException, match="request changed before dispatch"):
+        if asynchronous:
+            asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+        else:
+            feature.compact_if_needed(23_000, request=request)
+
+    counter = backend.compaction_headroom_async if asynchronous else backend.compaction_headroom
+    assert counter.call_count == (change_during == "count")
+    backend.compact.assert_not_called()
+    backend.compact_async.assert_not_awaited()
+    assert not owner.session.compactions
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_summary_preview_uses_the_active_window_without_a_prepared_request(tmp_path, asynchronous):
+    """The active window can be sized when no generation request has been prepared."""
+    messages = _history()
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=messages))
+    owner.begin_run()
+    owner.commit_model_window(owner.session.id, None, None, context.capture())
+    _summary_headroom(backend, 1)
+
+    if asynchronous:
+        compacted = asyncio.run(feature.compact_if_needed_async(23_000))
+        counter = backend.compaction_headroom_async
+    else:
+        compacted = feature.compact_if_needed(23_000)
+        counter = backend.compaction_headroom
+
+    assert not compacted
+    counter.assert_called_once()
+    assert counter.call_args.args[0] == messages[2:7]
+    assert not owner.session.compactions
+
+
+@pytest.mark.parametrize(
+    "attachment",
+    [False, True],
+    ids=["unsplittable-turn", "retained-attachment"],
+)
+def test_automatic_schedule_can_wait_when_a_summary_would_not_help(tmp_path, attachment):
+    """A large current request alone does not force compaction while generation can fit."""
+    pending = (
+        Message(role="user", content="Keep these rows", context=(_quoted_attachment(),))
+        if attachment
+        else Message(role="user", content="x" * 110_000)
+    )
+    feature, _, backend, *_, context = _feature(tmp_path, session=Session(messages=[pending]))
+
+    assert not feature.compact_if_needed(23_000, request=context.prepare(None))
+    backend.compact.assert_not_called()
+
+
+@pytest.mark.parametrize("measured", [None, 1000, 30_000])
+def test_automatic_schedule_prices_opaque_state_from_previous_usage(tmp_path, measured):
+    """Opaque ciphertext size is irrelevant to the next native summary's token budget."""
+    feature, owner, backend, *_ = _feature(tmp_path, session=Session(messages=_history()))
+    backend.compact.return_value = _result(native=True)
+    backend.count_generation = Mock(return_value=measured or 1000)
+    assert feature.compact()
+    if measured is None:
+        old = owner.session.compactions[-1].model_copy(update={"input_tokens_after": None})
+        owner.load_session(replace(owner.session, compactions=[old]))
+    owner.add_message(Message(role="assistant", content="prior answer " * 1000))
+    for index in range(5):
+        owner.add_user_message(f"extra request {index}")
+        owner.add_message(Message(role="assistant", content="Completed."))
+    owner.add_user_message("Finish the current task")
+
+    assert feature.needed(20_000) is (measured == 30_000)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_automatic_schedule_measures_portable_rebuild_when_native_update_is_unavailable(
+    tmp_path,
+    asynchronous,
+):
+    """An opaque replay can still need a canonical portable summary to advance."""
+    history = _history()
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=history))
+    backend.compact.return_value = _result(native=True)
+    backend.count_generation = Mock(return_value=1000)
+    assert feature.compact()
+    checkpoint = owner.session.checkpoint()
+    owner.add_messages(
+        (Message(role="assistant", content="Finished"), Message(role="user", content="Follow up")),
+    )
+    owner.begin_run()
+    backend.native_compaction_support = Mock(return_value=False)
+    assert checkpoint.context[0] in owner.model_context
+    _summary_headroom(backend, -1)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    counter = backend.compaction_headroom_async if asynchronous else backend.compaction_headroom
+    dispatch.reset_mock()
+    dispatch.return_value = _result()
+    request = context.prepare(None)
+
+    if asynchronous:
+        compacted = asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+    else:
+        compacted = feature.compact_if_needed(23_000, request=request)
+
+    assert compacted
+    assert counter.call_args.args[0] == history[2:9]
+    assert [call.args[0] for call in dispatch.call_args_list] == [
+        history[2:5],
+        [*_result().items, *history[5:9]],
+    ]
+    assert all(call.kwargs["native"] is False for call in dispatch.call_args_list)
+    assert owner.session.checkpoint().boundary > checkpoint.boundary
+
+
+def test_small_summary_can_wait_beyond_the_old_fixed_reserve(tmp_path):
+    """Lightweight compaction can wait until the generation budget needs the space."""
+    feature, manager, *_, context = _feature(tmp_path, session=Session(messages=_history()))
+    manager.context_window = 131_072
+
+    assert not feature.needed(114_688, request=context.prepare(None))
+    assert not feature.needed(129_023, request=context.prepare(None))
+    assert feature.needed(129_024, request=context.prepare(None))
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -140,6 +794,7 @@ def test_compaction_retires_the_completed_active_round_when_measured_replay_is_t
     )
     owner.begin_run()
     request = context.prepare(None)
+    backend.native_compaction_support = Mock(return_value=False)
     summary = Message(role="user", content="Conversation checkpoint: QUARTZ-82173.")
     dispatch = backend.compact_async if asynchronous else backend.compact
     dispatch.return_value = CompactionResult(items=(summary,))
@@ -152,9 +807,9 @@ def test_compaction_retires_the_completed_active_round_when_measured_replay_is_t
     backend.count_generation_async = AsyncMock(side_effect=measure)
 
     if asynchronous:
-        compacted = asyncio.run(feature.compact_if_needed_async(31_000, window=request.window))
+        compacted = asyncio.run(feature.compact_if_needed_async(31_000, request=request))
     else:
-        compacted = feature.compact_if_needed(31_000, window=request.window)
+        compacted = feature.compact_if_needed(31_000, request=request)
 
     assert compacted
     counts = backend.count_generation_async if asynchronous else backend.count_generation
@@ -174,7 +829,7 @@ def test_compaction_retires_the_completed_active_round_when_measured_replay_is_t
 
 def test_skips_no_context_and_empty_middle_needs_no_summary(tmp_path):
     """Explicit rebuild can install instructions for an entirely retained window."""
-    feature, owner, backend, interaction, *_ = _feature(tmp_path)
+    feature, owner, backend, interaction, *_, context = _feature(tmp_path)
     assert feature.compact() is False
     interaction.warning.assert_called_once_with("There is no new session context to compact.")
     owner.add_user_message("Only the active request")
@@ -187,7 +842,8 @@ def test_skips_no_context_and_empty_middle_needs_no_summary(tmp_path):
     assert feature.compact() is False
     assert feature.can_compact() is False
     candidate = owner.session.window.model_copy(update={"checkpoint_id": None})
-    assert feature.needed(32768, window=candidate)
+    request = replace(context.prepare(None), window=candidate)
+    assert feature.needed(32768, request=request)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -196,7 +852,7 @@ def test_empty_or_unsupported_middle_result_keeps_previous_window(tmp_path, asyn
     """An unusable nonempty summary attempt leaves the source history and window eligible."""
     feature, owner, backend, interaction, *_ = _feature(
         tmp_path,
-        session=Session(messages=_history(), tokens=29000),
+        session=Session(messages=_history(), tokens=31_000),
     )
     method = backend.compact_async if asynchronous else backend.compact
     if outcome == "unsupported":
@@ -210,7 +866,7 @@ def test_empty_or_unsupported_middle_result_keeps_previous_window(tmp_path, asyn
     assert completed is False
     assert owner.session.window is None
     assert not owner.session.compactions
-    assert owner.tokens == 29000
+    assert owner.tokens == 31_000
     problem = interaction.warning.call_args.args[0]
     assert (
         "does not support context compaction"
@@ -225,7 +881,7 @@ def test_retains_opening_and_recent_turns_around_middle(tmp_path, asynchronous):
     messages = _history()
     feature, owner, backend, interaction, *_, context = _feature(
         tmp_path,
-        session=Session(messages=messages, tokens=29000),
+        session=Session(messages=messages, tokens=31_000),
     )
     method = backend.compact_async if asynchronous else backend.compact
     method.return_value = _result()
@@ -251,7 +907,7 @@ def test_retains_opening_and_recent_turns_around_middle(tmp_path, asynchronous):
     assert checkpoint.boundary == len(messages)
     assert checkpoint.coverage.opening == (0, 1)
     assert checkpoint.coverage.tail == tuple(range(7, len(messages)))
-    assert checkpoint.input_tokens_before == 29000
+    assert checkpoint.input_tokens_before == 31_000
     assert checkpoint.input_tokens_after == owner.tokens > 10
     reconstructed = owner.session.model_context()
     assert isinstance(reconstructed[0], DeveloperInput)
@@ -829,107 +1485,6 @@ def test_async_compaction_declines_to_pin_empty_fresh_history(tmp_path):
     backend.compact_async.assert_not_called()
 
 
-def _quoted_attachment():
-    """Build a snapshot whose portable representation needs extra space for escaped text."""
-    data = b'"' * 50_000
-    handle, version = content_identity(data)
-    return ContextReference(
-        kind="file",
-        path="table.csv",
-        content=data.decode(),
-        size_bytes=len(data),
-        included_bytes=len(data),
-        truncated=False,
-        handle=handle,
-        version=version,
-    )
-
-
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_oversized_portable_plan_splits_only_the_uncovered_history(
-    tmp_path,
-    monkeypatch,
-    asynchronous,
-):
-    """Split a rejected request with its previous summary and avoid reloading covered history."""
-    messages = _history()
-    reference = _quoted_attachment()
-    messages[2] = Message(role="assistant", content="Archived report", context=(reference,))
-    store = MemorySessionStore()
-    feature, owner, backend, *_ = _feature(
-        tmp_path,
-        session=Session(messages=messages),
-        session_store=store,
-    )
-    backend.compact.return_value = _result()
-    assert feature.compact()
-    checkpoint = owner.session.checkpoint()
-    owner.add_messages(
-        (Message(role="assistant", content="Finished"), Message(role="user", content="Follow up")),
-    )
-    owner.begin_run()
-    missing = Mock(return_value=None)
-    monkeypatch.setattr(store, "load_reference", missing)
-    dispatch = backend.compact_async if asynchronous else backend.compact
-    dispatch.reset_mock()
-    first = CompactionResult(
-        items=(Message(role="user", content="Previously covered and request 3"),),
-    )
-    dispatch.side_effect = [BackendCompactionInputLimitError("Summary too large"), first, _result()]
-
-    if asynchronous:
-        compacted = asyncio.run(feature.compact_async())
-    else:
-        compacted = feature.compact()
-
-    assert compacted
-    missing.assert_not_called()
-    assert [call.args[0] for call in dispatch.call_args_list[1:]] == [
-        [*checkpoint.context, Message(role="user", content="request 3")],
-        [*first.items, Message(role="assistant", content="answer 3")],
-    ]
-    assert all(call.kwargs["native"] is False for call in dispatch.call_args_list[1:])
-    assert owner.session.checkpoint().boundary > checkpoint.boundary
-
-
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("limit", [False, True])
-def test_overflow_falls_back_to_canonical_history_if_checkpoint_update_fails(
-    tmp_path,
-    asynchronous,
-    limit,
-):
-    """Retain canonical replay when a smaller update beside the checkpoint cannot finish."""
-    history = _history()
-    feature, owner, backend, *_ = _feature(tmp_path, session=Session(messages=history))
-    backend.compact.return_value = _result()
-    assert feature.compact()
-    checkpoint = owner.session.checkpoint()
-    owner.add_messages(
-        (Message(role="assistant", content="Finished"), Message(role="user", content="Follow up")),
-    )
-    owner.begin_run()
-    dispatch = backend.compact_async if asynchronous else backend.compact
-    dispatch.reset_mock()
-    rejected = BackendCompactionInputLimitError("Summary too large") if limit else None
-    dispatch.side_effect = [
-        BackendCompactionInputLimitError("Summary too large"),
-        rejected,
-        _result(),
-    ]
-
-    if asynchronous:
-        compacted = asyncio.run(feature.compact_async())
-    else:
-        compacted = feature.compact()
-
-    assert compacted
-    _, first, fallback = dispatch.call_args_list
-    assert first.args[0] == [*checkpoint.context, Message(role="user", content="request 3")]
-    assert fallback.args[0] == history[2:9]
-    assert owner.session.checkpoint().boundary > checkpoint.boundary
-
-
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("empty", [False, True])
 def test_portable_summary_without_reported_capacity(tmp_path, asynchronous, empty):
@@ -1011,6 +1566,7 @@ def test_portable_fallback_checks_a_tool_round_that_exceeds_the_local_estimate(
     ]
     feature, owner, backend, *_ = _feature(tmp_path, session=Session(messages=history))
     owner.begin_run()
+    owner.context_window = None
     method = backend.compact_async if asynchronous else backend.compact
     method.return_value = _result()
 
@@ -1065,30 +1621,6 @@ def test_portable_compaction_splits_only_complete_history_on_measured_overflow(
         method.assert_called_once()
         interaction.warning.assert_called_once_with("Summary too large")
         assert not owner.session.compactions
-
-
-def test_portable_dispatch_keeps_an_indivisible_rejected_request(tmp_path):
-    """An oversized tool round leaves the previous window intact after provider rejection."""
-    messages = [
-        Message(role="user", content="First request"),
-        ToolCall(name="read_report", call_id="archive", arguments="{}"),
-        ToolResult(call_id="archive", output="A large report"),
-        *_history(turns=5)[3:],
-    ]
-    feature, owner, backend, interaction, *_ = _feature(
-        tmp_path,
-        session=Session(messages=messages),
-    )
-    owner.begin_run()
-    backend.compact.side_effect = BackendCompactionInputLimitError("Summary too large")
-
-    assert not feature.compact()
-
-    backend.compact.assert_called_once()
-    assert not owner.session.compactions
-    interaction.warning.assert_called_once_with(
-        "A historical tool round or message exceeds the summary limit.",
-    )
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

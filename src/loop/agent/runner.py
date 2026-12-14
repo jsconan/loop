@@ -1549,7 +1549,7 @@ class AgentRunner:
                 retried = True
             elif not can_compact or not self._compaction.compact_if_needed(
                 occupied,
-                window=request.window,
+                request=request,
             ):
                 break
             compacted = True
@@ -1635,7 +1635,7 @@ class AgentRunner:
                 retried = True
             elif not can_compact or not await self._compaction.compact_if_needed_async(
                 occupied,
-                window=request.window,
+                request=request,
             ):
                 break
             compacted = True
@@ -1706,7 +1706,7 @@ class AgentRunner:
         return request.backend.prepare_context(hydrated)
 
     def _can_size_for_compaction(self, request: AgentRequest) -> bool:
-        """Count only when the threshold policy could advance this window."""
+        """Count only when compaction could advance this window."""
         return (
             request.may_compact
             and self._compaction.can_compact(request.window)

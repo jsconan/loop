@@ -147,7 +147,7 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
     assert loop_kwargs["stream"] is settings.app.stream
     assert loop_kwargs["temperature"] == 0.2
     assert loop_kwargs["reasoning_effort"] == "medium"
-    assert loop_kwargs["compaction_threshold"] == settings.app.compaction_threshold
+    assert loop_kwargs["compaction_reserve_tokens"] == settings.app.compaction_reserve_tokens
     loop_kwargs["on_model_select"]("selected")
     configuration.set.assert_called_once_with("app.model", "selected")
     dependencies["set_telemetry"].assert_called_once_with(dependencies["Telemetry"].return_value)

@@ -153,7 +153,7 @@ class Loop:
         session_name_generator: SessionNameGenerator | None = None,
         stream: bool = False,
         debug: bool = False,
-        compaction_threshold: float = constants.DEFAULT_COMPACTION_THRESHOLD,
+        compaction_reserve_tokens: int | None = None,
         prompt_on_recoverable_error: bool = True,
         max_agent_turns: int = constants.DEFAULT_AGENT_MAX_TURNS,
         run_control: RunControl | None = None,
@@ -195,7 +195,8 @@ class Loop:
             session_name_generator (SessionNameGenerator | None): Injected session naming service.
             stream (bool): Whether model response events are streamed.
             debug (bool): Whether raw model events are displayed.
-            compaction_threshold (float): Automatic compaction threshold.
+            compaction_reserve_tokens (int | None): Token reserve override for automatic
+                compaction, or None to use the generation and compaction request budgets.
             prompt_on_recoverable_error (bool): Whether recoverable errors prompt after retries.
             max_agent_turns (int): Maximum turns, or zero for unlimited.
             run_control (RunControl | None): Optional cooperative stop signal for model and tool
@@ -211,7 +212,8 @@ class Loop:
             Loop: Fully assembled interactive application.
 
         Raises:
-            ValueError: If a configured marker is invalid or active markers collide.
+            ValueError: If a configured marker is invalid, active markers collide, or the
+                automatic compaction settings are invalid.
         """
         CompletionAdapter.validate_marker(command_marker)
         if mention_manager is None:
@@ -327,7 +329,7 @@ class Loop:
             request_context,
             configured_interaction,
             directory_reference,
-            threshold=compaction_threshold,
+            reserve_tokens=compaction_reserve_tokens,
         )
         configured_runner = AgentRunner(
             request_context,
@@ -493,8 +495,8 @@ class Loop:
             self._agent_runner.prompt_on_recoverable_error = (
                 settings.app.prompt_on_recoverable_error
             )
-        elif path == "app.compaction_threshold":
-            self._compaction.threshold = settings.app.compaction_threshold
+        elif path == "app.compaction_reserve_tokens":
+            self._compaction.reserve_tokens = settings.app.compaction_reserve_tokens
         elif path == "web.user_agent":
             self.tool_registry.settings.user_agent = settings.web.user_agent
         elif path == "tools.sandbox_environment":

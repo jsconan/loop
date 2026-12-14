@@ -57,7 +57,7 @@ class AgentRequest:
         trailing_guidance (tuple[DeveloperInput, ...]): Transient items appended to the input.
         hyperparameters (GenerationHyperparameters): Live generation controls.
         effort (ReasoningEffort | None): Live effort before projection onto a pinned prefix.
-        environment_sample (str | None): Environment captured for this logical request.
+        environment_sample (str | None): Environment captured before applying the prompt budget.
         backend (Backend): Candidate provider client selected for this request.
         disclosure (ContextSettings): Disclosure policy used to capture this request.
         snapshot (PreparedInstructions): Source snapshot for the request and existing compactor.
@@ -230,7 +230,7 @@ class AgentContext:
         Returns:
             ModelWindow: Rebuild candidate.
         """
-        target = replace(self._window_target(), settings=self._candidate_settings())
+        target = self._rebuild_target()
         snapshot = self._instructions.prepare(self._agent_for(target.settings))
         return self._new_window(target, snapshot)
 
@@ -240,11 +240,29 @@ class AgentContext:
         Returns:
             ModelWindow: Rebuild candidate.
         """
-        target = replace(self._window_target(), settings=self._candidate_settings())
+        target = self._rebuild_target()
         snapshot = await self._instructions.prepare_async(self._agent_for(target.settings))
         if self.backend is not target.backend or self._target_model() != target.model:
             self._raise_stale_request()
         return self._new_window(target, snapshot)
+
+    def preview_rebuild(self) -> ModelWindow:
+        """Plan a rebuild using instruction sources already refreshed for generation.
+
+        Returns:
+            ModelWindow: Candidate with the settings and instructions a rebuild would adopt.
+
+        Raises:
+            ProblemException: If the session has no authorized model route.
+            InstructionBudgetExceededError: If the candidate instructions exceed their limit.
+        """
+        target = self._rebuild_target()
+        snapshot = self._instructions.snapshot(self._agent_for(target.settings))
+        return self._new_window(target, snapshot)
+
+    def _rebuild_target(self) -> _WindowTarget:
+        """Select the authorized target with saved settings eligible for a rebuild."""
+        return replace(self._window_target(), settings=self._candidate_settings())
 
     def check_rebuild(self, window: ModelWindow) -> bool:
         """Recheck captured instructions, tool safety, and route before publishing a rebuild.
@@ -352,7 +370,12 @@ class AgentContext:
         if not recorded and window.follows_default != follows_default:
             window = window.model_copy(update={"follows_default": follows_default})
         disclosure = self._disclosure
-        sample = self._request_environment(window, (stored or dispatch).id, snapshot, disclosure)
+        sample, environment = self._request_environment(
+            window,
+            (stored or dispatch).id,
+            snapshot,
+            disclosure,
+        )
         leading = window.leading_instructions(
             revision.snapshot
             if revision is not None
@@ -363,7 +386,7 @@ class AgentContext:
             window.layout,
             leading,
             snapshot.suffix,
-            sample,
+            environment,
         )
         context = session.model_context(window=window, dispatch=None if recorded else dispatch)
         context.extend(trailing)
@@ -499,23 +522,35 @@ class AgentContext:
             return self._selection.context_window
         return self._sessions.context_window
 
-    def rebuild_guidance_tokens(self, window: ModelWindow) -> int:
+    def rebuild_guidance_tokens(
+        self,
+        window: ModelWindow,
+        *,
+        request: AgentRequest | None = None,
+    ) -> int:
         """Estimate the extra generation context for request-local guidance after a rebuild.
 
         Args:
             window (ModelWindow): Candidate with a refreshed, durable baseline.
+            request (AgentRequest | None): Prepared generation whose environment can be reused.
 
         Returns:
             int: Local estimate for guidance that stays outside the checkpoint and provider count.
         """
         snapshot = replace(window.baseline, suffix=self._instructions.request_suffix())
-        sample = self._request_environment(window, None, snapshot, self._disclosure)
+        _, environment = self._request_environment(
+            window,
+            None,
+            snapshot,
+            self._disclosure,
+            request=request,
+        )
         leading = window.leading_instructions(rebuilt=True)
         instructions, trailing = _place_request_guidance(
             window.layout,
             leading,
             snapshot.suffix,
-            sample,
+            environment,
         )
         return _guidance_tokens(leading, instructions, trailing)
 
@@ -781,8 +816,10 @@ class AgentContext:
         dispatch_id: str | None,
         snapshot: PreparedInstructions,
         disclosure: ContextSettings,
-    ) -> str | None:
-        """Check the instruction budget and render an environment sample if space remains."""
+        *,
+        request: AgentRequest | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Return the reusable sample and the environment that fits the request budget."""
         instruction_bytes = len(snapshot.content_with_suffix.encode()) + len(
             window.tool_instructions.encode(),
         )
@@ -792,7 +829,13 @@ class AgentContext:
                 "tool instructions.",
             )
         cached = self._environment_sample
-        if cached is not None and cached[0] == dispatch_id:
+        if (
+            request is not None
+            and request.window.layout == window.layout
+            and request.disclosure == disclosure
+        ):
+            sample = request.environment_sample
+        elif cached is not None and cached[0] == dispatch_id:
             sample = cached[1]
         else:
             sample = render_environment(
@@ -804,8 +847,8 @@ class AgentContext:
         if sample is not None and (
             instruction_bytes + len(sample.encode()) + 2 > self._instructions.max_bytes
         ):
-            return None
-        return sample
+            return sample, None
+        return sample, sample
 
 
 def _place_request_guidance(

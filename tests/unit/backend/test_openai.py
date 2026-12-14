@@ -2358,6 +2358,38 @@ def test_count_portable_summaries_regardless_of_local_size(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+def test_portable_compaction_reuses_a_recent_identical_count(monkeypatch, asynchronous):
+    """Reuse a previous batch count after sizing a different portable summary."""
+    backend = OpenAIBackend(base_url="https://gateway.test/v1")
+    counter_type = AsyncMock if asynchronous else Mock
+    counter = counter_type(side_effect=[None, 6000, 6100, 6200, 6300, 6400])
+    backend.count_generation = backend.count_generation_async = counter
+    now = 100.0
+    monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
+    history = [Message(role="user", content="saved text " * 4000)]
+
+    def headroom(items, *, model="model"):
+        """Check the planned summary against one capacity using the selected API."""
+        options = {"capacity": 8192, "model": model, "prefix": True}
+        if asynchronous:
+            return asyncio.run(backend.compaction_headroom_async(items, **options)).tokens
+        return backend.compaction_headroom(items, **options).tokens
+
+    assert headroom(history) < 0
+    assert headroom(history) == headroom(history) == 1168
+    with backend.file_projection("native"):
+        assert headroom(history) == headroom(history) == 1068
+    assert headroom(history) == 1168
+    changed = [*history, Message(role="assistant", content="Different history")]
+    assert headroom(changed) == 968
+    assert headroom(history) == 1168
+    assert headroom(changed, model="new-model") == 868
+    now += 120
+    assert headroom(changed, model="new-model") == 768
+    assert counter.call_count == 6
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 def test_portable_compaction_discards_a_count_when_the_render_route_changes(
     compatibility_endpoint,
     asynchronous,
@@ -2377,10 +2409,10 @@ def test_portable_compaction_discards_a_count_when_the_render_route_changes(
     backend = compatibility_endpoint(handle)
     options = {"capacity": 8192, "model": "fixture", "prefix": True}
     operation = ("compaction_headroom", ([Message(role="user", content="saved text")],), options)
-    stale, fresh = run_wire_operations(backend, asynchronous, *([operation] * 2))
+    stale, fresh, repeated = run_wire_operations(backend, asynchronous, *([operation] * 3))
 
     assert not stale.measured
-    assert fresh.measured and fresh.tokens == 8192 - 1024 - 100
+    assert fresh.measured and fresh.tokens == repeated.tokens == 8192 - 1024 - 100
     assert paths == [
         "/loop-gateway/v1/responses/input_tokens",
         "/loop-gateway/v1/chat/completions/input_tokens",

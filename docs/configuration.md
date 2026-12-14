@@ -60,7 +60,7 @@ agent_name = "Loop"
 stream = true
 debug = false
 yolo = false
-compaction_threshold = 0.8
+# compaction_reserve_tokens = <unset>
 prompt_on_recoverable_error = true
 max_agent_turns = 25
 
@@ -181,7 +181,11 @@ With `show_country` enabled, Loop uses a configured two-letter `country` overrid
 
 ## Context window settings
 
-The first model request pins the agent name, instruction template, file input mode, ordered tool definitions, and four command timing values. Changes to these settings show as pending in `/config` with their current effective values. The next window uses the saved values after a successful compaction, an actual model or provider switch, or when a new session starts. Reopening a session restores the pinned values. A pending edit leaves the automatic compaction threshold unchanged.
+The first model request pins the agent name, instruction template, file input mode, ordered tool definitions, and four command timing values. Changes to these settings show as pending in `/config` with their current effective values. The next window uses the saved values after a successful compaction, an actual model or provider switch, or when a new session starts. Reopening a session restores the pinned values.
+
+By default, Loop checks the pending generation and planned compaction requests against their own context budgets before dispatch. `app.compaction_reserve_tokens` sets a minimum amount of free context in the generation request and can trigger compaction earlier. This setting applies to the next new model request. A value at least as large as the model window selects automatic sizing for that model.
+
+When reading older TOML files, Loop discards `app.compaction_threshold` and preserves any explicit token reserve. A percentage has no single token equivalent across model windows, so legacy-only files use automatic sizing. The retired key is removed the next time Loop saves the file. The old `LOOP_COMPACTION_THRESHOLD` environment variable has no effect.
 
 Temperature and reasoning effort apply on the next model request. On routes that support append-only reasoning changes, Loop keeps the initial request-level effort and replays changes at their original positions. Other endpoints use the current effort on each request. Replacing a backend client on the same route for a timeout or credential change preserves the window.
 
@@ -243,7 +247,7 @@ The `loop` command accepts environment overrides for automation:
 | Model                       | `LOOP_MODEL`                                | unset                          |
 | Stream responses            | `LOOP_STREAM`                               | `true`                         |
 | Debug responses             | `LOOP_DEBUG`                                | `false`                        |
-| Compaction threshold        | `LOOP_COMPACTION_THRESHOLD`                 | `0.8`                          |
+| Compaction reserve          | `LOOP_COMPACTION_RESERVE_TOKENS`            | unset                          |
 | Prompt on recoverable error | `LOOP_PROMPT_ON_RECOVERABLE_ERROR`          | `true`                         |
 | Maximum agent turns         | `LOOP_MAX_AGENT_TURNS`                      | `25`                           |
 | Log level                   | `LOOP_LOG_LEVEL`                            | `INFO`                         |

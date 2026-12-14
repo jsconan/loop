@@ -5679,7 +5679,12 @@ def test_runner_checks_cancellation_after_compaction(tmp_path):
     backend = Mock()
     runner = file_runner(tmp_path, backend, run_control=control)
     runner.session_manager.context_window = 32768
-    runner.compaction.compact_if_needed.side_effect = lambda _occupied, *, window: control.stop()
+
+    def stop_during_compaction(_occupied, *, request):
+        """Cancel the run at its compaction boundary."""
+        control.stop()
+
+    runner.compaction.compact_if_needed.side_effect = stop_during_compaction
 
     with pytest.raises(KeyboardInterrupt):
         runner.query()

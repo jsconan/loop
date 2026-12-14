@@ -63,7 +63,7 @@ _ENVIRONMENT_FIELDS = {
     "LOOP_REASONING_EFFORT": ("app", "reasoning_effort"),
     "LOOP_STREAM": ("app", "stream"),
     "LOOP_DEBUG": ("app", "debug"),
-    "LOOP_COMPACTION_THRESHOLD": ("app", "compaction_threshold"),
+    "LOOP_COMPACTION_RESERVE_TOKENS": ("app", "compaction_reserve_tokens"),
     "LOOP_PROMPT_ON_RECOVERABLE_ERROR": ("app", "prompt_on_recoverable_error"),
     "LOOP_MAX_AGENT_TURNS": ("app", "max_agent_turns"),
     "LOOP_LOG_LEVEL": ("logging", "level"),
@@ -949,14 +949,17 @@ class ConfigurationManager:
         return document
 
     @staticmethod
-    def _normalize_legacy_app_section(
+    def _migrate_application_settings(
         document: tomlkit.TOMLDocument,
     ) -> tomlkit.TOMLDocument:
-        """Read saved version-one ``[loop]`` settings under the current ``[app]`` name."""
+        """Read legacy tables and remove the retired percentage from saved settings."""
         if isinstance(document.get("loop"), Mapping):
             if "app" in document:
                 raise ValueError("Configuration cannot contain both [loop] and [app].")
             document["app"] = document.pop("loop")
+        table = document.get("app")
+        if isinstance(table, Mapping):
+            table.pop("compaction_threshold", None)
         return document
 
     @staticmethod
@@ -1051,7 +1054,7 @@ class ConfigurationManager:
     def _parse_document(path: Path, content: bytes) -> tomlkit.TOMLDocument:
         """Parse one named file without exposing source snippets in syntax diagnostics."""
         try:
-            return ConfigurationManager._normalize_legacy_app_section(
+            return ConfigurationManager._migrate_application_settings(
                 tomlkit.parse(content.decode("utf-8")),
             )
         except (TOMLKitError, UnicodeDecodeError) as error:
