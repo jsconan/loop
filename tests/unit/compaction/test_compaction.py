@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from loop import Agent, Message, ModelSelection, Session, SessionManager
+from loop import Agent, MemorySessionStore, Message, ModelSelection, Session, SessionManager
 from loop.agent import AgentContext
 from loop.backend import estimate_context
 from loop.compaction import ContextCompaction
@@ -14,7 +14,13 @@ from loop.configuration import ApplicationSettings, AppSettings, ContextSettings
 from loop.instructions import InstructionsManager
 from loop.interaction import Interaction
 from loop.models import CompactionContextItem, CompactionResult, DeveloperInput, Usage
-from loop.session import ModelWindow, SQLiteSessionStore, WindowSettings
+from loop.session import (
+    ModelWindow,
+    ModelWindowConflictError,
+    SessionExecutionConflictError,
+    SQLiteSessionStore,
+    WindowSettings,
+)
 from loop.utils import PathHolder
 from tests.backend_doubles import model_backend
 
@@ -486,9 +492,36 @@ def test_appended_input_replays_once_after_captured_frontier(tmp_path):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_compaction_discards_a_result_when_the_active_session_was_replaced(tmp_path, asynchronous):
-    """A stale rebuild leaves the prior checkpoint and the replacement session intact."""
-    feature, owner, backend, interaction, *_ = _feature(
+def test_compaction_refuses_a_competing_session_owner(tmp_path, asynchronous):
+    """Refuse competing execution before sending any history to the backend."""
+    store = MemorySessionStore()
+    session = Session(messages=_history())
+    contender = SessionManager(session=Session(id=session.id), session_store=store)
+    feature, owner, backend, *_ = _feature(
+        tmp_path,
+        session=session,
+        session_store=store,
+    )
+    backend.compact.return_value = backend.compact_async.return_value = _result()
+
+    with (
+        contender.execution(),
+        pytest.raises(SessionExecutionConflictError, match="already executing"),
+    ):
+        if asynchronous:
+            asyncio.run(feature.compact_async())
+        else:
+            feature.compact()
+
+    assert not owner.session.compactions
+    backend.compact.assert_not_called()
+    backend.compact_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_compaction_keeps_its_session_selected_until_completion(tmp_path, asynchronous):
+    """A compaction holds ownership of its selected session until the checkpoint is committed."""
+    feature, owner, backend, *_ = _feature(
         tmp_path,
         session=Session(messages=_history()),
     )
@@ -501,20 +534,45 @@ def test_compaction_discards_a_result_when_the_active_session_was_replaced(tmp_p
     replacement = Session(messages=[Message(role="user", content="Different conversation")])
 
     def provider_result(*args, **kwargs):
-        """Replace the active snapshot before publishing the provider's result."""
-        owner.load_session(replacement)
+        """Check that the provider cannot be followed by a session replacement mid-operation."""
+        with pytest.raises(SessionExecutionConflictError, match="already executing"):
+            owner.load_session(replacement)
         return _result()
 
     if asynchronous:
         backend.compact_async = AsyncMock(side_effect=provider_result)
-        assert not asyncio.run(feature.compact_async())
+        assert asyncio.run(feature.compact_async())
     else:
         backend.compact.side_effect = provider_result
-        assert not feature.compact()
+        assert feature.compact()
 
-    assert original.compactions == [checkpoint]
+    assert owner.session is original
+    assert original.compactions[0] == checkpoint
+    assert original.checkpoint().boundary == len(original.messages)
+    owner.load_session(replacement)
     assert owner.session is replacement and not replacement.compactions
-    assert "changed during compaction" in interaction.warning.call_args.args[0]
+
+
+def test_sync_compaction_keeps_the_window_when_checkpoint_publication_conflicts(tmp_path):
+    """Keep the original window when the session writer rejects a rebuilt checkpoint."""
+    feature, owner, backend, interaction, *_, context = _feature(
+        tmp_path,
+        session=Session(messages=_history()),
+    )
+    window = context.capture()
+    owner.commit_model_window(owner.session.id, None, None, window)
+    owner.commit_model_window = Mock(
+        side_effect=ModelWindowConflictError("The captured window was superseded."),
+    )
+    backend.compact.return_value = _result()
+
+    assert not feature.compact()
+
+    assert owner.session.window == window
+    assert not owner.session.compactions
+    interaction.warning.assert_called_once_with(
+        "The session or its instruction sources changed during compaction.",
+    )
 
 
 def test_async_cancellation_keeps_checkpoint_and_effective_window(tmp_path):

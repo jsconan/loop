@@ -218,7 +218,17 @@ class ContextCompaction:
 
         Returns:
             bool: Whether an eligible rebuilt context was committed.
+
+        Raises:
+            SessionExecutionConflictError: If another execution owns the session.
+            ValueError: If working storage or the captured context is invalid.
+            OSError: If working storage cannot be inspected or locked.
         """
+        with self._session_manager.execution():
+            return self._compact(retry=retry)
+
+    def _compact(self, *, retry: bool) -> bool:
+        """Build a checkpoint under the current session's execution lease."""
         window = self._context.capture()
         try:
             attempts = self._attempts(window, retry=retry)
@@ -269,8 +279,16 @@ class ContextCompaction:
             bool: Whether an eligible rebuilt context was committed.
 
         Raises:
+            SessionExecutionConflictError: If another execution owns the session.
+            ValueError: If working storage or the captured context is invalid.
+            OSError: If working storage cannot be inspected or locked.
             asyncio.CancelledError: Rebuild or checkpoint persistence was cancelled.
         """
+        with self._session_manager.execution():
+            return await self._compact_async(retry=retry)
+
+    async def _compact_async(self, *, retry: bool) -> bool:
+        """Build a checkpoint asynchronously under the session's execution lease."""
         window = await self._context.capture_async()
         try:
             attempts = self._attempts(window, retry=retry)

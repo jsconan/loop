@@ -3,8 +3,7 @@
 from ..backend import BackendError
 from ..commands import CommandContext, CommandRegistration
 from ..errors import Problem, ProblemException
-from ..instructions import InstructionBudgetExceededError
-from ..model_selection import ModelSelectionError
+from ..session import SessionExecutionConflictError
 from .compaction import ContextCompaction
 
 
@@ -45,7 +44,7 @@ class CompactionCommands:
                 self._compaction.compact()
         except BackendError as error:
             raise ProblemException(error.to_problem()) from error
-        except (InstructionBudgetExceededError, ModelSelectionError) as error:
+        except (OSError, SessionExecutionConflictError, ValueError) as error:
             raise ProblemException(
                 Problem.from_exception(
                     error,

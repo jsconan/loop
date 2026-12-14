@@ -102,7 +102,7 @@ class SessionRevisionConflictError(ValueError):
 
 
 class SessionExecutionConflictError(RuntimeError):
-    """Report that this process already owns execution of a logical session.
+    """Report that a logical session already has an execution owner.
 
     Args:
         session_id (str): Identifier of the session whose execution is already owned.
@@ -112,7 +112,7 @@ class SessionExecutionConflictError(RuntimeError):
 
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
-        super().__init__(f"Session '{session_id}' is already executing in this process.")
+        super().__init__(f"Session '{session_id}' is already executing.")
 
 
 class UnsupportedConversationItemError(ValueError):

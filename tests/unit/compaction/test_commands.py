@@ -10,6 +10,7 @@ from loop.backend import BackendNotFoundError
 from loop.compaction import CompactionCommands
 from loop.instructions import InstructionBudgetExceededError
 from loop.model_selection import ModelSelectionError
+from loop.session import SessionExecutionConflictError
 
 
 def test_compaction_command_forces_active_context_compaction():
@@ -57,8 +58,9 @@ def test_async_compaction_command_uses_the_async_owner():
             "compaction.failed",
         ),
         (ModelSelectionError("No model was selected."), "compaction.failed"),
+        (SessionExecutionConflictError("fixture"), "compaction.failed"),
     ],
-    ids=["provider", "instructions", "model"],
+    ids=["provider", "instructions", "model", "ownership"],
 )
 def test_compaction_command_reports_expected_failures(asynchronous, error, code):
     """Expected compaction failures return through command diagnostics."""
