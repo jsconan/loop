@@ -2,7 +2,7 @@
 
 import asyncio
 from threading import get_ident
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -16,11 +16,23 @@ from loop import (
     ResponseCompleted,
     Usage,
 )
+from loop.backend import (
+    BackendCompactionInputLimitError,
+    GenerationHyperparameters,
+    estimate_context,
+)
 
 
 def test_openai_adapter_satisfies_the_complete_backend_contract():
     """The OpenAI adapter exposes every required backend capability."""
     assert isinstance(OpenAIBackend(), Backend)
+
+
+@pytest.mark.parametrize("ceiling", [True, 1.5, 0])
+def test_generation_rejects_invalid_output_ceilings(ceiling):
+    """A per-request output ceiling must be a positive whole number of tokens."""
+    with pytest.raises(ValueError, match="output token ceiling must be a positive integer"):
+        GenerationHyperparameters(output_token_ceiling=ceiling)
 
 
 def test_default_backend_lifecycle_cleanup_is_synchronous_and_repeatable():
@@ -66,6 +78,13 @@ def test_default_context_preparation_preserves_canonical_items():
     assert prepared == context
     assert prepared is not context
     assert prepared[0] is message
+
+
+def test_default_token_count_scope_identifies_the_backend_route():
+    """A backend without format overrides scopes counts to its transport route."""
+    backend = OpenAIBackend(base_url="https://gateway.test/v1")
+
+    assert Backend.token_count_scope(backend, "model") == backend.route
 
 
 def test_default_backend_compaction_returns_a_portable_continuation_checkpoint(monkeypatch):
@@ -197,6 +216,71 @@ def test_default_backend_async_compaction_closes_its_stream_when_cancelled():
     asyncio.run(cancel_compaction())
 
     assert closed.is_set()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("measured", [None, 6900, 7300])
+def test_portable_compaction_sizes_output_from_its_prepared_request(asynchronous, measured):
+    """Fit the summary after counting its actual prompt and keep infeasible input off the wire."""
+    backend = OpenAIBackend()
+    count = AsyncMock(return_value=measured) if asynchronous else Mock(return_value=measured)
+    source = [Message(role="user", content="saved payload")]
+    backend.count_generation = backend.count_generation_async = count
+
+    async def completed():
+        """Yield the completed standalone summary."""
+        yield ResponseCompleted(answer="Saved task")
+
+    send = Mock(
+        return_value=completed() if asynchronous else [ResponseCompleted(answer="Saved task")],
+    )
+    backend.get_response = backend.get_response_async = send
+
+    def compact():
+        """Summarize with the configured model window."""
+        if asynchronous:
+            return asyncio.run(Backend.compact_async(backend, source, model="model", capacity=8192))
+        return Backend.compact(backend, source, model="model", capacity=8192)
+
+    if measured == 7300:
+        with pytest.raises(BackendCompactionInputLimitError, match="too little room for output"):
+            compact()
+        send.assert_not_called()
+    else:
+        assert compact().items[0].content.endswith("Saved task")
+        prompt = count.call_args.args[0]
+        inputs = estimate_context(prompt, instructions=count.call_args.kwargs["instructions"])
+        assert send.call_args.args[0] == prompt
+        assert send.call_args.kwargs["hyperparameters"].output_token_ceiling == 8192 - (
+            inputs if measured is None else measured
+        )
+    assert "saved payload" in count.call_args.args[0][0].context[0].content
+    assert count.call_args.kwargs["tools"] == ()
+
+
+def test_portable_compaction_preview_reserves_payload_space_for_unresolved_snapshots():
+    """Account for unresolved attachment bytes without counting an incomplete prompt."""
+    backend = OpenAIBackend(base_url="https://gateway.test/v1")
+    backend.count_generation = Mock()
+    reference = ContextReference(
+        kind="file",
+        path="notes.txt",
+        size_bytes=6000,
+        included_bytes=6000,
+        truncated=False,
+    )
+    history = [Message(role="user", content="Reference attached", context=(reference,))]
+
+    headroom = backend.compaction_headroom(
+        history,
+        capacity=8192,
+        model="model",
+        prefix=True,
+    )
+
+    assert headroom.tokens == backend.portable_compaction_budget(8192) - estimate_context(history)
+    assert not headroom.measured
+    backend.count_generation.assert_not_called()
 
 
 def test_portable_compaction_does_not_expand_local_attachment_snapshots():

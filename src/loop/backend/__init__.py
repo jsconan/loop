@@ -4,6 +4,7 @@ __all__ = [
     "Backend",
     "BackendAuthenticationError",
     "BackendBadRequestError",
+    "BackendCompactionInputLimitError",
     "BackendConflictError",
     "BackendConnectionError",
     "BackendError",
@@ -17,6 +18,7 @@ __all__ = [
     "BackendServerError",
     "BackendStatusError",
     "BackendTimeoutError",
+    "CompactionHeadroom",
     "GenerationHyperparameters",
     "OpenAIBackend",
     "estimate_context",
@@ -24,10 +26,11 @@ __all__ = [
     "project_portable_context",
 ]
 
-from .backend import Backend, GenerationHyperparameters
+from .backend import Backend, CompactionHeadroom, GenerationHyperparameters
 from .errors import (
     BackendAuthenticationError,
     BackendBadRequestError,
+    BackendCompactionInputLimitError,
     BackendConflictError,
     BackendConnectionError,
     BackendError,

@@ -5,7 +5,7 @@ import json
 import os
 import re
 from base64 import b64decode
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import aclosing, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -115,6 +115,7 @@ from .chat import ChatDecoder, ChatReply
 from .errors import (
     BackendAuthenticationError,
     BackendBadRequestError,
+    BackendCompactionInputLimitError,
     BackendConflictError,
     BackendConnectionError,
     BackendError,
@@ -129,7 +130,7 @@ from .errors import (
     BackendStatusError,
     BackendTimeoutError,
 )
-from .utils import project_context
+from .utils import estimate_context, project_context
 
 _ReasoningChannel = Literal["content", "summary"]
 type _StructuredRequest = tuple[str, bool, frozenset[str]]
@@ -138,10 +139,16 @@ type _StructuredRequest = tuple[str, bool, frozenset[str]]
 _GPT_VERSION = re.compile(r"gpt-([0-9]+)(?:\.([0-9]+))?(?:-|$)")
 _INVALID_JSON = (json.JSONDecodeError, UnicodeDecodeError, RecursionError)
 _TOKEN_COUNT_OPTIONS = {"timeout": 2.0, "max_retries": 0}
+# Compatible endpoints may reserve control tokens beyond the counted prompt.
+_OUTPUT_FRAMING_TOKENS = 16
 _METADATA_MAX_BYTES = 2 * 1024 * 1024
 _ROUTE_ERROR_BYTES = 8192
 _RESPONSES_ROUTE_REJECTION = re.compile(
     r"Unexpected endpoint or method\. \(POST /(?:[^ ()]+/)?responses\)",
+)
+_INPUT_CONTEXT_LIMIT_MESSAGE = re.compile(
+    r"This model's maximum context length is \d+ tokens\. However, your prompt contains "
+    r"\d+ input tokens, which exceeds this limit\b",
 )
 _REJECTED_PARAMETER = (
     "unsupported",
@@ -447,6 +454,37 @@ class OpenAIBackend(Backend):
             supported,
         )
 
+    def _compaction_preview(
+        self,
+        items: Iterable[ModelContextItem],
+        capacity: int,
+        model: str,
+        prefix: bool,
+    ) -> int | list[Message]:
+        """Select native headroom or the countable portable prompt."""
+        if self.native_compaction_support(model, prefix=prefix) is True:
+            return capacity - estimate_context(self._compaction_input(items))
+        return super()._compaction_preview(items, capacity, model, prefix)
+
+    def token_count_scope(self, model: str) -> object:
+        """Identify the active generation renderer used to count input tokens.
+
+        Args:
+            model (str): Model selected for the request.
+
+        Returns:
+            object: Comparable format state for validating and reusing a count.
+        """
+        capabilities = self._endpoint_capabilities
+        return (
+            model in self._chat_only,
+            capabilities.responses,
+            capabilities.chat,
+            capabilities.template,
+            capabilities.tokenizer_tools,
+            self._model_metadata_contracts.get(model),
+        )
+
     def can_replay_checkpoint(
         self,
         items: Iterable[CompactionItem],
@@ -555,9 +593,10 @@ class OpenAIBackend(Backend):
             hyperparameters (GenerationHyperparameters | None): Live request controls.
 
         Returns:
-            int | None: Provider input count, or None if unavailable.
+            int | None: Provider input count, or None if unavailable or the format changed.
         """
         self._discover_capabilities()
+        scope = self.token_count_scope(model)
         for path, body, field in self._count_requests(
             items,
             instructions,
@@ -593,7 +632,7 @@ class OpenAIBackend(Backend):
                 continue
             count = self._count_result(response, field)
             if count is not None:
-                return count
+                return count if self.token_count_scope(model) == scope else None
         return None
 
     async def count_generation_async(
@@ -615,9 +654,10 @@ class OpenAIBackend(Backend):
             hyperparameters (GenerationHyperparameters | None): Live request controls.
 
         Returns:
-            int | None: Provider input count, or None if unavailable.
+            int | None: Provider input count, or None if unavailable or the format changed.
         """
         await self._discover_capabilities_async()
+        scope = self.token_count_scope(model)
         for path, body, field in self._count_requests(
             items,
             instructions,
@@ -653,7 +693,7 @@ class OpenAIBackend(Backend):
                 continue
             count = self._count_result(response, field)
             if count is not None:
-                return count
+                return count if self.token_count_scope(model) == scope else None
         return None
 
     def _count_requests(
@@ -1633,11 +1673,18 @@ class OpenAIBackend(Backend):
             return dict(request)
         return {**request, "store": False}
 
-    def _output_limit_request(self) -> dict[str, int]:
-        """Return the optional portable provider output-token limit."""
+    def _output_limit_request(
+        self,
+        hyperparameters: GenerationHyperparameters | None,
+    ) -> dict[str, int]:
+        """Fit a configured output limit to any request-specific context ceiling."""
         if self._max_output_tokens is None:
             return {}
-        return {"max_output_tokens": self._max_output_tokens}
+        ceiling = hyperparameters.output_token_ceiling if hyperparameters else None
+        limit = self._max_output_tokens
+        if ceiling is not None:
+            limit = min(limit, max(1, ceiling - _OUTPUT_FRAMING_TOKENS))
+        return {"max_output_tokens": limit}
 
     def _repetition_request(self, model: str, chat: bool) -> dict[str, object]:
         """Return optional server extensions through the SDK extra-body mechanism."""
@@ -2163,7 +2210,7 @@ class OpenAIBackend(Backend):
             **({"instructions": guidance} if guidance else {}),
             "stream": stream,
             "tools": self._serialize_tools(tools),
-            **self._output_limit_request(),
+            **self._output_limit_request(hyperparameters),
             **self._hyperparameter_request_parameters(model, hyperparameters),
         }
 
@@ -2616,6 +2663,7 @@ class OpenAIBackend(Backend):
         input: Iterable[ModelContextItem],  # pylint: disable=redefined-builtin
         *,
         model: str,
+        capacity: int | None = None,
         native: bool = True,
         prefix: bool = False,
     ) -> CompactionResult | None:
@@ -2624,6 +2672,7 @@ class OpenAIBackend(Backend):
         Args:
             input (Iterable[ModelContextItem]): Eligible middle history.
             model (str): Model selected for the operation.
+            capacity (int | None): Declared or assumed context capacity for portable fallback.
             native (bool): Permit native compaction when available.
             prefix (bool): Whether replay places existing conversation before the replacement.
 
@@ -2632,6 +2681,7 @@ class OpenAIBackend(Backend):
 
         Raises:
             BackendError: If compaction fails operationally.
+            BackendCompactionInputLimitError: If portable input leaves too little output room.
         """
         context = self._compaction_input(input)
         try:
@@ -2648,7 +2698,8 @@ class OpenAIBackend(Backend):
             # window owner can retry with the canonical source history for that block.
             if any(isinstance(item, CompactionContextItem) for item in context):
                 return None
-            return super().compact(context, model=model)
+            with self._portable_compaction_limits():
+                return super().compact(context, model=model, capacity=capacity)
         except OpenAIError as error:
             raise self._translated_error(error, "compact") from error
 
@@ -2657,6 +2708,7 @@ class OpenAIBackend(Backend):
         input: Iterable[ModelContextItem],  # pylint: disable=redefined-builtin
         *,
         model: str,
+        capacity: int | None = None,
         native: bool = True,
         prefix: bool = False,
     ) -> CompactionResult | None:
@@ -2665,6 +2717,7 @@ class OpenAIBackend(Backend):
         Args:
             input (Iterable[ModelContextItem]): Eligible middle history.
             model (str): Model selected for the operation.
+            capacity (int | None): Declared or assumed context capacity for portable fallback.
             native (bool): Permit native compaction when available.
             prefix (bool): Whether replay places existing conversation before the replacement.
 
@@ -2673,6 +2726,7 @@ class OpenAIBackend(Backend):
 
         Raises:
             BackendError: If compaction fails operationally.
+            BackendCompactionInputLimitError: If portable input leaves too little output room.
         """
         context = self._compaction_input(input)
         try:
@@ -2691,9 +2745,52 @@ class OpenAIBackend(Backend):
             # window owner can retry with the canonical source history for that block.
             if any(isinstance(item, CompactionContextItem) for item in context):
                 return None
-            return await super().compact_async(context, model=model)
+            with self._portable_compaction_limits():
+                return await super().compact_async(context, model=model, capacity=capacity)
         except OpenAIError as error:
             raise self._translated_error(error, "compact") from error
+
+    @classmethod
+    @contextmanager
+    def _portable_compaction_limits(cls) -> Generator[None]:
+        """Let the compactor split input when the provider reports a context or output limit."""
+        try:
+            yield
+        except BackendStatusError as error:
+            if cls._context_limit_error(error.status_code, error.code, error.details):
+                raise BackendCompactionInputLimitError(
+                    "The provider rejected the portable summary input for exceeding its "
+                    "context window.",
+                ) from error
+            raise
+        except BackendResponseError as error:
+            match error.details:
+                case {
+                    "terminal_state": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                }:
+                    raise BackendCompactionInputLimitError(
+                        "The provider exhausted the portable summary output budget.",
+                    ) from error
+            raise
+
+    @staticmethod
+    def _context_limit_error(status: int | None, code: str | None, details: object) -> bool:
+        """Recognize explicit context overflows across Responses-compatible error envelopes."""
+        if code == "context_length_exceeded" and status in (None, 400, 422):
+            return True
+        if status != 400:
+            return False
+        match details:
+            case {
+                "code": 400,
+                "type": "BadRequestError",
+                "param": "input_tokens",
+                "message": str(message),
+            }:
+                return _INPUT_CONTEXT_LIMIT_MESSAGE.match(message) is not None
+            case _:
+                return False
 
     @staticmethod
     def _compaction_input(items: Iterable[ModelContextItem]) -> list[ModelContextItem]:
@@ -2747,12 +2844,16 @@ class OpenAIBackend(Backend):
         ):
             self._remember_native_compaction(model, supported=False)
             return True
-        return error.status_code in (400, 422) and error.code in {
-            "invalid_encrypted_content",
-            "unsupported_input_item",
-            "unsupported_attachment",
-            "unsupported_store",
-        }
+        return self._context_limit_error(error.status_code, error.code, error.body) or (
+            error.status_code in (400, 422)
+            and error.code
+            in {
+                "invalid_encrypted_content",
+                "unsupported_input_item",
+                "unsupported_attachment",
+                "unsupported_store",
+            }
+        )
 
     def _native_compaction_result(
         self,

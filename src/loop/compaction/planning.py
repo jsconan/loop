@@ -2,7 +2,7 @@
 
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from typing import Self
 
@@ -143,45 +143,106 @@ class RetainedContext:
         )
 
 
+@dataclass(slots=True)
+class PortableBatch:
+    """Hold history for a summary request that can be split if the prepared input is too large.
+
+    Args:
+        items (list[ConversationItem]): Ordered, complete messages and tool rounds.
+    """
+
+    items: list[ConversationItem]
+    _replacement: tuple[list[ConversationItem], list[ConversationItem]] | None = field(
+        default=None,
+        init=False,
+    )
+
+    def split(self) -> bool:
+        """Retry this batch at a complete boundary that balances estimated input size.
+
+        Returns:
+            bool: Whether the batch can be divided without splitting a tool round.
+        """
+        size = len(self.items)
+        cuts = sorted(_complete_boundaries(self.items) - {0, size})
+        cut = _balanced_boundary(self.items, [*cuts, size])
+        if cut is None:
+            return False
+        self._replacement = self.items[:cut], self.items[cut:]
+        return True
+
+    @classmethod
+    def _attempts(cls, items: list[ConversationItem]) -> Iterable[Self]:
+        """Yield the batch and process its requested splits in history order."""
+        pending = [items]
+        while pending:
+            batch = cls(pending.pop())
+            yield batch
+            if batch._replacement is not None:
+                pending.extend(reversed(batch._replacement))
+
+
 def portable_batches(
     items: Iterable[ConversationItem],
     budget: int,
-) -> Iterable[list[ConversationItem]]:
+    *,
+    summary_tokens: Callable[[], int],
+    split_full: bool = False,
+) -> Iterable[PortableBatch]:
     """Batch semantic history without dividing a completed tool round.
 
     Args:
         items (Iterable[ConversationItem]): Canonical middle history.
-        budget (int): Allowed estimated context per portable summary request.
+        budget (int): Estimated context target used to pack portable summary requests.
+        summary_tokens (Callable[[], int]): Estimated cost of the rolling summary before each
+            batch, after the caller has processed the previous batch.
+        split_full (bool): Separate a request already known to exceed the provider's limit.
 
     Yields:
-        list[ConversationItem]: One bounded batch.
+        PortableBatch: A candidate batch or requested split for backend validation.
 
     Raises:
-        CompactionLimitError: An indivisible item or unresolved round prevents summarization.
+        CompactionLimitError: If a tool round is unresolved or a rejected request is indivisible.
     """
     messages = list(items)
     boundaries = _complete_boundaries(messages)
+    if len(messages) not in boundaries:
+        raise CompactionLimitError("An unresolved tool round cannot be summarized.")
+    ends = sorted(boundaries - {0})
+    split_at = _balanced_boundary(messages, ends) if split_full else None
+    if split_full and split_at is None:
+        raise CompactionLimitError("A historical tool round or message exceeds the summary limit.")
     batch = []
     cost = 0
+    available = budget - summary_tokens()
     start = 0
-    for end in sorted(boundaries - {0}):
+    for end in ends:
         group = messages[start:end]
         group_cost = estimate_context(group)
-        if group_cost > budget:
-            raise CompactionLimitError(
-                "A historical tool round or message exceeds the summary limit.",
-            )
-        if batch and cost + group_cost > budget:
-            yield batch
+        if batch and (start == split_at or cost + group_cost > available):
+            yield from PortableBatch._attempts(batch)
             batch = []
             cost = 0
+            available = budget - summary_tokens()
+        # A complete round can exceed the planning target. The backend checks its actual input.
         batch.extend(group)
         cost += group_cost
         start = end
-    if start < len(messages):
-        raise CompactionLimitError("An unresolved tool round cannot be summarized.")
     if batch:
-        yield batch
+        yield from PortableBatch._attempts(batch)
+
+
+def _balanced_boundary(messages: list[ConversationItem], boundaries: list[int]) -> int | None:
+    """Choose the complete boundary closest to half the estimated context size."""
+    if len(boundaries) < 2:
+        return None
+    costs = {}
+    total = start = 0
+    for end in boundaries:
+        total += estimate_context(messages[start:end])
+        costs[end] = total
+        start = end
+    return min(boundaries[:-1], key=lambda end: abs(2 * costs[end] - total))
 
 
 def _user_message(item: ConversationItem) -> bool:

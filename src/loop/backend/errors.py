@@ -92,6 +92,10 @@ class BackendRepetitionError(BackendError):
     recoverable = True
 
 
+class BackendCompactionInputLimitError(ValueError):
+    """Report a portable summary that cannot fit in its input or output budget."""
+
+
 class BackendGenerationLimitError(BackendError):
     """Indicate that generated output exceeded a duration or character boundary."""
 

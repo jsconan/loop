@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .. import constants
-from ..backend import Backend, GenerationHyperparameters, estimate_context
+from ..backend import (
+    Backend,
+    BackendCompactionInputLimitError,
+    GenerationHyperparameters,
+    estimate_context,
+)
 from ..interaction import Interaction
 from ..models import (
     CompactionContextItem,
@@ -28,13 +34,13 @@ from ..session import (
 )
 from ..telemetry import telemetry_activity, telemetry_error
 from ..utils import PathHolder, PathReference, new_uuid, utc_now
-from .planning import CompactionLimitError, RetainedContext, portable_batches
+from .planning import CompactionLimitError, PortableBatch, RetainedContext, portable_batches
 
 if TYPE_CHECKING:
     from ..agent import AgentContext
 
 _UNDECLARED_CAPACITY = 32_768
-_SUMMARY_RESERVE = 1024
+_INITIAL_CHECKPOINT_ALLOWANCE = 1024
 
 
 @dataclass(frozen=True)
@@ -55,13 +61,33 @@ class _Attempt:
     previous_context_tokens: int | None
     uncovered: list[ConversationItem]
     available: int
-    summary_budget: int
-    native: bool
+    capacity: int
+    capacity_known: bool
+    native_support: bool | None
 
     @property
     def has_prefix(self) -> bool:
         """Check whether rebuilt input puts canonical items before the checkpoint."""
         return bool(self.opening) or self.window.layout != "leading"
+
+    @property
+    def summary_source(self) -> tuple[ModelContextItem, ...]:
+        """Select the reusable checkpoint and the history it has yet to cover."""
+        return (*self.previous_items, *self.uncovered)
+
+    @property
+    def has_opaque_checkpoint(self) -> bool:
+        """Identify a checkpoint that requires native compaction to update."""
+        return any(isinstance(item, CompactionContextItem) for item in self.previous_items)
+
+
+@dataclass(frozen=True)
+class _PortablePlan:
+    """Select history and an initial checkpoint for portable batches."""
+
+    history: list[ConversationItem]
+    checkpoint: tuple[CompactionItem, ...] = ()
+    split_full: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,9 +232,11 @@ class ContextCompaction:
             bool: Whether its input fits after reserving output space.
         """
         capacity = self._context.compaction_capacity(window) or _UNDECLARED_CAPACITY
-        return occupied is not None and (
-            occupied <= capacity - self._context.backend.generation_reserve(capacity)
-        )
+        return occupied is not None and occupied <= self._generation_input_budget(capacity)
+
+    def _generation_input_budget(self, capacity: int) -> int:
+        """Keep the backend's output allowance available for generation."""
+        return capacity - self._context.backend.generation_reserve(capacity)
 
     def compact(self, *, retry: bool = False) -> bool:
         """Capture, build, and atomically commit a fresh model context.
@@ -249,7 +277,7 @@ class ContextCompaction:
                 return self._unfit()
         except NotImplementedError:
             return self._unsupported()
-        except CompactionLimitError as error:
+        except (CompactionLimitError, BackendCompactionInputLimitError) as error:
             self._interaction.warning(str(error))
             return False
         if not self._context.check_rebuild(window) or self._context.backend is not attempt.backend:
@@ -315,7 +343,7 @@ class ContextCompaction:
             return self._stale()
         except NotImplementedError:
             return self._unsupported()
-        except CompactionLimitError as error:
+        except (CompactionLimitError, BackendCompactionInputLimitError) as error:
             self._interaction.warning(str(error))
             return False
         checkpoint = self._checkpoint(attempt, result, fit.tokens)
@@ -335,11 +363,8 @@ class ContextCompaction:
         return True
 
     def _attempts(self, window: ModelWindow, *, retry: bool) -> Iterator[_Attempt] | None:
-        """Capture one frontier and project candidates only as they are tried."""
-        manager = self._session_manager
-        backend = self._context.backend
-        session = manager.session
-        previous = session.checkpoint()
+        """Start a rebuild only after verifying that its captured history can advance."""
+        session = self._session_manager.session
         current = session.window
         if (current is None and not session.messages) or (
             not retry
@@ -357,24 +382,40 @@ class ContextCompaction:
         ):
             self._interaction.warning("There is no new session context to compact.")
             return None
+        attempts = self._plan(window, retry=retry)
+        self._interaction.info("Compacting session context...")
+        telemetry_activity("compaction.started", component="compaction", model=window.model)
+        return attempts
+
+    def _plan(
+        self,
+        window: ModelWindow,
+        *,
+        retry: bool,
+    ) -> Iterator[_Attempt]:
+        """Apply the same retention rules to previews and rebuilds at the captured frontier."""
+        session = self._session_manager.session
+        backend = self._context.backend
+        previous = session.checkpoint()
+        current = session.window
         checkpoint_id = window.checkpoint_id
         window = window.model_copy(update={"checkpoint_id": str(new_uuid())})
         limit = self._context.compaction_capacity(window)
         capacity = limit or _UNDECLARED_CAPACITY
-        available = capacity - backend.generation_reserve(capacity)
+        available = self._generation_input_budget(capacity)
         baseline = [window.baseline_item(rebuilt=True)] if window.layout != "leading" else []
         overhead = estimate_context(
             baseline,
             instructions=window.leading_instructions(rebuilt=True),
             tools=window.tools,
         )
-        overhead += self._context.rebuild_guidance_tokens(window)
-        retain_budget = available - overhead
+        guidance_tokens = self._context.rebuild_guidance_tokens(window)
+        retain_budget = available - overhead - guidance_tokens
         if retain_budget < 0:
             raise CompactionLimitError("Instructions and tools exceed the available context limit.")
         candidates = RetainedContext.candidates(
             session,
-            retain_budget - min(_SUMMARY_RESERVE, retain_budget // 4),
+            retain_budget - min(_INITIAL_CHECKPOINT_ALLOWANCE, retain_budget // 4),
         )
         previous_coverage = (
             previous.coverage if previous is not None and previous.id == checkpoint_id else None
@@ -385,14 +426,18 @@ class ContextCompaction:
                 for retained in candidates
                 if retained.coverage.cut >= previous_coverage.cut
             )
-        self._interaction.info("Compacting session context...")
-        telemetry_activity("compaction.started", component="compaction", model=window.model)
 
         def project() -> Iterator[_Attempt]:
             """Replay each alternative against the same captured history frontier."""
             for retained in candidates:
                 middle = retained.middle
                 opening = [session.messages[index] for index in retained.coverage.opening]
+                prefix = bool(opening) or window.layout != "leading"
+                native_support = (
+                    backend.native_compaction_support(window.model, prefix=prefix)
+                    if limit is not None
+                    else False
+                )
                 previous_items = ()
                 previous_context_tokens = None
                 uncovered = middle
@@ -401,11 +446,19 @@ class ContextCompaction:
                     if middle[: len(earlier)] == earlier and backend.can_replay_checkpoint(
                         previous.context,
                         window.model,
-                        prefix=bool(opening) or window.layout != "leading",
+                        prefix=prefix,
                     ):
-                        previous_items = previous.context
-                        previous_context_tokens = previous.input_tokens_after
-                        uncovered = middle[len(earlier) :]
+                        remainder = middle[len(earlier) :]
+                        if (
+                            not remainder
+                            or native_support is not False
+                            or not any(
+                                isinstance(item, CompactionContextItem) for item in previous.context
+                            )
+                        ):
+                            previous_items = previous.context
+                            previous_context_tokens = previous.input_tokens_after
+                            uncovered = remainder
                 yield _Attempt(
                     session_id=session.id,
                     previous_window=current.id if current is not None else None,
@@ -433,8 +486,9 @@ class ContextCompaction:
                         else None,
                     ),
                     available=available,
-                    summary_budget=max(1, available - min(_SUMMARY_RESERVE, available // 4)),
-                    native=limit is not None,
+                    capacity=capacity,
+                    capacity_known=limit is not None,
+                    native_support=native_support,
                 )
 
         return project()
@@ -447,11 +501,16 @@ class ContextCompaction:
         if middle is None:
             return self._portable(attempt)
         hydrated = self._session_manager.hydrate_context(middle)
-        result = attempt.backend.compact(
-            hydrated,
-            model=attempt.window.model,
-            prefix=attempt.has_prefix,
-        )
+        try:
+            result = attempt.backend.compact(
+                hydrated,
+                model=attempt.window.model,
+                capacity=attempt.capacity,
+                native=attempt.native_support is not False,
+                prefix=attempt.has_prefix,
+            )
+        except BackendCompactionInputLimitError:
+            return self._split_portable(attempt)
         if result is None and attempt.previous_items:
             return self._portable(attempt)
         return result
@@ -464,65 +523,140 @@ class ContextCompaction:
         if middle is None:
             return await self._portable_async(attempt)
         hydrated = await self._session_manager.hydrate_context_async(middle)
-        result = await attempt.backend.compact_async(
-            hydrated,
-            model=attempt.window.model,
-            prefix=attempt.has_prefix,
-        )
+        try:
+            result = await attempt.backend.compact_async(
+                hydrated,
+                model=attempt.window.model,
+                capacity=attempt.capacity,
+                native=attempt.native_support is not False,
+                prefix=attempt.has_prefix,
+            )
+        except BackendCompactionInputLimitError:
+            return await self._split_portable_async(attempt)
         if result is None and attempt.previous_items:
             return await self._portable_async(attempt)
         return result
 
-    @staticmethod
-    def _summary_input(attempt: _Attempt) -> list[ModelContextItem] | None:
-        """Budget a reusable native block by the previous rebuilt request's measured cost."""
-        if not attempt.native:
+    def _summary_input(self, attempt: _Attempt) -> list[ModelContextItem] | None:
+        """Preflight native or undeclared windows and let the backend size portable input."""
+        if not attempt.capacity_known:
             return None
         middle = [*attempt.previous_items, *attempt.uncovered]
-        if any(isinstance(item, CompactionContextItem) for item in attempt.previous_items):
-            prior = attempt.previous_context_tokens or attempt.summary_budget
-            tokens = prior + estimate_context(attempt.uncovered)
-        else:
-            tokens = estimate_context(middle)
-        return middle if tokens <= attempt.summary_budget else None
+        if attempt.native_support is not False and (
+            self._native_summary_tokens(attempt, middle) > attempt.capacity
+        ):
+            return None
+        return middle
 
-    def _portable(self, attempt: _Attempt) -> CompactionResult | None:
-        """Build bounded summaries from canonical history without native state."""
+    @staticmethod
+    def _native_summary_tokens(attempt: _Attempt, history: list[ModelContextItem]) -> int:
+        """Use measured prior context for opaque checkpoint input."""
+        if attempt.has_opaque_checkpoint:
+            prior = attempt.previous_context_tokens or attempt.capacity
+            return prior + estimate_context(attempt.uncovered)
+        return estimate_context(history)
+
+    @staticmethod
+    def _split_plans(attempt: _Attempt) -> tuple[_PortablePlan | None, _PortablePlan]:
+        """Split the rejected input beside its textual checkpoint when one can be reused."""
+        incremental = (
+            _PortablePlan(attempt.uncovered, attempt.previous_items, split_full=True)
+            if attempt.previous_items and not attempt.has_opaque_checkpoint
+            else None
+        )
+        canonical = _PortablePlan(
+            attempt.middle,
+            split_full=attempt.summary_source == tuple(attempt.middle),
+        )
+        return incremental, canonical
+
+    def _split_portable(self, attempt: _Attempt) -> CompactionResult | None:
+        """Try the partitioned checkpoint update before replaying its covered history."""
+        incremental, canonical = self._split_plans(attempt)
+        if incremental is not None:
+            with suppress(CompactionLimitError, BackendCompactionInputLimitError):
+                if (result := self._portable(attempt, incremental)) is not None:
+                    return result
+        return self._portable(attempt, canonical)
+
+    async def _split_portable_async(self, attempt: _Attempt) -> CompactionResult | None:
+        """Try a partitioned checkpoint update using asynchronous provider operations."""
+        incremental, canonical = self._split_plans(attempt)
+        if incremental is not None:
+            with suppress(CompactionLimitError, BackendCompactionInputLimitError):
+                if (result := await self._portable_async(attempt, incremental)) is not None:
+                    return result
+        return await self._portable_async(attempt, canonical)
+
+    def _portable(
+        self,
+        attempt: _Attempt,
+        plan: _PortablePlan | None = None,
+    ) -> CompactionResult | None:
+        """Build bounded portable summaries using the selected history and initial checkpoint."""
+        plan = plan or _PortablePlan(attempt.middle)
         result = CompactionResult(items=())
-        for batch in portable_batches(attempt.middle, attempt.summary_budget // 2):
-            context = self._portable_input(result.items, batch, attempt.summary_budget)
-            model_input = self._session_manager.hydrate_context(context)
-            result = attempt.backend.compact(model_input, model=attempt.window.model, native=False)
+        summary = list(plan.checkpoint)
+        for batch in self._portable_batches(attempt, plan, summary):
+            model_input = self._session_manager.hydrate_context([*summary, *batch.items])
+            try:
+                result = attempt.backend.compact(
+                    model_input,
+                    model=attempt.window.model,
+                    capacity=attempt.capacity,
+                    native=False,
+                )
+            except BackendCompactionInputLimitError:
+                if not batch.split():
+                    raise
+                continue
             if result is None or not result.items:
                 return None
+            summary[:] = result.items
         return result
 
-    async def _portable_async(self, attempt: _Attempt) -> CompactionResult | None:
+    async def _portable_async(
+        self,
+        attempt: _Attempt,
+        plan: _PortablePlan | None = None,
+    ) -> CompactionResult | None:
         """Build bounded portable summaries with asynchronous I/O."""
+        plan = plan or _PortablePlan(attempt.middle)
         result = CompactionResult(items=())
-        for batch in portable_batches(attempt.middle, attempt.summary_budget // 2):
-            context = self._portable_input(result.items, batch, attempt.summary_budget)
-            model_input = await self._session_manager.hydrate_context_async(context)
-            result = await attempt.backend.compact_async(
-                model_input,
-                model=attempt.window.model,
-                native=False,
+        summary = list(plan.checkpoint)
+        for batch in self._portable_batches(attempt, plan, summary):
+            model_input = await self._session_manager.hydrate_context_async(
+                [*summary, *batch.items],
             )
+            try:
+                result = await attempt.backend.compact_async(
+                    model_input,
+                    model=attempt.window.model,
+                    capacity=attempt.capacity,
+                    native=False,
+                )
+            except BackendCompactionInputLimitError:
+                if not batch.split():
+                    raise
+                continue
             if result is None or not result.items:
                 return None
+            summary[:] = result.items
         return result
 
     @staticmethod
-    def _portable_input(
-        summary: tuple[CompactionItem, ...],
-        batch: list[ConversationItem],
-        budget: int,
-    ) -> list[ModelContextItem]:
-        """Enforce the request budget for the prior summary and its next batch together."""
-        items = [*summary, *batch]
-        if estimate_context(items) > budget:
-            raise CompactionLimitError("The portable checkpoint exceeds the summary limit.")
-        return items
+    def _portable_batches(
+        attempt: _Attempt,
+        plan: _PortablePlan,
+        summary: Sequence[CompactionItem],
+    ) -> Iterable[PortableBatch]:
+        """Fill portable inputs beside the rolling summary and skip a rejected full request."""
+        return portable_batches(
+            plan.history,
+            attempt.backend.portable_compaction_budget(attempt.capacity),
+            summary_tokens=lambda: estimate_context(summary),
+            split_full=plan.split_full,
+        )
 
     def _estimate(self, attempt: _Attempt, result: CompactionResult) -> _FitEstimate | None:
         """Measure the entire rebuilt generation context."""

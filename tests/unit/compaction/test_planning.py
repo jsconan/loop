@@ -82,11 +82,25 @@ def test_summary_batches_keep_each_parallel_tool_round_whole():
     ]
     end = Message(role="assistant", content="result recorded")
     budget = estimate_context(group)
-    assert list(portable_batches([beginning, *group, end], budget)) == [[beginning], group, [end]]
-    with pytest.raises(CompactionLimitError, match="exceeds the summary limit"):
-        list(portable_batches(group, budget - 1))
+    planned = portable_batches([beginning, *group, end], budget, summary_tokens=lambda: 0)
+    assert [batch.items for batch in planned] == [[beginning], group, [end]]
+    unfinished = [beginning, *group, end, ToolCall(call_id="last", name="read", arguments="{}")]
     with pytest.raises(CompactionLimitError, match="unresolved tool round"):
-        list(portable_batches(group[:-1], budget))
+        next(iter(portable_batches(unfinished, budget, summary_tokens=lambda: 0)))
+
+
+def test_summary_batches_offer_an_indivisible_round_despite_a_high_estimate():
+    """Leave the final size check to the backend without breaking the tool round apart."""
+    group = [
+        ToolCall(call_id="a", name="read_report", arguments="{}"),
+        ToolResult(call_id="a", output="stock " * 1000),
+    ]
+    budget = estimate_context(group) - 1
+    tail = Message(role="assistant", content="Report read")
+
+    batches = portable_batches([*group, tail], budget, summary_tokens=lambda: 0)
+
+    assert [batch.items for batch in batches] == [group, [tail]]
 
 
 def test_opening_excess_remains_in_the_middle_when_recent_content_needs_room():
@@ -130,7 +144,7 @@ def test_no_user_turn_is_needed_to_summarize_legacy_assistant_items():
     retained = RetainedContext.candidates(legacy, 200)[0]
     assert retained.middle == (0,)
     assert retained.coverage.tail == ()
-    assert list(portable_batches([], 100)) == []
+    assert list(portable_batches([], 100, summary_tokens=lambda: 0)) == []
 
 
 def test_recent_turn_boundary_cannot_drop_the_call_for_a_later_result():

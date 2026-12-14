@@ -4301,6 +4301,8 @@ def test_query_compacts_above_threshold_and_retains_the_active_request(tmp_path)
     backend.compact.assert_called_once_with(
         messages[1:6],
         model="default-model",
+        capacity=32768,
+        native=True,
         prefix=True,
     )
     assert backend.get_response.call_args.kwargs["input"] == [messages[0], compacted, *messages[6:]]

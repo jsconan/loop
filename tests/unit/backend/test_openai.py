@@ -77,6 +77,7 @@ from loop import (
     ToolResult,
     Usage,
 )
+from loop.backend import BackendCompactionInputLimitError, estimate_context
 from loop.models import DeveloperInput, ReasoningConfiguration
 from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
 from loop.telemetry.policy import thaw
@@ -2224,6 +2225,351 @@ def test_response_requires_an_explicit_or_default_model():
         asyncio.run(collect_events(backend.get_response_async("hello")))
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [None, "https://gateway.test/v1"],
+)
+def test_compaction_headroom_uses_the_selected_routes_request_shape(base_url):
+    """Native compaction and portable summarization leave different space for the same history."""
+    backend = OpenAIBackend(base_url=base_url)
+    backend.count_generation = Mock(return_value=100)
+    message = Message(role="user", content="Earlier conversation")
+    history = [DeveloperInput("Live instructions"), message]
+
+    actual = backend.compaction_headroom(
+        history,
+        capacity=8192,
+        model="model",
+        prefix=True,
+    )
+
+    expected = 8192 - estimate_context([message]) if base_url is None else 8192 - 1024 - 100
+    assert actual.tokens == expected
+    assert actual.measured is (base_url is not None)
+
+
+def test_portable_compaction_is_counted_when_the_schema_excludes_the_native_route():
+    """A compatible endpoint without compact still counts the portable summary without a prefix."""
+    sdk = Mock()
+    sdk.get.return_value = httpx.Response(
+        200,
+        json={"paths": {"/v1/responses": {"post": {"operationId": "create_response"}}}},
+    )
+    sdk.post.return_value = {"input_tokens": 100}
+    backend = OpenAIBackend(base_url="https://gateway.test/v1")
+    history = [Message(role="user", content="saved text")]
+
+    with patch("loop.backend.openai.OpenAI", return_value=sdk):
+        assert backend.count_generation(history, instructions=None, tools=(), model="model") == 100
+        headroom = backend.compaction_headroom(history, capacity=8192, model="model")
+
+    assert headroom.measured
+    assert headroom.tokens == 8192 - 1024 - 100
+    assert sdk.post.call_count == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("advertised", [False, True])
+def test_native_preview_requires_advertised_or_observed_support(
+    compatibility_endpoint,
+    asynchronous,
+    advertised,
+):
+    """Count the portable fallback until a compatible endpoint confirms native compaction."""
+    paths = []
+    item = {"type": "compaction", "id": "cmp", "encrypted_content": "opaque"}
+
+    def handle(request):
+        """Return a portable input count and a replayable result for an explicit native attempt."""
+        paths.append(request.url.path)
+        if request.url.path.endswith("/responses/compact"):
+            return httpx.Response(200, json={"object": "response.compaction", "output": [item]})
+        assert request.url.path.endswith("/responses/input_tokens")
+        return httpx.Response(200, json={"input_tokens": 7300})
+
+    document = (
+        protocol_document({"/v1/responses": {}, "/v1/responses/compact": {}})
+        if advertised
+        else None
+    )
+    backend = compatibility_endpoint(handle, document=document)
+    history = [Message(role="user", content="saved history")]
+    model = "fixture"
+    preview = ("compaction_headroom", (history,), {"capacity": 8192, "model": model})
+
+    count, before, checkpoint, after = run_wire_operations(
+        backend,
+        asynchronous,
+        ("count_generation", (history,), {"model": model, "instructions": None, "tools": ()}),
+        preview,
+        ("compact", (history,), {"model": model}),
+        preview,
+    )
+
+    assert count == 7300
+    assert before.measured is not advertised
+    assert before.tokens == (after.tokens if advertised else 8192 - 1024 - count)
+    assert checkpoint.items == (CompactionContextItem(route=backend.route, model=model, data=item),)
+    assert not after.measured
+    assert after.tokens == 8192 - estimate_context(history)
+    assert paths == (
+        ["/loop-gateway/v1/responses/input_tokens"] * (1 if advertised else 2)
+        + ["/loop-gateway/v1/responses/compact"]
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("native", "size", "count", "checks_provider"),
+    [
+        (True, 30_000, None, False),
+        (False, 1_000, 7300, True),
+        (False, 30_000, None, True),
+        (False, 30_000, 6_000, True),
+    ],
+    ids=["native", "undercount", "no-count", "overcount"],
+)
+def test_count_portable_summaries_regardless_of_local_size(
+    asynchronous,
+    native,
+    size,
+    count,
+    checks_provider,
+):
+    """Use the provider count for every hydrated portable summary and estimate native input."""
+    backend = OpenAIBackend(base_url=None if native else "https://gateway.test/v1")
+    counter = AsyncMock(return_value=count) if asynchronous else Mock(return_value=count)
+    backend.count_generation = backend.count_generation_async = counter
+    history = [Message(role="user", content="x" * size)]
+    options = {"capacity": 8192, "model": "model", "prefix": True}
+
+    actual = (
+        asyncio.run(backend.compaction_headroom_async(history, **options))
+        if asynchronous
+        else backend.compaction_headroom(history, **options)
+    )
+
+    if count is None:
+        assert actual.tokens < 0
+    else:
+        assert actual.tokens == 8192 - 1024 - count
+    assert actual.measured is (count is not None)
+    assert counter.call_count == int(checks_provider)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_portable_compaction_discards_a_count_when_the_render_route_changes(
+    compatibility_endpoint,
+    asynchronous,
+):
+    """An in-flight Responses count cannot size a later Chat summary."""
+    paths = []
+
+    def handle(request):
+        """Change the render contract after the Responses count has been dispatched."""
+        paths.append(request.url.path)
+        if request.url.path.endswith("/responses/input_tokens"):
+            backend._chat_only.add("fixture")
+            return httpx.Response(200, json={"input_tokens": 7300})
+        assert request.url.path.endswith("/chat/completions/input_tokens")
+        return httpx.Response(200, json={"input_tokens": 100})
+
+    backend = compatibility_endpoint(handle)
+    options = {"capacity": 8192, "model": "fixture", "prefix": True}
+    operation = ("compaction_headroom", ([Message(role="user", content="saved text")],), options)
+    stale, fresh = run_wire_operations(backend, asynchronous, *([operation] * 2))
+
+    assert not stale.measured
+    assert fresh.measured and fresh.tokens == 8192 - 1024 - 100
+    assert paths == [
+        "/loop-gateway/v1/responses/input_tokens",
+        "/loop-gateway/v1/chat/completions/input_tokens",
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generation_count_survives_native_compaction_cooldown_expiry(
+    compatibility_endpoint,
+    monkeypatch,
+    asynchronous,
+):
+    """Keep a provider count when the generation renderer stays the same."""
+    now = 100.0
+    monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
+
+    def handle(request):
+        """Expire the native-route rejection while counting the same Responses input."""
+        nonlocal now
+        path = request.url.path
+        if path.endswith("/responses/compact"):
+            return httpx.Response(405)
+        if path.endswith("/responses"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "model": "fixture",
+                    "output": [sdk_output_message("Saved text.").model_dump(mode="json")],
+                },
+            )
+        assert path.endswith("/responses/input_tokens")
+        assert backend.native_compaction_support("fixture") is False
+        now += 120
+        return httpx.Response(200, json={"input_tokens": 134})
+
+    backend = compatibility_endpoint(handle)
+    history = [Message(role="user", content="saved text")]
+    summary, tokens = run_wire_operations(
+        backend,
+        asynchronous,
+        ("compact", (history,), {"model": "fixture"}),
+        ("count_generation", (history,), {"model": "fixture", "instructions": None, "tools": ()}),
+    )
+
+    assert summary.items[0].content.endswith("Saved text.")
+    assert backend.native_compaction_support("fixture") is None
+    assert tokens == 134
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("status", "code", "failure"),
+    [
+        (400, "context_length_exceeded", BackendCompactionInputLimitError),
+        (None, "context_length_exceeded", BackendCompactionInputLimitError),
+        (400, "invalid_request", BackendBadRequestError),
+        (401, "context_length_exceeded", BackendAuthenticationError),
+    ],
+)
+def test_portable_compaction_only_replans_an_explicit_provider_context_rejection(
+    asynchronous,
+    status,
+    code,
+    failure,
+):
+    """Expose a rejected context to the batch planner while preserving other request errors."""
+    backend = OpenAIBackend(default_model="model")
+    backend.count_generation = Mock(return_value=100)
+    backend.count_generation_async = AsyncMock(return_value=100)
+    sdk = Mock()
+    create = AsyncMock() if asynchronous else Mock()
+    sdk.responses.create = create
+    if status is None:
+        create.return_value = sdk_response(
+            status="failed",
+            error=SimpleNamespace(code=code, message="Provider rejected input"),
+        )
+    else:
+        request = httpx.Request("POST", "https://example.test/v1/responses")
+        create.side_effect = APIStatusError(
+            "rejected",
+            response=httpx.Response(status, request=request),
+            body={"code": code},
+        )
+
+    with (
+        patch(
+            "loop.backend.openai.AsyncOpenAI" if asynchronous else "loop.backend.openai.OpenAI",
+            return_value=sdk,
+        ),
+        pytest.raises(failure),
+    ):
+        if asynchronous:
+            asyncio.run(backend.compact_async([], model="model", native=False, capacity=8192))
+        else:
+            backend.compact([], model="model", native=False, capacity=8192)
+
+    sdk.responses.create.assert_called_once()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("status", "exceeds_limit", "failure"),
+    [
+        (400, True, BackendCompactionInputLimitError),
+        (400, False, BackendBadRequestError),
+        (401, True, BackendAuthenticationError),
+    ],
+)
+def test_portable_compaction_recognizes_compatible_input_token_validation(
+    compatibility_endpoint,
+    asynchronous,
+    status,
+    exceeds_limit,
+    failure,
+):
+    """Only a compatible server's explicit input overflow can replan a summary."""
+    paths = []
+
+    def handle(request):
+        """Return the compatible server's structured validation response."""
+        paths.append(request.url.path)
+        message = (
+            "This model's maximum context length is 131072 tokens. However, your prompt "
+            "contains 132025 input tokens, which exceeds this limit even without any output "
+            "tokens. Please reduce the length of the input prompt. "
+            "(parameter=input_tokens, value=132025)"
+            if exceeds_limit
+            else "The input token IDs must be non-negative."
+        )
+        return httpx.Response(
+            status,
+            json={
+                "error": {
+                    "message": message,
+                    "type": "BadRequestError",
+                    "param": "input_tokens",
+                    "code": 400,
+                },
+            },
+        )
+
+    backend = compatibility_endpoint(handle)
+    history = [Message(role="user", content="saved text")]
+    with pytest.raises(failure):
+        run_wire_operations(
+            backend,
+            asynchronous,
+            ("compact", (history,), {"model": "fixture", "native": False}),
+        )
+
+    assert paths == ["/loop-gateway/v1/responses"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+def test_portable_compaction_only_splits_a_summary_that_exhausts_its_output_budget(
+    asynchronous,
+    reason,
+):
+    """Only an explicit output token limit permits splitting an incomplete summary."""
+    backend = OpenAIBackend(default_model="model")
+    backend.count_generation = Mock(return_value=100)
+    backend.count_generation_async = AsyncMock(return_value=100)
+    sdk = Mock()
+    sdk.responses.create = (AsyncMock if asynchronous else Mock)(
+        return_value=sdk_response(
+            status="incomplete",
+            incomplete_details={"reason": reason},
+        ),
+    )
+    failure = (
+        BackendCompactionInputLimitError if reason == "max_output_tokens" else BackendResponseError
+    )
+
+    with (
+        patch(
+            "loop.backend.openai.AsyncOpenAI" if asynchronous else "loop.backend.openai.OpenAI",
+            return_value=sdk,
+        ),
+        pytest.raises(failure),
+    ):
+        if asynchronous:
+            asyncio.run(backend.compact_async([], model="model", native=False, capacity=8192))
+        else:
+            backend.compact([], model="model", native=False, capacity=8192)
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("status", "body"),
@@ -2244,16 +2590,18 @@ def test_response_requires_an_explicit_or_default_model():
     ],
     ids=["route-not-found", "unsupported-400", "unsupported-422", "stateless"],
 )
-def test_missing_native_compaction_uses_portable_until_discovery_expires(
+def test_missing_native_compaction_is_counted_as_portable_until_discovery_expires(
     monkeypatch,
     asynchronous,
     status,
     body,
 ):
-    """Use portable dispatch until a missing native route can be retried."""
+    """Use portable sizing and dispatch until a missing native route can be retried."""
     now = 100.0
     monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
     backend = OpenAIBackend(default_model="model")
+    backend.count_generation = Mock(return_value=100)
+    backend.count_generation_async = AsyncMock(return_value=100)
     native = Mock()
     missing = APIStatusError(
         "missing",
@@ -2266,7 +2614,15 @@ def test_missing_native_compaction_uses_portable_until_discovery_expires(
     portable = CompactionResult(items=(Message(role="user", content="Summary"),))
     history = [Message(role="user", content="saved text")]
 
-    assert backend.native_compaction_support("model") is True
+    def headroom():
+        """Inspect the upcoming route after observing the native rejection."""
+        if asynchronous:
+            return asyncio.run(
+                backend.compaction_headroom_async(history, model="model", capacity=8192),
+            )
+        return backend.compaction_headroom(history, model="model", capacity=8192)
+
+    assert not headroom().measured
     with (
         patch(
             "loop.backend.openai.AsyncOpenAI" if asynchronous else "loop.backend.openai.OpenAI",
@@ -2286,11 +2642,11 @@ def test_missing_native_compaction_uses_portable_until_discovery_expires(
                 else backend.compact(history, model="model")
             )
             assert result is portable
-            assert backend.native_compaction_support("model") is False
+            assert headroom().measured
 
     native.responses.with_raw_response.compact.assert_called_once()
     now += 120
-    assert backend.native_compaction_support("model") is True
+    assert not headroom().measured
 
 
 def test_native_compaction_round_trips_exact_provider_items():
@@ -2419,13 +2775,20 @@ def test_native_async_compaction_propagates_operational_api_failures():
     assert raised.value.operation == "compact"
 
 
-@pytest.mark.parametrize("route_error", [{"code": "route_not_found"}, {"detail": "Not Found"}])
-def test_native_compaction_falls_back_only_for_unsupported_endpoints(route_error):
-    """Compatible servers without the compact endpoint use portable summarization."""
+@pytest.mark.parametrize(
+    ("status", "route_error"),
+    [
+        (404, {"code": "route_not_found"}),
+        (404, {"detail": "Not Found"}),
+        (400, {"code": "context_length_exceeded"}),
+    ],
+)
+def test_native_compaction_falls_back_for_missing_routes_or_context_overflow(status, route_error):
+    """A missing or over-budget native request can use fitted portable summarization."""
     sdk = Mock()
     sdk.responses.with_raw_response.compact.side_effect = APIStatusError(
         "missing",
-        response=httpx.Response(404, request=httpx.Request("POST", "https://example.test")),
+        response=httpx.Response(status, request=httpx.Request("POST", "https://example.test")),
         body=route_error,
     )
     fallback = CompactionResult(items=(Message(role="user", content="sum"),))
@@ -2437,11 +2800,16 @@ def test_native_compaction_falls_back_only_for_unsupported_endpoints(route_error
         result = OpenAIBackend(base_url="http://compatible.test/v1", default_model="model").compact(
             [Message(role="user", content="hello")],
             model="model",
+            capacity=32768,
         )
 
     assert result is fallback
     sdk.responses.with_raw_response.compact.assert_called_once()
-    compact.assert_called_once()
+    compact.assert_called_once_with(
+        [Message(role="user", content="hello")],
+        model="model",
+        capacity=32768,
+    )
 
 
 def test_native_compaction_propagates_operational_api_failures():
@@ -2462,6 +2830,40 @@ def test_native_compaction_propagates_operational_api_failures():
 
     assert raised.value.__cause__ is error
     assert raised.value.operation == "compact"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("configured", "expected"), [(None, None), (900, 900), (4096, 1176)])
+def test_portable_summary_output_fits_the_measured_input(asynchronous, configured, expected):
+    """Portable output can use the remaining window within the configured provider ceiling."""
+    backend = OpenAIBackend(default_model="model", max_output_tokens=configured)
+    sdk = Mock()
+    mock = AsyncMock if asynchronous else Mock
+    sdk.post = mock(return_value={"input_tokens": 7000})
+    sdk.responses.create = mock(
+        return_value=sdk_response(
+            output=[sdk_output_message("summary")],
+            output_text="summary",
+            usage=None,
+            model="model",
+        ),
+    )
+
+    symbol = "AsyncOpenAI" if asynchronous else "OpenAI"
+    operation = backend.compact_async if asynchronous else backend.compact
+    with patch(f"loop.backend.openai.{symbol}", return_value=sdk):
+        result = operation(
+            [Message(role="user", content="history")],
+            model="model",
+            capacity=8192,
+            native=False,
+        )
+        if asynchronous:
+            result = asyncio.run(result)
+
+    assert result.items[0].content.endswith("summary")
+    assert sdk.responses.create.call_args.kwargs.get("max_output_tokens") == expected
+    assert sdk.post.call_args.args == ("/responses/input_tokens",)
 
 
 def test_portable_compaction_context_serializes_as_a_user_checkpoint():
@@ -6918,7 +7320,7 @@ def test_invalid_native_candidate_uses_portable_path(asynchronous, output):
             else backend.compact(source, model="test-model")
         )
     assert result == fallback
-    parent.assert_called_once_with(source, model="test-model")
+    parent.assert_called_once_with(source, model="test-model", capacity=None)
 
 
 @pytest.mark.parametrize(
