@@ -119,6 +119,7 @@ from .errors import (
     BackendConnectionError,
     BackendError,
     BackendGenerationLimitError,
+    BackendModelNotFoundError,
     BackendNotFoundError,
     BackendPermissionDeniedError,
     BackendRateLimitError,
@@ -241,6 +242,7 @@ class OpenAIBackend(Backend):
     _endpoint_capabilities: EndpointCapabilities
     _endpoint_capabilities_expire: float
     _chat_only: set[str]
+    _native_compaction_observations: dict[str, tuple[float, bool]]
     _unavailable_chat: dict[str, float]
     _chat_schema: set[tuple[str, bool]]
     _chat_completion_limit: set[str]
@@ -314,6 +316,7 @@ class OpenAIBackend(Backend):
         self._endpoint_capabilities = _UNKNOWN_CAPABILITIES
         self._endpoint_capabilities_expire = 0.0
         self._chat_only = set()
+        self._native_compaction_observations = {}
         self._unavailable_chat = {}
         self._chat_schema = set()
         self._chat_completion_limit = set()
@@ -414,6 +417,36 @@ class OpenAIBackend(Backend):
             not prefix and self._retention_policy == "provider_managed"
         )
 
+    def native_compaction_support(self, model: str, *, prefix: bool = False) -> bool | None:
+        """Resolve native support from replay policy and provider evidence.
+
+        Args:
+            model (str): Requested model identifier.
+            prefix (bool): Whether canonical items precede the replacement block.
+
+        Returns:
+            bool | None: Whether native compaction is supported. None indicates that native
+                compaction is eligible to try but has not been confirmed.
+        """
+        advertised = self._endpoint_capabilities.native_compaction
+        if (
+            model in self._chat_only
+            or not self._allows_native_checkpoint(prefix)
+            or advertised is False
+        ):
+            return False
+        expires, supported = self._native_compaction_observations.get(model, (0.0, False))
+        if monotonic() < expires:
+            return supported
+        return True if self.base_url is None else advertised
+
+    def _remember_native_compaction(self, model: str, *, supported: bool) -> None:
+        """Retain a successful native replay or route rejection for a capability interval."""
+        self._native_compaction_observations[model] = (
+            monotonic() + _CAPABILITY_CACHE_SECONDS,
+            supported,
+        )
+
     def can_replay_checkpoint(
         self,
         items: Iterable[CompactionItem],
@@ -433,8 +466,8 @@ class OpenAIBackend(Backend):
         """
         return all(
             isinstance(item, Message)
-            or self._allows_native_checkpoint(prefix)
-            and model not in self._chat_only
+            or model not in self._chat_only
+            and self._allows_native_checkpoint(prefix)
             and self._can_replay_item(item, model)
             for item in items
         )
@@ -1053,7 +1086,13 @@ class OpenAIBackend(Backend):
         elif status_code == 403:
             error_type = BackendPermissionDeniedError
         elif status_code == 404:
-            error_type = BackendNotFoundError
+            match attributes:
+                case {"code": "model_not_found"} | {
+                    "details": {"code": 404, "type": "NotFoundError", "param": "model"},
+                }:
+                    error_type = BackendModelNotFoundError
+                case _:
+                    error_type = BackendNotFoundError
         elif status_code == 409:
             error_type = BackendConflictError
         elif status_code == 429:
@@ -2596,14 +2635,14 @@ class OpenAIBackend(Backend):
         """
         context = self._compaction_input(input)
         try:
-            if native and model not in self._chat_only and self._allows_native_checkpoint(prefix):
+            if native and self.native_compaction_support(model, prefix=prefix) is not False:
                 try:
                     request = self._compact_request(context, model)
                     raw = self._get_client().responses.with_raw_response.compact(**request)
                     if result := self._native_compaction_result(raw.http_response, model):
                         return result
                 except APIStatusError as error:
-                    if not self._can_fallback_compact(error):
+                    if not self._can_fallback_compact(error, model):
                         raise
             # Native continuation state has no complete portable interpretation. The
             # window owner can retry with the canonical source history for that block.
@@ -2637,7 +2676,7 @@ class OpenAIBackend(Backend):
         """
         context = self._compaction_input(input)
         try:
-            if native and model not in self._chat_only and self._allows_native_checkpoint(prefix):
+            if native and self.native_compaction_support(model, prefix=prefix) is not False:
                 try:
                     request = self._compact_request(context, model)
                     raw = await self._get_async_client().responses.with_raw_response.compact(
@@ -2646,7 +2685,7 @@ class OpenAIBackend(Backend):
                     if result := self._native_compaction_result(raw.http_response, model):
                         return result
                 except APIStatusError as error:
-                    if not self._can_fallback_compact(error):
+                    if not self._can_fallback_compact(error, model):
                         raise
             # Native continuation state has no complete portable interpretation. The
             # window owner can retry with the canonical source history for that block.
@@ -2692,21 +2731,28 @@ class OpenAIBackend(Backend):
             }
         )
 
-    @classmethod
-    def _can_fallback_compact(cls, error: APIStatusError) -> bool:
+    def _can_fallback_compact(self, error: APIStatusError, model: str) -> bool:
         """Identify an unsupported route or item without masking unrelated provider failures."""
-        return (
-            cls._missing_endpoint(error)
-            or error.status_code in (400, 422)
-            and error.code
-            in {
-                "invalid_encrypted_content",
-                "unsupported_input_item",
-                "unsupported_attachment",
-                "unsupported_endpoint",
-                "unsupported_store",
-            }
+        stateless_route = (
+            error.status_code == 404
+            and error.code == "not_found"
+            and isinstance(error.body, Mapping)
+            and isinstance(message := error.body.get("message"), str)
+            and message.startswith("this server keeps no responses (stateless);")
         )
+        if (
+            self._missing_endpoint(error)
+            or stateless_route
+            or (error.status_code in (400, 422) and error.code == "unsupported_endpoint")
+        ):
+            self._remember_native_compaction(model, supported=False)
+            return True
+        return error.status_code in (400, 422) and error.code in {
+            "invalid_encrypted_content",
+            "unsupported_input_item",
+            "unsupported_attachment",
+            "unsupported_store",
+        }
 
     def _native_compaction_result(
         self,
@@ -2739,6 +2785,7 @@ class OpenAIBackend(Backend):
         )
         if not self.can_replay_checkpoint(items, model):
             return None
+        self._remember_native_compaction(model, supported=True)
         return CompactionResult(items=items, usage=usage)
 
     def prepare_context(self, context: Iterable[ModelContextItem]) -> list[ModelContextItem]:

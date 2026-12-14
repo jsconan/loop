@@ -16,7 +16,7 @@ from .. import constants
 from ..backend import (
     Backend,
     BackendError,
-    BackendNotFoundError,
+    BackendModelNotFoundError,
     BackendRepetitionError,
 )
 from ..compaction import ContextCompaction
@@ -1836,7 +1836,7 @@ class AgentRunner:
                     return self.query()
                 with telemetry_span():
                     return self._query(recovery)
-            except BackendNotFoundError:
+            except BackendModelNotFoundError:
                 self._interaction.warning("The selected model is not available.")
                 if not self._model_selection.select_fallback(self._interaction):
                     return None
@@ -1916,7 +1916,7 @@ class AgentRunner:
                     return await self.query_async()
                 with telemetry_span():
                     return await self._query_async(recovery)
-            except BackendNotFoundError:
+            except BackendModelNotFoundError:
                 self._interaction.warning("The selected model is not available.")
                 if not await self._model_selection.select_fallback_async(self._interaction):
                     return None

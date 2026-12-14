@@ -120,6 +120,10 @@ class BackendNotFoundError(BackendStatusError):
     """Indicate that a requested backend resource was not found."""
 
 
+class BackendModelNotFoundError(BackendNotFoundError):
+    """Indicate that the backend explicitly rejected the requested model as unavailable."""
+
+
 class BackendConflictError(BackendStatusError):
     """Indicate that the backend request conflicted with current state."""
 

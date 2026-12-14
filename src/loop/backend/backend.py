@@ -205,6 +205,18 @@ class Backend(ABC):
         """
         return False
 
+    def native_compaction_support(self, model: str, *, prefix: bool = False) -> bool | None:
+        """Check native compaction support for this replay layout.
+
+        Args:
+            model (str): Requested model identifier.
+            prefix (bool): Whether canonical items precede the replacement block.
+
+        Returns:
+            bool | None: Whether native compaction is supported. None permits a discovery attempt.
+        """
+        return False
+
     def can_replay_checkpoint(
         self,
         items: Iterable[CompactionItem],

@@ -83,6 +83,8 @@ class EndpointCapabilities:
         tokenizer_content (bool): Whether the native tokenizer accepts a content field.
         tokenizer_tools (bool | None): Whether the tokenizer advertises tool-aware counting.
             None means the tokenizer contract was unavailable.
+        native_compaction (bool | None): Whether the published Responses API includes compaction.
+            None means the route was not established by the published operations.
     """
 
     responses: WireCapabilities = field(default_factory=WireCapabilities)
@@ -90,6 +92,7 @@ class EndpointCapabilities:
     template: bool = False
     tokenizer_content: bool = False
     tokenizer_tools: bool | None = None
+    native_compaction: bool | None = None
 
 
 def read_capabilities(document: object, api_path: str, native_path: str) -> EndpointCapabilities:
@@ -109,6 +112,8 @@ def read_capabilities(document: object, api_path: str, native_path: str) -> Endp
     responses = _request_body(paths, api_path, "/v1", "/responses")
     template = _request_body(paths, native_path, "", "/apply-template")
     tokenizer = _request_body(paths, native_path, "", "/tokenize")
+    native_compaction = bool(_post_operation(paths, api_path, "/v1", "/responses/compact"))
+    responses_advertised = bool(_post_operation(paths, api_path, "/v1", "/responses"))
     messages = _property(chat, "messages", components)
     chat_format = _property(chat, "response_format", components)
     response_text = _property(responses, "text", components)
@@ -143,6 +148,7 @@ def read_capabilities(document: object, api_path: str, native_path: str) -> Endp
             if tokenizer[0] is not None
             else None
         ),
+        native_compaction=native_compaction if native_compaction or responses_advertised else None,
     )
 
 
@@ -153,11 +159,16 @@ def _object(value: object) -> dict:
 
 def _request_body(paths: dict, mount: str, root: str, operation: str) -> tuple[object, ...]:
     """Resolve the request schema for a fixed operation under a mounted or published path."""
-    operation_spec = paths.get(mount + operation, paths.get(root + operation))
-    post = _object(_object(operation_spec).get("post"))
+    post = _post_operation(paths, mount, root, operation)
     request = _object(post.get("requestBody"))
     content = _object(request.get("content"))
     return (_object(content.get("application/json")).get("schema"),)
+
+
+def _post_operation(paths: dict, mount: str, root: str, operation: str) -> dict:
+    """Find one advertised POST operation under the configured mount or canonical root."""
+    spec = paths.get(mount + operation, paths.get(root + operation))
+    return _object(_object(spec).get("post"))
 
 
 def _variants(

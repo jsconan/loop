@@ -98,7 +98,15 @@ def test_read_capabilities_uses_mounted_or_canonical_operations_and_local_refere
         template=True,
         tokenizer_content=True,
         tokenizer_tools=True,
+        native_compaction=False,
     )
+
+
+def test_native_compaction_is_recognized_from_its_own_mounted_operation():
+    """An advertised compact operation is independent of the generation schema."""
+    document = {"paths": {"/gateway/v1/responses/compact": operation({"properties": {}})}}
+
+    assert read_capabilities(document, "/gateway/v1", "/gateway").native_compaction is True
 
 
 @pytest.mark.parametrize("document", [None, [], {"paths": []}, {"paths": {"https://foreign": {}}}])

@@ -48,6 +48,7 @@ from loop import (
     BackendConnectionError,
     BackendError,
     BackendGenerationLimitError,
+    BackendModelNotFoundError,
     BackendNotFoundError,
     BackendPermissionDeniedError,
     BackendRateLimitError,
@@ -313,7 +314,8 @@ def test_compatible_generation_fails_closed_on_non_stream_content(
     ("status", "code", "error"),
     [
         (401, "no_key", BackendAuthenticationError),
-        (404, "model_not_found", BackendNotFoundError),
+        (404, "model_not_found", BackendModelNotFoundError),
+        (404, "file_not_found", BackendNotFoundError),
         (429, "rate_limit", BackendRateLimitError),
         (503, "unavailable", BackendServerError),
         (307, "redirect", BackendStatusError),
@@ -345,9 +347,34 @@ def test_generation_never_uses_chat_for_unrelated_failures(
     options = {"output_format": StructuredOutputFormat.from_model(Person)} if structured else {}
     with pytest.raises(error) as raised:
         run_wire_operations(backend, False, ("get_response", ("Check",), options))
+    assert type(raised.value) is error
     assert raised.value.status_code == status
     expected = ["/loop-gateway/v1/models"] if structured else []
     assert paths == [*expected, "/loop-gateway/v1/responses"]
+
+
+def test_compatible_generation_classifies_a_missing_model_parameter(compatibility_endpoint):
+    """Use model recovery when a compatible 404 identifies the requested model."""
+
+    def handle(request):
+        """Return the provider's structured unknown-model response."""
+        assert request.url.path.endswith("/responses")
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "message": "The model `fixture` does not exist.",
+                    "type": "NotFoundError",
+                    "param": "model",
+                    "code": 404,
+                },
+            },
+        )
+
+    backend = compatibility_endpoint(handle)
+
+    with pytest.raises(BackendModelNotFoundError):
+        run_wire_operations(backend, False, ("get_response", ("Check",), {}))
 
 
 def test_chat_fallback_requires_the_same_storage_policy(compatibility_endpoint):
@@ -2197,6 +2224,75 @@ def test_response_requires_an_explicit_or_default_model():
         asyncio.run(collect_events(backend.get_response_async("hello")))
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (404, {"code": "route_not_found"}),
+        (400, {"code": "unsupported_endpoint"}),
+        (422, {"code": "unsupported_endpoint"}),
+        (
+            404,
+            {
+                "code": "not_found",
+                "type": "invalid_request_error",
+                "param": None,
+                "message": "this server keeps no responses (stateless); send the whole "
+                "conversation to POST /v1/responses",
+            },
+        ),
+    ],
+    ids=["route-not-found", "unsupported-400", "unsupported-422", "stateless"],
+)
+def test_missing_native_compaction_uses_portable_until_discovery_expires(
+    monkeypatch,
+    asynchronous,
+    status,
+    body,
+):
+    """Use portable dispatch until a missing native route can be retried."""
+    now = 100.0
+    monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
+    backend = OpenAIBackend(default_model="model")
+    native = Mock()
+    missing = APIStatusError(
+        "missing",
+        response=httpx.Response(status, request=httpx.Request("POST", "https://example.test")),
+        body=body,
+    )
+    native.responses.with_raw_response.compact = (AsyncMock if asynchronous else Mock)(
+        side_effect=missing,
+    )
+    portable = CompactionResult(items=(Message(role="user", content="Summary"),))
+    history = [Message(role="user", content="saved text")]
+
+    assert backend.native_compaction_support("model") is True
+    with (
+        patch(
+            "loop.backend.openai.AsyncOpenAI" if asynchronous else "loop.backend.openai.OpenAI",
+            return_value=native,
+        ),
+        patch(
+            "loop.backend.openai.Backend.compact_async"
+            if asynchronous
+            else "loop.backend.openai.Backend.compact",
+            return_value=portable,
+        ),
+    ):
+        for _ in range(2):
+            result = (
+                asyncio.run(backend.compact_async(history, model="model"))
+                if asynchronous
+                else backend.compact(history, model="model")
+            )
+            assert result is portable
+            assert backend.native_compaction_support("model") is False
+
+    native.responses.with_raw_response.compact.assert_called_once()
+    now += 120
+    assert backend.native_compaction_support("model") is True
+
+
 def test_native_compaction_round_trips_exact_provider_items():
     """OpenAI compaction returns durable opaque items that can seed the next request."""
     item = {"type": "compaction", "id": "cmp", "encrypted_content": "opaque"}
@@ -2558,14 +2654,14 @@ def test_native_checkpoint_survives_the_sdk_wire_round_trip(monkeypatch, asynchr
         }
 
 
-@pytest.mark.parametrize("error_code", ["model_not_found", "file_not_found", None])
+@pytest.mark.parametrize("error_code", ["model_not_found", "file_not_found", "not_found", None])
 def test_compaction_resource_errors_do_not_masquerade_as_missing_route(error_code):
     """A missing model or file, and unclassified 404s, retain their normal error path."""
     sdk = Mock()
     sdk.responses.with_raw_response.compact.side_effect = APIStatusError(
         "Resource not found",
         response=httpx.Response(404, request=httpx.Request("POST", "https://api.openai.com")),
-        body={"code": error_code},
+        body={"code": error_code, "message": "Resource not found"},
     )
     with (
         patch("loop.backend.openai.OpenAI", return_value=sdk),

@@ -24,6 +24,7 @@ from loop import (
     ApprovalChoice,
     BackendAuthenticationError,
     BackendConnectionError,
+    BackendModelNotFoundError,
     BackendNotFoundError,
     BackendServerError,
     CommandManager,
@@ -1387,7 +1388,7 @@ def test_resumed_missing_model_uses_existing_query_fallback(tmp_path):
     backend.get_context_window.return_value = None
     backend.get_models.return_value = [ModelInfo(id="replacement")]
     backend.get_response.side_effect = [
-        BackendNotFoundError(
+        BackendModelNotFoundError(
             "model missing",
             provider="openai",
             operation="create_response",
@@ -3543,9 +3544,31 @@ def test_run_does_not_offer_to_retry_permanent_failures(tmp_path):
     interaction.confirm.assert_not_called()
 
 
+def test_run_reports_a_missing_backend_resource_without_model_selection(tmp_path):
+    """Report a missing request resource through the backend error path."""
+    backend = model_backend(default_model="model", prepare_context=Mock(side_effect=list))
+    backend.get_context_window.return_value = None
+    backend.get_models.return_value = [ModelInfo(id="model")]
+    backend.get_response.side_effect = BackendNotFoundError(
+        "A referenced provider file was not found.",
+        provider="openai",
+        operation="create_response",
+        code="file_not_found",
+        status_code=404,
+    )
+    interaction = output_interaction()
+    interaction.prompt.side_effect = ["hello", False, False]
+
+    Loop.create_default(backend=backend, interaction=interaction, working_directory=tmp_path).run()
+
+    interaction.report.assert_called_once()
+    assert interaction.report.call_args.args[0].metadata["provider_code"] == "file_not_found"
+    assert interaction.prompt.call_count == 2
+
+
 def test_run_selects_an_available_model_after_not_found(tmp_path):
     """A missing model delegates replacement selection to the interaction."""
-    error = BackendNotFoundError(
+    error = BackendModelNotFoundError(
         "model missing",
         provider="openai",
         operation="create_response",
@@ -3574,7 +3597,7 @@ def test_run_selects_an_available_model_after_not_found(tmp_path):
 
 def test_run_re_prompts_when_user_selects_same_failed_model(tmp_path):
     """The fallback selector re-prompts when the user selects the already-failed model."""
-    error = BackendNotFoundError("missing", provider="openai", operation="create_response")
+    error = BackendModelNotFoundError("missing", provider="openai", operation="create_response")
     backend = model_backend(default_model="missing", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
     backend.get_models.return_value = [ModelInfo(id="second"), ModelInfo(id="missing")]
@@ -3602,7 +3625,7 @@ def test_run_re_prompts_when_user_selects_same_failed_model(tmp_path):
 
 def test_run_accepts_same_failed_model_on_confirm(tmp_path):
     """Selecting the failed model and confirming accepts it, breaking immediately."""
-    error = BackendNotFoundError("missing", provider="openai", operation="create_response")
+    error = BackendModelNotFoundError("missing", provider="openai", operation="create_response")
     backend = model_backend(default_model="missing", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
     backend.get_models.return_value = [ModelInfo(id="second"), ModelInfo(id="missing")]
@@ -3634,7 +3657,7 @@ def test_run_accepts_same_failed_model_on_confirm(tmp_path):
 )
 def test_run_stops_model_fallback_when_discovery_fails(tmp_path, models):
     """Unavailable or empty model discovery returns safely to the conversation prompt."""
-    missing = BackendNotFoundError("missing", provider="openai", operation="create_response")
+    missing = BackendModelNotFoundError("missing", provider="openai", operation="create_response")
     backend = model_backend(default_model="missing", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
     backend.get_response.side_effect = missing
@@ -3658,7 +3681,7 @@ def test_run_stops_model_fallback_when_discovery_fails(tmp_path, models):
 
 def test_run_can_stop_model_selection(tmp_path):
     """Declining the shared singleton choice prompt abandons the failed response turn."""
-    missing = BackendNotFoundError("missing", provider="openai", operation="create_response")
+    missing = BackendModelNotFoundError("missing", provider="openai", operation="create_response")
     backend = model_backend(default_model="missing", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
     backend.get_models.return_value = [ModelInfo(id="replacement")]
@@ -3677,7 +3700,7 @@ def test_run_can_stop_model_selection(tmp_path):
 
 def test_run_accepts_the_only_available_model_after_not_found(tmp_path):
     """Selecting the sole discovered model retries the response with that model."""
-    missing = BackendNotFoundError("missing", provider="openai", operation="create_response")
+    missing = BackendModelNotFoundError("missing", provider="openai", operation="create_response")
     backend = model_backend(default_model="missing", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
     backend.get_models.return_value = [ModelInfo(id="replacement")]
@@ -3695,7 +3718,7 @@ def test_run_accepts_the_only_available_model_after_not_found(tmp_path):
 
 def test_run_can_exit_multi_model_fallback_selection(tmp_path):
     """Exiting a multi-model fallback selector abandons only the failed response turn."""
-    missing = BackendNotFoundError("missing", provider="openai", operation="create_response")
+    missing = BackendModelNotFoundError("missing", provider="openai", operation="create_response")
     backend = model_backend(default_model="missing", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = None
     backend.get_models.return_value = [ModelInfo(id="first"), ModelInfo(id="second")]

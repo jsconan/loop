@@ -19,7 +19,7 @@ from loop import (
     ApprovalChoice,
     BackendConnectionError,
     BackendError,
-    BackendNotFoundError,
+    BackendModelNotFoundError,
     BackendRepetitionError,
     ConsoleInteraction,
     ContextReference,
@@ -4054,7 +4054,7 @@ def test_runner_async_recovery_handles_unavailable_models(tmp_path, fallback_sel
     """An unavailable model uses async fallback selection and retries only after selection."""
     runner = file_runner(tmp_path, Mock())
     runner._model_selection.select_fallback_async = AsyncMock(return_value=fallback_selected)
-    error = BackendNotFoundError("missing", provider="test", operation="query")
+    error = BackendModelNotFoundError("missing", provider="test", operation="query")
     completed = Response(answer="complete", reasoning="")
     runner.query_async = AsyncMock(side_effect=[error, completed] if fallback_selected else error)
 
