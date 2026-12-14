@@ -30,6 +30,31 @@ def test_long_active_turn_splits_only_after_a_completed_parallel_round():
         RetainedContext.candidates(session, 10)
 
 
+@pytest.mark.parametrize("completed", [False, True])
+def test_last_active_tool_round_is_eligible_only_after_all_results_arrive(completed):
+    """Keep the request while moving an oversized, fully completed round into the middle."""
+    messages = [
+        Message(role="user", content="Active request"),
+        ToolCall(call_id="left", name="read", arguments="{}"),
+        ToolCall(call_id="right", name="read", arguments="{}"),
+        ToolResult(call_id="left", output="x" * 5000),
+    ]
+    if completed:
+        messages.append(ToolResult(call_id="right", output="Other result"))
+    session = Session(messages=messages)
+
+    if not completed:
+        with pytest.raises(CompactionLimitError, match="active request and its tool round"):
+            RetainedContext.candidates(session, 500)
+        return
+
+    (retained,) = RetainedContext.candidates(session, 500)
+
+    assert retained.coverage.cut == len(messages)
+    assert retained.coverage.tail == (0,)
+    assert retained.middle == (1, 2, 3, 4)
+
+
 def test_opening_is_deduplicated_when_it_also_belongs_to_recent_tail():
     """Use canonical indices to retain first-user additions exactly once."""
     session = Session(

@@ -13,7 +13,14 @@ from loop.compaction import ContextCompaction
 from loop.configuration import ApplicationSettings, AppSettings, ContextSettings
 from loop.instructions import InstructionsManager
 from loop.interaction import Interaction
-from loop.models import CompactionContextItem, CompactionResult, DeveloperInput, Usage
+from loop.models import (
+    CompactionContextItem,
+    CompactionResult,
+    DeveloperInput,
+    ToolCall,
+    ToolResult,
+    Usage,
+)
 from loop.session import (
     ModelWindow,
     ModelWindowConflictError,
@@ -115,6 +122,53 @@ def test_threshold_counts_projected_input_and_requires_known_capacity(tmp_path):
     assert feature.threshold == 0.7
     feature.threshold = 1
     assert feature.threshold == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_compaction_retires_the_completed_active_round_when_measured_replay_is_too_large(
+    tmp_path,
+    asynchronous,
+):
+    """Retry a locally fitting plan with the completed round summarized and the request pinned."""
+    user = Message(role="user", content="Use the exact release seal from the report.")
+    call = ToolCall(call_id="release", name="read", arguments="{}")
+    result = ToolResult(call_id="release", output="The release seal is QUARTZ-82173.")
+    feature, owner, backend, *_, context = _feature(
+        tmp_path,
+        session=Session(messages=[user, call, result]),
+    )
+    owner.begin_run()
+    request = context.prepare(None)
+    summary = Message(role="user", content="Conversation checkpoint: QUARTZ-82173.")
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    dispatch.return_value = CompactionResult(items=(summary,))
+
+    def measure(items, **kwargs):
+        """Report overflow only while the original tool output stays in the replay."""
+        return 31_000 if any(isinstance(item, ToolResult) for item in items) else 1000
+
+    backend.count_generation = Mock(side_effect=measure)
+    backend.count_generation_async = AsyncMock(side_effect=measure)
+
+    if asynchronous:
+        compacted = asyncio.run(feature.compact_if_needed_async(31_000, window=request.window))
+    else:
+        compacted = feature.compact_if_needed(31_000, window=request.window)
+
+    assert compacted
+    counts = backend.count_generation_async if asynchronous else backend.count_generation
+    assert [
+        any(isinstance(item, ToolResult) for item in counted.args[0])
+        for counted in counts.call_args_list
+    ] == [True, False]
+    dispatch.assert_called_once()
+    tool_call, tool_result = dispatch.call_args.args[0]
+    assert tool_call.name == call.name
+    assert tool_result.output == result.output
+    assert tool_result.call_id == tool_call.call_id
+    assert owner.session.checkpoint().coverage.tail == (0,)
+    assert owner.model_context[-2:] == [summary, user]
+    assert owner.session.messages == [user, call, result]
 
 
 def test_skips_no_context_and_empty_middle_needs_no_summary(tmp_path):
