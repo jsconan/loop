@@ -724,7 +724,8 @@ class CompactionResult(BaseModel):
     """Describe replacement context produced by a backend compactor.
 
     Args:
-        items (tuple[CompactionItem, ...]): Portable text or native replacement context.
+        items (tuple[CompactionItem, ...]): Portable text or native replacement context. Empty
+            when the summary selects no facts to carry forward.
         usage (Usage): Token usage reported for the compaction operation.
         replayed (bool): Whether the summary used the active generation prefix as input.
     """

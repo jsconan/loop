@@ -189,6 +189,7 @@ class Compaction(BaseModel):
         input_tokens_before (int | None): Last known context usage before compaction.
         input_tokens_after (int | None): Estimated input tokens in the saved replay.
         coverage (CompactionCoverage | None): Retained references, absent for legacy windows.
+        empty_summary (bool): The covered middle was deliberately summarized to no items.
     """
 
     id: str
@@ -204,6 +205,7 @@ class Compaction(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
+    empty_summary: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
     _normalize_created_at = field_validator("created_at")(as_utc)
 

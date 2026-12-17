@@ -459,10 +459,17 @@ def test_compaction_measures_the_minimal_rebuild_when_its_estimate_is_too_large(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_oversized_portable_plan_splits_only_the_uncovered_history(
+@pytest.mark.parametrize(
+    ("empty_checkpoint", "capacity_known"),
+    [(False, True), (True, True), (True, False)],
+    ids=["ordinary-checkpoint", "empty-checkpoint", "unknown-capacity"],
+)
+def test_portable_batches_only_load_the_uncovered_history(
     tmp_path,
     monkeypatch,
     asynchronous,
+    empty_checkpoint,
+    capacity_known,
 ):
     """Split the measured source with its previous summary and avoid reloading covered history."""
     messages = _history()
@@ -474,37 +481,89 @@ def test_oversized_portable_plan_splits_only_the_uncovered_history(
         session=Session(messages=messages),
         session_store=store,
     )
-    backend.compact.return_value = _result()
+    backend.compact.return_value = CompactionResult(items=()) if empty_checkpoint else _result()
     assert feature.compact()
     checkpoint = owner.session.checkpoint()
+    assert bool(checkpoint.context) is not empty_checkpoint
     owner.add_messages(
         (Message(role="assistant", content="Finished"), Message(role="user", content="Follow up")),
     )
     owner.begin_run()
     missing = Mock(return_value=None)
     monkeypatch.setattr(store, "load_reference", missing)
-    _summary_headroom(backend, -1)
     dispatch = backend.compact_async if asynchronous else backend.compact
     dispatch.reset_mock()
     first = CompactionResult(
         items=(Message(role="user", content="Previously covered and request 3"),),
     )
-    dispatch.side_effect = [first, _result()]
-    request = context.prepare(None)
-
-    if asynchronous:
-        compacted = asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+    uncovered = [
+        Message(role="user", content="request 3"),
+        Message(role="assistant", content="answer 3"),
+    ]
+    if capacity_known:
+        _summary_headroom(backend, -1)
+        dispatch.side_effect = [first, _result()]
+        request = context.prepare(None)
+        compacted = (
+            asyncio.run(feature.compact_if_needed_async(23_000, request=request))
+            if asynchronous
+            else feature.compact_if_needed(23_000, request=request)
+        )
+        expected = [[*checkpoint.context, uncovered[0]], [*first.items, uncovered[1]]]
     else:
-        compacted = feature.compact_if_needed(23_000, request=request)
+        owner.context_window = None
+        dispatch.return_value = _result()
+        compacted = asyncio.run(feature.compact_async()) if asynchronous else feature.compact()
+        expected = [uncovered]
 
     assert compacted
     missing.assert_not_called()
-    assert [call.args[0] for call in dispatch.call_args_list] == [
-        [*checkpoint.context, Message(role="user", content="request 3")],
-        [*first.items, Message(role="assistant", content="answer 3")],
-    ]
+    assert [call.args[0] for call in dispatch.call_args_list] == expected
     assert all(call.kwargs["native"] is False for call in dispatch.call_args_list)
     assert owner.session.checkpoint().boundary > checkpoint.boundary
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("mode", ["append", "prepend"])
+def test_empty_portable_checkpoint_keeps_the_pending_tool_round(tmp_path, asynchronous, mode):
+    """Publish an empty summary with its coverage and preserve the pending call on reload."""
+    feature, owner, backend, interaction, *_, context = _feature(
+        tmp_path, session=Session(messages=_history(), tokens=31_000), mode=mode
+    )
+    context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
+    backend.native_compaction_support = Mock(return_value=False)
+    owner.begin_run()
+    pending = ToolCall(call_id="pending", name="lookup", arguments="{}")
+    _settle_generation(
+        context,
+        owner,
+        context.prepare(None),
+        Response(answer="", reasoning="", items=(pending,), usage=Usage(input_tokens=4000)),
+    )
+    history = tuple(owner.session.messages)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    dispatch.return_value = CompactionResult(items=(), replayed=mode == "append")
+
+    compacted = (
+        asyncio.run(feature.compact_if_needed_async(31_000))
+        if asynchronous
+        else feature.compact_if_needed(31_000)
+    )
+
+    assert compacted
+    dispatch.assert_called_once()
+    assert (dispatch.call_args.kwargs["replay"] is not None) == (mode == "append")
+    assert dispatch.call_args.args[0]
+    restored = Session.deserialize(owner.session.serialize())
+    assert tuple(restored.messages) == history
+    assert restored.checkpoint().context == ()
+    assert restored.checkpoint().empty_summary
+    request, call = restored.model_context()[-2:]
+    assert request == history[-2]
+    assert isinstance(call, ToolCall)
+    assert (call.name, call.arguments) == (pending.name, pending.arguments)
+    assert restored.recovery_state().pending_calls[0].call == pending
+    interaction.warning.assert_not_called()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -1169,10 +1228,10 @@ def test_oversized_append_checkpoint_tries_prepend_before_retiring_more_history(
         ),
         {
             "fits": _result(),
-            "empty": CompactionResult(items=()),
+            "empty": None,
             "limited": BackendCompactionInputLimitError("The portable summary cannot fit."),
         }[fallback],
-        CompactionResult(items=()),
+        None,
     ]
 
     compacted = asyncio.run(feature.compact_async()) if asynchronous else feature.compact()
@@ -2245,11 +2304,11 @@ def test_compaction_rejects_an_unsupported_portable_mode(tmp_path):
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("empty", [False, True])
 def test_portable_summary_without_reported_capacity(tmp_path, asynchronous, empty):
-    """Without a reported capacity, compaction uses a bounded, nonempty portable summary."""
+    """Without a reported capacity, a bounded portable summary must still complete."""
     feature, owner, backend, *_ = _feature(tmp_path, session=Session(messages=_history()))
     owner.context_window = None
     method = backend.compact_async if asynchronous else backend.compact
-    method.return_value = CompactionResult(items=()) if empty else _result()
+    method.return_value = None if empty else _result()
     if asynchronous:
         outcome = asyncio.run(feature.compact_async())
     else:
@@ -2260,13 +2319,17 @@ def test_portable_summary_without_reported_capacity(tmp_path, asynchronous, empt
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_oversized_standalone_input_replans_with_portable_batches(tmp_path, asynchronous):
+@pytest.mark.parametrize("empty_first_batch", [False, True])
+def test_oversized_standalone_input_replans_with_portable_batches(
+    tmp_path, asynchronous, empty_first_batch
+):
     """After a full rejection, retry only the smaller portable requests."""
     feature, owner, backend, *_ = _feature(tmp_path, session=Session(messages=_history()))
     method = backend.compact_async if asynchronous else backend.compact
+    rolling = CompactionResult(items=()) if empty_first_batch else _result()
     method.side_effect = [
         BackendCompactionInputLimitError("Summary too large"),
-        _result(),
+        rolling,
         _result(),
     ]
 
@@ -2275,9 +2338,10 @@ def test_oversized_standalone_input_replans_with_portable_batches(tmp_path, asyn
     assert outcome is True
     original, first, second = method.call_args_list
     assert first.kwargs["native"] is second.kwargs["native"] is False
-    assert first.args[0] + second.args[0][1:] == original.args[0]
-    assert first.args[0] and second.args[0][1:]
-    assert second.args[0][0] == _result().items[0]
+    summary_count = len(rolling.items)
+    assert first.args[0] + second.args[0][summary_count:] == original.args[0]
+    assert first.args[0] and second.args[0][summary_count:]
+    assert second.args[0][:summary_count] == list(rolling.items)
     assert owner.session.checkpoint().context == _result().items
 
 

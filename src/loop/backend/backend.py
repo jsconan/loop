@@ -89,7 +89,7 @@ _CHECKPOINT_RECORDS = "checkpoint_records"
 _CHECKPOINT_ENVELOPE = re.compile(rf'^[ \t]*\{{\s*"{_CHECKPOINT_RECORDS}"\s*:', re.MULTILINE)
 _CHECKPOINT_FORMAT = (
     f'Return one JSON object with "{_CHECKPOINT_RECORDS}" as its only key and an array as its '
-    "value. Write one object per fact or "
+    "value. Use an empty array if nothing needs to carry forward. Write one object per fact or "
     'continuing obligation. Use string fields "subject" and "value" for the exact '
     'answer, decision, or requirement. Set the boolean "retain" to false for obsolete values. '
     "If the retained request asks to run a check again, leave its earlier results out, even when "
@@ -199,9 +199,9 @@ def _is_checkpoint_record(value: object) -> bool:
     return len(fields) == 2 or bool(fields and {"retain", "evidence"} & value.keys())
 
 
-def _checkpoint_text(answer: str, *, allow_plain_text: bool) -> str | None:
+def _checkpoint_text(answer: str, *, marked: bool, replayed: bool) -> str | None:
     """Return selected records, legacy text, or None for an unusable reply."""
-    prose = answer if allow_plain_text else None
+    prose = answer if answer and (marked or not replayed) else None
     heading, _, remainder = answer.partition("\n")
     body = (
         remainder.lstrip()
@@ -221,9 +221,9 @@ def _checkpoint_text(answer: str, *, allow_plain_text: bool) -> str | None:
         if len(payload) != 1 or not isinstance(records, list):
             return None
     elif isinstance(payload, list):
-        if not payload:
+        if not payload and not marked:
             return None
-        if not any(map(_is_checkpoint_record, payload)):
+        if payload and not any(map(_is_checkpoint_record, payload)):
             return prose
         records = payload
     elif isinstance(payload, dict) and (
@@ -1434,7 +1434,7 @@ class Backend(ABC):
         tool_requested: bool,
         allow_unchanged: bool,
     ) -> CompactionResult | None:
-        """Convert a non-empty completed summary into a portable checkpoint."""
+        """Convert a completed summary into a portable checkpoint."""
         if completion is None:
             return None
         telemetry_activity(
@@ -1482,18 +1482,16 @@ class Backend(ABC):
         block = _checkpoint_block(answer)
         answer = _checkpoint_text(
             (answer if block is None else block).removeprefix(_CHECKPOINT_LABEL).strip(),
-            allow_plain_text=block is not None or not replayed,
+            marked=block is not None,
+            replayed=replayed,
         )
-        if not answer:
+        if answer is None:
             return None
         syntax = _checkpoint_syntax(answer)
         if any(marker in syntax for marker in _CHECKPOINT_MARKERS):
             return None
-        return CompactionResult(
-            items=(Message(role="assistant", content=_quoted_checkpoint(answer)),),
-            usage=completion.usage,
-            replayed=replayed,
-        )
+        items = (Message(role="assistant", content=_quoted_checkpoint(answer)),) if answer else ()
+        return CompactionResult(items=items, usage=completion.usage, replayed=replayed)
 
     @abstractmethod
     def get_context_window(self, model: str | None = None) -> int | None:

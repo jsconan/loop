@@ -78,6 +78,7 @@ class _Attempt:
     middle: list[ConversationItem]
     previous_items: tuple[CompactionItem, ...]
     previous_context_tokens: int | None
+    has_covered_history: bool
     uncovered: list[ConversationItem]
     retained_request: str | None
     replay_covers_source: bool
@@ -96,6 +97,13 @@ class _Attempt:
     def summary_source(self) -> tuple[ModelContextItem, ...]:
         """Select the reusable checkpoint and the history it has yet to cover."""
         return (*self.previous_items, *self.uncovered)
+
+    @property
+    def portable_history(self) -> list[ConversationItem]:
+        """Reuse an empty checkpoint's coverage when building a standalone summary."""
+        return (
+            self.uncovered if self.has_covered_history and not self.previous_items else self.middle
+        )
 
     @property
     def has_opaque_checkpoint(self) -> bool:
@@ -514,11 +522,13 @@ class ContextCompaction:
                     ):
                         return self._unfit()
                     result = self._summarize(attempt, allow_replay=allow_replay)
-                    if result is None or (attempt.middle and not result.items):
+                    if result is None:
                         return self._empty_result()
                     fit = self._estimate(attempt, result)
-                    if not self._fits(attempt, fit) and (
-                        result.replayed or self._native_result(result)
+                    if (
+                        result.items
+                        and not self._fits(attempt, fit)
+                        and (result.replayed or self._native_result(result))
                     ):
                         if result.replayed:
                             result = None
@@ -529,11 +539,7 @@ class ContextCompaction:
                                 )
                         else:
                             result = self._portable(attempt)
-                        fit = (
-                            self._estimate(attempt, result)
-                            if result is not None and result.items
-                            else None
-                        )
+                        fit = self._estimate(attempt, result) if result is not None else None
                 if self._fits(attempt, fit):
                     break
                 allow_replay = allow_replay and not attempt.uncovered
@@ -603,11 +609,13 @@ class ContextCompaction:
                     ):
                         return self._unfit()
                     result = await self._summarize_async(attempt, allow_replay=allow_replay)
-                    if result is None or (attempt.middle and not result.items):
+                    if result is None:
                         return self._empty_result()
                     fit = await self._estimate_async(attempt, result)
-                    if not self._fits(attempt, fit) and (
-                        result.replayed or self._native_result(result)
+                    if (
+                        result.items
+                        and not self._fits(attempt, fit)
+                        and (result.replayed or self._native_result(result))
                     ):
                         if result.replayed:
                             result = None
@@ -620,7 +628,7 @@ class ContextCompaction:
                             result = await self._portable_async(attempt)
                         fit = (
                             await self._estimate_async(attempt, result)
-                            if result is not None and result.items
+                            if result is not None
                             else None
                         )
                 if self._fits(attempt, fit):
@@ -742,7 +750,7 @@ class ContextCompaction:
             if previous_coverage is not None
             else ()
         )
-        if previous_middle and not previous.context:
+        if previous_middle and not previous.context and not previous.empty_summary:
             previous_coverage = None
         minimum_cut = 0
         if retry and previous_coverage is not None and previous.boundary == len(session.messages):
@@ -769,6 +777,7 @@ class ContextCompaction:
                 )
                 previous_items = ()
                 previous_context_tokens = None
+                has_covered_history = False
                 uncovered = middle
                 replay_covers_source = previous is None
                 if previous_coverage is not None:
@@ -788,6 +797,7 @@ class ContextCompaction:
                         ):
                             previous_items = previous.context
                             previous_context_tokens = previous.input_tokens_after
+                            has_covered_history = bool(covered)
                             uncovered = remainder
                             replay_covers_source = retained.coverage.cut >= previous_coverage.cut
                 yield _Attempt(
@@ -812,6 +822,7 @@ class ContextCompaction:
                     middle=session.rebuilt_items(middle),
                     previous_items=previous_items,
                     previous_context_tokens=previous_context_tokens,
+                    has_covered_history=has_covered_history,
                     uncovered=session.rebuilt_items(
                         uncovered,
                         provider_state_start=window.provider_state_start
@@ -858,7 +869,7 @@ class ContextCompaction:
 
     def _summarize(self, attempt: _Attempt, *, allow_replay: bool) -> CompactionResult | None:
         """Summarize the middle and retain an eligible prior compacted range."""
-        if not attempt.middle or (attempt.previous_items and not attempt.uncovered):
+        if not attempt.uncovered:
             return CompactionResult(items=attempt.previous_items)
         measured = self._measured_summary_headroom(attempt)
         replay = self._replay(attempt) if allow_replay else None
@@ -906,7 +917,7 @@ class ContextCompaction:
         allow_replay: bool,
     ) -> CompactionResult | None:
         """Summarize the captured middle via async hydration and provider APIs."""
-        if not attempt.middle or (attempt.previous_items and not attempt.uncovered):
+        if not attempt.uncovered:
             return CompactionResult(items=attempt.previous_items)
         measured = self._measured_summary_headroom(attempt)
         replay = self._replay(attempt) if allow_replay else None
@@ -1043,35 +1054,36 @@ class ContextCompaction:
 
     @staticmethod
     def _split_plans(attempt: _Attempt) -> tuple[_PortablePlan | None, _PortablePlan]:
-        """Split the rejected input beside its textual checkpoint when one can be reused."""
+        """Split the rejected input beside its textual checkpoint or as standalone history."""
         incremental = (
             _PortablePlan(attempt.uncovered, attempt.previous_items, split_full=True)
             if attempt.previous_items and not attempt.has_opaque_checkpoint
             else None
         )
-        canonical = _PortablePlan(
-            attempt.middle,
-            split_full=attempt.summary_source == tuple(attempt.middle),
+        history = attempt.portable_history
+        fallback = _PortablePlan(
+            history,
+            split_full=attempt.summary_source == tuple(history),
         )
-        return incremental, canonical
+        return incremental, fallback
 
     def _split_portable(self, attempt: _Attempt) -> CompactionResult | None:
-        """Try the partitioned checkpoint update before replaying its covered history."""
-        incremental, canonical = self._split_plans(attempt)
+        """Try the partitioned checkpoint update before splitting standalone history."""
+        incremental, fallback = self._split_plans(attempt)
         if incremental is not None:
             with suppress(CompactionLimitError, BackendCompactionInputLimitError):
                 if (result := self._portable(attempt, incremental)) is not None:
                     return result
-        return self._portable(attempt, canonical)
+        return self._portable(attempt, fallback)
 
     async def _split_portable_async(self, attempt: _Attempt) -> CompactionResult | None:
         """Try a partitioned checkpoint update using asynchronous provider operations."""
-        incremental, canonical = self._split_plans(attempt)
+        incremental, fallback = self._split_plans(attempt)
         if incremental is not None:
             with suppress(CompactionLimitError, BackendCompactionInputLimitError):
                 if (result := await self._portable_async(attempt, incremental)) is not None:
                     return result
-        return await self._portable_async(attempt, canonical)
+        return await self._portable_async(attempt, fallback)
 
     def _portable(
         self,
@@ -1079,7 +1091,7 @@ class ContextCompaction:
         plan: _PortablePlan | None = None,
     ) -> CompactionResult | None:
         """Build bounded portable summaries using the selected history and initial checkpoint."""
-        plan = plan or _PortablePlan(attempt.middle)
+        plan = plan or _PortablePlan(attempt.portable_history)
         result = CompactionResult(items=())
         summary = list(plan.checkpoint)
         for batch in self._portable_batches(attempt, plan, summary):
@@ -1099,7 +1111,7 @@ class ContextCompaction:
                 if not batch.split():
                     raise
                 continue
-            if result is None or not result.items:
+            if result is None:
                 return None
             summary[:] = result.items
         return result
@@ -1110,7 +1122,7 @@ class ContextCompaction:
         plan: _PortablePlan | None = None,
     ) -> CompactionResult | None:
         """Build bounded portable summaries with asynchronous I/O."""
-        plan = plan or _PortablePlan(attempt.middle)
+        plan = plan or _PortablePlan(attempt.portable_history)
         result = CompactionResult(items=())
         summary = list(plan.checkpoint)
         for batch in self._portable_batches(attempt, plan, summary):
@@ -1132,7 +1144,7 @@ class ContextCompaction:
                 if not batch.split():
                     raise
                 continue
-            if result is None or not result.items:
+            if result is None:
                 return None
             summary[:] = result.items
         return result
@@ -1290,6 +1302,7 @@ class ContextCompaction:
             created_at=utc_now(),
             model=attempt.window.model,
             context=result.items,
+            empty_summary=bool(attempt.middle) and not result.items,
             coverage=attempt.retained.coverage.model_copy(
                 update={
                     "preserve_reasoning": bool(

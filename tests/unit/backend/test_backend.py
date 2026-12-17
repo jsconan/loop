@@ -276,7 +276,6 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
 @pytest.mark.parametrize(
     "body",
     [
-        "[]",
         '{"checkpoint_records": [{"subject":"Version","value":"current"}]',
         '{"checkpoint_records":{"subject":"Version","value":"current"}}',
         '{"checkpoint_records":[],"comment":"Extra field"}',
@@ -294,7 +293,6 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         '[{"subject":"Current value","value":"retained","retain":"false"}]',
     ],
     ids=[
-        "empty-list",
         "unclosed-envelope",
         "wrong-envelope-value",
         "extra-envelope-field",
@@ -346,6 +344,43 @@ def test_portable_compaction_preserves_legacy_json_as_literal_text(replay, liter
 
     assert result is not None and result.replayed is replay
     assert result.items[0].content == f"Conversation checkpoint:\n{snippet(body)}"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"checkpoint_records":[]}',
+        '{"checkpoint_records":[{"subject":"Old","value":"retired","retain":false}]}',
+        "<checkpoint>[]</checkpoint>",
+    ],
+    ids=["empty-records", "all-discarded", "empty-legacy-list"],
+)
+def test_portable_compaction_returns_an_empty_checkpoint_for_an_empty_selection(
+    asynchronous, replay, body
+):
+    """A completed structured reply can deliberately leave nothing to replay."""
+    backend = OpenAIBackend()
+    completion = ResponseCompleted(answer=body, usage=Usage(output_tokens=9))
+
+    async def responses(*_args, **_kwargs):
+        """Yield the provider's completed empty checkpoint."""
+        yield completion
+
+    backend.get_response = Mock(return_value=[completion])
+    backend.get_response_async = Mock(side_effect=responses)
+    options = {"model": "model", "replay": CompactionPrompt([], None) if replay else None}
+
+    result = (
+        asyncio.run(Backend.compact_async(backend, [], **options))
+        if asynchronous
+        else Backend.compact(backend, [], **options)
+    )
+
+    assert result is not None and result.replayed is replay
+    assert result.items == ()
+    assert result.usage == completion.usage
 
 
 def test_standalone_compaction_reuses_only_an_existing_portable_checkpoint():

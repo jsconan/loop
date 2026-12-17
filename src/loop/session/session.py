@@ -372,7 +372,8 @@ class Session:
             compaction (Compaction): Checkpoint covering a prefix of the complete history.
 
         Raises:
-            ValueError: If the checkpoint is empty, exceeds history, or moves backward.
+            ValueError: If an empty checkpoint lacks coverage, or the boundary exceeds history
+                or moves backward.
         """
         if not compaction.context and compaction.coverage is None:
             raise ValueError("Compaction context cannot be empty.")
