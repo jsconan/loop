@@ -3548,8 +3548,9 @@ def test_runner_stops_repeated_tool_calls_at_the_safety_limit():
     )
 
 
-def test_runner_does_not_present_partial_usage_as_an_exact_aggregate():
-    """A missing per-call token field keeps the corresponding run aggregate unknown."""
+@pytest.mark.parametrize("final_output_tokens", [None, 3])
+def test_runner_preserves_raw_totals_when_deriving_context_usage(final_output_tokens):
+    """Use complete usage for occupancy and preserve missing fields in run aggregates."""
     call = ToolCall(call_id="call", name="echo", arguments="{}")
     first = Response(
         answer="",
@@ -3561,7 +3562,7 @@ def test_runner_does_not_present_partial_usage_as_an_exact_aggregate():
     final = Response(
         answer="done",
         reasoning="",
-        usage=Usage(input_tokens=12),
+        usage=Usage(input_tokens=12, output_tokens=final_output_tokens),
         metrics=ResponseMetrics(duration_seconds=2),
     )
     runner, sessions, _ = agent_runner(responses=[first, final])
@@ -3572,9 +3573,9 @@ def test_runner_does_not_present_partial_usage_as_an_exact_aggregate():
 
     metrics = sessions.record_run.call_args.args[2]
     assert metrics.usage.input_tokens == 22
-    assert metrics.usage.output_tokens is None
+    assert metrics.usage.output_tokens == (None if final_output_tokens is None else 7)
     assert metrics.usage.total_tokens is None
-    assert metrics.context_tokens is None
+    assert metrics.context_tokens == (None if final_output_tokens is None else 15)
     assert metrics.model_duration_seconds == 3
     assert metrics.tool_duration_seconds == 0.5
     assert metrics.active_duration_seconds == 3.5

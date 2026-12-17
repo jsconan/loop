@@ -659,16 +659,43 @@ def test_session_round_trips_and_validates_tool_execution_lifecycle_events():
         Session.deserialize(json.dumps(payload))
 
 
-def test_session_preserves_metadata_omitted_from_a_response():
-    """Completed responses retain existing metadata when replacements are unavailable."""
-    session = Session(tokens=10, model="model-a")
-    response = Response(answer="", reasoning="")
+@pytest.mark.parametrize(
+    ("usage", "occupancy"),
+    [
+        (Usage(), None),
+        (Usage(total_tokens=0, input_tokens=0, output_tokens=0), None),
+        (Usage(input_tokens=40), None),
+        (Usage(output_tokens=2), None),
+        (Usage(input_tokens=-1, output_tokens=42), None),
+        (Usage(input_tokens=40, output_tokens=2), 42),
+        (Usage(input_tokens=40, output_tokens=0, total_tokens=0), 40),
+        (Usage(input_tokens=40, output_tokens=2, total_tokens=44), 44),
+    ],
+)
+def test_session_uses_complete_usage_to_update_occupancy(usage, occupancy):
+    """Update the replay position only with usable usage and retain the provider's raw receipt."""
+    user = Message(role="user", content="Continue the task.")
+    answer = Message(role="assistant", content="Done.")
+    session = Session(messages=[user], tokens=10, usage_boundary=1, model="model-a")
+    response = Response(
+        answer=answer.content,
+        reasoning="",
+        items=(answer,),
+        usage=usage,
+        metrics=ResponseMetrics(),
+    )
 
     session.add_message(response)
+    restored = Session.deserialize(session.serialize())
 
-    assert session.messages == []
-    assert session.tokens == 10
-    assert session.model == "model-a"
+    assert restored.messages == [user, answer]
+    assert restored.tokens == (10 if occupancy is None else occupancy)
+    assert restored.usage_boundary == (1 if occupancy is None else 2)
+    assert restored.model == "model-a"
+    (receipt,) = (
+        event for event in restored.events if isinstance(event, ModelRequestCompletedEvent)
+    )
+    assert receipt.metrics.usage == usage
 
 
 @pytest.mark.parametrize("method", ["add_message", "add_messages"])

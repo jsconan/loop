@@ -90,7 +90,7 @@ class Session:
             Defaults to an empty list.
         compactions (list[Compaction]): Durable replacement-context checkpoints.
             Defaults to an empty list.
-        tokens (int): Context usage from the latest response or rebuild. Defaults to ``0``.
+        tokens (int): Latest usable context usage from a response or rebuild. Defaults to ``0``.
         usage_boundary (int | None): Exclusive history index covered by that usage, when known.
         model (str | None): Model identifier in the latest successfully used assignment,
             or ``None`` when unknown. Defaults to ``None``.
@@ -259,8 +259,8 @@ class Session:
                 self.messages.append(item)
                 if not isinstance(item, ToolCall):
                     self._add_conversation_event(len(self.messages) - 1)
-            if message.usage.total_tokens is not None:
-                self.tokens = message.usage.total_tokens
+            if (occupied := message.usage.context_tokens) is not None:
+                self.tokens = occupied
                 self.usage_boundary = len(self.messages)
             if message.assignment is not None:
                 self.assignment = message.assignment

@@ -1819,7 +1819,7 @@ class AgentRunner:
             item_count=len(messages),
             usage=Usage(**usage_values),
             model=self._session_manager.model,
-            context_tokens=calls[-1].usage.total_tokens if calls else None,
+            context_tokens=calls[-1].usage.context_tokens if calls else None,
             context_window=self._session_manager.context_window,
         )
         return metrics

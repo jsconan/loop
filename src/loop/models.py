@@ -384,6 +384,20 @@ class Usage(BaseModel):
     cached_tokens: int | None = Field(default=None, exclude_if=lambda value: value is None)
     reasoning_tokens: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
+    @property
+    def context_tokens(self) -> int | None:
+        """Derive context occupancy from the provider's complete usage figures.
+
+        Returns:
+            int | None: Positive reported total or sum of both reported counts, if usable.
+        """
+        if self.total_tokens is not None and self.total_tokens > 0:
+            return self.total_tokens
+        input_tokens, output_tokens = self.input_tokens, self.output_tokens
+        if input_tokens is None or output_tokens is None or min(input_tokens, output_tokens) < 0:
+            return None
+        return input_tokens + output_tokens or None
+
 
 class ResponseMetrics(BaseModel):
     """Describe client-observed timing for one completed response.
@@ -444,7 +458,7 @@ class RunMetrics(BaseModel):
         item_count (int): Total canonical conversation items after the run.
         usage (Usage): Aggregate provider counts for fields reported by every completed call.
         model (str | None): Current response model after the run.
-        context_tokens (int | None): Token occupancy reported by the latest completed request.
+        context_tokens (int | None): Token occupancy from the latest completed request's usage.
         context_window (int | None): Current model context capacity.
     """
 
