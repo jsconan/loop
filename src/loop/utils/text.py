@@ -1,12 +1,15 @@
 """Provide general text formatting utilities."""
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from difflib import unified_diff
 from typing import Any
 
 from .. import constants
 from .models import ChoiceItem
+
+_BACKTICK_RUN = re.compile(r"`{3,}")
 
 
 def snippet(text: str, language: str | None = None, preserve_fence: bool = True) -> str:
@@ -23,27 +26,20 @@ def snippet(text: str, language: str | None = None, preserve_fence: bool = True)
     Returns:
         str: The text wrapped in a fenced code block.
     """
-    if preserve_fence:
-        fence = "```"
-        while fence in text:
-            fence += "`"
-        return f"{fence}{language or ''}\n{text}\n{fence}"
-
-    text = text.strip("\n\r")
-    opening, separator, body = text.partition("\n")
-    opening = opening.strip()
-    opening_fence = opening[: len(opening) - len(opening.lstrip("`"))]
-    has_wrapping_fence = (
-        len(opening_fence) >= 3
-        and separator
-        and body.rstrip().split("\n")[-1].rstrip("\r") == opening_fence
-    )
-    if has_wrapping_fence:
-        text = body.rstrip()[: -len(opening_fence)]
-    text = text.rstrip()
-    fence = "```"
-    while fence in text:
-        fence += "`"
+    if not preserve_fence:
+        text = text.strip("\n\r")
+        opening, separator, body = text.partition("\n")
+        opening = opening.strip()
+        opening_fence = opening[: len(opening) - len(opening.lstrip("`"))]
+        if (
+            len(opening_fence) >= 3
+            and separator
+            and body.rstrip().split("\n")[-1].rstrip("\r") == opening_fence
+        ):
+            text = body.rstrip()[: -len(opening_fence)]
+        text = text.rstrip()
+    longest = max((run.end() - run.start() for run in _BACKTICK_RUN.finditer(text)), default=2)
+    fence = "`" * (longest + 1)
     return f"{fence}{language or ''}\n{text}\n{fence}"
 
 

@@ -95,9 +95,13 @@ def test_snippet_normalizes_supported_inputs_when_preservation_is_disabled(text,
     assert snippet(text, preserve_fence=False) == f"{fence}\n{expected}\n{fence}"
 
 
-def test_snippet_expands_the_fence_when_text_contains_it():
-    """Snippet expands its delimiter until it cannot prematurely close the block."""
-    assert snippet("before ``` after") == "````\nbefore ``` after\n````"
+@pytest.mark.parametrize("count", [3, 128])
+def test_snippet_expands_the_fence_when_text_contains_it(count):
+    """Snippet uses a delimiter longer than any run of backticks in the source."""
+    text = f"before {'`' * count} after"
+    fence = "`" * (count + 1)
+
+    assert snippet(text) == f"{fence}\n{text}\n{fence}"
 
 
 @pytest.mark.parametrize(
