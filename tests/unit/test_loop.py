@@ -555,6 +555,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
                 "stream": False,
                 "max_agent_turns": 7,
                 "prompt_on_recoverable_error": False,
+                "compaction_mode": "prepend",
                 "compaction_reserve_tokens": 4096,
                 "model": "configured",
                 "temperature": 0.2,
@@ -579,6 +580,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
         "app.stream",
         "app.max_agent_turns",
         "app.prompt_on_recoverable_error",
+        "app.compaction_mode",
         "app.compaction_reserve_tokens",
         "app.model",
         "app.temperature",
@@ -600,6 +602,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
     assert loop.permission_manager.yolo is True
     assert loop.agent_runner.max_turns == 7
     assert loop.agent_runner.prompt_on_recoverable_error is False
+    assert loop.agent_runner.compaction.mode == "prepend"
     assert loop.agent_runner.compaction.reserve_tokens == 4096
     assert loop.model == "configured"
     assert loop.agent.hyperparameters.temperature == 0.2
@@ -4305,6 +4308,7 @@ def test_query_compacts_when_generation_needs_room_and_retains_the_active_reques
         capacity=32768,
         native=True,
         prefix=True,
+        replay=None,
         hyperparameters=GenerationHyperparameters(),
         validate_target=ANY,
         checkpoint_items=0,

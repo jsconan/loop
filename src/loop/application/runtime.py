@@ -357,6 +357,7 @@ class ApplicationRuntime:
                 ),
                 stream=settings.app.stream,
                 debug=settings.app.debug,
+                compaction_mode=settings.app.compaction_mode,
                 compaction_reserve_tokens=settings.app.compaction_reserve_tokens,
                 prompt_on_recoverable_error=settings.app.prompt_on_recoverable_error,
                 max_agent_turns=settings.app.max_agent_turns,

@@ -1,12 +1,13 @@
 """Prepare the durable agent input window and transient request context."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 
 from ..backend import (
     Backend,
     BackendRequestFormatChangedError,
+    CompactionPrompt,
     GenerationHyperparameters,
 )
 from ..configuration import ApplicationSettings, ContextSettings
@@ -115,16 +116,18 @@ class _DispatchSample:
     environment: str | None
     separate_guidance: str
     trailing_guidance: tuple[DeveloperInput, ...]
+    reasoning_effort: ReasoningEffort | None
 
 
 @dataclass(frozen=True, slots=True)
 class _DispatchRendering:
-    """Identify the rendering used by the completed generation."""
+    """Identify the rendering and keep any input count from its completed generation."""
 
     window_id: str
     dispatch_id: str
     backend: Backend
     scope: object
+    input_tokens: int | None = field(default=None, compare=False)
 
 
 class AgentContext:
@@ -592,24 +595,29 @@ class AgentContext:
             environment=request.environment_sample,
             separate_guidance=request.separate_guidance,
             trailing_guidance=request.trailing_guidance,
+            reasoning_effort=request.hyperparameters.reasoning_effort,
         )
 
     def remember_rendering(
         self,
         request: AgentRequest,
         scope: object,
+        *,
+        input_tokens: int | None,
     ) -> None:
         """Associate the completed reply with the submitted request format.
 
         Args:
             request (AgentRequest): Generation whose provider reply just completed.
             scope (object): Input format observed before the successful submission.
+            input_tokens (int | None): Input tokens reported for that rendering, when available.
         """
         self._settled_rendering = _DispatchRendering(
             request.window.id,
             request.dispatch.id,
             request.backend,
             scope,
+            input_tokens=input_tokens,
         )
 
     def _settled_sample(
@@ -673,6 +681,110 @@ class AgentContext:
         ):
             return self._selection.context_window
         return self._sessions.context_window
+
+    def compaction_prompt(
+        self,
+        window: ModelWindow,
+        before: int,
+        *,
+        input_budget: int,
+        replay_end: int | None = None,
+    ) -> CompactionPrompt | None:
+        """Project the active generation prefix for a summary of earlier history.
+
+        Args:
+            window (ModelWindow): Rebuild candidate selecting the authorized route and settings.
+            before (int): Exclusive canonical history position already safe to compact.
+            input_budget (int): Limit for using measured usage to size a prefix.
+            replay_end (int | None): End of a dispatched prefix whose tool rounds are complete.
+                The compactor filters this optional retained tail before hydration.
+
+        Returns:
+            CompactionPrompt | None: Unhydrated prefix with an optional retained tail, or None
+                when the route, instructions, attachments, disclosure, or reasoning layout changed.
+
+        Raises:
+            ProblemException: If the session has no authorized model route.
+            ValueError: If the requested cutoff does not follow checkpointed history.
+        """
+        current = self._window_target().current
+        if current is None or (current.route, current.model, current.settings.file_input_mode) != (
+            window.route,
+            window.model,
+            window.settings.file_input_mode,
+        ):
+            return None
+        session = self._sessions.session
+        records = session.model_dispatches(current)
+        sample = self._settled_sample(current, records)
+        if sample is None or (current.layout != "suffix" and sample.separate_guidance):
+            return None
+        snapshot = self._effective_snapshot(current, records)
+        if snapshot.digest != window.baseline.digest or (
+            current.layout != "leading"
+            and any(record.position > before and record.revision is not None for record in records)
+        ):
+            return None
+        position = records[-1].position
+        start, end = sorted((before, position))
+        if start < end and not self.backend.preserves_prefix_rendering(
+            session.messages[start:end],
+            current.model,
+        ):
+            return None
+        checkpoint = session.checkpoint(current)
+        leading = current.leading_instructions(
+            snapshot,
+            rebuilt=bool(checkpoint and checkpoint.coverage),
+        )
+        effort, _ = self.reasoning_configuration(current, records)
+        if sample.reasoning_effort != effort:
+            return None
+        observed = session.usage_boundary
+        occupied = None
+        rendering = self._settled_rendering
+        if (
+            before <= position
+            and rendering is not None
+            and (measured_input := rendering.input_tokens) is not None
+            and 0 < measured_input < input_budget
+        ):
+            occupied = measured_input
+        elif (
+            observed is not None
+            # Usage at the dispatch position can belong to an earlier reply.
+            and position < observed
+            and session.tokens > 0
+            # The settled sample already checked the renderer. Honor any prior invalidation.
+            and self._invalidated_usage != (current.id, observed)
+        ):
+            if before > observed and session.tokens >= input_budget:
+                return None
+            if before <= observed and session.tokens < input_budget:
+                # The settled usage bounds this shorter prefix from above.
+                occupied = session.tokens
+        items = session.model_context(window=current, before=before)
+        retained_tail = 0
+        if (
+            replay_end == position
+            and before < position
+            and occupied is not None
+            and not sample.separate_guidance
+            and not sample.trailing_guidance
+        ):
+            settled = session.model_context(window=current, before=position)
+            tail = settled[len(items) :]
+            if tail and settled[: len(items)] == items:
+                items = settled
+                retained_tail = len(tail)
+        return CompactionPrompt(
+            items=items,
+            instructions=leading,
+            tools=current.tools,
+            hyperparameters=replace(self.agent.hyperparameters, reasoning_effort=effort),
+            input_token_estimate=occupied,
+            retained_tail=retained_tail,
+        )
 
     def rebuild_guidance_tokens(
         self,

@@ -8,7 +8,9 @@ from loop.compaction.planning import (
     CompactionLimitError,
     RetainedContext,
     portable_batches,
+    retained_replay_end,
 )
+from loop.models import ContextReference, Reasoning
 
 
 def test_long_active_turn_splits_only_after_a_completed_parallel_round():
@@ -182,6 +184,43 @@ def test_summary_batches_offer_an_indivisible_round_despite_a_high_estimate():
     batches = portable_batches([*group, tail], budget, summary_tokens=lambda: 0)
 
     assert [batch.items for batch in batches] == [group, [tail]]
+
+
+@pytest.mark.parametrize(
+    "protected_item",
+    [
+        Message(
+            role="user",
+            content="Follow-up",
+            context=(
+                ContextReference(
+                    kind="file",
+                    path="records.txt",
+                    content="Private",
+                    size_bytes=7,
+                    included_bytes=7,
+                    truncated=False,
+                ),
+            ),
+        ),
+        Reasoning(content="", encrypted_content="provider state"),
+    ],
+)
+def test_retained_replay_ends_before_a_round_that_crosses_protected_data(protected_item):
+    """Keep earlier complete turns without sending protected data or a partial tool round."""
+    items = [
+        Message(role="user", content="Earlier request"),
+        Message(role="assistant", content="Earlier reply"),
+        ToolCall(call_id="left", name="read", arguments="{}"),
+        ToolCall(call_id="right", name="read", arguments="{}"),
+        ToolResult(call_id="left", output="First result"),
+        protected_item,
+        ToolResult(call_id="right", output="Second result"),
+    ]
+
+    end = retained_replay_end(items, 1)
+
+    assert end == 2
 
 
 def test_opening_excess_remains_in_the_middle_when_recent_content_needs_room():

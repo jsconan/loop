@@ -1632,7 +1632,11 @@ class AgentRunner:
                 interaction=self._interaction,
             )
         response.metrics = timing.finish()
-        context.remember_rendering(request, submitted_scope)
+        context.remember_rendering(
+            request,
+            submitted_scope,
+            input_tokens=response.usage.input_tokens,
+        )
         self._response_target = (request.backend, request.window.model)
         return response
 
@@ -1746,7 +1750,11 @@ class AgentRunner:
                     if callable(closer):
                         await closer()
         response.metrics = timing.finish()
-        context.remember_rendering(request, submitted_scope)
+        context.remember_rendering(
+            request,
+            submitted_scope,
+            input_tokens=response.usage.input_tokens,
+        )
         self._response_target = (request.backend, request.window.model)
         return response
 

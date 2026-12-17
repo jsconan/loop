@@ -1857,7 +1857,7 @@ def test_session_rejects_malformed_version_five_run_metrics():
 
 
 def test_session_retains_full_history_while_latest_compaction_bounds_model_context():
-    """Multiple checkpoints persist while only the latest seeds subsequent model input."""
+    """Preserve every checkpoint and keep the latest whole when taking a shorter replay."""
     messages = [Message(role="user", content=str(index)) for index in range(4)]
     session = Session(messages=messages)
     instructions = InstructionSnapshot(
@@ -1889,6 +1889,10 @@ def test_session_retains_full_history_while_latest_compaction_bounds_model_conte
     assert restored.messages == messages
     assert restored.compactions == [first, second]
     assert restored.model_context() == [*second.context, messages[3]]
+    assert restored.model_context(before=3) == list(second.context)
+    for boundary in (2, 5):
+        with pytest.raises(ValueError, match="cutoff must follow checkpointed history"):
+            restored.model_context(before=boundary)
 
 
 @pytest.mark.parametrize(

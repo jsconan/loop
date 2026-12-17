@@ -10,11 +10,13 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .. import constants
 from ..backend import (
     Backend,
     BackendCompactionInputLimitError,
     BackendCompactionRefusedError,
     CompactionHeadroom,
+    CompactionPrompt,
     GenerationHyperparameters,
     estimate_context,
 )
@@ -23,10 +25,12 @@ from ..interaction import Interaction
 from ..models import (
     CompactionContextItem,
     CompactionItem,
+    CompactionMode,
     CompactionResult,
     ConversationItem,
     Message,
     ModelContextItem,
+    Reasoning,
     ReasoningConfiguration,
     ReasoningEffort,
 )
@@ -44,6 +48,7 @@ from .planning import (
     PortableBatch,
     RetainedContext,
     portable_batches,
+    retained_replay_end,
 )
 
 if TYPE_CHECKING:
@@ -74,6 +79,7 @@ class _Attempt:
     previous_context_tokens: int | None
     uncovered: list[ConversationItem]
     retained_request: str | None
+    replay_covers_source: bool
     check_retained: bool
     available: int
     capacity: int
@@ -137,18 +143,21 @@ class ContextCompaction:
         context (AgentContext): Owner of the candidate model window and its backend.
         interaction (Interaction): Service used to report compaction progress and outcomes.
         working_directory (str | Path | PathReference): Current working-directory reference.
+        mode (CompactionMode): Portable summary mode. Append can reuse an eligible generation
+            prefix. Prepend always uses the isolated summary.
         reserve_tokens (int | None): Optional additional minimum headroom for the generation
             request. None uses the generation and compaction request budgets. Overrides that
             would consume the window also use those budgets.
 
     Raises:
-        ValueError: If an explicit reserve is not a positive integer.
+        ValueError: If the mode is invalid or an explicit reserve is not a positive integer.
     """
 
     _session_manager: SessionManager
     _context: AgentContext
     _interaction: Interaction
     _working_directory: PathReference
+    _mode: CompactionMode
     _reserve_tokens: int | None
     _summary_measurement: _SummaryMeasurement | None
 
@@ -159,6 +168,7 @@ class ContextCompaction:
         interaction: Interaction,
         working_directory: str | Path | PathReference,
         *,
+        mode: CompactionMode = constants.DEFAULT_COMPACTION_MODE,
         reserve_tokens: int | None = None,
     ) -> None:
         self._session_manager = session_manager
@@ -166,7 +176,31 @@ class ContextCompaction:
         self._interaction = interaction
         self._working_directory = PathHolder.from_value(working_directory)
         self._summary_measurement = None
+        self.mode = mode
         self.reserve_tokens = reserve_tokens
+
+    @property
+    def mode(self) -> CompactionMode:
+        """Return the portable summary mode.
+
+        Returns:
+            CompactionMode: Append or prepend.
+        """
+        return self._mode
+
+    @mode.setter
+    def mode(self, mode: CompactionMode) -> None:
+        """Select how the next portable summary is issued.
+
+        Args:
+            mode (CompactionMode): Append to an eligible generation prefix or use prepend.
+
+        Raises:
+            ValueError: If mode is neither append nor prepend.
+        """
+        if mode not in ("append", "prepend"):
+            raise ValueError("Compaction mode must be 'append' or 'prepend'.")
+        self._mode = mode
 
     @property
     def reserve_tokens(self) -> int | None:
@@ -470,6 +504,7 @@ class ContextCompaction:
             attempts = self._attempts(window, retry=retry)
             if attempts is None:
                 return False
+            allow_replay = True
             for attempt in attempts:
                 with attempt.backend.file_projection(window.settings.file_input_mode):
                     if attempt.check_retained and not self._fits(
@@ -477,12 +512,22 @@ class ContextCompaction:
                         self._estimate(attempt, CompactionResult(items=())),
                     ):
                         return self._unfit()
-                    result = self._summarize(attempt)
+                    result = self._summarize(attempt, allow_replay=allow_replay)
                     if result is None or (attempt.middle and not result.items):
                         return self._empty_result()
                     fit = self._estimate(attempt, result)
-                    if not self._fits(attempt, fit) and self._native_result(result):
-                        result = self._portable(attempt)
+                    if not self._fits(attempt, fit) and (
+                        result.replayed or self._native_result(result)
+                    ):
+                        if result.replayed:
+                            result = None
+                            with suppress(CompactionLimitError, BackendCompactionInputLimitError):
+                                result = self._summarize(
+                                    replace(attempt, native_support=False),
+                                    allow_replay=False,
+                                )
+                        else:
+                            result = self._portable(attempt)
                         fit = (
                             self._estimate(attempt, result)
                             if result is not None and result.items
@@ -490,6 +535,7 @@ class ContextCompaction:
                         )
                 if self._fits(attempt, fit):
                     break
+                allow_replay = allow_replay and not attempt.uncovered
             else:
                 return self._unfit()
         except ModelWindowConflictError:
@@ -547,6 +593,7 @@ class ContextCompaction:
             attempts = self._attempts(window, retry=retry)
             if attempts is None:
                 return False
+            allow_replay = True
             for attempt in attempts:
                 with attempt.backend.file_projection(window.settings.file_input_mode):
                     if attempt.check_retained and not self._fits(
@@ -554,12 +601,22 @@ class ContextCompaction:
                         await self._estimate_async(attempt, CompactionResult(items=())),
                     ):
                         return self._unfit()
-                    result = await self._summarize_async(attempt)
+                    result = await self._summarize_async(attempt, allow_replay=allow_replay)
                     if result is None or (attempt.middle and not result.items):
                         return self._empty_result()
                     fit = await self._estimate_async(attempt, result)
-                    if not self._fits(attempt, fit) and self._native_result(result):
-                        result = await self._portable_async(attempt)
+                    if not self._fits(attempt, fit) and (
+                        result.replayed or self._native_result(result)
+                    ):
+                        if result.replayed:
+                            result = None
+                            with suppress(CompactionLimitError, BackendCompactionInputLimitError):
+                                result = await self._summarize_async(
+                                    replace(attempt, native_support=False),
+                                    allow_replay=False,
+                                )
+                        else:
+                            result = await self._portable_async(attempt)
                         fit = (
                             await self._estimate_async(attempt, result)
                             if result is not None and result.items
@@ -567,6 +624,7 @@ class ContextCompaction:
                         )
                 if self._fits(attempt, fit):
                     break
+                allow_replay = allow_replay and not attempt.uncovered
             else:
                 return self._unfit()
         except ModelWindowConflictError:
@@ -634,21 +692,23 @@ class ContextCompaction:
         hyperparameters = replace(self._context.agent.hyperparameters)
         previous = session.checkpoint()
         current = session.window
+        replay = request is None and self.mode == "append"
         active_request = request is None and session.active_run is not None
         dispatch = None
         if (
             current is not None
-            and active_request
+            and (replay or active_request)
             and (current.route, current.model) == (window.route, window.model)
         ):
             dispatches = session.model_dispatches(current)
             dispatch = dispatches[-1] if dispatches else None
+        replay_end = dispatch.position if replay and dispatch is not None else None
         dispatched_before = (
             dispatch.position
             if active_request and dispatch is not None and dispatch.id != session.pending_dispatch
             else 0
         )
-        retain = partial(RetainedContext.candidates, session)
+        retain = partial(RetainedContext.candidates, session, replay_end=replay_end)
         checkpoint_id = window.checkpoint_id
         window = window.model_copy(update={"checkpoint_id": str(new_uuid())})
         validate_target = partial(self._context.verify_compaction_target, window, backend)
@@ -709,6 +769,7 @@ class ContextCompaction:
                 previous_items = ()
                 previous_context_tokens = None
                 uncovered = middle
+                replay_covers_source = previous is None
                 if previous_coverage is not None:
                     covered = len(previous_middle)
                     if middle[:covered] == previous_middle and backend.can_replay_checkpoint(
@@ -727,6 +788,7 @@ class ContextCompaction:
                             previous_items = previous.context
                             previous_context_tokens = previous.input_tokens_after
                             uncovered = remainder
+                            replay_covers_source = retained.coverage.cut >= previous_coverage.cut
                 yield _Attempt(
                     session_id=session.id,
                     previous_window=current.id if current is not None else None,
@@ -762,6 +824,7 @@ class ContextCompaction:
                     )
                     if dispatched_before
                     else None,
+                    replay_covers_source=replay_covers_source,
                     check_retained=check_retained,
                     available=available,
                     capacity=capacity,
@@ -788,21 +851,30 @@ class ContextCompaction:
                 return None
         return None
 
-    def _summarize(self, attempt: _Attempt) -> CompactionResult | None:
+    def _summarize(self, attempt: _Attempt, *, allow_replay: bool) -> CompactionResult | None:
         """Summarize the middle and retain an eligible prior compacted range."""
         if not attempt.middle or (attempt.previous_items and not attempt.uncovered):
             return CompactionResult(items=attempt.previous_items)
         measured = self._measured_summary_headroom(attempt)
-        if measured is not None and measured < 0:
+        replay = self._replay(attempt) if allow_replay else None
+        if measured is not None and measured < 0 and replay is None:
             return self._split_portable(attempt)
         summary = self._summary_input(
             attempt,
             measured=measured is not None,
+            replaying=replay is not None,
         )
         if summary is None:
             return self._portable(attempt)
         middle, native = summary
         hydrated = self._session_manager.hydrate_context(middle)
+        if replay is not None:
+            try:
+                items = self._session_manager.hydrate_context(replay.items)
+            except ValueError:
+                replay = None
+            else:
+                replay = self._prepare_replay(attempt, replay, items)
         try:
             result = attempt.backend.compact(
                 hydrated,
@@ -810,6 +882,7 @@ class ContextCompaction:
                 capacity=attempt.capacity,
                 native=native,
                 prefix=attempt.has_prefix,
+                replay=replay,
                 hyperparameters=attempt.hyperparameters,
                 validate_target=attempt.validate_target,
                 checkpoint_items=len(attempt.previous_items),
@@ -824,21 +897,32 @@ class ContextCompaction:
     async def _summarize_async(
         self,
         attempt: _Attempt,
+        *,
+        allow_replay: bool,
     ) -> CompactionResult | None:
         """Summarize the captured middle via async hydration and provider APIs."""
         if not attempt.middle or (attempt.previous_items and not attempt.uncovered):
             return CompactionResult(items=attempt.previous_items)
         measured = self._measured_summary_headroom(attempt)
-        if measured is not None and measured < 0:
+        replay = self._replay(attempt) if allow_replay else None
+        if measured is not None and measured < 0 and replay is None:
             return await self._split_portable_async(attempt)
         summary = self._summary_input(
             attempt,
             measured=measured is not None,
+            replaying=replay is not None,
         )
         if summary is None:
             return await self._portable_async(attempt)
         middle, native = summary
         hydrated = await self._session_manager.hydrate_context_async(middle)
+        if replay is not None:
+            try:
+                items = await self._session_manager.hydrate_context_async(replay.items)
+            except ValueError:
+                replay = None
+            else:
+                replay = self._prepare_replay(attempt, replay, items)
         try:
             result = await attempt.backend.compact_async(
                 hydrated,
@@ -846,6 +930,7 @@ class ContextCompaction:
                 capacity=attempt.capacity,
                 native=native,
                 prefix=attempt.has_prefix,
+                replay=replay,
                 hyperparameters=attempt.hyperparameters,
                 validate_target=attempt.validate_target,
                 checkpoint_items=len(attempt.previous_items),
@@ -857,11 +942,62 @@ class ContextCompaction:
             return await self._portable_async(attempt)
         return result
 
+    def _replay(self, attempt: _Attempt) -> CompactionPrompt | None:
+        """Select the history to summarize and trim its optional tail before hydration."""
+        if (
+            self.mode == "prepend"
+            or not attempt.capacity_known
+            or attempt.native_support is True
+            or not attempt.replay_covers_source
+            or attempt.has_opaque_checkpoint
+            or self._context.backend is not attempt.backend
+        ):
+            return None
+        replay = self._context.compaction_prompt(
+            attempt.window,
+            attempt.retained.coverage.cut,
+            input_budget=attempt.available,
+            replay_end=attempt.retained.replay_end,
+        )
+        if replay is not None and replay.retained_tail:
+            start = len(replay.items) - replay.retained_tail
+            end = retained_replay_end(replay.items, start)
+            if end < len(replay.items):
+                return replace(replay, items=replay.items[:end], retained_tail=end - start)
+        return replay
+
+    def _prepare_replay(
+        self,
+        attempt: _Attempt,
+        replay: CompactionPrompt,
+        items: list[ModelContextItem],
+    ) -> CompactionPrompt | None:
+        """Check replay compatibility and keep binary payloads out of portable summaries."""
+
+        def still_eligible() -> bool:
+            """Check the active prefix before counting and again before inference."""
+            return self._replay(attempt) == replay
+
+        if not still_eligible() or any(
+            isinstance(item, Reasoning)
+            and item.encrypted_content is not None
+            or isinstance(item, Message)
+            and any(isinstance(reference.content, bytes) for reference in item.context)
+            for item in items
+        ):
+            return None
+        return replace(
+            replay,
+            items=attempt.backend.prepare_context(items),
+            still_eligible=still_eligible,
+        )
+
     def _summary_input(
         self,
         attempt: _Attempt,
         *,
         measured: bool,
+        replaying: bool,
     ) -> tuple[list[ModelContextItem], bool] | None:
         """Select summary input and whether the native request has room to be tried."""
         if not attempt.capacity_known and not measured:
@@ -869,7 +1005,9 @@ class ContextCompaction:
         middle = [*attempt.previous_items, *attempt.uncovered]
         native = attempt.native_support is not False and not measured
         if native and self._native_summary_tokens(attempt, middle) > attempt.capacity:
-            return None
+            if not replaying:
+                return None
+            native = False
         return middle, native
 
     @staticmethod

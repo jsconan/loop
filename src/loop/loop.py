@@ -33,6 +33,7 @@ from .mentions.parser import parse_mentions
 from .model_selection import ModelCommands, ModelSelection
 from .models import (
     AgentRunStopReason,
+    CompactionMode,
     ConversationItem,
     ReasoningEffort,
     SteeringMessage,
@@ -153,6 +154,7 @@ class Loop:
         session_name_generator: SessionNameGenerator | None = None,
         stream: bool = False,
         debug: bool = False,
+        compaction_mode: CompactionMode = constants.DEFAULT_COMPACTION_MODE,
         compaction_reserve_tokens: int | None = None,
         prompt_on_recoverable_error: bool = True,
         max_agent_turns: int = constants.DEFAULT_AGENT_MAX_TURNS,
@@ -195,6 +197,8 @@ class Loop:
             session_name_generator (SessionNameGenerator | None): Injected session naming service.
             stream (bool): Whether model response events are streamed.
             debug (bool): Whether raw model events are displayed.
+            compaction_mode (CompactionMode): Portable summary mode. Append reuses an eligible
+                generation prefix. Prepend always uses an isolated summary.
             compaction_reserve_tokens (int | None): Token reserve override for automatic
                 compaction, or None to use the generation and compaction request budgets.
             prompt_on_recoverable_error (bool): Whether recoverable errors prompt after retries.
@@ -329,6 +333,7 @@ class Loop:
             request_context,
             configured_interaction,
             directory_reference,
+            mode=compaction_mode,
             reserve_tokens=compaction_reserve_tokens,
         )
         configured_runner = AgentRunner(
@@ -497,6 +502,8 @@ class Loop:
             )
         elif path == "app.compaction_reserve_tokens":
             self._compaction.reserve_tokens = settings.app.compaction_reserve_tokens
+        elif path == "app.compaction_mode":
+            self._compaction.mode = settings.app.compaction_mode
         elif path == "web.user_agent":
             self.tool_registry.settings.user_agent = settings.web.user_agent
         elif path == "tools.sandbox_environment":

@@ -1497,13 +1497,13 @@ def test_advertised_media_uses_chat_and_surfaces_deployment_limits(
     ("advertises_audio", "audio"),
     [(False, False), (True, False), (True, True)],
 )
-def test_media_controls_whether_the_shared_renderer_can_be_reused(
+def test_compaction_reuses_only_prefixes_with_the_same_wire(
     tmp_path,
     compatibility_endpoint,
     advertises_audio,
     audio,
 ):
-    """Check the applicable renderer before budgeting a replay with recent attachments."""
+    """Keep recent attachments and reuse the prefix only if trimming preserves its wire."""
     calls = []
 
     def handle(request):
@@ -1555,16 +1555,20 @@ def test_media_controls_whether_the_shared_renderer_can_be_reused(
             owner.add_message(Message(role="assistant", content="Review complete."))
         owner.add_user_message("Review the latest sample.", context=(reference,))
         owner.add_response(runner.query())
-        added = Message(role="user", content="Review the latest sample.", context=(reference,))
-        assert backend.preserves_prefix_rendering([added], "fixture") is (not audio)
         assert runner.compaction.compact()
     finally:
         backend.close()
 
-    (generation_wire, _), (summary_wire, summary) = calls
-    assert generation_wire.endswith("/chat/completions" if audio else "/responses")
+    (generation_wire, generation), (summary_wire, summary) = calls
     assert summary_wire.endswith("/responses")
-    assert "Perform context compaction only." in summary["instructions"]
+    if audio:
+        assert generation_wire.endswith("/chat/completions")
+        assert "Perform context compaction only." in summary["instructions"]
+    else:
+        prefix = summary["input"][:-1]
+        assert generation_wire == summary_wire
+        assert summary["instructions"] == generation["instructions"]
+        assert prefix == generation["input"][: len(prefix)]
     assert reference.path not in json.dumps(summary["input"])
     assert len(owner.session.messages) - 2 in owner.session.checkpoint().coverage.tail
 

@@ -388,6 +388,19 @@ def test_named_environment_fields_precede_saved_values_and_session_overrides(tmp
     assert manager.source_for("app.model") == "session"
 
 
+def test_compaction_mode_defaults_to_append_and_accepts_a_prepend_override(tmp_path):
+    """Keep the original standalone prompt available through normal configuration."""
+    manager = ConfigurationManager(tmp_path / "config.toml")
+
+    assert manager.load({}).app.compaction_mode == "append"
+    settings = manager.load({"LOOP_COMPACTION_MODE": "prepend"})
+
+    assert settings.app.compaction_mode == "prepend"
+    assert manager.source_for("app.compaction_mode") == "environment"
+    with pytest.raises(ValidationError, match="compaction_mode"):
+        manager.load({"LOOP_COMPACTION_MODE": "other"})
+
+
 def test_compaction_reserve_replaces_legacy_threshold(tmp_path):
     """Old percentages are removed at the config boundary and only the token setting applies."""
     path = tmp_path / "config.toml"

@@ -24,6 +24,7 @@ from loop.models import (
     CompactionResult,
     ContextReference,
     DeveloperInput,
+    Reasoning,
     Response,
     ToolCall,
     ToolResult,
@@ -117,6 +118,7 @@ def _settle_generation(context, owner, request, response=None, *, window=None):
     context.remember_rendering(
         request,
         request.backend.token_count_scope(request.window.model),
+        input_tokens=response.usage.input_tokens,
     )
     owner.add_response(response)
 
@@ -888,7 +890,7 @@ def test_compaction_retires_the_completed_active_round_when_measured_replay_is_t
     tmp_path,
     asynchronous,
 ):
-    """Summarize a completed tool round when the retained replay cannot fit."""
+    """Reuse a prefix on the first summary attempt when an empty rebuild cannot fit."""
     user = Message(role="user", content="Use the exact release seal from the report.")
     call = ToolCall(call_id="release", name="read", arguments="{}")
     result = ToolResult(call_id="release", output="The release seal is QUARTZ-82173.")
@@ -941,6 +943,7 @@ def test_compaction_retires_the_completed_active_round_when_measured_replay_is_t
     assert tool_call.name == call.name
     assert tool_result.output == result.output
     assert tool_result.call_id == tool_call.call_id
+    assert dispatch.call_args.kwargs["replay"].items[-2:] == [call, result]
     assert owner.session.checkpoint().coverage.tail == (0,)
     assert owner.model_context[-2:] == [summary, user]
     assert owner.session.messages == [user, call, result]
@@ -1023,6 +1026,7 @@ def test_retains_opening_and_recent_turns_around_middle(tmp_path, asynchronous):
         "capacity": 32768,
         "native": True,
         "prefix": True,
+        "replay": None,
         "hyperparameters": controls,
         "validate_target": ANY,
         "checkpoint_items": 0,
@@ -1124,8 +1128,70 @@ def test_unfit_opening_is_summarized_before_abandoning_a_pending_tool_round(tmp_
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("fallback", ["fits", "empty", "limited"])
+def test_oversized_append_checkpoint_tries_prepend_before_retiring_more_history(
+    tmp_path,
+    asynchronous,
+    fallback,
+):
+    """Try the standalone prompt before summarizing the opening alongside the middle."""
+    history = _history(turns=1)
+    answer = "Prior work and verified outcomes. " * 540
+    pending = "Active requirements. " * 3600
+    feature, owner, backend, interaction, *_, context = _feature(
+        tmp_path,
+        session=Session(messages=history[:2]),
+    )
+    context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
+    backend.native_compaction_support = Mock(return_value=False)
+    request = context.prepare(None)
+    reply = Message(role="assistant", content=answer)
+    _settle_generation(
+        context,
+        owner,
+        request,
+        Response(answer=answer, reasoning="", items=(reply,), usage=Usage(total_tokens=6500)),
+    )
+    owner.add_user_message(pending)
+    owner.begin_run()
+    compact = backend.compact_async if asynchronous else backend.compact
+    compact.side_effect = [
+        CompactionResult(
+            items=(Message(role="user", content="Continuation state. " * 1300),),
+            replayed=True,
+        ),
+        {
+            "fits": _result(),
+            "empty": CompactionResult(items=()),
+            "limited": BackendCompactionInputLimitError("The portable summary cannot fit."),
+        }[fallback],
+        CompactionResult(items=()),
+    ]
+
+    compacted = asyncio.run(feature.compact_async()) if asynchronous else feature.compact()
+    assert compacted is (fallback == "fits"), interaction.warning.call_args
+
+    append, prepend, *remaining = compact.call_args_list
+    assert append.kwargs["replay"] is not None
+    assert append.args[0] == prepend.args[0] == [reply]
+    assert prepend.kwargs["replay"] is None
+    assert prepend.kwargs["native"] is False
+    checkpoint = owner.session.checkpoint()
+    if compacted:
+        assert not remaining
+        assert checkpoint.context == _result().items
+        assert owner.model_context[-1] == Message(role="user", content=pending)
+    else:
+        (minimum,) = remaining
+        assert minimum.args[0] == [*history[:2], reply]
+        assert minimum.kwargs["replay"] is None
+        assert checkpoint is None
+        assert owner.session.window == request.window
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 def test_over_budget_checkpoint_retries_with_one_fewer_complete_turn(tmp_path, asynchronous):
-    """Summarize more history when the first rebuilt window exceeds its budget."""
+    """Summarize the widened middle on a smaller rebuild without replaying the same fork."""
     messages = _history()
     feature, owner, backend, *_, context = _feature(
         tmp_path,
@@ -1159,7 +1225,11 @@ def test_over_budget_checkpoint_retries_with_one_fewer_complete_turn(tmp_path, a
 
     first, second = compact.call_args_list
     assert first.args[0] == messages[2:7]
+    replay = first.kwargs["replay"]
+    assert replay.items == request.input
+    assert replay.items[: -replay.retained_tail][-1] == messages[6]
     assert second.args[0] == messages[2:9]
+    assert second.kwargs["replay"] is None
     checkpoint = owner.session.checkpoint()
     assert checkpoint.coverage.opening == (0, 1)
     assert checkpoint.coverage.tail == tuple(range(9, len(messages)))
@@ -1692,6 +1762,9 @@ def test_repeated_compaction_reuses_eligible_coverage_once(tmp_path):
     input_items = backend.compact.call_args.args[0]
     assert input_items[0] == old.context[0]
     assert [item.content for item in input_items[1:]] == ["request 3", "answer 3"]
+    replay = backend.compact.call_args.kwargs["replay"]
+    assert replay.items == request.input[:6]
+    assert replay.items[3] == old.context[0]
     assert owner.session.compactions[-1].boundary > old.boundary
 
 
@@ -1722,6 +1795,7 @@ def test_standalone_update_uses_only_bounded_dispatched_user_text(
     feature, owner, backend, *_, context = _feature(
         tmp_path,
         session=Session(messages=history, tokens=30000),
+        mode="prepend",
     )
     owner.begin_run()
     backend.compact.return_value = backend.compact_async.return_value = _result()
@@ -1770,6 +1844,7 @@ def test_initial_standalone_summary_can_use_the_dispatched_request(tmp_path):
     feature, owner, backend, *_, context = _feature(
         tmp_path,
         session=Session(messages=_history(), tokens=30000),
+        mode="prepend",
     )
     owner.begin_run()
     call = ToolCall(call_id="call_lookup", name="lookup", arguments="{}")
@@ -1784,12 +1859,112 @@ def test_initial_standalone_summary_can_use_the_dispatched_request(tmp_path):
     assert owner.session.messages.index(call) in tail
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("complete", [False, True])
+def test_full_prefix_replay_preserves_the_pending_tool_round(tmp_path, asynchronous, complete):
+    """Use the settled input only when it ends after a complete tool round."""
+    history = _history()
+    call = ToolCall(call_id="earlier", name="lookup", arguments="{}")
+    output = ToolResult(call_id=call.call_id, output="Approved handoff")
+    pending = ToolCall(call_id="pending", name="lookup", arguments="{}")
+    history.append(call)
+    if complete:
+        history.append(output)
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=history))
+    context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
+    backend.native_compaction_support = Mock(return_value=False)
+    owner.begin_run()
+    request = context.prepare(None)
+    _settle_generation(
+        context,
+        owner,
+        request,
+        Response(answer="", reasoning="", usage=Usage(input_tokens=4000)),
+    )
+    if not complete:
+        owner.add_message(output)
+    owner.add_response(Response(answer="", reasoning="", tool_calls=(pending,), items=(pending,)))
+    expected_history = tuple(owner.session.messages)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    dispatch.return_value = _result()
+
+    compacted = asyncio.run(feature.compact_async()) if asynchronous else feature.compact()
+
+    assert compacted
+    replay = dispatch.call_args.kwargs["replay"]
+    if complete:
+        assert replay.items == request.input
+        assert replay.retained_tail >= 2
+        replayed_call, replayed_result = replay.items[-2:]
+        assert isinstance(replayed_call, ToolCall)
+        assert isinstance(replayed_result, ToolResult)
+        assert replayed_result.call_id == replayed_call.call_id
+        assert replayed_result.output == output.output
+    else:
+        assert replay.retained_tail == 0
+        assert not any(isinstance(item, (ToolCall, ToolResult)) for item in replay.items)
+    assert all(
+        not isinstance(item, ToolCall) or item.call_id != pending.call_id for item in replay.items
+    )
+    assert tuple(owner.session.messages) == expected_history
+    retained = owner.session.checkpoint().coverage.tail
+    assert [owner.session.messages[index] for index in retained][-3:] == [call, output, pending]
+    assert owner.session.recovery_state().pending_calls[-1].call == pending
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_append_replays_the_safe_tail_before_a_retained_attachment(tmp_path, asynchronous):
+    """Keep the previous dispatch reusable and retain the whole private pending turn."""
+    feature, owner, backend, *_, context = _feature(
+        tmp_path,
+        session=Session(messages=_history()),
+    )
+    context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
+    backend.native_compaction_support = Mock(return_value=False)
+    owner.begin_run()
+    prior = context.prepare(None)
+    answer = Message(role="assistant", content="The historical record is available.")
+    _settle_generation(
+        context,
+        owner,
+        prior,
+        Response(
+            answer=answer.content, reasoning="", items=(answer,), usage=Usage(input_tokens=4000)
+        ),
+    )
+    owner.add_user_message("Look up the current record", (_quoted_attachment(),))
+    attached = owner.session.messages[-1]
+    latest = context.prepare(None)
+    pending = ToolCall(call_id="pending", name="lookup", arguments="{}")
+    _settle_generation(
+        context,
+        owner,
+        latest,
+        Response(answer="", reasoning="", items=(pending,), usage=Usage(input_tokens=4200)),
+    )
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    dispatch.return_value = _result()
+
+    compacted = asyncio.run(feature.compact_async()) if asynchronous else feature.compact()
+
+    assert compacted
+    replay = dispatch.call_args.kwargs["replay"]
+    assert replay.items == latest.input[:-1] == [*prior.input, answer]
+    assert replay.retained_tail > 0
+    assert attached not in dispatch.call_args.args[0]
+    request, call = owner.session.model_context()[-2:]
+    assert request == attached
+    assert isinstance(call, ToolCall)
+    assert (call.name, call.arguments) == (pending.name, pending.arguments)
+    assert owner.session.recovery_state().pending_calls[-1].call == pending
+
+
 @pytest.mark.parametrize("missing_summary", [False, True])
 def test_repeated_compaction_requires_content_for_the_previously_covered_middle(
     tmp_path,
     missing_summary,
 ):
-    """Recover canonical history if the previous checkpoint has no summary."""
+    """Reuse a fully retained prefix and recover canonical history if a summary is missing."""
     messages = _history(turns=13)
     initial_end = 11 if missing_summary else 3
     feature, owner, backend, *_, context = _feature(
@@ -1813,7 +1988,145 @@ def test_repeated_compaction_requires_content_for_the_previously_covered_middle(
 
     summary = backend.compact.call_args
     assert summary.args[0][0] == messages[2]
+    if missing_summary:
+        assert summary.kwargs["replay"] is None
+    else:
+        assert messages[2] in summary.kwargs["replay"].items
     assert owner.session.messages == messages
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "history_kind",
+    ["tool-round", "encrypted", "binary", "unavailable", "revoked", "route-changed", "prepend"],
+)
+def test_compaction_forks_only_an_eligible_ordered_prefix(tmp_path, asynchronous, history_kind):
+    """Replay resolved history in order and retain the isolated path when replay is unsafe."""
+    history = _history()
+    call = ToolCall(call_id="call_lookup", name="lookup", arguments="{}")
+    tool_output = ToolResult(call_id=call.call_id, output="The handoff label is BLUE")
+    history[2:2] = [call, tool_output]
+    if history_kind == "encrypted":
+        history.insert(2, Reasoning(content="", encrypted_content="private state"))
+    if history_kind == "binary":
+        content = b"\x89PNG\r\n\x1a\n"
+        handle, version = content_identity(content)
+        history[4] = Message(
+            role="assistant",
+            content="Saved image",
+            context=(
+                ContextReference(
+                    kind="file",
+                    path="snapshot.png",
+                    content=content,
+                    included_bytes=len(content),
+                    size_bytes=len(content),
+                    truncated=False,
+                    handle=handle,
+                    version=version,
+                    media_type="image/png",
+                ),
+            ),
+        )
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=history))
+    context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
+    if history_kind == "prepend":
+        feature.mode = "prepend"
+    owner.context_window = 32768
+    backend.native_compaction_support = Mock(return_value=False)
+    request = context.prepare(None)
+    window = (
+        request.window.model_copy(update={"provider_state_start": 0})
+        if history_kind == "encrypted"
+        else request.window
+    )
+    _settle_generation(context, owner, request, window=window)
+    hydrate = owner.hydrate_context
+
+    def hydrate_prefix(items):
+        """Change or deny replay at the artifact loading boundary when requested."""
+        if items and isinstance(items[0], DeveloperInput) and items[0] == request.input[0]:
+            if history_kind == "unavailable":
+                raise ValueError("Historical artifact unavailable for replay")
+            if history_kind == "revoked":
+                backend.token_count_scope = lambda _model: "changed request format"
+        return hydrate(items)
+
+    owner.hydrate_context = Mock(side_effect=hydrate_prefix)
+    owner.hydrate_context_async = AsyncMock(side_effect=hydrate_prefix)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+
+    def compact(*_args, validate_target, **_kwargs):
+        """Check admission if the selected backend changes after sizing."""
+        if history_kind == "route-changed":
+            context.replace_backend(model_backend(route="replacement:model"))
+            validate_target()
+        return _result()
+
+    dispatch.side_effect = compact
+    compacted = asyncio.run(feature.compact_async()) if asynchronous else feature.compact()
+
+    assert compacted is (history_kind != "route-changed")
+    dispatch.assert_called_once()
+    replay = dispatch.call_args.kwargs["replay"]
+    if history_kind == "tool-round":
+        cut = owner.session.checkpoint().coverage.cut
+        assert replay.items == request.input[: cut + 1]
+        assert call not in replay.items  # The seeded provider IDs were rewritten on admission.
+        assert any(
+            isinstance(item, ToolResult) and item.output == tool_output.output
+            for item in replay.items
+        )
+        assert replay.instructions == request.instructions
+        assert history[cut] not in replay.items
+    elif history_kind == "route-changed":
+        assert not owner.session.compactions
+    else:
+        assert replay is None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_native_size_estimate_does_not_rule_out_append_compaction(tmp_path, asynchronous):
+    """Let the backend size an eligible appendix when the speculative native input cannot fit."""
+    history = _history()
+    history[2] = Message(role="assistant", content="A report with an earlier decision. " * 4000)
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=history))
+    context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
+    backend.native_compaction_support = Mock(return_value=None)
+    dispatch = backend.compact_async if asynchronous else backend.compact
+    dispatch.return_value = _result()
+    request = context.prepare(None)
+    _settle_generation(
+        context,
+        owner,
+        request,
+        Response(answer="", reasoning="", usage=Usage(total_tokens=30_000)),
+    )
+
+    assert asyncio.run(feature.compact_async()) if asynchronous else feature.compact()
+
+    dispatch.assert_called_once()
+    assert not dispatch.call_args.kwargs["native"]
+    cut = owner.session.checkpoint().coverage.cut
+    assert dispatch.call_args.kwargs["replay"].items == request.input[: cut + 1]
+
+
+def test_compaction_preserves_the_prefix_across_a_tool_round(tmp_path):
+    """Keep the rebuilt prefix stable as the pending call receives its result."""
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=_history()))
+    backend.compact.return_value = _result()
+    owner.begin_run()
+    call = ToolCall(call_id="call_lookup", name="lookup", arguments="{}")
+    owner.add_response(Response(answer="", reasoning="", items=(call,), tool_calls=(call,)))
+
+    assert feature.compact()
+    rebuilt = owner.session.window
+    guidance = context.prepare(None).input[0].content
+
+    assert "A recorded tool result completes its matching call" in guidance
+    owner.add_message(ToolResult(call_id=call.call_id, output="Verified"))
+    assert context.prepare(None).input[0].content == guidance
+    assert Session.deserialize(owner.session.serialize()).window == rebuilt
 
 
 def test_async_compaction_declines_to_pin_empty_fresh_history(tmp_path):
@@ -1831,6 +2144,7 @@ def test_standalone_compaction_rechecks_the_target_after_hydrating(tmp_path, asy
     feature, owner, backend, interaction, *_, context = _feature(
         tmp_path,
         session=Session(messages=_history()),
+        mode="prepend",
     )
     inference = Mock(return_value=_result())
     backend.count_generation = Mock(return_value=1200)
@@ -1864,6 +2178,16 @@ def test_standalone_compaction_rechecks_the_target_after_hydrating(tmp_path, asy
     backend.count_generation_async.assert_not_awaited()
     assert not owner.session.compactions
     assert "changed during compaction" in interaction.warning.call_args.args[0]
+
+
+def test_compaction_rejects_an_unsupported_portable_mode(tmp_path):
+    """A compactor accepts only the append and prepend modes."""
+    feature, *_ = _feature(tmp_path)
+
+    with pytest.raises(ValueError, match="Compaction mode must be 'append' or 'prepend'"):
+        feature.mode = "other"
+
+    assert feature.mode == "append"
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

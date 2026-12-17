@@ -421,17 +421,24 @@ class Session:
         *,
         window: ModelWindow | None = None,
         dispatch: ModelDispatch | None = None,
+        before: int | None = None,
     ) -> list[ModelContextItem]:
         """Project bounded context with model-only updates at their original positions.
 
         Args:
             window (ModelWindow | None): Candidate window, or the current committed window.
             dispatch (ModelDispatch | None): Staged, uncommitted logical dispatch to project.
+            before (int | None): Exclusive canonical history position. Include admitted model
+                updates at this boundary, as they belong to the request ending there. Defaults
+                to the full replay.
 
         Returns:
             list[ModelContextItem]: Baseline, eligible checkpoint and history, and model updates.
+
+        Raises:
+            ValueError: If the cutoff would bisect checkpointed history or lie outside the session.
         """
-        context, _ = self._model_context(window, dispatch)
+        context, _ = self._model_context(window, dispatch, before=before)
         return context
 
     def generation_context(
@@ -457,6 +464,7 @@ class Session:
         window: ModelWindow | None,
         dispatch: ModelDispatch | None,
         *,
+        before: int | None = None,
         track_usage: bool = False,
     ) -> tuple[list[ModelContextItem], dict[int, int]]:
         """Project replay items and optionally locate the measured prefix boundaries."""
@@ -464,6 +472,10 @@ class Session:
         checkpoint = self.checkpoint(window)
         coverage = checkpoint.coverage if checkpoint is not None else None
         frontier = checkpoint.boundary if checkpoint is not None else 0
+        if before is not None and not (
+            (coverage.cut if coverage is not None else frontier) <= before <= len(self.messages)
+        ):
+            raise ValueError("The model context cutoff must follow checkpointed history.")
         records = list(self.model_dispatches(window)) if window is not None else []
         if dispatch is not None:
             records.append(dispatch)
@@ -471,7 +483,7 @@ class Session:
         inline = window is not None and window.layout != "leading"
         if inline:
             context.append(window.baseline_item(rebuilt=coverage is not None))
-        end = len(self.messages)
+        end = len(self.messages) if before is None else before
         suffix = range(frontier, end)
         provider_state_start = window.provider_state_start if window is not None else 0
         tail = ()
@@ -485,7 +497,11 @@ class Session:
                 if record.reasoning is not None and record.reasoning_after_checkpoint
             )
             if coverage is not None:
-                tail = coverage.tail
+                tail = (
+                    coverage.tail
+                    if before is None
+                    else tuple(index for index in coverage.tail if index < end)
+                )
                 if not coverage.preserve_reasoning:
                     provider_state_start = max(provider_state_start, frontier)
 

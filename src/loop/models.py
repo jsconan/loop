@@ -19,6 +19,7 @@ type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, J
 type StructuredOutputValidator = Callable[[JsonValue], Any]
 type FileInputMode = Literal["text", "native"]
 type ConversationInputMode = Literal["queue", "steer"]
+type CompactionMode = Literal["append", "prepend"]
 type StructuredOutputMode = Literal["auto", "native", "prompt"]
 type StructuredOutputTransport = Literal["native", "prompt"]
 type InstructionLayout = Literal["leading", "inline", "suffix"]

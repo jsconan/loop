@@ -60,6 +60,7 @@ agent_name = "Loop"
 stream = true
 debug = false
 yolo = false
+compaction_mode = "append" # "append" | "prepend"
 # compaction_reserve_tokens = <unset>
 prompt_on_recoverable_error = true
 max_agent_turns = 25
@@ -177,13 +178,15 @@ While an agent run is active, `conversation.input_mode = "queue"` admits plain t
 
 Loop supplies the local date only in a verified request suffix, outside replayed history. `show_timezone` controls the timezone name and offset in that suffix. Routes without a verified suffix use `get_current_datetime` for the date and time. This keeps a date or offset change from rewriting the existing prefix when a session is reopened. Both the automatic date and the clock use a configured IANA `timezone` override, then the trusted client timezone, then host local time. Timezone changes apply immediately.
 
-With `show_country` enabled, Loop uses a configured two-letter `country` override or the explicit region from the process locale. Locale discovery checks `LC_ALL`, `LC_TIME`, and `LANG` in that order. The region reflects locale settings. Loop omits the field when the effective locale supplies no two-letter region. Country disclosure defaults to off. Changes to disclosed non-time facts can change the leading prompt. Disclosure controls apply as soon as they are loaded or edited. Saved request history, compaction, and title requests omit the automatic facts.
+With `show_country` enabled, Loop uses a configured two-letter `country` override or the explicit region from the process locale. Locale discovery checks `LC_ALL`, `LC_TIME`, and `LANG` in that order. The region reflects locale settings. Loop omits the field when the effective locale supplies no two-letter region. Country disclosure defaults to off. Changes to disclosed non-time facts can change the leading prompt. Disclosure controls apply as soon as they are loaded or edited. The automatically rendered environment block is generation-only.
 
 ## Context window settings
 
 The first model request pins the agent name, instruction template, file input mode, ordered tool definitions, and four command timing values. Changes to these settings show as pending in `/config` with their current effective values. The next window uses the saved values after a successful compaction, an actual model or provider switch, or when a new session starts. Reopening a session restores the pinned values.
 
 When the backend context limit is configured or discovered, Loop checks pending generation and planned compaction against their context budgets. This can add a separate input-token count request before generation, including when retrying an already admitted request. Generation requires input space plus an output reserve sized to the model's context limit. A smaller `backend.max_output_tokens` lowers the reserve. Loop also lowers the requested output limit when necessary to fit the remaining capacity, using an estimate when the provider cannot count the prepared input. With `backend.max_output_tokens` unset, the provider determines the output limit. `app.compaction_reserve_tokens` can trigger compaction earlier on the next new model request. A value at least as large as the model window selects automatic sizing for that model.
+
+`app.compaction_mode` controls portable summarization. The default `"append"` adds a summary task to an eligible generation prefix. `"prepend"` always uses the standalone prompt with dedicated leading instructions. When a deployment places automatic facts or other request-only guidance in its leading prompt, Loop uses the standalone prompt to keep those facts out of compaction. On those deployments, `context.mode = "off"` permits prefix reuse when the remaining generation prefix is eligible. Standalone summaries apply the configured temperature and reasoning effort. After a restart or change to the request format, prefix reuse becomes eligible once generation completes on the current client with the current rendering. Native compaction takes priority in either mode.
 
 When reading older TOML files, Loop discards `app.compaction_threshold` and preserves any explicit token reserve. A percentage has no single token equivalent across model windows, so legacy-only files use automatic sizing. The retired key is removed the next time Loop saves the file. The old `LOOP_COMPACTION_THRESHOLD` environment variable has no effect.
 
@@ -247,6 +250,7 @@ The `loop` command accepts environment overrides for automation:
 | Model                       | `LOOP_MODEL`                                | unset                          |
 | Stream responses            | `LOOP_STREAM`                               | `true`                         |
 | Debug responses             | `LOOP_DEBUG`                                | `false`                        |
+| Compaction mode             | `LOOP_COMPACTION_MODE`                      | `append`                       |
 | Compaction reserve          | `LOOP_COMPACTION_RESERVE_TOKENS`            | unset                          |
 | Prompt on recoverable error | `LOOP_PROMPT_ON_RECOVERABLE_ERROR`          | `true`                         |
 | Maximum agent turns         | `LOOP_MAX_AGENT_TURNS`                      | `25`                           |

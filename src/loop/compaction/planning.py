@@ -7,7 +7,7 @@ from functools import cache
 from typing import Self
 
 from ..backend import estimate_context
-from ..models import ConversationItem, Message, ToolCall, ToolResult
+from ..models import ConversationItem, Message, ModelContextItem, Reasoning, ToolCall, ToolResult
 from ..session import CompactionCoverage, Session
 
 _OPENING_TOKENS = 1024
@@ -26,10 +26,13 @@ class RetainedContext:
     Args:
         end (int): Exclusive history frontier at capture.
         coverage (CompactionCoverage): Cut and ordered retained indices.
+        replay_end (int | None): Last dispatched history boundary when it contains complete
+            tool rounds.
     """
 
     end: int
     coverage: CompactionCoverage
+    replay_end: int | None = None
 
     @property
     def middle(self) -> tuple[int, ...]:
@@ -46,6 +49,8 @@ class RetainedContext:
         cls,
         session: Session,
         budget: int | None,
+        *,
+        replay_end: int | None = None,
     ) -> tuple[Self, ...]:
         """Plan shorter tails while retaining the current request and unfinished rounds.
 
@@ -53,6 +58,7 @@ class RetainedContext:
             session (Session): Canonical history and run state to capture.
             budget (int | None): Estimated space for retained items. None selects the smallest
                 legal tail for provider measurement.
+            replay_end (int | None): End of the last dispatched history to check for replay.
 
         Returns:
             tuple[Self, ...]: Layouts at the captured frontier, longest tail first.
@@ -74,6 +80,7 @@ class RetainedContext:
             return estimate_context((messages[index],))
 
         legal = _complete_boundaries(messages)
+        replay_end = replay_end if replay_end in legal else None
         active_start = _active_start(session, users)
         active_request = range(0)
         completed_rounds = []
@@ -103,7 +110,7 @@ class RetainedContext:
 
         if budget is None:
             coverage = CompactionCoverage(cut=cut, opening=(), tail=(*pinned, *range(cut, end)))
-            return (cls(end=end, coverage=coverage),)
+            return (cls(end=end, coverage=coverage, replay_end=replay_end),)
 
         opening = []
         opening_budget = min(_OPENING_TOKENS, max(0, remaining))
@@ -144,6 +151,7 @@ class RetainedContext:
         return tuple(
             cls(
                 end=end,
+                replay_end=replay_end,
                 coverage=CompactionCoverage(
                     cut=cut,
                     opening=tuple(index for index in opening if index < cut),
@@ -273,7 +281,26 @@ def _active_start(session: Session, users: list[int]) -> int | None:
     return None
 
 
-def _complete_boundaries(messages: Iterable[ConversationItem]) -> set[int]:
+def retained_replay_end(items: list[ModelContextItem], start: int) -> int:
+    """Keep the retained prefix up to the last complete round before protected data.
+
+    Args:
+        items (list[ModelContextItem]): Projected prefix ending at a complete tool boundary.
+        start (int): Complete boundary between summary history and optional retained items.
+
+    Returns:
+        int: Exclusive end of the prefix that can be sent for summarization.
+    """
+    for index in range(start, len(items)):
+        item = items[index]
+        if (isinstance(item, Message) and item.context) or (
+            isinstance(item, Reasoning) and item.encrypted_content is not None
+        ):
+            return start + max(_complete_boundaries(items[start:index]))
+    return len(items)
+
+
+def _complete_boundaries(messages: Iterable[ModelContextItem]) -> set[int]:
     """Find boundaries that cannot separate a call occurrence from its result."""
     pending: Counter[str] = Counter()
     boundaries = {0}

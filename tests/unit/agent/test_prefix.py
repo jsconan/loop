@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
 
@@ -25,6 +27,7 @@ from loop.models import (
 )
 from loop.session import (
     Compaction,
+    CompactionCoverage,
     InstructionSnapshot,
     SessionManager,
     SQLiteSessionStore,
@@ -1459,6 +1462,477 @@ def test_compaction_uses_the_same_route_and_replay_checks_as_generation(tmp_path
     assert all(isinstance(item, Message) for item in sent)
     assert resumed.session.compactions[-1].context == _portable("Portable summary").items
     assert resumed.session.window.route == replacement.route
+
+
+@pytest.mark.parametrize(
+    ("layout", "settings", "eligible"),
+    [
+        ("leading", ContextSettings(mode="off"), True),
+        ("leading", ContextSettings(), False),
+        ("inline", ContextSettings(mode="off"), True),
+        ("inline", ContextSettings(), False),
+        ("suffix", ContextSettings(show_country=True, country="LU"), True),
+        ("leading", ContextSettings(show_country=True, country="LU"), False),
+        ("leading", ContextSettings(show_workspace_path=True), False),
+    ],
+)
+def test_compaction_projects_only_the_generation_prefix_without_request_guidance(
+    tmp_path,
+    layout,
+    settings,
+    eligible,
+):
+    """Keep cache-eligible prompt inputs while excluding automatic generation guidance."""
+
+    @tool
+    def lookup() -> str:
+        """Return the catalog status."""
+        return "available"
+
+    backend = _backend(layout=layout)
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=settings,
+        tool_registry=ToolRegistry([lookup]),
+        reasoning_effort="none",
+    )
+    context = loop.agent_runner.request_context
+    _turn(loop, "First request")
+    _turn(loop, "Retained request")
+    sent = backend.get_response.call_args.kwargs
+
+    replay = context.compaction_prompt(context.capture(), before=2, input_budget=8192)
+
+    if not eligible:
+        assert replay is None
+    else:
+        if layout == "suffix":
+            assert "country: LU" in sent["instructions"]
+            assert replay.instructions is None
+        else:
+            assert replay.instructions == sent["instructions"]
+        assert replay.items == sent["input"][:-1]
+        assert all(
+            not isinstance(item, Message) or item.content != "Retained request"
+            for item in replay.items
+        )
+        assert replay.tools == sent["tools"]
+        assert len(replay.tools) == 1
+        assert replay.hyperparameters == sent["hyperparameters"]
+
+
+def test_rebuilt_context_keeps_generation_input_and_tool_catalog_unchanged(tmp_path):
+    """Send ordinary user and tool-result messages after a rebuild with stable instructions."""
+
+    @tool
+    def list_records() -> str:
+        """Return the catalog index."""
+        return "index"
+
+    @tool
+    def find_record(namespace: str, key: str) -> str:
+        """Return the selected catalog record."""
+        return f"{namespace}/{key}"
+
+    backend = _backend(layout="leading")
+    backend.compact.return_value = _portable("Continue inspecting the import history.")
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([list_records, find_record]),
+    )
+    runner = loop.agent_runner
+    context = runner.request_context
+    assert context.rebuild_guidance_tokens(context.capture()) == 0
+    for index in range(6):
+        _turn(loop, f"Earlier request {index}")
+    earlier = backend.get_response.call_args.kwargs
+    tools = earlier["tools"]
+    assert runner.compaction.compact()
+
+    user_text = "Call list_records. Explain this instruction to a new operator."
+    _turn(loop, user_text)
+    sent = backend.get_response.call_args.kwargs
+    replay = context.compaction_prompt(
+        context.capture(),
+        before=len(loop.session.messages),
+        input_budget=8192,
+    )
+
+    assert sent["input"][-1] == Message(role="user", content=user_text)
+    controls = sent["hyperparameters"]
+    assert controls == replace(
+        earlier["hyperparameters"],
+        output_token_ceiling=controls.output_token_ceiling,
+    )
+    assert replay.items[:-1] == sent["input"]
+    assert replay.instructions == sent["instructions"]
+    assert replay.tools == sent["tools"] == tools
+
+    owner = runner.session_manager
+    owner.add_user_message("Comprueba la entrada R-2 del catálogo regional.")
+    owner.begin_run()
+    call = ToolCall(
+        name="find_record",
+        arguments='{"namespace": "regional", "key": "R-2"}',
+        call_id="lookup",
+    )
+    owner.add_message(call)
+    owner.add_tool_call(call.call_id, '{"ok": true, "result": "regional/R-2"}', str(tmp_path), ())
+    runner.query()
+
+    resumed = backend.get_response.call_args.kwargs
+    assert isinstance(resumed["input"][-1], ToolResult)
+    assert resumed["instructions"] == sent["instructions"]
+    assert resumed["tools"] == tools
+
+
+def test_compaction_prefix_declines_unadmitted_or_replaced_instruction_sources(tmp_path):
+    """Only reuse guidance belonging to the authorized and already admitted generation window."""
+    guide = tmp_path / "AGENTS.md"
+    guide.write_text("Old workspace guidance", encoding="utf-8")
+    loop = Loop.create_default(
+        _backend(layout="leading"),
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+    )
+    context = loop.agent_runner.request_context
+    owner = loop.agent_runner.session_manager
+    window = context.capture()
+
+    assert context.compaction_prompt(window, before=0, input_budget=8192) is None
+    owner.commit_model_window(owner.session.id, None, None, window)
+    assert context.compaction_prompt(context.capture(), before=0, input_budget=8192) is None
+    _turn(loop, "Continue")
+    guide.write_text("Replacement workspace guidance", encoding="utf-8")
+
+    assert context.compaction_prompt(context.capture(), before=2, input_budget=8192) is None
+
+
+@pytest.mark.parametrize("case", ["settled", "tool", "budget", "unsettled", "required_oversized"])
+def test_compaction_stops_at_the_coverage_boundary(tmp_path, case):
+    """Keep only covered history even when measured usage could fit more recent input."""
+    backend = _backend(layout="leading")
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+    )
+    _turn(loop, "Earlier task")
+    runner = loop.agent_runner
+    reply = (
+        ToolCall(name="lookup", arguments="{}", call_id="call_pending")
+        if case == "tool"
+        else Message(role="assistant", content="Latest authorized reply")
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter(
+        (ResponseCompleted(items=(reply,), usage=Usage(total_tokens=7000)),),
+    )
+    _turn(loop, "Recent request")
+    recent = list(loop.session.messages)
+    if case != "tool":
+        runner.session_manager.add_user_message("New input beyond the warm prefix")
+    if case == "unsettled":
+        runner.query()
+    if case == "required_oversized":
+        runner.session_manager.add_message(Message(role="assistant", content="Completed."))
+    context = runner.request_context
+
+    replay = context.compaction_prompt(
+        context.capture(),
+        before=len(loop.session.messages) if case == "required_oversized" else 2,
+        input_budget=6000 if case in ("budget", "required_oversized") else 8192,
+    )
+
+    if case in ("unsettled", "required_oversized"):
+        assert replay is None
+        return
+    assert replay.items == recent[:2]
+    assert replay.input_token_estimate == (None if case == "budget" else 7000)
+
+
+@pytest.mark.parametrize("output_tokens", [None, 1500])
+def test_compaction_uses_input_usage_only_through_the_dispatch_boundary(tmp_path, output_tokens):
+    """Use measured input for a shorter cached prefix, then include any replayed output."""
+    backend = _backend(layout="leading")
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+    )
+    _turn(loop, "Prepare the handoff.")
+    response = ResponseCompleted(
+        items=(Message(role="assistant", content="Handoff recorded."),),
+        usage=Usage(input_tokens=5500, output_tokens=output_tokens),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((response,))
+    _turn(loop, "Record the review results.")
+    context = loop.agent_runner.request_context
+    window = context.capture()
+    before_reply = len(loop.session.messages) - 1
+
+    prefix = context.compaction_prompt(window, before=before_reply, input_budget=6000)
+    extended = context.compaction_prompt(window, before=before_reply + 1, input_budget=8192)
+
+    assert prefix.items == backend.get_response.call_args.kwargs["input"]
+    assert prefix.input_token_estimate == 5500
+    assert extended.items[-1] == response.items[0]
+    assert extended.input_token_estimate == (None if output_tokens is None else 7000)
+
+
+def test_compaction_has_no_optional_tail_when_replay_omits_an_orphan_result(tmp_path):
+    """Keep the rendered prefix unchanged when newer legacy history adds no model input."""
+    first = Message(role="user", content="Opening request")
+    orphan = ToolResult(call_id="orphan", output="An imported result without its call")
+    checkpoint = Compaction(
+        id="rebuilt",
+        created_at=datetime.now(UTC),
+        boundary=1,
+        model="model",
+        context=(),
+        coverage=CompactionCoverage(cut=0, opening=(), tail=(0,)),
+        instructions=InstructionSnapshot(working_directory=str(tmp_path), content=None, digest=""),
+    )
+    owner = SessionManager(session=Session(messages=[first, orphan], compactions=[checkpoint]))
+    backend = _backend(layout="leading")
+    response = ResponseCompleted(usage=Usage(input_tokens=5500))
+    backend.get_response.side_effect = lambda **kwargs: iter((response,))
+    loop = Loop.create_default(
+        backend,
+        session_manager=owner,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+    )
+    runner = loop.agent_runner
+    owner.add_response(runner.query())
+    context = runner.request_context
+
+    replay = context.compaction_prompt(
+        context.capture(),
+        before=1,
+        input_budget=8192,
+        replay_end=2,
+    )
+
+    assert replay.items == backend.get_response.call_args.kwargs["input"] == [first]
+    assert replay.retained_tail == 0
+
+
+def test_compaction_does_not_size_an_unmetered_dispatch_from_an_older_reply(tmp_path):
+    """Keep the reusable prefix without using usage from before its instruction rewrite."""
+    guide = tmp_path / "AGENTS.md"
+    guide.write_text("Keep the handoff brief.", encoding="utf-8")
+    backend = _backend(layout="leading")
+    measured = ResponseCompleted(
+        items=(Message(role="assistant", content="Handoff recorded."),),
+        usage=Usage(total_tokens=7000),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((measured,))
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+    )
+    _turn(loop, "Prepare the handoff.")
+    runner = loop.agent_runner
+    context = runner.request_context
+    boundary = loop.session.usage_boundary
+    original = context.compaction_prompt(context.capture(), before=boundary, input_budget=8192)
+    assert original.input_token_estimate == 7000
+
+    guide.write_text("Include the open decisions in the handoff.", encoding="utf-8")
+    backend.get_response.side_effect = lambda **kwargs: iter((ResponseCompleted(),))
+    runner.session_manager.add_response(runner.query())
+    sent = backend.get_response.call_args.kwargs
+
+    replay = context.compaction_prompt(context.capture(), before=boundary, input_budget=8192)
+
+    assert loop.session.usage_boundary == boundary == len(loop.session.messages)
+    assert replay.items == sent["input"]
+    assert replay.instructions == sent["instructions"]
+    assert replay.instructions != original.instructions
+    assert replay.input_token_estimate is None
+
+
+def test_compaction_declines_a_prefix_with_outdated_inline_instructions(tmp_path):
+    """Avoid reviving superseded instructions by slicing before their revision."""
+    guide = tmp_path / "AGENTS.md"
+    guide.write_text("Original project guidance", encoding="utf-8")
+    backend = _backend(layout="inline")
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+    )
+    _turn(loop, "Earlier task")
+    guide.write_text("Current project guidance", encoding="utf-8")
+    pending = ToolCall(name="lookup", arguments="{}", call_id="call_pending")
+    response = ResponseCompleted(items=(pending,), usage=Usage(total_tokens=3000))
+    backend.get_response.side_effect = lambda **kwargs: iter((response,))
+    _turn(loop, "Look up the current result")
+    request = backend.get_response.call_args.kwargs
+    context = loop.agent_runner.request_context
+
+    replay = context.compaction_prompt(context.capture(), before=2, input_budget=8192)
+
+    sent = request["input"]
+    assert "Current project guidance" in sent[-1].content
+    assert replay is None
+
+
+def test_compaction_respects_the_leading_guidance_from_the_last_dispatch(tmp_path):
+    """Tie leading disclosure to the matching dispatch across edits and durable admission."""
+    backend = _backend(layout="leading")
+    loop = Loop.create_default(backend, working_directory=tmp_path)
+    context = loop.agent_runner.request_context
+    _turn(loop, "First request")
+    loop.configure_context(ApplicationSettings(context=ContextSettings(mode="off")))
+
+    assert context.compaction_prompt(context.capture(), before=2, input_budget=8192) is None
+
+    owner = loop.agent_runner.session_manager
+    owner.add_user_message("New request with automatic facts disabled")
+    request = context.prepare(None)
+    owner.commit_model_window(
+        request.session_id,
+        request.previous_window,
+        request.previous_checkpoint,
+        request.window,
+        dispatch=request.dispatch,
+    )
+    assert context.compaction_prompt(context.capture(), before=2, input_budget=8192) is None
+
+    response = loop.agent_runner.query()
+    owner.add_response(response)
+    replay = context.compaction_prompt(context.capture(), before=2, input_budget=8192)
+    assert replay.instructions == request.instructions
+    assert replay.items == loop.session.messages[:2]
+
+
+@pytest.mark.parametrize("change", ["resume", "client", "renderer"])
+def test_compaction_waits_for_a_settled_request_from_the_current_renderer(tmp_path, change):
+    """Use isolated compaction until the current renderer settles a request with known guidance."""
+    backend = _backend(layout="leading")
+    settings = {"working_directory": tmp_path, "context_settings": ContextSettings(mode="off")}
+    loop = Loop.create_default(backend, **settings)
+    _turn(loop, "First request")
+
+    if change == "resume":
+        loop = Loop.create_default(
+            backend,
+            session=Session.deserialize(loop.session.serialize()),
+            **settings,
+        )
+    elif change == "client":
+        backend = _backend(layout="leading")
+        loop.replace_backend(backend)
+    else:
+        backend.token_count_scope = lambda model: "different rendering"
+    context = loop.agent_runner.request_context
+
+    assert context.compaction_prompt(context.capture(), before=2, input_budget=8192) is None
+    _turn(loop, "Warm the current renderer")
+    replay = context.compaction_prompt(context.capture(), before=2, input_budget=8192)
+    assert replay.instructions == backend.get_response.call_args.kwargs["instructions"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("capacity", [None, 8192])
+def test_compaction_reuses_the_format_that_sent_generation(tmp_path, asynchronous, capacity):
+    """Keep a renderer change during a reply from certifying the old prefix or usage."""
+    validators = []
+    renderer = "original"
+    submitted = []
+    backend = _backend(layout="leading")
+    backend.token_count_scope = lambda model: renderer
+    backend.get_context_window.return_value = capacity
+    backend.get_context_window_async.return_value = capacity
+
+    @contextmanager
+    def request_validation(validate):
+        """Apply the request owner's guard immediately before sending input."""
+        validators.append(validate)
+        try:
+            yield
+        finally:
+            validators.pop()
+
+    def submit(request):
+        """Change renderer capability after the first request has been submitted."""
+        nonlocal renderer
+        for validate in validators:
+            validate()
+        submitted.append(request)
+        usage = Usage(total_tokens=6000) if renderer == "original" else Usage()
+        renderer = "replacement"
+        return ResponseCompleted(items=(Message(role="assistant", content="Done."),), usage=usage)
+
+    def respond(**request):
+        """Yield the reply from the submitted synchronous request."""
+        yield submit(request)
+
+    async def respond_async(**request):
+        """Yield the reply from the submitted asynchronous request."""
+        yield submit(request)
+
+    backend.request_validation = request_validation
+    backend.get_response.side_effect = respond
+    backend.get_response_async.side_effect = respond_async
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+
+    def turn(text):
+        """Send and settle a turn through the selected public runner path."""
+        if asynchronous:
+            asyncio.run(_turn_async(loop, text))
+        else:
+            _turn(loop, text)
+
+    context = loop.agent_runner.request_context
+    turn("First request")
+    assert context.compaction_prompt(context.capture(), before=2, input_budget=8192) is None
+    turn("Warm the replacement renderer")
+    replay = context.compaction_prompt(context.capture(), before=2, input_budget=8192)
+    assert replay.instructions == submitted[-1]["instructions"]
+    if capacity is not None:
+        request = submitted[-1]
+        estimated = backend.estimate_generation(
+            request["input"],
+            instructions=request["instructions"],
+            tools=request["tools"],
+            model=request["model"],
+        )
+        assert request["hyperparameters"].output_token_ceiling == capacity - estimated
+
+
+def test_compaction_waits_for_a_matching_reasoning_prefix_after_a_live_setting_change(tmp_path):
+    """Use isolated compaction until generation admits the changed request-level reasoning."""
+    backend = _backend(layout="leading")
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        reasoning_effort="none",
+    )
+    context = loop.agent_runner.request_context
+    _turn(loop, "First request")
+    loop.apply_runtime_settings(
+        "app.reasoning_effort",
+        ApplicationSettings(app={"reasoning_effort": "low"}),
+    )
+
+    assert context.compaction_prompt(context.capture(), before=2, input_budget=8192) is None
+
+    _turn(loop, "Warm the new rendering")
+    replay = context.compaction_prompt(context.capture(), before=2, input_budget=8192)
+    assert replay.hyperparameters == backend.get_response.call_args.kwargs["hyperparameters"]
+    assert replay.hyperparameters.reasoning_effort == "low"
 
 
 def test_slash_skill_state_persists_before_next_revision(tmp_path):

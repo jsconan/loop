@@ -19,6 +19,7 @@ from pydantic_core import PydanticCustomError
 from .. import constants
 from ..models import (
     CommandCapability,
+    CompactionMode,
     ConversationInputMode,
     FileInputMode,
     HyperparameterPolicy,
@@ -130,6 +131,11 @@ class AppSettings(BaseModel):
         default=False,
         description="Approve eligible requests without confirmation; "
         "host commands can bypass the sandbox.",
+        json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
+    )
+    compaction_mode: CompactionMode = Field(
+        default=constants.DEFAULT_COMPACTION_MODE,
+        description="Use a reusable generation prefix or an isolated portable summary.",
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
     compaction_reserve_tokens: Annotated[
