@@ -28,7 +28,7 @@ from ..models import (
     ToolDefinition,
 )
 from ..telemetry import telemetry_activity
-from ..utils import run_in_worker_async, snippet
+from ..utils import load_unique_json, run_in_worker_async, snippet
 from .errors import (
     BackendCompactionInputLimitError,
     BackendCompactionRefusedError,
@@ -85,14 +85,17 @@ _CHECKPOINT_CLOSE = "</checkpoint>"
 _CHECKPOINT_LABEL = "Conversation checkpoint:"
 _CHECKPOINT_UNCHANGED = "<unchanged/>"
 _CHECKPOINT_MARKERS = (_CHECKPOINT_OPEN, _CHECKPOINT_CLOSE, _CHECKPOINT_UNCHANGED)
+_CHECKPOINT_RECORDS = "checkpoint_records"
+_CHECKPOINT_ENVELOPE = re.compile(rf'^[ \t]*\{{\s*"{_CHECKPOINT_RECORDS}"\s*:', re.MULTILINE)
 _CHECKPOINT_FORMAT = (
-    f"Between {_CHECKPOINT_OPEN} and {_CHECKPOINT_CLOSE}, write a JSON array with one object "
-    'per fact or continuing obligation. Use string fields "subject" and "value" for the exact '
+    f'Return one JSON object with "{_CHECKPOINT_RECORDS}" as its only key and an array as its '
+    "value. Write one object per fact or "
+    'continuing obligation. Use string fields "subject" and "value" for the exact '
     'answer, decision, or requirement. Set the boolean "retain" to false for obsolete values. '
     "If the retained request asks to run a check again, leave its earlier results out, even when "
     "the transcript answers it. Keep a past value when the task needs that past state. Put source "
     'details in optional "evidence". Only subject and value of retained records are saved. '
-    "Use matching backticks for literal examples of these tags."
+    "Use matching backticks for literal examples of control markers."
 )
 _CHECKPOINT_UPDATE = (
     "Update the previous working checkpoint using the newer evidence. Remove stale and resolved "
@@ -188,8 +191,17 @@ def _checkpoint_block(answer: str) -> str | None:
     return answer[body:end].strip()
 
 
+def _is_checkpoint_record(value: object) -> bool:
+    """Recognize record fields in replies using the earlier unkeyed format."""
+    if not isinstance(value, dict):
+        return False
+    fields = {"subject", "value"} & value.keys()
+    return len(fields) == 2 or bool(fields and {"retain", "evidence"} & value.keys())
+
+
 def _checkpoint_text(answer: str, *, allow_plain_text: bool) -> str | None:
-    """Keep selected checkpoint fields and accept prose when the request allows it."""
+    """Return selected records, legacy text, or None for an unusable reply."""
+    prose = answer if allow_plain_text else None
     heading, _, remainder = answer.partition("\n")
     body = (
         remainder.lstrip()
@@ -197,12 +209,34 @@ def _checkpoint_text(answer: str, *, allow_plain_text: bool) -> str | None:
         else answer
     )
     body = _enclosing_fence_body(body) or body
-    if not body.startswith("[") or not body[1:].lstrip().startswith(("{", "]")):
-        return answer if allow_plain_text else None
+    if not body.startswith(("{", "[")):
+        return None if _CHECKPOINT_ENVELOPE.search(body) else prose
     try:
-        records = json.loads(body)
+        payload = load_unique_json(body, duplicate_message="Repeated checkpoint field.")
     except ValueError, RecursionError:
+        # A leading bracket can also be prose, such as a Markdown link.
+        return None if body[1:].lstrip().startswith(("{", '"', "[", "]", "}")) else prose
+    if isinstance(payload, dict) and _CHECKPOINT_RECORDS in payload:
+        records = payload[_CHECKPOINT_RECORDS]
+        if len(payload) != 1 or not isinstance(records, list):
+            return None
+    elif isinstance(payload, list):
+        if not payload:
+            return None
+        if not any(map(_is_checkpoint_record, payload)):
+            return prose
+        records = payload
+    elif isinstance(payload, dict) and (
+        _is_checkpoint_record(payload)
+        or any(
+            _is_checkpoint_record(entry)
+            or (isinstance(entry, list) and any(map(_is_checkpoint_record, entry)))
+            for entry in payload.values()
+        )
+    ):
         return None
+    else:
+        return prose
     entries = []
     for record in records:
         if not isinstance(record, dict):
@@ -210,8 +244,6 @@ def _checkpoint_text(answer: str, *, allow_plain_text: bool) -> str | None:
         retain = record.get("retain", True)
         if not isinstance(retain, bool):
             return None
-        if not retain:
-            continue
         subject, value = record.get("subject"), record.get("value")
         if not (
             isinstance(subject, str)
@@ -220,7 +252,8 @@ def _checkpoint_text(answer: str, *, allow_plain_text: bool) -> str | None:
             and value.strip()
         ):
             return None
-        entries.append(f"- {subject.strip()}: {value.strip()}")
+        if retain:
+            entries.append(f"- {subject.strip()}: {value.strip()}")
     return "\n".join(entries)
 
 

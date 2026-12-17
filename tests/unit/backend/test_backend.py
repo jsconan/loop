@@ -148,6 +148,7 @@ def test_default_backend_compaction_returns_a_portable_continuation_checkpoint(m
     assert "including facts mentioned once" in task
     assert "Label exact names and values with what they identify" in task
     assert "Keep the final outcome of each correction" in task
+    assert '"checkpoint_records" as its only key' in task
     assert "Only subject and value of retained records are saved." in task
     assert "Facts and decisions." in task
     assert "Describe completed work by its confirmed outcome" in task
@@ -166,6 +167,7 @@ def test_default_backend_compaction_returns_a_portable_continuation_checkpoint(m
     [
         [],
         [ResponseCompleted(answer="   ")],
+        [ResponseCompleted(answer="[]")],
         [ResponseCompleted(answer="<checkpoint>Unclosed checkpoint.")],
         [ResponseCompleted(answer="<checkpoint>Opening `</checkpoint>`")],
         [ResponseCompleted(answer="<checkpoint> </checkpoint>")],
@@ -195,6 +197,8 @@ def test_default_backend_compaction_requires_a_textual_completion(events):
     [
         "```\nA plain text example.\n```",
         "```text\nLiteral example:\n<discard>Example tag.</discard>\n````",
+        "[Decision] Keep the handoff reference.",
+        '```json\n{"project":"release"}\n```\nThe source shows the release project.',
     ],
 )
 def test_standalone_compaction_preserves_unmarked_markdown(answer):
@@ -209,8 +213,8 @@ def test_standalone_compaction_preserves_unmarked_markdown(answer):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("marked", [False, True])
-def test_portable_compaction_saves_selected_values_without_evidence(asynchronous, replay, marked):
+@pytest.mark.parametrize("framing", ["bare", "marked", "legacy-list"])
+def test_portable_compaction_saves_selected_values_without_evidence(asynchronous, replay, framing):
     """Keep the chosen historical and current values while omitting supporting provenance."""
     backend = OpenAIBackend()
     records = [
@@ -220,11 +224,11 @@ def test_portable_compaction_saves_selected_values_without_evidence(asynchronous
         {"subject": "Original pilot release", "value": "1.8", "evidence": "Archived pilot log."},
         {"subject": "User requirement", "value": "Retain the rollback notes."},
     ]
-    body = json.dumps(records)
+    body = json.dumps(records if framing == "legacy-list" else {"checkpoint_records": records})
     if not replay:
         body = snippet(body, "json")
     completion = ResponseCompleted(
-        answer=f"<checkpoint>\n{body}\n</checkpoint>" if marked else body
+        answer=f"<checkpoint>\n{body}\n</checkpoint>" if framing == "marked" else body
     )
 
     async def responses(*_args, **_kwargs):
@@ -273,21 +277,75 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
     "body",
     [
         "[]",
+        '{"checkpoint_records": [{"subject":"Version","value":"current"}]',
+        '{"checkpoint_records":{"subject":"Version","value":"current"}}',
+        '{"checkpoint_records":[],"comment":"Extra field"}',
+        '{"checkpoint_records":[],"checkpoint_records":[]}',
+        '{"checkpoint_records":[{"subject":"Version","value":"current"},null]}',
+        '{"checkpoint_records":[{"subject":"Earlier value","retain":false}]}',
+        '```json\n{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}',
+        'The checkpoint follows.\n```json\n{"checkpoint_records":[]}\n```',
+        '{"subject":"Current value","value":"retained","evidence":"old"}',
+        '{"records":[{"subject":"Earlier value","value":"old","retain":false}]}',
+        '{"checkpoint":{"subject":"Earlier value","value":"old","retain":false}}',
         '[{"subject":"Current value","value":"retained","evidence":"old"}',
         '[{"subject":"Current value","value":"retained"},null]',
         '[{"subject":"Current value","value":" " ,"evidence":"old"}]',
         '[{"subject":"Current value","value":"retained","retain":"false"}]',
     ],
-    ids=["empty", "unclosed", "invalid-record", "no-value", "invalid-retention"],
+    ids=[
+        "empty-list",
+        "unclosed-envelope",
+        "wrong-envelope-value",
+        "extra-envelope-field",
+        "duplicate-envelope-field",
+        "invalid-envelope-record",
+        "malformed-discarded-record",
+        "unterminated-json-fence",
+        "envelope-in-prose",
+        "unwrapped-object",
+        "wrong-wrapper",
+        "wrong-single-record-wrapper",
+        "unclosed-list",
+        "invalid-record",
+        "no-value",
+        "invalid-retention",
+    ],
 )
-def test_portable_compaction_rejects_malformed_structured_records(body):
+@pytest.mark.parametrize("replay", [False, True])
+def test_portable_compaction_rejects_malformed_structured_records(body, replay):
     """Discard invalid structured output rather than saving its raw evidence or a partial list."""
     backend = OpenAIBackend()
     backend.get_response = Mock(
         return_value=[ResponseCompleted(answer=f"<checkpoint>{body}</checkpoint>")]
     )
+    prompt = CompactionPrompt([], None) if replay else None
 
-    assert Backend.compact(backend, [], model="model") is None
+    assert Backend.compact(backend, [], model="model", replay=prompt) is None
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(
+    "literal",
+    [
+        '[{"stage":"deployment","status":"ready"}]',
+        '{"settings":{"records":[{"value":12}]}}',
+        '[12,"ready"]',
+    ],
+    ids=["literal-list", "literal-object", "literal-scalars"],
+)
+def test_portable_compaction_preserves_legacy_json_as_literal_text(replay, literal):
+    """Keep JSON artifacts supplied as legacy checkpoint prose."""
+    backend = OpenAIBackend()
+    body = snippet(literal, "json")
+    response = f"<checkpoint>\n{body}\n</checkpoint>" if replay else body
+    backend.get_response = Mock(return_value=[ResponseCompleted(answer=response)])
+    prompt = CompactionPrompt([], None) if replay else None
+
+    result = Backend.compact(backend, [], model="model", replay=prompt)
+
+    assert result is not None and result.replayed is replay
+    assert result.items[0].content == f"Conversation checkpoint:\n{snippet(body)}"
 
 
 def test_standalone_compaction_reuses_only_an_existing_portable_checkpoint():
