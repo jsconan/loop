@@ -665,6 +665,55 @@ def test_shortened_compaction_fits_when_the_full_prefix_measurement_does_not(asy
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("append", [False, True])
+def test_focused_compaction_rejects_an_unchanged_checkpoint(asynchronous, append):
+    """Require a fresh summary when the prompt calls for reassessed evidence."""
+    backend = OpenAIBackend()
+    previous = Message(
+        role="assistant", content="Conversation checkpoint:\nThe review was approved."
+    )
+    correction = Message(role="assistant", content="The reviewer withdrew their approval.")
+    history = [previous, correction]
+    replies = iter(
+        (
+            [ResponseCompleted(answer="<unchanged/>")],
+            [ResponseCompleted(answer="<checkpoint>Approval was withdrawn.</checkpoint>")],
+        ),
+    )
+
+    async def respond_async(*_args, **_kwargs):
+        """Yield the next complete reply through the asynchronous response contract."""
+        for event in next(replies):
+            yield event
+
+    dispatch = Mock(side_effect=respond_async if asynchronous else replies)
+    backend.get_response = backend.get_response_async = dispatch
+    options = {
+        "model": "model",
+        "checkpoint_items": 1,
+        "retained_request": "What is the status of the review?",
+        "replay": CompactionPrompt(history, None) if append else None,
+    }
+
+    result = (
+        asyncio.run(Backend.compact_async(backend, history, **options))
+        if asynchronous
+        else Backend.compact(backend, history, **options)
+    )
+
+    if append:
+        assert result is not None and not result.replayed
+        assert (
+            result.items[0].content == "Conversation checkpoint:\n```\nApproval was withdrawn.\n```"
+        )
+        assert dispatch.call_count == 2
+    else:
+        assert result is None
+        dispatch.assert_called_once()
+    assert all("<unchanged/>" not in call.args[0][-1].content for call in dispatch.call_args_list)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("outcome", ["append", "prepend", "refusal"])
 def test_portable_compaction_checks_tool_events_outside_the_terminal_history(asynchronous, outcome):
     """Reject a summary with a separate tool event and honor any terminal refusal."""

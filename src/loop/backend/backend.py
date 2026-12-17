@@ -999,9 +999,10 @@ class Backend(ABC):
                     previous,
                     replayed=replayed,
                     tool_requested=tool_requested,
+                    allow_unchanged=not with_reference,
                 ):
                     return result
-                if with_reference:
+                if with_reference and not replayed:
                     return None
                 break
         return None
@@ -1115,9 +1116,10 @@ class Backend(ABC):
                     previous,
                     replayed=replayed,
                     tool_requested=tool_requested,
+                    allow_unchanged=not with_reference,
                 ):
                     return result
-                if with_reference:
+                if with_reference and not replayed:
                     return None
                 break
         return None
@@ -1148,6 +1150,7 @@ class Backend(ABC):
             else None
         )
         retained_text = retained["content"] if retained is not None else None
+        focused = retained_text is not None
         if replay is not None:
             task = (
                 "Write a working checkpoint of the conversation above. "
@@ -1203,7 +1206,7 @@ class Backend(ABC):
                     role="user",
                     content=f"{full_task}\n\n{_CHECKPOINT_FORMAT} Return the requested output by itself.",
                 )
-                yield replace(replay, items=[*replay.items, extended_task]), True, False
+                yield replace(replay, items=[*replay.items, extended_task]), True, focused
                 replay = replace(
                     replay,
                     items=replay.items[: -replay.retained_tail],
@@ -1214,7 +1217,7 @@ class Backend(ABC):
                 role="user",
                 content=f"{task}\n\n{_CHECKPOINT_FORMAT}",
             )
-            yield replace(replay, items=[*replay.items, short_task]), True, False
+            yield replace(replay, items=[*replay.items, short_task]), True, focused
         references = (retained_text, None) if retained_text is not None else (None,)
         for focus in references:
             prompt = self._compaction_prompt(
@@ -1353,6 +1356,7 @@ class Backend(ABC):
         *,
         replayed: bool,
         tool_requested: bool,
+        allow_unchanged: bool,
     ) -> CompactionResult | None:
         """Convert a non-empty completed summary into a portable checkpoint."""
         if completion is None:
@@ -1375,9 +1379,14 @@ class Backend(ABC):
         if enclosed is not None and enclosed.startswith((_CHECKPOINT_OPEN, _CHECKPOINT_UNCHANGED)):
             answer = enclosed
         if answer == _CHECKPOINT_UNCHANGED:
-            if not previous or not all(
-                isinstance(item, Message) and item.content.removeprefix(_CHECKPOINT_LABEL).strip()
-                for item in previous
+            if (
+                not allow_unchanged
+                or not previous
+                or not all(
+                    isinstance(item, Message)
+                    and item.content.removeprefix(_CHECKPOINT_LABEL).strip()
+                    for item in previous
+                )
             ):
                 return None
             items = tuple(
