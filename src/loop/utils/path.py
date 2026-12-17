@@ -4,6 +4,7 @@ import ctypes
 import errno
 import os
 import stat
+import struct
 import sys
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
@@ -19,6 +20,20 @@ _DARWIN_EXTENDED_ACL_TYPE = 0x100
 _DARWIN_FIRST_ACL_ENTRY = 0
 _DARWIN_NEXT_ACL_ENTRY = -1
 _DARWIN_ACL_DENY = 2
+_DARWIN_RETURNED_ATTRIBUTES = 0x80000000
+_DARWIN_VOLUME_INFO = 0x80000000
+_DARWIN_VOLUME_UUID = 0x00040000
+_DARWIN_VOLUME_REQUEST = struct.pack(
+    "=HH5I",
+    5,
+    0,
+    _DARWIN_RETURNED_ATTRIBUTES,
+    _DARWIN_VOLUME_INFO | _DARWIN_VOLUME_UUID,
+    0,
+    0,
+    0,
+)
+_DARWIN_VOLUME_RESULT = struct.Struct("=6I16s")
 
 
 def path_entry_exists(path: Path, *, dir_fd: int) -> bool:
@@ -92,7 +107,7 @@ def open_selected_file(root: Path, path: Path, identity: tuple[int, int]) -> int
 
 
 @contextmanager
-def open_selected_parent(path: Path, identity: tuple[int, int] | None = None) -> Iterator[int]:
+def open_selected_parent(path: Path, identity: tuple[int, int] | None = None) -> Generator[int]:
     """Pin a real parent directory for a descriptor-relative filesystem operation.
 
     Args:
@@ -153,6 +168,31 @@ def ensure_private_directory(
             another user.
         OSError: Directory creation or inspection fails.
     """
+    with open_private_directory(path, create=create, anchor=anchor):
+        pass
+
+
+@contextmanager
+def open_private_directory(
+    path: Path,
+    *,
+    create: bool = False,
+    anchor: tuple[Path, int] | None = None,
+) -> Generator[int]:
+    """Open and hold a validated private directory without following aliases.
+
+    Args:
+        path (Path): Absolute canonical path to validate.
+        create (bool): Create missing private directories when true.
+        anchor (tuple[Path, int] | None): Approved containing directory and its held descriptor.
+
+    Yields:
+        int: Validated directory descriptor, closed when the context exits.
+
+    Raises:
+        ValueError: The directory is aliased, accessible to other users, or otherwise unsafe.
+        OSError: The path cannot be opened, created, or inspected.
+    """
     if not path.is_absolute() or path.resolve() != path:
         raise ValueError("Path must be a private real directory.")
     search_access = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
@@ -204,8 +244,40 @@ def ensure_private_directory(
             or has_extended_access_acl(descriptor)
         ):
             raise ValueError("Path must be a private real directory.")
+        yield descriptor
     finally:
         os.close(descriptor)
+
+
+def filesystem_uuid(descriptor: int) -> str | None:
+    """Read the persistent filesystem UUID for an open directory where supported.
+
+    Args:
+        descriptor (int): Open descriptor referring to the directory whose volume is queried.
+
+    Returns:
+        str | None: Volume UUID as hexadecimal digits, or None when unavailable.
+    """
+    if sys.platform != "darwin":
+        return None
+    reader = getattr(ctypes.CDLL(None), "fgetattrlist", None)
+    if reader is None:
+        return None
+    reader.argtypes = (
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_ulong,
+    )
+    reader.restype = ctypes.c_int
+    response = ctypes.create_string_buffer(_DARWIN_VOLUME_RESULT.size)
+    if reader(descriptor, _DARWIN_VOLUME_REQUEST, response, len(response), 0):
+        return None
+    length, _, volume, _, _, _, identifier = _DARWIN_VOLUME_RESULT.unpack(response.raw)
+    if length != len(response) or not volume & _DARWIN_VOLUME_UUID or not any(identifier):
+        return None
+    return identifier.hex()
 
 
 def has_extended_access_acl(descriptor: int, *, ignore_darwin_denies: bool = False) -> bool:

@@ -20,6 +20,7 @@ class WorkingDirectoryBinding:
         retired (bool): Whether this generation has been permanently retired.
         ordinary_names (bool): Whether a fresh generation contains only agent-owned data.
             Defaults to false for retained generations created under private-name restrictions.
+        volume_uuid (str | None): Persistent volume identity when the filesystem provides one.
     """
 
     generation: str
@@ -27,6 +28,24 @@ class WorkingDirectoryBinding:
     inode: int
     retired: bool = False
     ordinary_names: bool = False
+    volume_uuid: str | None = None
+
+    def matches(self, device: int, inode: int, volume_uuid: str | None) -> bool:
+        """Check storage identity using the strongest recorded volume evidence.
+
+        Args:
+            device (int): Directory device number under the current mount.
+            inode (int): Directory inode under the current mount.
+            volume_uuid (str | None): Persistent identity of the current volume, if available.
+
+        Returns:
+            bool: Whether the directory matches the original inode and bound volume.
+        """
+        if self.inode != inode:
+            return False
+        if self.volume_uuid is None:
+            return self.device == device
+        return self.volume_uuid == volume_uuid
 
 
 class SessionStore(Protocol):

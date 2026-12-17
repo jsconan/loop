@@ -3,6 +3,7 @@
 import errno
 import os
 import stat
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,11 +13,13 @@ import pytest
 from loop.utils import (
     canonical_path,
     ensure_private_directory,
+    filesystem_uuid,
     filter_paths_by_globs,
     find_project_root,
     has_extended_access_acl,
     is_path_ignored,
     iter_visible_paths,
+    open_private_directory,
     open_selected_file,
     open_selected_parent,
     private_directory_lock,
@@ -200,6 +203,16 @@ def test_ensure_private_directory_creates_and_reopens_private_storage(tmp_path):
 
     assert (directory / "report").read_text() == "draft"
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+def test_open_private_directory_holds_the_validated_descriptor(tmp_path):
+    """Callers can inspect the same private directory that passed path validation."""
+    directory = tmp_path / "private"
+    with open_private_directory(directory, create=True) as descriptor:
+        assert os.fstat(descriptor).st_ino == directory.lstat().st_ino
+    with pytest.raises(OSError) as raised:
+        os.fstat(descriptor)
+    assert raised.value.errno == errno.EBADF
 
 
 @pytest.mark.parametrize("access", ["search", "path", "read"])
@@ -551,6 +564,59 @@ def test_private_directory_reopen_never_creates_missing_components(tmp_path):
     with pytest.raises(FileNotFoundError):
         ensure_private_directory(missing, create=False)
     assert not missing.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "platform, outcome",
+    [
+        ("linux", "unavailable"),
+        ("darwin", "valid"),
+        ("darwin", "no-symbol"),
+        ("darwin", "unavailable"),
+        ("darwin", "short"),
+        ("darwin", "missing"),
+        ("darwin", "null"),
+    ],
+)
+def test_filesystem_uuid_requires_a_complete_native_volume_attribute(
+    monkeypatch, platform, outcome
+):
+    """A persistent volume identifier requires a valid UUID from the pinned descriptor."""
+    identifier = bytes(range(1, 17))
+
+    def read(descriptor, request, response, size, options):
+        """Return the requested kernel attribute or its absence."""
+        assert descriptor == 7
+        assert size == 40
+        assert options == 0
+        assert struct.unpack("=HH5I", request) == (5, 0, 0x80000000, 0x80040000, 0, 0, 0)
+        if outcome == "unavailable":
+            return -1
+        response.raw = struct.pack(
+            "=6I16s",
+            24 if outcome == "short" else 40,
+            0x80000000,
+            0 if outcome == "missing" else 0x00040000,
+            0,
+            0,
+            0,
+            bytes(16) if outcome == "null" else identifier,
+        )
+        return 0
+
+    reader = Mock(side_effect=read)
+    native = SimpleNamespace() if outcome == "no-symbol" else SimpleNamespace(fgetattrlist=reader)
+    load = Mock(return_value=native)
+    monkeypatch.setattr(path_module, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(path_module.ctypes, "CDLL", load)
+
+    volume = filesystem_uuid(7)
+
+    assert volume == (identifier.hex() if outcome == "valid" else None)
+    if platform == "linux" or outcome == "no-symbol":
+        reader.assert_not_called()
+    else:
+        reader.assert_called_once()
 
 
 @pytest.mark.parametrize(

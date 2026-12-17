@@ -54,8 +54,10 @@ from ..utils import (
     content_identity,
     encode_content_cursor,
     ensure_private_directory,
+    filesystem_uuid,
     get_binary,
     new_uuid,
+    open_private_directory,
     register_cached_metadata,
     run_in_worker_async,
     sha256_digest,
@@ -257,13 +259,14 @@ class SessionManager:
         with self._state_lock:
             directory = Path(self.temporary_directory)
             binding = self._session_store.working_binding(self._session.id)
-            details = directory.lstat()
-            return (
-                binding is not None
-                and not binding.retired
-                and binding.ordinary_names
-                and (details.st_dev, details.st_ino) == (binding.device, binding.inode)
-            )
+            with open_private_directory(directory) as descriptor:
+                details = os.fstat(descriptor)
+                return (
+                    binding is not None
+                    and not binding.retired
+                    and binding.ordinary_names
+                    and binding.matches(details.st_dev, details.st_ino, filesystem_uuid(descriptor))
+                )
 
     def _bound_directory(self, session_id: str, root: Path, identity: str) -> Path:
         """Validate durable identity or commit an independently created/adopted generation."""
@@ -336,23 +339,32 @@ class SessionManager:
     ) -> Path:
         """Validate or create storage through an approved namespace descriptor."""
         root, _ = anchor
+        create = binding is None and not adopted
+        try:
+            if directory.parent != root and not adopted:
+                ensure_private_directory(directory.parent, create=create, anchor=anchor)
+            with open_private_directory(directory, create=create, anchor=anchor) as descriptor:
+                details = os.fstat(descriptor)
+                volume_uuid = filesystem_uuid(descriptor)
+        except OSError as error:
+            if binding is None:
+                raise
+            raise ValueError(
+                "Session working storage recovery failed: root unavailable.",
+            ) from error
         if binding is not None:
-            try:
-                if directory.parent != root:
-                    ensure_private_directory(directory.parent, create=False, anchor=anchor)
-                ensure_private_directory(directory, create=False, anchor=anchor)
-                details = directory.stat()
-                if (details.st_dev, details.st_ino) != (binding.device, binding.inode):
-                    raise ValueError("Session working storage recovery failed: identity changed.")
-            except OSError as error:
-                raise ValueError(
-                    "Session working storage recovery failed: root unavailable.",
-                ) from error
+            if not binding.matches(details.st_dev, details.st_ino, volume_uuid):
+                raise ValueError("Session working storage recovery failed: identity changed.")
+            if binding.volume_uuid is None and volume_uuid is not None:
+                self._session_store.bind_working_directory(
+                    session_id,
+                    replace(binding, volume_uuid=volume_uuid),
+                )
+                telemetry_audit(
+                    "session.working_directory.volume_bound",
+                    session_id=session_id,
+                )
             return directory
-        if not adopted:
-            ensure_private_directory(directory.parent, anchor=anchor)
-        ensure_private_directory(directory, create=not adopted, anchor=anchor)
-        details = directory.stat()
         self._session_store.bind_working_directory(
             session_id,
             WorkingDirectoryBinding(
@@ -364,6 +376,7 @@ class SessionManager:
                 details.st_dev,
                 details.st_ino,
                 ordinary_names=not adopted,
+                volume_uuid=volume_uuid,
             ),
         )
         telemetry_audit(

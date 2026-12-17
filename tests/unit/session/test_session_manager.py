@@ -4208,6 +4208,75 @@ def test_bound_working_storage_refuses_missing_or_changed_identity(tmp_path, los
         assert not original.exists()
 
 
+def test_working_storage_creation_failure_leaves_the_session_unbound(tmp_path, monkeypatch):
+    """A failed new generation can be retried without recovering a partial binding."""
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
+    manager = SessionManager(session_store=store)
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(
+            session_manager_module,
+            "open_private_directory",
+            Mock(side_effect=OSError("test volume unavailable")),
+        )
+        with pytest.raises(OSError, match="test volume unavailable"):
+            _ = manager.temporary_directory
+    assert store.working_binding(manager.session.id) is None
+    assert manager.temporary_directory.get().is_dir()
+
+
+@pytest.mark.parametrize(
+    "saved_volume, current_volume, renumbered, resumes",
+    [
+        ("scratch-volume", "scratch-volume", True, True),
+        ("scratch-volume", "different-volume", False, False),
+        ("scratch-volume", None, False, False),
+        (None, "scratch-volume", True, False),
+        (None, "scratch-volume", False, True),
+    ],
+)
+def test_working_storage_checks_durable_volume_identity(
+    tmp_path,
+    monkeypatch,
+    saved_volume,
+    current_volume,
+    renumbered,
+    resumes,
+):
+    """Reopen only a verified generation and upgrade a legacy binding after a strict match."""
+    identify = Mock(return_value=saved_volume)
+    audit = Mock()
+    monkeypatch.setattr(session_manager_module, "filesystem_uuid", identify)
+    monkeypatch.setattr(session_manager_module, "telemetry_audit", audit)
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
+    manager = SessionManager(session_store=store)
+    original = manager.temporary_directory.get()
+    session_id = manager.session.id
+    before = store.working_binding(session_id)
+    assert before.volume_uuid == saved_volume
+    if renumbered:
+        store.bind_working_directory(session_id, replace(before, device=before.device + 1))
+    identify.return_value = current_volume
+    reopened = SessionManager(session=manager.session, session_store=store)
+    audit.reset_mock()
+
+    if not resumes:
+        with pytest.raises(ValueError, match="identity changed"):
+            _ = reopened.temporary_directory
+        assert store.working_binding(session_id).volume_uuid == saved_volume
+        audit.assert_not_called()
+        return
+    assert reopened.temporary_directory.get() == original
+    assert reopened.working_directory_allows_private_names()
+    assert store.working_binding(session_id).volume_uuid == current_volume
+    if saved_volume is None:
+        audit.assert_called_once_with(
+            "session.working_directory.volume_bound",
+            session_id=session_id,
+        )
+    else:
+        audit.assert_not_called()
+
+
 def test_existing_working_files_are_adopted_in_place(tmp_path):
     """Validated pre-generation working files retain their original path and bytes."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")

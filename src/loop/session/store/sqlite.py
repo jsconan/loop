@@ -100,13 +100,13 @@ class SQLiteSessionStore:
         with closing(sqlite3.connect(self._path)) as connection:
             self._create_schema(connection)
             row = connection.execute(
-                "SELECT generation, device, inode, retired, ordinary_names "
+                "SELECT generation, device, inode, retired, ordinary_names, volume_uuid "
                 "FROM working_directories "
                 "WHERE workspace_id = ? AND id = ?",
                 (self._workspace_id, session_id),
             ).fetchone()
         return (
-            WorkingDirectoryBinding(row[0], row[1], row[2], bool(row[3]), bool(row[4]))
+            WorkingDirectoryBinding(row[0], row[1], row[2], bool(row[3]), bool(row[4]), row[5])
             if row
             else None
         )
@@ -125,11 +125,12 @@ class SQLiteSessionStore:
                 self._create_schema(connection)
                 connection.execute(
                     "INSERT INTO working_directories "
-                    "(workspace_id, id, generation, device, inode, retired, ordinary_names) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, id) DO UPDATE SET "
+                    "(workspace_id, id, generation, device, inode, retired, ordinary_names, "
+                    "volume_uuid) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(workspace_id, id) DO UPDATE SET "
                     "generation=excluded.generation, device=excluded.device, "
                     "inode=excluded.inode, retired=excluded.retired, "
-                    "ordinary_names=excluded.ordinary_names",
+                    "ordinary_names=excluded.ordinary_names, volume_uuid=excluded.volume_uuid",
                     (
                         self._workspace_id,
                         session_id,
@@ -138,6 +139,7 @@ class SQLiteSessionStore:
                         binding.inode,
                         binding.retired,
                         binding.ordinary_names,
+                        binding.volume_uuid,
                     ),
                 )
 
@@ -547,6 +549,7 @@ class SQLiteSessionStore:
                     inode INTEGER NOT NULL,
                     retired INTEGER NOT NULL CHECK (retired IN (0, 1)),
                     ordinary_names INTEGER NOT NULL DEFAULT 0 CHECK (ordinary_names IN (0, 1)),
+                    volume_uuid TEXT,
                     PRIMARY KEY (workspace_id, id)
                 )
                 """,
@@ -610,6 +613,8 @@ class SQLiteSessionStore:
                 "ALTER TABLE working_directories ADD COLUMN ordinary_names "
                 "INTEGER NOT NULL DEFAULT 0 CHECK (ordinary_names IN (0, 1))",
             )
+        if "volume_uuid" not in working_columns:
+            connection.execute("ALTER TABLE working_directories ADD COLUMN volume_uuid TEXT")
         if "name" not in columns:
             with closing(connection.execute("ALTER TABLE sessions ADD COLUMN name TEXT")):
                 pass

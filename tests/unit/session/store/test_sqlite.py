@@ -4,6 +4,7 @@ import json
 import sqlite3
 import stat
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -1092,12 +1093,12 @@ def test_sqlite_working_bindings_persist_independently_of_snapshots(tmp_path):
     path = tmp_path / "sessions.db"
     store = SQLiteSessionStore(path, workspace_id="workspace")
     assert store.working_binding("session") is None
-    binding = WorkingDirectoryBinding("generation/files", 1, 2)
+    binding = WorkingDirectoryBinding("generation/files", 1, 2, volume_uuid="scratch-volume")
     store.bind_working_directory("session", binding)
     reopened = SQLiteSessionStore(path, workspace_id="workspace")
     assert reopened.working_binding("session") == binding
     assert reopened.working_binding("other") is None
-    retired = WorkingDirectoryBinding("generation/files", 1, 2, True)
+    retired = replace(binding, retired=True)
     reopened.bind_working_directory("session", retired)
     assert store.working_binding("session") == retired
     assert store.list() == []
