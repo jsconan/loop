@@ -79,8 +79,9 @@ from loop import (
 )
 from loop.backend import BackendCompactionInputLimitError, estimate_context
 from loop.models import DeveloperInput, ReasoningConfiguration
-from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
+from loop.telemetry import MemoryTelemetryAdapter, ModelInputPolicy, Telemetry, set_telemetry
 from loop.telemetry.policy import thaw
+from loop.utils import payload_digest
 
 
 class Person(BaseModel):
@@ -386,7 +387,7 @@ def test_chat_fallback_requires_the_same_storage_policy(compatibility_endpoint):
         """Serve absent Responses and an unrecognized model owner."""
         paths.append(request.url.path)
         if request.method == "GET":
-            return catalog_record("fixture", "vllm")
+            return catalog_record("fixture", "deployment")
         assert json.loads(request.content)["store"] is False
         return httpx.Response(405)
 
@@ -1090,11 +1091,21 @@ def test_rendered_token_counts_recover_when_the_tokenizer_returns(
     monkeypatch,
     asynchronous,
 ):
-    """Retry the rendering and tokenizer chain after a temporary route rejection expires."""
+    """Prepare a count payload only when a route can use it, including after expiry."""
     now = 100.0
     attempts = []
+    prepared = []
+    apply_policy = ModelInputPolicy.apply
     monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
     document = protocol_document({"/apply-template": {"properties": {"messages": {}}}})
+
+    def observe_policy(policy, value):
+        """Record preparation of the history sent to count routes."""
+        if value == "Check":
+            prepared.append(now)
+        return apply_policy(policy, value)
+
+    monkeypatch.setattr(ModelInputPolicy, "apply", observe_policy)
 
     def handle(request):
         """Keep rendering available while the tokenizer is briefly unavailable."""
@@ -1116,9 +1127,11 @@ def test_rendered_token_counts_recover_when_the_tokenizer_returns(
 
     assert run_wire_operations(backend, asynchronous, operation, operation) == [None, None]
     assert attempts == ["input_tokens", "render", "apply-template", "tokenize"]
+    assert prepared == [100.0]
 
     now += 61.0
     assert run_wire_operations(backend, asynchronous, operation) == [3]
+    assert prepared == [100.0, now]
     assert attempts[-4:] == ["input_tokens", "render", "apply-template", "tokenize"]
 
 
@@ -1148,14 +1161,14 @@ def test_plain_native_token_count_can_be_unavailable(compatibility_endpoint):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("code", ["not_found", "model_not_found", "malformed"])
+@pytest.mark.parametrize("code", ["not_found", "model_not_found", "malformed", "zero"])
 def test_count_generation_remembers_confirmed_route_absence(
     compatibility_endpoint,
     monkeypatch,
     asynchronous,
     code,
 ):
-    """Route absence expires and model-specific or malformed responses allow later attempts."""
+    """Cache missing routes briefly and keep looking for a usable generation count."""
     attempts = []
     now = 100.0
     monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
@@ -1165,6 +1178,13 @@ def test_count_generation_remembers_confirmed_route_absence(
         attempts.append(request.url.path)
         if request.url.path.endswith("/tokenize"):
             return httpx.Response(200, json={"count": 12})
+        if code == "zero":
+            data = (
+                {"input_tokens": 0}
+                if request.url.path.endswith("/input_tokens")
+                else {"token_ids": []}
+            )
+            return httpx.Response(200, json=data)
         if code == "malformed":
             return httpx.Response(200, content=b"{", headers={"content-type": "application/json"})
         return httpx.Response(
@@ -3539,7 +3559,7 @@ def test_async_model_listing_translates_non_status_provider_errors(provider_erro
 
 
 def test_context_window_is_discovered_from_matching_model_metadata():
-    """vLLM model metadata supplies and caches the deployed context limit."""
+    """Use model catalog metadata to discover and cache the deployed context limit."""
     sdk = Mock()
     sdk.models.list.return_value = [
         SimpleNamespace(id="other", model_extra={"max_model_len": 1000}),
@@ -3634,7 +3654,7 @@ def test_context_window_discovery_gracefully_handles_unavailable_metadata():
 
 
 def test_prompt_tokens_use_the_server_tokenizer_when_available():
-    """Prompt counting uses vLLM's tokenizer without adding a model special token."""
+    """Count prompts without adding a model special token."""
     sdk = Mock()
     sdk.get.return_value = httpx.Response(200, json={})
     sdk.post.return_value = {"count": 3}
@@ -3834,6 +3854,7 @@ def test_model_request_trace_matches_policy_prepared_sdk_arguments_exactly():
     )
     traced = thaw(request_record.payload)
     assert submitted == traced
+    assert request_record.payload_sha256 == payload_digest(submitted)
     assert submitted["input"] == "contains <redacted:secret>"
     assert submitted["input"].endswith(">")
     assert "registered-secret" not in repr(adapter.records)
@@ -7098,7 +7119,7 @@ def test_opaque_checkpoint_headroom_uses_responses_input_count(asynchronous, sup
     ],
 )
 def test_count_generation_uses_available_provider_capability(asynchronous, endpoint):
-    """Count prepared input with the first available endpoint without running inference."""
+    """Count prepared input without inference or re-rendering when all routes are unavailable."""
     secret = "local-count-redaction-fixture-key"
     base = "https://counter.test/v1"
     backend = OpenAIBackend(
@@ -7106,6 +7127,8 @@ def test_count_generation_uses_available_provider_capability(asynchronous, endpo
         api_key=secret,
         retention_policy="required_false" if endpoint == "strict" else "provider_managed",
     )
+    prepare = Mock(wraps=backend.prepare_context)
+    backend.prepare_context = prepare
     paths = []
     items = [Message(role="user", content=f"Check {secret}")]
     messages = [
@@ -7305,6 +7328,8 @@ def test_count_generation_uses_available_provider_capability(asynchronous, endpo
     )
     expected = None if endpoint in unavailable else 123
     assert counts == [expected, expected]
+    if endpoint == "absent":
+        prepare.assert_called_once()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

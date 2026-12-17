@@ -445,7 +445,7 @@ class Backend(ABC):
             hyperparameters (GenerationHyperparameters | None): Live request controls.
 
         Returns:
-            int | None: Provider input count, or None if unavailable.
+            int | None: Positive provider input count, or None without a usable measurement.
         """
         return None
 
@@ -468,7 +468,7 @@ class Backend(ABC):
             hyperparameters (GenerationHyperparameters | None): Live request controls.
 
         Returns:
-            int | None: Provider input count, or None if unavailable.
+            int | None: Positive provider input count, or None without a usable measurement.
         """
         return None
 

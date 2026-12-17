@@ -646,7 +646,7 @@ class OpenAIBackend(Backend):
             hyperparameters (GenerationHyperparameters | None): Live request controls.
 
         Returns:
-            int | None: Provider input count, or None if unavailable or the format changed.
+            int | None: Positive provider input count, or None without a usable measurement.
         """
         self._discover_capabilities()
         scope = self.token_count_scope(model)
@@ -684,7 +684,7 @@ class OpenAIBackend(Backend):
             except _INVALID_JSON:
                 continue
             count = self._count_result(response, field)
-            if count is not None:
+            if count:
                 return count if self.token_count_scope(model) == scope else None
         return None
 
@@ -707,7 +707,7 @@ class OpenAIBackend(Backend):
             hyperparameters (GenerationHyperparameters | None): Live request controls.
 
         Returns:
-            int | None: Provider input count, or None if unavailable or the format changed.
+            int | None: Positive provider input count, or None without a usable measurement.
         """
         await self._discover_capabilities_async()
         scope = self.token_count_scope(model)
@@ -745,7 +745,7 @@ class OpenAIBackend(Backend):
             except _INVALID_JSON:
                 continue
             count = self._count_result(response, field)
-            if count is not None:
+            if count:
                 return count if self.token_count_scope(model) == scope else None
         return None
 
@@ -759,13 +759,45 @@ class OpenAIBackend(Backend):
     ) -> Iterator[tuple[str, dict, str]]:
         """Try non-inference endpoints that can measure the prepared generation input."""
         base = self.base_url
+        responses_path = "/responses/input_tokens"
+        chat_path = "/chat/completions/input_tokens"
+        render_path = "/responses/render"
+        count_responses = (base is None or self._retention_policy != "required_false") and (
+            self._can_count(model, responses_path)
+        )
+        chat_allowed = self._chat_retention_allowed()
+        count_chat = (
+            chat_allowed
+            and (model in self._chat_only or self._chat_only_media())
+            and self._can_count(model, chat_path)
+        )
+        can_render = base is not None and self._can_count(model, render_path)
+        use_template = (
+            self._endpoint_capabilities.template
+            or self._model_metadata_contracts.get(model) == "props"
+        )
+        token_path = None
+        if base is not None:
+            tokenize = self._native_url("tokenize")
+            if self._can_count(model, tokenize):
+                path = self._native_url("apply-template") if use_template else tokenize
+                if not use_template or self._can_count(model, path):
+                    token_path = path
+        # Skip the full serialization when the deployment has no remaining count route.
+        if not (count_responses or count_chat or can_render or token_path is not None):
+            return
+
         serialized, portable = self._generation_input(items, model)
         chat = portable and self._prefers_chat({"input": serialized}, model)
-        if chat and not self._chat_retention_allowed():
+        if chat and not chat_allowed:
             return
-        controls = self._hyperparameter_request_parameters(model, hyperparameters)
-        for parameter in self._unsupported_hyperparameters.get((model, chat), ()):
-            controls.pop(parameter, None)
+        can_count = count_chat if chat else count_responses
+        can_render = can_render and not chat
+        if not (can_count or can_render or (portable and token_path is not None)):
+            return
+
+        controls = self._generation_controls(model, hyperparameters)
+        self._apply_generation_support(controls, model, chat)
         request = self._prepared_request(
             trace=False,
             model=model,
@@ -774,45 +806,29 @@ class OpenAIBackend(Backend):
             **({"instructions": instructions} if instructions else {}),
             **({"reasoning": controls["reasoning"]} if "reasoning" in controls else {}),
         )
-        if chat:
-            path = "/chat/completions/input_tokens"
-            if self._can_count(model, path) and (
-                self._chat_messages(request, "reasoning_content", media=True) is not None
-            ):
+        if can_count:
+            if not chat:
+                yield responses_path, request, "input_tokens"
+            elif self._chat_messages(request, "reasoning_content", media=True) is not None:
                 counting = self._retention_request({**request, "stream": False})
-                yield path, self._chat_request(counting), "input_tokens"
-        else:
-            path = "/responses/input_tokens"
-            if (base is None or self._retention_policy != "required_false") and self._can_count(
-                model,
-                path,
-            ):
-                yield path, request, "input_tokens"
-            path = "/responses/render"
-            if base is not None and self._can_count(model, path):
-                yield path, {**request, "store": False}, "token_ids"
-        if base is None or not portable:
+                yield chat_path, self._chat_request(counting), "input_tokens"
+        if can_render:
+            yield render_path, {**request, "store": False}, "token_ids"
+        if (
+            not portable
+            or token_path is None
+            or (tokenizer := self._tokenizer_projection(request)) is None
+        ):
             return
-        if tokenizer := self._tokenizer_projection(request):
-            tool_prompt = bool(tools) or any(
-                item["role"] == "tool" or item.get("tool_calls") for item in tokenizer["messages"]
-            )
-            if (
-                self._endpoint_capabilities.template
-                or self._model_metadata_contracts.get(model) == "props"
-            ):
-                path = self._native_url("apply-template")
-                # Responses can normalize tool schemas differently from the Chat renderer.
-                if (
-                    (chat or not tool_prompt)
-                    and self._can_count(model, path)
-                    and self._can_count(model, self._native_url("tokenize"))
-                ):
-                    yield path, self._chat_request({**request, "stream": False}), "prompt"
-            elif self._endpoint_capabilities.tokenizer_tools is not False or not tool_prompt:
-                path = self._native_url("tokenize")
-                if self._can_count(model, path):
-                    yield path, tokenizer, "count"
+        tool_prompt = bool(tools) or any(
+            item["role"] == "tool" or item.get("tool_calls") for item in tokenizer["messages"]
+        )
+        if use_template:
+            # Responses can normalize tool schemas differently from the Chat renderer.
+            if chat or not tool_prompt:
+                yield token_path, self._chat_request({**request, "stream": False}), "prompt"
+        elif self._endpoint_capabilities.tokenizer_tools is not False or not tool_prompt:
+            yield token_path, tokenizer, "count"
 
     def _rendered_tokenization(self, data: object, model: str) -> tuple[str, dict, str] | None:
         """Tokenize a provider-rendered prompt only if it passes the input policy unchanged."""
@@ -1265,7 +1281,7 @@ class OpenAIBackend(Backend):
         telemetry_trace_event(
             "gen_ai.request",
             payload=prepared,
-            payload_sha256=payload_digest(prepared),
+            digest_payload=True,
             model=prepared.get("model"),
             stream=prepared.get("stream"),
         )
@@ -1350,12 +1366,12 @@ class OpenAIBackend(Backend):
                     item[field] = self._model_input_policy.apply(content)
         return prepared
 
-    def _hyperparameter_request_parameters(
+    def _generation_controls(
         self,
         model: str,
         hyperparameters: GenerationHyperparameters | None,
     ) -> dict[str, object]:
-        """Return request hyperparameters supported by the selected model."""
+        """Return generation controls supported by the selected model."""
         unsupported = self._unsupported_hyperparameters.get((model, None), set())
         parameters = {}
         if (
@@ -1455,7 +1471,7 @@ class OpenAIBackend(Backend):
         route = _GenerationRoute(chat=portable and self._prefers_chat(request, model))
         client = self._get_client()
         while True:
-            effective = self._effective_generation_request(request, model, route.chat)
+            effective = self._effective_generation_request(request, model, route)
             try:
                 if route.chat:
                     self._discover_capabilities()
@@ -1495,7 +1511,7 @@ class OpenAIBackend(Backend):
         route = _GenerationRoute(chat=portable and self._prefers_chat(request, model))
         client = self._get_async_client()
         while True:
-            effective = self._effective_generation_request(request, model, route.chat)
+            effective = self._effective_generation_request(request, model, route)
             try:
                 if route.chat:
                     await self._discover_capabilities_async()
@@ -1520,13 +1536,27 @@ class OpenAIBackend(Backend):
                 if not self._recover_generation(error, model, portable, route, effective):
                     raise
 
-    def _effective_generation_request(self, request: dict, model: str, chat: bool) -> dict:
+    def _effective_generation_request(
+        self,
+        request: dict,
+        model: str,
+        route: _GenerationRoute,
+    ) -> dict:
         """Apply retention and omit controls rejected on an earlier attempt."""
         effective = self._retention_request(request)
-        for parameter in self._unsupported_hyperparameters.get((model, chat), ()):
-            effective.pop(parameter, None)
-        effective.update(self._repetition_request(model, chat))
+        self._apply_generation_support(effective, model, route.chat)
+        effective.update(self._repetition_request(model, route.chat))
         return effective
+
+    def _apply_generation_support(
+        self,
+        controls: dict,
+        model: str,
+        chat: bool,
+    ) -> None:
+        """Apply learned generation capabilities before counting or submission."""
+        for parameter in self._unsupported_hyperparameters.get((model, chat), ()):
+            controls.pop(parameter, None)
 
     def _chat_reply(
         self,
@@ -1597,10 +1627,13 @@ class OpenAIBackend(Backend):
             and self._chat_has_schema(model, bool(request["tools"]))
         ):
             return True
+        return bool(self._chat_only_media() & media)
+
+    def _chat_only_media(self) -> frozenset[str]:
+        """Find media that selects Chat regardless of the advertised image contract."""
         capabilities = self._endpoint_capabilities
         # Images have a standard Responses representation even in untyped input lists.
-        extensions = media - {"input_image"}
-        return bool((capabilities.chat.media - capabilities.responses.media) & extensions)
+        return capabilities.chat.media - capabilities.responses.media - {"input_image"}
 
     def _has_responses_only_media(self, media: set[str] | frozenset[str]) -> bool:
         """Check for requested media extensions advertised solely by Responses."""
@@ -1790,7 +1823,7 @@ class OpenAIBackend(Backend):
         request: dict[str, object],
     ) -> str | None:
         """Cache and return one explicitly rejected generation parameter, if any."""
-        if self._hyperparameter_policy != "fallback" or error.status_code not in (400, 422):
+        if error.status_code not in (400, 422):
             return None
         body_message = error.body.get("message") if isinstance(error.body, dict) else None
         message = f"{error} {body_message or ''}".lower()
@@ -1799,7 +1832,9 @@ class OpenAIBackend(Backend):
         candidates = (
             parameter
             for parameter in ("temperature", "reasoning")
-            if parameter in request and parameter in message
+            if self._hyperparameter_policy == "fallback"
+            and parameter in request
+            and parameter in message
         )
         parameter = next(candidates, None)
         if parameter is None:
@@ -2264,7 +2299,7 @@ class OpenAIBackend(Backend):
             "stream": stream,
             "tools": self._serialize_tools(tools),
             **self._output_limit_request(hyperparameters),
-            **self._hyperparameter_request_parameters(model, hyperparameters),
+            **self._generation_controls(model, hyperparameters),
         }
 
     def _structured_retry(
