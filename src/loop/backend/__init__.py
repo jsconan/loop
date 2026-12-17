@@ -5,6 +5,7 @@ __all__ = [
     "BackendAuthenticationError",
     "BackendBadRequestError",
     "BackendCompactionInputLimitError",
+    "BackendCompactionRefusedError",
     "BackendConflictError",
     "BackendConnectionError",
     "BackendError",
@@ -14,11 +15,13 @@ __all__ = [
     "BackendPermissionDeniedError",
     "BackendRateLimitError",
     "BackendRepetitionError",
+    "BackendRequestFormatChangedError",
     "BackendResponseError",
     "BackendServerError",
     "BackendStatusError",
     "BackendTimeoutError",
     "CompactionHeadroom",
+    "CompactionPrompt",
     "GenerationHyperparameters",
     "OpenAIBackend",
     "estimate_context",
@@ -26,11 +29,12 @@ __all__ = [
     "project_portable_context",
 ]
 
-from .backend import Backend, CompactionHeadroom, GenerationHyperparameters
+from .backend import Backend, CompactionHeadroom, CompactionPrompt, GenerationHyperparameters
 from .errors import (
     BackendAuthenticationError,
     BackendBadRequestError,
     BackendCompactionInputLimitError,
+    BackendCompactionRefusedError,
     BackendConflictError,
     BackendConnectionError,
     BackendError,
@@ -40,6 +44,7 @@ from .errors import (
     BackendPermissionDeniedError,
     BackendRateLimitError,
     BackendRepetitionError,
+    BackendRequestFormatChangedError,
     BackendResponseError,
     BackendServerError,
     BackendStatusError,

@@ -725,10 +725,12 @@ class CompactionResult(BaseModel):
     Args:
         items (tuple[CompactionItem, ...]): Portable text or native replacement context.
         usage (Usage): Token usage reported for the compaction operation.
+        replayed (bool): Whether the summary used the active generation prefix as input.
     """
 
     items: tuple[CompactionItem, ...]
     usage: Usage = Field(default_factory=Usage)
+    replayed: bool = False
 
 
 class ToolDefinition(BaseModel):
@@ -836,6 +838,7 @@ class ResponseCompleted(BaseModel):
         model (str | None): Model identifier reported for the response.
         answer (str): Completed answer text.
         reasoning (str): Completed reasoning text.
+        refused (bool): Whether the provider refused or filtered the response.
         structured_output (Any | None): Validated structured answer, when requested.
     """
 
@@ -844,6 +847,7 @@ class ResponseCompleted(BaseModel):
     model: str | None = None
     answer: str = ""
     reasoning: str = ""
+    refused: bool = Field(default=False, exclude_if=lambda value: value is False)
     structured_output: Any | None = Field(default=None, exclude_if=lambda value: value is None)
 
 

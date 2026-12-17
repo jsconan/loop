@@ -77,7 +77,12 @@ from loop import (
     ToolResult,
     Usage,
 )
-from loop.backend import BackendCompactionInputLimitError, estimate_context
+from loop.backend import (
+    BackendCompactionInputLimitError,
+    BackendCompactionRefusedError,
+    CompactionPrompt,
+    estimate_context,
+)
 from loop.models import DeveloperInput, ReasoningConfiguration
 from loop.telemetry import MemoryTelemetryAdapter, ModelInputPolicy, Telemetry, set_telemetry
 from loop.telemetry.policy import thaw
@@ -118,12 +123,13 @@ def compatibility_endpoint(monkeypatch):
 
     def configure(handler, model="fixture", *, document=None, native=None, probes=None, **options):
         """Create a backend whose HTTP requests are confined to the configured endpoint."""
+        api_key = options.pop("api_key", "fixture-registered-key")
 
         def dispatch(request):
             """Keep credentials and content within the configured gateway mount."""
             assert request.url.host == "compatibility.test"
             assert request.url.path.startswith("/loop-gateway/")
-            assert request.headers["authorization"] == "Bearer fixture-registered-key"
+            assert request.headers["authorization"] == f"Bearer {api_key}"
             operation = request.url.path.removeprefix("/loop-gateway/")
             if request.method == "GET":
                 if operation == "openapi.json":
@@ -158,7 +164,7 @@ def compatibility_endpoint(monkeypatch):
         return OpenAIBackend(
             base_url="https://compatibility.test/loop-gateway/v1",
             default_model=model,
-            api_key="fixture-registered-key",
+            api_key=api_key,
             max_retries=0,
             **{"repetition_detection": "off", **options},
         )
@@ -775,6 +781,95 @@ def test_context_capacity_matches_native_metadata_to_the_model(
     ]
     assert seen[0] == ("api/v1/models", {})
     assert seen.count((operation, {"model": model} if operation == "props" else {})) == 1
+
+
+def test_generation_estimate_allows_for_expanded_tool_formatting(compatibility_endpoint):
+    """Use a larger fallback estimate for tool requests on the loaded-instance contract."""
+
+    def handle(request):
+        """Serve the standard catalog record for the configured model."""
+        assert request.url.path.endswith("/v1/models")
+        return catalog_record("fixture", "arbitrary")
+
+    def native(operation, request):
+        """Provide loaded-instance metadata for the matching model."""
+        assert operation == "api/v1/models"
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {
+                        "type": "llm",
+                        "key": "fixture",
+                        "loaded_instances": [
+                            {"id": "fixture", "config": {"context_length": 8192}},
+                        ],
+                    },
+                ],
+            },
+        )
+
+    backend = compatibility_endpoint(handle, native=native)
+    items = [Message(role="user", content="Look up a record.")]
+    tools = (ToolDefinition(name="lookup", description="Look up a record", parameters={}),)
+    raw = estimate_context(items, tools=tools)
+    try:
+        assert backend.get_context_window("fixture") == 8192
+        assert backend.estimate_generation(items, instructions=None, tools=(), model="fixture") == (
+            estimate_context(items)
+        )
+        fixture = backend.estimate_generation(
+            items,
+            instructions=None,
+            tools=tools,
+            model="fixture",
+        )
+        other = backend.estimate_generation(items, instructions=None, tools=tools, model="other")
+        assert fixture > raw
+        assert other == raw
+    finally:
+        backend.close()
+
+
+def test_generation_estimate_uses_redacted_input_without_reporting():
+    """Use the expansion from credential redaction without emitting a submission event."""
+    raw = "api_key=dummy " * 20
+    redacted = "api_key=<redacted:secret> " * 20
+    text = [DeveloperInput(raw), Message(role="user", content=raw), Reasoning(content=raw)]
+    tool_round = [
+        ToolCall(name="lookup", arguments="{}", call_id="call_lookup"),
+        ToolResult(call_id="call_lookup", output="available"),
+    ]
+    expected = [
+        DeveloperInput(redacted),
+        Message(role="user", content=redacted),
+        Reasoning(content=redacted),
+        *tool_round,
+    ]
+    tool = ToolDefinition(name="lookup", description=raw, parameters={"description": raw})
+    expected_tool = tool.model_copy(
+        update={"description": redacted, "parameters": {"description": redacted}},
+    )
+    backend = OpenAIBackend(api_key="dummy")
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
+    set_telemetry(telemetry)
+
+    try:
+        estimate = backend.estimate_generation(
+            [*text, *tool_round],
+            instructions=raw,
+            tools=(tool,),
+            model="fixture",
+        )
+        assert telemetry.close(1)
+    finally:
+        set_telemetry(None)
+
+    assert estimate == estimate_context(expected, instructions=redacted, tools=(expected_tool,))
+    assert all(item.content == raw for item in text)
+    assert tool.description == tool.parameters["description"] == raw
+    assert not adapter.records
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -2383,18 +2478,23 @@ def test_count_portable_summaries_regardless_of_local_size(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_portable_compaction_reuses_a_recent_identical_count(monkeypatch, asynchronous):
-    """Reuse a previous batch count after sizing a different portable summary."""
+    """Reuse a previous batch count for the same history, route, and reasoning setting."""
     backend = OpenAIBackend(base_url="https://gateway.test/v1")
     counter_type = AsyncMock if asynchronous else Mock
-    counter = counter_type(side_effect=[None, 6000, 6100, 6200, 6300, 6400])
+    counter = counter_type(side_effect=[None, 6000, 6100, 6200, 6300, 6400, 6500])
     backend.count_generation = backend.count_generation_async = counter
     now = 100.0
     monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
     history = [Message(role="user", content="saved text " * 4000)]
 
-    def headroom(items, *, model="model"):
+    def headroom(items, *, model="model", effort=None):
         """Check the planned summary against one capacity using the selected API."""
-        options = {"capacity": 8192, "model": model, "prefix": True}
+        options = {
+            "capacity": 8192,
+            "model": model,
+            "prefix": True,
+            "hyperparameters": GenerationHyperparameters(reasoning_effort=effort),
+        }
         if asynchronous:
             return asyncio.run(backend.compaction_headroom_async(items, **options)).tokens
         return backend.compaction_headroom(items, **options).tokens
@@ -2410,7 +2510,10 @@ def test_portable_compaction_reuses_a_recent_identical_count(monkeypatch, asynch
     assert headroom(changed, model="new-model") == 868
     now += 120
     assert headroom(changed, model="new-model") == 768
-    assert counter.call_count == 6
+    assert headroom(changed, model="new-model", effort="low") == 668
+    assert headroom(changed, model="new-model", effort="low") == 668
+    assert headroom(changed, model="new-model") == 768
+    assert counter.call_count == 7
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -2441,6 +2544,52 @@ def test_portable_compaction_discards_a_count_when_the_render_route_changes(
         "/loop-gateway/v1/responses/input_tokens",
         "/loop-gateway/v1/chat/completions/input_tokens",
     ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_portable_compaction_discards_a_count_after_reasoning_is_rejected(
+    compatibility_endpoint,
+    asynchronous,
+):
+    """Count the transcript again when the provider stops rendering its reasoning control."""
+    counts = []
+
+    def handle(request):
+        """Count both renderings, and reject reasoning on the first inference."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local")
+        body = json.loads(request.content)
+        if request.url.path.endswith("/input_tokens"):
+            reasoning = body.get("reasoning")
+            counts.append(reasoning)
+            return httpx.Response(200, json={"input_tokens": 7300 if reasoning is None else 6000})
+        assert request.url.path.endswith("/responses")
+        if "reasoning" in body:
+            return httpx.Response(422, json={"error": {"message": "reasoning is not supported"}})
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    backend = compatibility_endpoint(handle)
+    controls = GenerationHyperparameters(reasoning_effort="none")
+    history = [Message(role="user", content="saved text")]
+    preview = (
+        "compaction_headroom",
+        (history,),
+        {"capacity": 8192, "model": "fixture", "prefix": True, "hyperparameters": controls},
+    )
+    reply = ("get_response", (history,), {"hyperparameters": controls})
+
+    first, _, updated, repeated = run_wire_operations(
+        backend,
+        asynchronous,
+        preview,
+        reply,
+        preview,
+        preview,
+    )
+
+    assert first.tokens == 8192 - 1024 - 6000
+    assert updated.tokens == repeated.tokens == 8192 - 1024 - 7300
+    assert counts == [{"effort": "none"}, None]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -2482,7 +2631,7 @@ def test_generation_count_survives_native_compaction_cooldown_expiry(
         ("count_generation", (history,), {"model": "fixture", "instructions": None, "tools": ()}),
     )
 
-    assert summary.items[0].content.endswith("Saved text.")
+    assert summary.items[0].content == "Conversation checkpoint:\n```\nSaved text.\n```"
     assert backend.native_compaction_support("fixture") is None
     assert tokens == 134
 
@@ -2494,7 +2643,9 @@ def test_generation_count_survives_native_compaction_cooldown_expiry(
         (400, "context_length_exceeded", BackendCompactionInputLimitError),
         (None, "context_length_exceeded", BackendCompactionInputLimitError),
         (400, "invalid_request", BackendBadRequestError),
+        (400, "unsupported_input_item", BackendBadRequestError),
         (401, "context_length_exceeded", BackendAuthenticationError),
+        (401, "prefill_memory_exceeded", BackendAuthenticationError),
     ],
 )
 def test_portable_compaction_only_replans_an_explicit_provider_context_rejection(
@@ -2536,6 +2687,427 @@ def test_portable_compaction_only_replans_an_explicit_provider_context_rejection
             backend.compact([], model="model", native=False, capacity=8192)
 
     sdk.responses.create.assert_called_once()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "context_length_exceeded",
+        "prefill_memory_exceeded",
+        "prefill_memory_aborted",
+        "unsupported_input_item",
+        "unsupported_attachment",
+        "unsupported_developer_role",
+    ],
+)
+def test_replay_compaction_uses_isolated_history_after_provider_input_rejection(asynchronous, code):
+    """Retry isolated history when the selected provider explicitly rejects the replay input."""
+    backend = OpenAIBackend(default_model="model")
+    backend.count_generation = Mock(return_value=100)
+    backend.count_generation_async = AsyncMock(return_value=100)
+    sdk = Mock()
+    request = httpx.Request("POST", "https://example.test/v1/responses")
+    rejected = APIStatusError(
+        "The developer role is not supported in this replay input."
+        if code == "unsupported_developer_role"
+        else "input rejected",
+        response=httpx.Response(400, request=request),
+        body={"code": code},
+    )
+    saved = sdk_response(output=[], output_text="Saved state.", usage=None, model="model")
+    dispatch = sdk.responses.create = (AsyncMock if asynchronous else Mock)(
+        side_effect=(rejected, saved),
+    )
+    history = [Message(role="user", content="Original request")]
+    replay = CompactionPrompt(
+        [DeveloperInput("Use the current checkpoint."), *history]
+        if code == "unsupported_developer_role"
+        else history,
+        "Active instructions",
+    )
+
+    with patch(
+        "loop.backend.openai.AsyncOpenAI" if asynchronous else "loop.backend.openai.OpenAI",
+        return_value=sdk,
+    ):
+        args = {"model": "model", "native": False, "capacity": 8192, "replay": replay}
+        result = (
+            asyncio.run(backend.compact_async(history, **args))
+            if asynchronous
+            else backend.compact(history, **args)
+        )
+
+    assert result.items == (
+        Message(role="assistant", content="Conversation checkpoint:\n```\nSaved state.\n```"),
+    )
+    first, second = [call.kwargs for call in dispatch.call_args_list]
+    assert first["instructions"] == "Active instructions"
+    assert first["input"][-2] == {"role": "user", "content": "Original request"}
+    assert second["instructions"].startswith("Perform context compaction only.")
+    assert len(second["input"]) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("fallback_input", "replay"), [(7100, False), (7100, True), (7500, False)])
+def test_portable_compaction_refits_after_endpoint_fallback(
+    compatibility_endpoint,
+    asynchronous,
+    fallback_input,
+    replay,
+):
+    """Use the alternate renderer's count before sending a bounded summary to it."""
+    counts = []
+    submitted = []
+
+    def handle(request):
+        """Give the two wires different measured sizes for the same summary."""
+        path = request.url.path
+        if path.endswith("/input_tokens"):
+            count = fallback_input if "/chat/" in path else 6000
+            counts.append(count)
+            return httpx.Response(200, json={"input_tokens": count})
+        if path.endswith("/responses"):
+            return httpx.Response(404, text="404 page not found\n")
+        submitted.append(json.loads(request.content))
+        return chat_result("Saved state.")
+
+    backend = compatibility_endpoint(handle, max_output_tokens=8192)
+    options = {"model": "fixture", "native": False, "capacity": 8192}
+    history = [Message(role="user", content="saved text")]
+    if replay:
+        prefix = [Message(role="user", content="Retained opening."), *history]
+        options["replay"] = CompactionPrompt(prefix, "Original instructions")
+    operation = ("compact", (history,), options)
+
+    if fallback_input == 7500:
+        with pytest.raises(BackendCompactionInputLimitError):
+            run_wire_operations(backend, asynchronous, operation)
+        assert submitted == []
+    else:
+        (result,) = run_wire_operations(backend, asynchronous, operation)
+        assert result.items[0].content == "Conversation checkpoint:\n```\nSaved state.\n```"
+        assert not result.replayed
+        assert len(submitted) == 1
+        assert b"Retained opening." not in json.dumps(submitted[0]).encode()
+        assert submitted[0]["max_tokens"] <= 8192 - fallback_input
+    assert counts == [6000, fallback_input]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_portable_compaction_redacts_credentials_before_encoding_the_transcript(
+    compatibility_endpoint,
+    asynchronous,
+):
+    """Redact transcript and retained-request credentials in both count and inference."""
+    secret = 'fixture\\handle-"registered-value"'
+    marker = "<redacted:secret>"
+    history = [
+        Message(
+            role="user",
+            content=secret,
+            context=(
+                ContextReference(
+                    kind="file",
+                    path="handoff.txt",
+                    content=secret,
+                    size_bytes=len(secret),
+                    included_bytes=len(secret),
+                    truncated=False,
+                ),
+            ),
+        ),
+        ToolCall(name="lookup", call_id="call_lookup", arguments=json.dumps({"key": secret})),
+        ToolResult(call_id="call_lookup", output=json.dumps({"result": {"content": secret}})),
+    ]
+    transcripts = []
+
+    def handle(request):
+        """Decode the transcript visible to the provider on both request paths."""
+        path = request.url.path
+        if not path.endswith(("/responses/input_tokens", "/responses")):
+            return httpx.Response(404, json={"detail": "Not Found"})
+        content = json.loads(request.content)["input"][0]["content"]
+        transcript = json.loads(content.split("```json\n", 1)[1].split("\n```", 1)[0])
+        transcripts.append((path, transcript))
+        if path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 240})
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    sdk_output_message("<checkpoint>Handoff recorded.</checkpoint>").model_dump(),
+                ],
+            },
+        )
+
+    backend = compatibility_endpoint(handle, api_key=secret)
+    options = {
+        "capacity": 8192,
+        "model": "fixture",
+        "prefix": True,
+    }
+    summary = {
+        **options,
+        "native": False,
+        "retained_request": f"Look up the archived entry for {secret}.",
+    }
+
+    headroom, checkpoint = run_wire_operations(
+        backend,
+        asynchronous,
+        ("compaction_headroom", (history,), options),
+        ("compact", (history,), summary),
+    )
+
+    assert headroom.measured
+    assert checkpoint.items[0].content == "Conversation checkpoint:\n```\nHandoff recorded.\n```"
+    assert [path for path, _ in transcripts] == [
+        "/loop-gateway/v1/responses/input_tokens",
+        "/loop-gateway/v1/responses/input_tokens",
+        "/loop-gateway/v1/responses",
+    ]
+    assert "retained_request" not in transcripts[0][1]
+    assert transcripts[1][1] == transcripts[2][1]
+    assert transcripts[2][1]["retained_request"] == f"Look up the archived entry for {marker}."
+    for _, transcript in transcripts:
+        first, call, result = [item["data"] for item in transcript["items"]]
+        assert first["content"] == first["context"][0]["content"] == marker
+        assert json.loads(call["arguments"])["key"] == marker
+        assert json.loads(result["output"])["result"]["content"] == marker
+    assert history[0].content == history[0].context[0].content == secret
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("mode", ["prepend", "append", "observed_append", "append_with_tools"])
+def test_unmeasured_compaction_fits_the_redacted_prompt(compatibility_endpoint, asynchronous, mode):
+    """Reserve output for the text and tool schemas actually sent after redaction."""
+    capacity = 8192
+    budgets = []
+    credential_text = "api_key=dummy " * 300
+
+    def handle(request):
+        """Enforce the context limit on the prepared response request without a counting API."""
+        if not request.url.path.endswith("/responses"):
+            return httpx.Response(404, json={"detail": "Not Found"})
+        body = json.loads(request.content)
+        items = [Message.model_validate(item) for item in body["input"]]
+        tools = tuple(ToolDefinition.model_validate(tool) for tool in body["tools"])
+        if tools:
+            assert "api_key=<redacted:secret>" in tools[0].description
+            parameters = tools[0].parameters["properties"]["query"]["anyOf"]
+            assert "api_key=<redacted:secret>" in parameters[0]["default"]
+        elif mode != "append_with_tools":
+            assert any("api_key=<redacted:secret>" in item.content for item in items)
+        budget = estimate_context(items, instructions=body.get("instructions"), tools=tools)
+        budget += body["max_output_tokens"]
+        budgets.append(budget)
+        if budget > capacity:
+            return httpx.Response(400, json={"error": {"code": "context_length_exceeded"}})
+        answer = "<checkpoint>Saved state.</checkpoint>"
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [sdk_output_message(answer).model_dump()],
+            },
+        )
+
+    backend = compatibility_endpoint(handle, api_key="dummy", max_output_tokens=capacity)
+    history = [Message(role="user", content=credential_text)]
+    options = {"model": "fixture", "native": False, "capacity": capacity}
+    if mode == "observed_append":
+        evidence = Message(role="user", content="New evidence.")
+        history.append(evidence)
+        measured_prefix = [
+            Message(role="user", content="api_key=<redacted:secret> " * 300),
+            evidence,
+        ]
+        options["checkpoint_items"] = 1
+        options["replay"] = CompactionPrompt(
+            history,
+            "Active instructions",
+            input_token_estimate=estimate_context(
+                measured_prefix,
+                instructions="Active instructions",
+            ),
+        )
+    elif mode == "append":
+        options["replay"] = CompactionPrompt(history, "Active instructions")
+    elif mode == "append_with_tools":
+        history = [Message(role="user", content="Remember this lookup.")]
+        tool = ToolDefinition(
+            name="lookup",
+            description=credential_text,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"anyOf": [{"type": "string", "default": credential_text}]},
+                },
+            },
+        )
+        options["replay"] = CompactionPrompt(history, "Active instructions", tools=(tool,))
+
+    (result,) = run_wire_operations(backend, asynchronous, ("compact", (history,), options))
+
+    assert result.items[0].content == "Conversation checkpoint:\n```\nSaved state.\n```"
+    assert result.replayed is (mode != "prepend")
+    assert len(budgets) == 1 and budgets[0] <= capacity
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("changed_at", ["discovery", "tokenization", "fallback"])
+def test_compaction_rechecks_the_target_at_the_wire_boundary(
+    compatibility_endpoint,
+    asynchronous,
+    changed_at,
+):
+    """Withhold history when discovery or a transport retry loses the selected target."""
+    probes = []
+    paths = []
+
+    def handle(request):
+        """Record any history submitted after the metadata probe or route rejection."""
+        paths.append(request.url.path)
+        if changed_at == "discovery":
+            return httpx.Response(200, json={"input_tokens": 100})
+        if changed_at == "tokenization":
+            if request.url.path.endswith("/apply-template"):
+                return httpx.Response(200, json={"prompt": "rendered history"})
+            return httpx.Response(404)
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(404, text="404 page not found\n")
+        return chat_result()
+
+    def validate_target():
+        """Withdraw admission at the simulated provider boundary."""
+        if (
+            changed_at == "discovery"
+            and probes
+            or changed_at == "tokenization"
+            and any(path.endswith("/apply-template") for path in paths)
+            or changed_at == "fallback"
+            and paths
+        ):
+            raise RuntimeError("The selected target changed.")
+
+    document = (
+        protocol_document({"/apply-template": {"properties": {"messages": {}}}})
+        if changed_at == "tokenization"
+        else None
+    )
+    backend = compatibility_endpoint(handle, probes=probes, document=document)
+    options = {
+        "model": "fixture",
+        "native": False,
+        "capacity": None if changed_at == "fallback" else 8192,
+        "validate_target": validate_target,
+    }
+
+    with pytest.raises(RuntimeError, match="The selected target changed"):
+        run_wire_operations(
+            backend,
+            asynchronous,
+            ("compact", ([Message(role="user", content="saved text")],), options),
+        )
+
+    if changed_at == "tokenization":
+        assert paths[-1] == "/loop-gateway/apply-template"
+    else:
+        assert paths == ([] if changed_at == "discovery" else ["/loop-gateway/v1/responses"])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("changed_at", ["discovery", "fallback"])
+def test_portable_compaction_rechecks_prefix_eligibility_at_the_wire_boundary(
+    compatibility_endpoint,
+    asynchronous,
+    changed_at,
+):
+    """Use isolated history when discovery or a retry invalidates only the replay prefix."""
+    probes = []
+    submitted = []
+    prefix_only = "Retained turn outside the standalone summary."
+
+    def still_eligible():
+        """Invalidate the prefix after the discovery probe or the first rejected submission."""
+        return not (probes if changed_at == "discovery" else submitted)
+
+    def handle(request):
+        """Record any prefix sent once its eligibility has changed."""
+        allowed = still_eligible()
+        path = request.url.path
+        submitted.append((allowed, request.content))
+        if path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 100})
+        if changed_at == "fallback" and path.endswith("/responses"):
+            return httpx.Response(404, text="404 page not found\n")
+        if path.endswith("/chat/completions"):
+            return chat_result("Saved state.")
+        return httpx.Response(
+            200,
+            json={
+                "object": "response",
+                "status": "completed",
+                "output": [sdk_output_message("Saved state.").model_dump(mode="json")],
+            },
+        )
+
+    backend = compatibility_endpoint(handle, probes=probes)
+    history = [Message(role="user", content="saved text")]
+    replay = CompactionPrompt(
+        [Message(role="user", content=prefix_only), *history],
+        "Active instructions",
+        still_eligible=still_eligible,
+    )
+    options = {
+        "model": "fixture",
+        "native": False,
+        "capacity": 8192 if changed_at == "discovery" else None,
+        "replay": replay,
+    }
+    (result,) = run_wire_operations(backend, asynchronous, ("compact", (history,), options))
+
+    assert result.items[0].content == "Conversation checkpoint:\n```\nSaved state.\n```"
+    assert not result.replayed
+    assert [allowed for allowed, body in submitted if prefix_only.encode() in body] == (
+        [True] if changed_at == "fallback" else []
+    )
+
+
+def test_request_validation_scope_is_isolated_and_restored(compatibility_endpoint):
+    """A blocked operation leaves other work on the same backend eligible to send."""
+    sent = []
+
+    def handle(request):
+        """Record the generation requests that reached the provider."""
+        sent.append(json.loads(request.content)["input"])
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    def validate_target():
+        """Revoke only requests sent inside the chosen scope."""
+        raise RuntimeError("The selected target changed.")
+
+    backend = compatibility_endpoint(handle)
+
+    async def exercise():
+        """Share the client with a task created outside the validation scope."""
+        try:
+            independent = asyncio.create_task(
+                collect_events(backend.get_response_async("parallel")),
+            )
+            with backend.request_validation(validate_target), backend.request_validation(Mock()):
+                with pytest.raises(RuntimeError, match="The selected target changed"):
+                    await collect_events(backend.get_response_async("blocked"))
+                await independent
+            await collect_events(backend.get_response_async("after"))
+        finally:
+            await backend.close_async()
+
+    asyncio.run(exercise())
+
+    assert sent == ["parallel", "after"]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -2593,6 +3165,44 @@ def test_portable_compaction_recognizes_compatible_input_token_validation(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("code", "failure"),
+    [
+        ("context_length_exceeded", BackendCompactionInputLimitError),
+        ("prefill_memory_aborted", BackendCompactionInputLimitError),
+        ("content_filter", BackendCompactionRefusedError),
+        ("server_error", BackendResponseError),
+    ],
+)
+def test_portable_compaction_recognizes_known_error_after_keepalive(
+    compatibility_endpoint,
+    asynchronous,
+    code,
+    failure,
+):
+    """Handle a structured limit or refusal after a successful HTTP status was sent."""
+
+    def handle(request):
+        """Return a JSON error preceded by a keepalive without changing the HTTP status."""
+        assert request.url.path == "/loop-gateway/v1/responses"
+        data = {"type": "error", "error": {"message": "Provider rejected input", "code": code}}
+        return httpx.Response(
+            200,
+            text=" \n" + json.dumps(data),
+            headers={"content-type": "application/json"},
+        )
+
+    backend = compatibility_endpoint(handle)
+    history = [Message(role="user", content="saved text")]
+    with pytest.raises(failure):
+        run_wire_operations(
+            backend,
+            asynchronous,
+            ("compact", (history,), {"model": "fixture", "native": False}),
+        )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
 def test_portable_compaction_only_splits_a_summary_that_exhausts_its_output_budget(
     asynchronous,
@@ -2610,7 +3220,9 @@ def test_portable_compaction_only_splits_a_summary_that_exhausts_its_output_budg
         ),
     )
     failure = (
-        BackendCompactionInputLimitError if reason == "max_output_tokens" else BackendResponseError
+        BackendCompactionInputLimitError
+        if reason == "max_output_tokens"
+        else BackendCompactionRefusedError
     )
 
     with (
@@ -2624,6 +3236,74 @@ def test_portable_compaction_only_splits_a_summary_that_exhausts_its_output_budg
             asyncio.run(backend.compact_async([], model="model", native=False, capacity=8192))
         else:
             backend.compact([], model="model", native=False, capacity=8192)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("wire", ["responses", "chat", "http_filter"])
+@pytest.mark.parametrize("replay", [False, True])
+def test_portable_compaction_stops_on_a_provider_refusal(
+    compatibility_endpoint,
+    asynchronous,
+    wire,
+    replay,
+):
+    """A provider refusal ends compaction even if the remaining text looks like a checkpoint."""
+    paths = []
+    partial = "<checkpoint>Partial state.</checkpoint>"
+
+    def handle(request):
+        """Reject the request or return partial checkpoint text with a refusal."""
+        if request.method == "GET":
+            return catalog_record("fixture", "compatible")
+        paths.append(request.url.path)
+        if wire == "http_filter":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "content_filter",
+                        "message": "The filter blocked the input. Temperature is not supported.",
+                    },
+                },
+            )
+        if wire == "chat":
+            if request.url.path.endswith("/responses"):
+                return httpx.Response(404, text="404 page not found\n")
+            payload = json.loads(chat_result(partial).content)
+            payload["choices"][0]["finish_reason"] = "content_filter"
+            return httpx.Response(200, json=payload)
+        message = sdk_output_message(partial).model_dump(mode="json")
+        message["content"].append({"type": "refusal", "refusal": "Cannot provide a summary."})
+        return httpx.Response(
+            200,
+            json={"object": "response", "status": "completed", "output": [message]},
+        )
+
+    backend = compatibility_endpoint(handle)
+    history = [Message(role="user", content="saved text")]
+    controls = GenerationHyperparameters(temperature=0) if wire == "http_filter" else None
+    options = {
+        "model": "fixture",
+        "native": False,
+        "hyperparameters": controls,
+        "replay": (
+            CompactionPrompt(history, "Active agent instructions", hyperparameters=controls)
+            if replay
+            else None
+        ),
+    }
+
+    with pytest.raises(
+        BackendCompactionRefusedError,
+        match="refused the context summary",
+    ) as captured:
+        run_wire_operations(backend, asynchronous, ("compact", (history,), options))
+
+    assert captured.value.code == "refusal"
+    expected = ["/loop-gateway/v1/responses"]
+    if wire == "chat":
+        expected.append("/loop-gateway/v1/chat/completions")
+    assert paths == expected
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -2811,24 +3491,46 @@ def test_native_async_compaction_falls_back_only_for_unsupported_endpoints():
     compact.assert_awaited_once()
 
 
-def test_native_async_compaction_propagates_operational_api_failures():
-    """Async native compaction translates server failures outside unsupported fallback cases."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("changed_before_native", [False, True])
+def test_native_compaction_rechecks_target_before_dispatch_and_portable_fallback(
+    asynchronous,
+    changed_before_native,
+):
+    """Stop a native request or its portable fallback when the target changes."""
+    backend = OpenAIBackend(default_model="model")
+    backend.count_generation = Mock(return_value=100)
+    backend.count_generation_async = AsyncMock(return_value=100)
     sdk = Mock()
-    error = APIStatusError(
-        "failed",
-        response=httpx.Response(500, request=httpx.Request("POST", "https://example.test")),
-        body=None,
+    missing = APIStatusError(
+        "missing",
+        response=httpx.Response(404, request=httpx.Request("POST", "https://example.test")),
+        body={"code": "route_not_found"},
     )
-    sdk.responses.with_raw_response.compact = AsyncMock(side_effect=error)
+    native = sdk.responses.with_raw_response.compact = (AsyncMock if asynchronous else Mock)(
+        side_effect=missing,
+    )
+    stale = RuntimeError("The compaction target changed.")
+    validate_target = Mock(side_effect=[stale] if changed_before_native else [None, stale])
+    history = [Message(role="user", content="Continue from this history.")]
+    options = {"model": "model", "capacity": 8192, "validate_target": validate_target}
 
     with (
-        patch("loop.backend.openai.AsyncOpenAI", return_value=sdk),
-        pytest.raises(BackendServerError) as raised,
+        patch(
+            "loop.backend.openai.AsyncOpenAI" if asynchronous else "loop.backend.openai.OpenAI",
+            return_value=sdk,
+        ),
+        pytest.raises(RuntimeError, match="The compaction target changed"),
     ):
-        asyncio.run(OpenAIBackend(default_model="model").compact_async([], model="model"))
+        if asynchronous:
+            asyncio.run(backend.compact_async(history, **options))
+        else:
+            backend.compact(history, **options)
 
-    assert raised.value.__cause__ is error
-    assert raised.value.operation == "compact"
+    assert native.call_count == (0 if changed_before_native else 1)
+    backend.count_generation.assert_not_called()
+    backend.count_generation_async.assert_not_awaited()
+    sdk.responses.create.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2837,9 +3539,11 @@ def test_native_async_compaction_propagates_operational_api_failures():
         (404, {"code": "route_not_found"}),
         (404, {"detail": "Not Found"}),
         (400, {"code": "context_length_exceeded"}),
+        (400, {"code": "prefill_memory_exceeded"}),
+        (400, {"code": "prefill_memory_aborted"}),
     ],
 )
-def test_native_compaction_falls_back_for_missing_routes_or_context_overflow(status, route_error):
+def test_native_compaction_falls_back_for_missing_routes_or_input_limits(status, route_error):
     """A missing or over-budget native request can use fitted portable summarization."""
     sdk = Mock()
     sdk.responses.with_raw_response.compact.side_effect = APIStatusError(
@@ -2848,6 +3552,7 @@ def test_native_compaction_falls_back_for_missing_routes_or_context_overflow(sta
         body=route_error,
     )
     fallback = CompactionResult(items=(Message(role="user", content="sum"),))
+    controls = GenerationHyperparameters(temperature=0, reasoning_effort="none")
 
     with (
         patch("loop.backend.openai.OpenAI", return_value=sdk),
@@ -2857,6 +3562,7 @@ def test_native_compaction_falls_back_for_missing_routes_or_context_overflow(sta
             [Message(role="user", content="hello")],
             model="model",
             capacity=32768,
+            hyperparameters=controls,
         )
 
     assert result is fallback
@@ -2865,27 +3571,92 @@ def test_native_compaction_falls_back_for_missing_routes_or_context_overflow(sta
         [Message(role="user", content="hello")],
         model="model",
         capacity=32768,
+        replay=None,
+        hyperparameters=controls,
+        validate_target=None,
+        checkpoint_items=0,
+        retained_request=None,
     )
 
 
-def test_native_compaction_propagates_operational_api_failures():
-    """Native compaction does not hide endpoint failures unrelated to unsupported capability."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("status", "body", "failure"),
+    [
+        (500, None, BackendServerError),
+        (401, {"code": "prefill_memory_exceeded"}, BackendAuthenticationError),
+        (401, {"code": "content_filter"}, BackendAuthenticationError),
+        (400, {"code": "content_filter"}, BackendCompactionRefusedError),
+    ],
+)
+def test_native_compaction_stops_on_non_fallback_errors(asynchronous, status, body, failure):
+    """Stop native compaction on a refusal or operational error without sending history again."""
     sdk = Mock()
+    backend = OpenAIBackend(default_model="model")
     error = APIStatusError(
         "failed",
-        response=httpx.Response(500, request=httpx.Request("POST", "https://example.test")),
-        body=None,
+        response=httpx.Response(status, request=httpx.Request("POST", "https://example.test")),
+        body=body,
     )
-    sdk.responses.with_raw_response.compact.side_effect = error
+    native = (AsyncMock if asynchronous else Mock)(side_effect=error)
+    sdk.responses.with_raw_response.compact = native
 
     with (
-        patch("loop.backend.openai.OpenAI", return_value=sdk),
-        pytest.raises(BackendServerError) as raised,
+        patch(
+            "loop.backend.openai.AsyncOpenAI" if asynchronous else "loop.backend.openai.OpenAI",
+            return_value=sdk,
+        ),
+        pytest.raises(failure) as raised,
     ):
-        OpenAIBackend(default_model="model").compact([], model="model")
+        if asynchronous:
+            asyncio.run(backend.compact_async([], model="model"))
+        else:
+            backend.compact([], model="model")
 
     assert raised.value.__cause__ is error
     assert raised.value.operation == "compact"
+    native.assert_called_once()
+    sdk.responses.create.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_native_compaction_stops_on_a_refusal_after_keepalive(compatibility_endpoint, asynchronous):
+    """Honor a native refusal carried in the response body after HTTP status is committed."""
+    paths = []
+
+    def handle(request):
+        """Return a refusal on the native wire and allow the ordinary generation route."""
+        paths.append(request.url.path)
+        if request.url.path.endswith("/responses/compact"):
+            data = {
+                "type": "error",
+                "error": {"code": "content_filter", "message": "Filtered input"},
+            }
+            return httpx.Response(
+                200,
+                text=" \n" + json.dumps(data),
+                headers={"content-type": "application/json"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "object": "response",
+                "status": "completed",
+                "output": [sdk_output_message("Checkpoint text").model_dump(mode="json")],
+            },
+        )
+
+    backend = compatibility_endpoint(handle)
+    history = [Message(role="user", content="Record the decisions from this discussion.")]
+
+    with pytest.raises(
+        BackendCompactionRefusedError,
+        match="refused the context summary",
+    ) as raised:
+        run_wire_operations(backend, asynchronous, ("compact", (history,), {"model": "fixture"}))
+
+    assert raised.value.operation == "compact"
+    assert paths == ["/loop-gateway/v1/responses/compact"]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -2917,29 +3688,35 @@ def test_portable_summary_output_fits_the_measured_input(asynchronous, configure
         if asynchronous:
             result = asyncio.run(result)
 
-    assert result.items[0].content.endswith("summary")
+    assert result.items[0].content == "Conversation checkpoint:\n```\nsummary\n```"
     assert sdk.responses.create.call_args.kwargs.get("max_output_tokens") == expected
     assert sdk.post.call_args.args == ("/responses/input_tokens",)
 
 
-def test_portable_compaction_context_serializes_as_a_user_checkpoint():
-    """Portable checkpoints cross the OpenAI request boundary as ordinary messages."""
+def test_portable_compaction_context_serializes_as_quoted_assistant_history():
+    """Keep generated evidence and the actual user request distinct on the wire."""
     sdk = Mock()
-    sdk.responses.create.return_value = sdk_response(
-        output=[],
-        output_text="",
-        usage=None,
-        model="model",
+    sdk.responses.create.side_effect = (
+        sdk_response(
+            output=[sdk_output_message("<checkpoint>Saved evidence.</checkpoint>")],
+            output_text="<checkpoint>Saved evidence.</checkpoint>",
+            usage=None,
+            model="model",
+        ),
+        sdk_response(output=[], output_text="", usage=None, model="model"),
     )
+    old_request = Message(role="user", content="Check the release.")
+    current_request = Message(role="user", content="Which release was checked?")
 
     with patch("loop.backend.openai.OpenAI", return_value=sdk):
-        list(
-            OpenAIBackend(default_model="model").get_response(
-                [Message(role="user", content="sum")],
-            ),
-        )
+        backend = OpenAIBackend(default_model="model")
+        checkpoint = backend.compact([old_request], model="model", native=False)
+        list(backend.get_response([*checkpoint.items, current_request]))
 
-    assert sdk.responses.create.call_args.kwargs["input"] == [{"role": "user", "content": "sum"}]
+    assert sdk.responses.create.call_args.kwargs["input"] == [
+        {"role": "assistant", "content": "Conversation checkpoint:\n```\nSaved evidence.\n```"},
+        {"role": "user", "content": "Which release was checked?"},
+    ]
 
 
 def test_openai_rejects_compaction_without_provenance():
@@ -4543,7 +5320,7 @@ def test_async_native_mode_preserves_provider_schema_errors():
 
 
 def test_completed_response_normalizes_items_and_serializes_local_history():
-    """Completed responses and request history cross the boundary as local models."""
+    """Responses preserve refusal metadata while adapting items and replaying local history."""
     reasoning = ResponseReasoningItem.model_validate(
         {
             "id": "reasoning_1",
@@ -4560,7 +5337,7 @@ def test_completed_response_normalizes_items_and_serializes_local_history():
             "status": "completed",
             "content": [
                 {"type": "output_text", "text": "answer", "annotations": []},
-                {"type": "refusal", "refusal": "ignored"},
+                {"type": "refusal", "refusal": "Cannot provide part of the response."},
             ],
         },
     )
@@ -4609,6 +5386,7 @@ def test_completed_response_normalizes_items_and_serializes_local_history():
             model="served-model",
             answer="authoritative answer",
             reasoning="think",
+            refused=True,
         ),
     ]
     assert events[1].call is events[3].items[2]
@@ -7382,7 +8160,16 @@ def test_invalid_native_candidate_uses_portable_path(asynchronous, output):
             else backend.compact(source, model="test-model")
         )
     assert result == fallback
-    parent.assert_called_once_with(source, model="test-model", capacity=None)
+    parent.assert_called_once_with(
+        source,
+        model="test-model",
+        capacity=None,
+        replay=None,
+        hyperparameters=None,
+        validate_target=None,
+        checkpoint_items=0,
+        retained_request=None,
+    )
 
 
 @pytest.mark.parametrize(

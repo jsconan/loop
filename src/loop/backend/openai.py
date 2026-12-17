@@ -9,14 +9,14 @@ from collections.abc import AsyncIterator, Callable, Generator, Iterable, Iterat
 from contextlib import aclosing, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from inspect import isawaitable
 from math import isfinite
 from mimetypes import guess_type
 from time import monotonic
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 from openai import (
@@ -109,13 +109,14 @@ from ..utils import (
     snippet,
     validate_term,
 )
-from .backend import Backend, GenerationHyperparameters
+from .backend import Backend, CompactionPrompt, GenerationHyperparameters
 from .capabilities import EndpointCapabilities, read_capabilities
 from .chat import ChatDecoder, ChatReply
 from .errors import (
     BackendAuthenticationError,
     BackendBadRequestError,
     BackendCompactionInputLimitError,
+    BackendCompactionRefusedError,
     BackendConflictError,
     BackendConnectionError,
     BackendError,
@@ -224,6 +225,7 @@ class OpenAIBackend(Backend):
     _context_windows: dict[str, tuple[float, int | None]]
     _file_input_mode: FileInputMode
     _file_projection: ContextVar[FileInputMode | None]
+    _request_validators: ContextVar[tuple[Callable[[], None], ...]]
     _state_namespace: str | None
     _structured_output_mode: StructuredOutputMode
     _structured_output_max_retries: int
@@ -295,6 +297,7 @@ class OpenAIBackend(Backend):
         self._configured_context_window = context_window
         self._file_input_mode = self.resolve_file_input_mode(file_input_mode)
         self._file_projection = ContextVar("loop_file_projection", default=None)
+        self._request_validators = ContextVar("loop_request_validators", default=())
         namespace = (os.environ.get("OPENAI_ORG_ID"), os.environ.get("OPENAI_PROJECT_ID"))
         self._state_namespace = sha256_digest(json.dumps(namespace)) if any(namespace) else None
         self._context_windows = {}
@@ -384,6 +387,29 @@ class OpenAIBackend(Backend):
         finally:
             self._file_projection.reset(token)
 
+    @contextmanager
+    def request_validation(self, validate: Callable[[], None]) -> Generator[None]:
+        """Recheck admission after discovery and before each adapter submission of history.
+
+        Args:
+            validate (Callable[[], None]): Guard to apply alongside any enclosing request's guards.
+
+        Yields:
+            None: Request scope, isolated from other tasks sharing the backend.
+        """
+        token = self._request_validators.set((*self._request_validators.get(), validate))
+        try:
+            yield
+        finally:
+            self._request_validators.reset(token)
+
+    def _validate_input_submission(self, validate_target: Callable[[], None] | None = None) -> None:
+        """Apply the target check at the transport boundary."""
+        for validator in self._request_validators.get():
+            validator()
+        if validate_target is not None:
+            validate_target()
+
     def instruction_layout(self, model: str) -> InstructionLayout:
         """Select only developer-message placements supported by this route.
 
@@ -463,11 +489,23 @@ class OpenAIBackend(Backend):
         capacity: int,
         model: str,
         prefix: bool,
+        checkpoint_items: int,
     ) -> int | list[Message]:
         """Select native headroom or the countable portable prompt."""
         if self.native_compaction_support(model, prefix=prefix) is True:
             return capacity - estimate_context(self._compaction_input(items))
-        return super()._compaction_preview(items, capacity, model, prefix)
+        return super()._compaction_preview(items, capacity, model, prefix, checkpoint_items)
+
+    def _project_compaction_item(self, item: ModelContextItem) -> dict | None:
+        """Apply model-input policy before encoding the standalone transcript."""
+        projected = super()._project_compaction_item(item)
+        if projected is None:
+            return None
+        if isinstance(item, ToolCall):
+            projected["arguments"] = self._prepared_tool_text(item.arguments)
+        elif isinstance(item, ToolResult):
+            projected["output"] = self._prepared_tool_text(item.output, read_result=True)
+        return cast(dict, self._model_input_policy.apply(projected))
 
     def token_count_scope(self, model: str) -> object:
         """Identify the active generation renderer used to count input tokens.
@@ -486,32 +524,52 @@ class OpenAIBackend(Backend):
             capabilities.template,
             capabilities.tokenizer_tools,
             self._model_metadata_contracts.get(model),
+            tuple(
+                frozenset(
+                    parameter
+                    for parameter in self._unsupported_hyperparameters.get((model, wire), ())
+                    if parameter == "reasoning"
+                )
+                for wire in (None, False, True)
+            ),
         )
 
-    def _count_compaction_prompt(self, prompt: list[Message], model: str) -> int | None:
+    def _count_compaction_prompt(
+        self,
+        prompt: list[ModelContextItem],
+        model: str,
+        hyperparameters: GenerationHyperparameters | None,
+    ) -> int | None:
         """Reuse a recent count for the same portable wire request."""
-        mode, digest, count = self._cached_compaction_count(prompt, model)
+        mode, digest, count = self._cached_compaction_count(prompt, model, hyperparameters)
         if count is None:
-            count = super()._count_compaction_prompt(prompt, model)
+            count = super()._count_compaction_prompt(prompt, model, hyperparameters)
             self._remember_compaction_count(mode, digest, model, count)
         return count
 
-    async def _count_compaction_prompt_async(self, prompt: list[Message], model: str) -> int | None:
+    async def _count_compaction_prompt_async(
+        self,
+        prompt: list[ModelContextItem],
+        model: str,
+        hyperparameters: GenerationHyperparameters | None,
+    ) -> int | None:
         """Reuse a recent count across asynchronous scheduling and compaction."""
-        mode, digest, count = self._cached_compaction_count(prompt, model)
+        mode, digest, count = self._cached_compaction_count(prompt, model, hyperparameters)
         if count is None:
-            count = await super()._count_compaction_prompt_async(prompt, model)
+            count = await super()._count_compaction_prompt_async(prompt, model, hyperparameters)
             self._remember_compaction_count(mode, digest, model, count)
         return count
 
     def _cached_compaction_count(
         self,
-        prompt: list[Message],
+        prompt: list[ModelContextItem],
         model: str,
+        hyperparameters: GenerationHyperparameters | None,
     ) -> tuple[FileInputMode, str, int | None]:
         """Key the portable count to the payload, render contract, and file projection."""
         mode = self._file_projection.get() or self._file_input_mode
-        digest = payload_digest((model, [project_context(item) for item in prompt]))
+        effort = hyperparameters.reasoning_effort if hyperparameters else None
+        digest = payload_digest((model, effort, [project_context(item) for item in prompt]))
         key = self.token_count_scope(model), digest
         now = monotonic()
         for cached_key, count, expires in self._compaction_counts.get(mode, ()):
@@ -627,6 +685,57 @@ class OpenAIBackend(Backend):
         """
         return self._max_output_tokens or super().generation_reserve(capacity)
 
+    def estimate_generation(
+        self,
+        items: Iterable[ModelContextItem],
+        *,
+        instructions: str | None,
+        tools: tuple[ToolDefinition, ...],
+        model: str,
+    ) -> int:
+        """Estimate policy-prepared input and allow room for expanded tool formatting.
+
+        Args:
+            items (Iterable[ModelContextItem]): Context included in generation.
+            instructions (str | None): Separate instructions used to render the input.
+            tools (tuple[ToolDefinition, ...]): Ordered tool definitions in the request.
+            model (str): Model rendering the input.
+
+        Returns:
+            int: Estimated input tokens for the requested rendering.
+        """
+
+        def prepared(item: ModelContextItem) -> ModelContextItem:
+            """Estimate the visible text fields that are filtered during serialization."""
+            if not isinstance(item, (Message, DeveloperInput, Reasoning)):
+                return item
+            fields = {"content": item.content}
+            if isinstance(item, Reasoning):
+                fields["summary"] = item.summary
+            redacted = self._model_input_policy.apply(fields, report=False)
+            if redacted == fields:
+                return item
+            if isinstance(item, DeveloperInput):
+                return replace(item, content=redacted["content"])
+            return item.model_copy(update=redacted)
+
+        prepared_tools = tuple(
+            tool.model_copy(
+                update=self._prepared_tool_fields(tool.description, tool.parameters, report=False),
+            )
+            for tool in tools
+        )
+        estimated = super().estimate_generation(
+            (prepared(item) for item in items),
+            instructions=self._model_input_policy.apply(instructions, report=False),
+            tools=prepared_tools,
+            model=model,
+        )
+        if prepared_tools and self._model_metadata_contracts.get(model) == "api/v1/models":
+            # The base estimate includes the schemas. Reserve extra space for template expansion.
+            estimated += estimate_context((), tools=prepared_tools)
+        return estimated
+
     def count_generation(
         self,
         items: list[ModelContextItem],
@@ -659,6 +768,7 @@ class OpenAIBackend(Backend):
         ):
             try:
                 client = self._get_client()
+                self._validate_input_submission()
                 self._trace_request(body)
                 response = client.post(
                     path,
@@ -671,6 +781,7 @@ class OpenAIBackend(Backend):
                     if tokenization is None:
                         continue
                     path, body, field = tokenization
+                    self._validate_input_submission()
                     self._trace_request(body)
                     response = client.post(
                         path,
@@ -720,6 +831,7 @@ class OpenAIBackend(Backend):
         ):
             try:
                 client = self._get_async_client()
+                self._validate_input_submission()
                 self._trace_request(body)
                 response = await client.post(
                     path,
@@ -732,6 +844,7 @@ class OpenAIBackend(Backend):
                     if tokenization is None:
                         continue
                     path, body, field = tokenization
+                    self._validate_input_submission()
                     self._trace_request(body)
                     response = await client.post(
                         path,
@@ -1170,6 +1283,9 @@ class OpenAIBackend(Backend):
     def _translated_error(cls, error: OpenAIError, operation: str) -> BackendError:
         """Translate an OpenAI SDK failure into the backend error contract."""
         status_code = getattr(error, "status_code", None)
+        code = getattr(error, "code", None)
+        if operation == "compact" and cls._content_filter_rejection(status_code, code):
+            return BackendCompactionRefusedError(provider="openai")
         response = getattr(error, "response", None)
         headers = response.headers if response is not None else {}
         retry_after = cls._retry_after(headers)
@@ -1177,7 +1293,7 @@ class OpenAIBackend(Backend):
             "provider": "openai",
             "operation": operation,
             "status_code": status_code,
-            "code": getattr(error, "code", None),
+            "code": code,
             "request_id": getattr(error, "request_id", None),
             "retry_after": retry_after,
             "details": getattr(error, "body", None),
@@ -1250,8 +1366,10 @@ class OpenAIBackend(Backend):
             prepared["tools"] = [
                 {
                     **definition,
-                    "description": self._model_input_policy.apply(definition["description"]),
-                    "parameters": self._prepared_schema(definition["parameters"]),
+                    **self._prepared_tool_fields(
+                        definition["description"],
+                        definition["parameters"],
+                    ),
                 }
                 for definition in prepared["tools"]
             ]
@@ -1274,6 +1392,19 @@ class OpenAIBackend(Backend):
         if trace:
             self._trace_request(prepared)
         return prepared
+
+    def _prepared_tool_fields(
+        self,
+        description: str,
+        parameters: dict,
+        *,
+        report: bool = True,
+    ) -> dict:
+        """Filter the same tool fields for submission and local estimates."""
+        return {
+            "description": self._model_input_policy.apply(description, report=report),
+            "parameters": self._prepared_schema(parameters, report=report),
+        }
 
     @staticmethod
     def _trace_request(prepared: dict) -> None:
@@ -1319,22 +1450,23 @@ class OpenAIBackend(Backend):
             }
         return result
 
-    def _prepared_schema(self, value: object) -> object:
+    def _prepared_schema(self, value: object, *, report: bool = True) -> object:
         """Filter schema annotations and instance values while retaining structural identifiers."""
         if isinstance(value, dict):
             prepared = {}
             for key, item in value.items():
                 if key in self._schema_annotation_keys:
-                    prepared[key] = self._model_input_policy.apply(item)
+                    prepared[key] = self._model_input_policy.apply(item, report=report)
                 elif key in self._schema_named_subschema_keys:
                     prepared[key] = {
-                        name: self._prepared_schema(schema) for name, schema in item.items()
+                        name: self._prepared_schema(schema, report=report)
+                        for name, schema in item.items()
                     }
                 else:
-                    prepared[key] = self._prepared_schema(item)
+                    prepared[key] = self._prepared_schema(item, report=report)
             return prepared
         if isinstance(value, list):
-            return [self._prepared_schema(item) for item in value]
+            return [self._prepared_schema(item, report=report) for item in value]
         return value
 
     @staticmethod
@@ -1476,6 +1608,7 @@ class OpenAIBackend(Backend):
                 if route.chat:
                     self._discover_capabilities()
                 self._check_chat_retention(route.chat)
+                self._validate_input_submission()
                 prepared = self._prepared_request(chat=route.chat, **effective)
                 if route.chat:
                     return self._chat_reply(
@@ -1516,6 +1649,7 @@ class OpenAIBackend(Backend):
                 if route.chat:
                     await self._discover_capabilities_async()
                 self._check_chat_retention(route.chat)
+                self._validate_input_submission()
                 prepared = self._prepared_request(chat=route.chat, **effective)
                 if route.chat:
                     response = await client.chat.completions.create(**prepared)
@@ -1696,6 +1830,8 @@ class OpenAIBackend(Backend):
         request: dict,
     ) -> bool:
         """Retry only a known route or field rejection before any generation output."""
+        if self._content_filter_rejection(error.status_code, error.code):
+            raise self._translated_error(error, "create_response") from error
         missing = self._missing_endpoint(error)
         if route.chat and missing:
             self._unavailable_chat[model] = monotonic() + _CAPABILITY_CACHE_SECONDS
@@ -1728,6 +1864,18 @@ class OpenAIBackend(Backend):
         return (
             self._unsupported_hyperparameter(error, model, route.chat, request) is not None
             or self._unsupported_extension(error, model, route.chat, request) is not None
+        )
+
+    @staticmethod
+    def _rejects_developer_role(status: int | None, explanation: str) -> bool:
+        """Recognize a schema rejection specific to a developer message."""
+        if status not in (400, 422):
+            return False
+        message = explanation.casefold()
+        return (
+            "role" in message
+            and "developer" in message
+            and any(marker in message for marker in (*_REJECTED_PARAMETER, "input should be"))
         )
 
     def _retry_chat_fields(self, error: APIStatusError, model: str, request: dict) -> bool:
@@ -2268,17 +2416,19 @@ class OpenAIBackend(Backend):
         value: str | Iterable[ModelContextItem],
         model: str,
     ) -> tuple[str | list[OpenAIInputItemParam], bool]:
-        """Prepare replay and identify state that can only travel on Responses."""
+        """Serialize generation input and check whether it can be carried to another wire."""
         if isinstance(value, str):
             return value, True
         items = tuple(value)
-        portable = not any(
-            isinstance(item, (CompactionContextItem, ReasoningConfiguration))
-            or isinstance(item, Reasoning)
-            and item.encrypted_content is not None
-            for item in items
-        )
+        portable = not any(self._requires_responses(item) for item in items)
         return self._serialize_input(items, model), portable
+
+    @staticmethod
+    def _requires_responses(item: ModelContextItem) -> bool:
+        """Identify provider state that cannot be carried to Chat."""
+        return isinstance(item, (CompactionContextItem, ReasoningConfiguration)) or (
+            isinstance(item, Reasoning) and item.encrypted_content is not None
+        )
 
     def _generation_request(
         self,
@@ -2754,6 +2904,11 @@ class OpenAIBackend(Backend):
         capacity: int | None = None,
         native: bool = True,
         prefix: bool = False,
+        replay: CompactionPrompt | None = None,
+        hyperparameters: GenerationHyperparameters | None = None,
+        validate_target: Callable[[], None] | None = None,
+        checkpoint_items: int = 0,
+        retained_request: str | None = None,
     ) -> CompactionResult | None:
         """Compact eligible history using native stateless compaction or a portable summary.
 
@@ -2763,6 +2918,13 @@ class OpenAIBackend(Backend):
             capacity (int | None): Declared or assumed context capacity for portable fallback.
             native (bool): Permit native compaction when available.
             prefix (bool): Whether replay places existing conversation before the replacement.
+            replay (CompactionPrompt | None): Eligible generation prefix for portable fallback.
+            hyperparameters (GenerationHyperparameters | None): Standalone summary controls.
+            validate_target (Callable[[], None] | None): Recheck authorization before sending
+                compaction input to the provider. A raised exception stops the operation.
+            checkpoint_items (int): Count of leading items from the previous checkpoint.
+            retained_request (str | None): Already dispatched user text retained outside
+                the summary.
 
         Returns:
             CompactionResult | None: Replacement context and separate inference usage.
@@ -2770,11 +2932,13 @@ class OpenAIBackend(Backend):
         Raises:
             BackendError: If compaction fails operationally.
             BackendCompactionInputLimitError: If portable input leaves too little output room.
+            BackendCompactionRefusedError: If the provider explicitly declines compaction.
         """
         context = self._compaction_input(input)
         try:
             if native and self.native_compaction_support(model, prefix=prefix) is not False:
                 try:
+                    self._validate_input_submission(validate_target)
                     request = self._compact_request(context, model)
                     raw = self._get_client().responses.with_raw_response.compact(**request)
                     if result := self._native_compaction_result(raw.http_response, model):
@@ -2786,8 +2950,16 @@ class OpenAIBackend(Backend):
             # window owner can retry with the canonical source history for that block.
             if any(isinstance(item, CompactionContextItem) for item in context):
                 return None
-            with self._portable_compaction_limits():
-                return super().compact(context, model=model, capacity=capacity)
+            return super().compact(
+                context,
+                model=model,
+                capacity=capacity,
+                replay=replay,
+                hyperparameters=hyperparameters,
+                validate_target=validate_target,
+                checkpoint_items=checkpoint_items,
+                retained_request=retained_request,
+            )
         except OpenAIError as error:
             raise self._translated_error(error, "compact") from error
 
@@ -2799,6 +2971,11 @@ class OpenAIBackend(Backend):
         capacity: int | None = None,
         native: bool = True,
         prefix: bool = False,
+        replay: CompactionPrompt | None = None,
+        hyperparameters: GenerationHyperparameters | None = None,
+        validate_target: Callable[[], None] | None = None,
+        checkpoint_items: int = 0,
+        retained_request: str | None = None,
     ) -> CompactionResult | None:
         """Compact eligible history through the asynchronous Responses API.
 
@@ -2808,6 +2985,13 @@ class OpenAIBackend(Backend):
             capacity (int | None): Declared or assumed context capacity for portable fallback.
             native (bool): Permit native compaction when available.
             prefix (bool): Whether replay places existing conversation before the replacement.
+            replay (CompactionPrompt | None): Eligible generation prefix for portable fallback.
+            hyperparameters (GenerationHyperparameters | None): Standalone summary controls.
+            validate_target (Callable[[], None] | None): Recheck authorization before sending
+                compaction input to the provider. A raised exception stops the operation.
+            checkpoint_items (int): Count of leading items from the previous checkpoint.
+            retained_request (str | None): Already dispatched user text retained outside
+                the summary.
 
         Returns:
             CompactionResult | None: Replacement context and separate inference usage.
@@ -2815,11 +2999,13 @@ class OpenAIBackend(Backend):
         Raises:
             BackendError: If compaction fails operationally.
             BackendCompactionInputLimitError: If portable input leaves too little output room.
+            BackendCompactionRefusedError: If the provider explicitly declines compaction.
         """
         context = self._compaction_input(input)
         try:
             if native and self.native_compaction_support(model, prefix=prefix) is not False:
                 try:
+                    self._validate_input_submission(validate_target)
                     request = self._compact_request(context, model)
                     raw = await self._get_async_client().responses.with_raw_response.compact(
                         **request,
@@ -2833,34 +3019,73 @@ class OpenAIBackend(Backend):
             # window owner can retry with the canonical source history for that block.
             if any(isinstance(item, CompactionContextItem) for item in context):
                 return None
-            with self._portable_compaction_limits():
-                return await super().compact_async(context, model=model, capacity=capacity)
+            return await super().compact_async(
+                context,
+                model=model,
+                capacity=capacity,
+                replay=replay,
+                hyperparameters=hyperparameters,
+                validate_target=validate_target,
+                checkpoint_items=checkpoint_items,
+                retained_request=retained_request,
+            )
         except OpenAIError as error:
             raise self._translated_error(error, "compact") from error
 
-    @classmethod
     @contextmanager
-    def _portable_compaction_limits(cls) -> Generator[None]:
-        """Let the compactor split input when the provider reports a context or output limit."""
+    def _portable_compaction_limits(self, replayed: bool) -> Generator[None]:
+        """Replan explicit limits and let rejected prefix shapes use the isolated prompt."""
         try:
             yield
-        except BackendStatusError as error:
-            if cls._context_limit_error(error.status_code, error.code, error.details):
+        except (BackendStatusError, BackendResponseError) as error:
+            if self._content_filter_rejection(error.status_code, error.code):
+                raise BackendCompactionRefusedError(provider=error.provider) from error
+            if self._context_limit_error(
+                error.status_code,
+                error.code,
+                error.details,
+            ):
                 raise BackendCompactionInputLimitError(
                     "The provider rejected the portable summary input for exceeding its "
                     "context window.",
                 ) from error
+            if self._prefill_memory_limit(error.status_code, error.code):
+                raise BackendCompactionInputLimitError(
+                    "The provider's prefill memory guard rejected the portable summary input.",
+                ) from error
+            if isinstance(error, BackendResponseError):
+                match error.details:
+                    case {
+                        "terminal_state": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                    }:
+                        raise BackendCompactionInputLimitError(
+                            "The provider exhausted the portable summary output budget.",
+                        ) from error
+                    case {
+                        "terminal_state": "incomplete",
+                        "incomplete_details": {"reason": "content_filter"},
+                    }:
+                        raise BackendCompactionRefusedError(provider=error.provider) from error
+            if replayed and (
+                self._unsupported_compaction_input(error.status_code, error.code)
+                or self._rejects_developer_role(error.status_code, str(error))
+            ):
+                return
             raise
-        except BackendResponseError as error:
-            match error.details:
-                case {
-                    "terminal_state": "incomplete",
-                    "incomplete_details": {"reason": "max_output_tokens"},
-                }:
-                    raise BackendCompactionInputLimitError(
-                        "The provider exhausted the portable summary output budget.",
-                    ) from error
-            raise
+
+    @staticmethod
+    def _content_filter_rejection(status: int | None, code: str | None) -> bool:
+        """Recognize a structured filter rejection at HTTP or response level."""
+        return status in (None, 400) and code == "content_filter"
+
+    @staticmethod
+    def _prefill_memory_limit(status: int | None, code: str | None) -> bool:
+        """Recognize a prefill limit, including one reported after an HTTP keepalive."""
+        return status in (None, 400) and code in {
+            "prefill_memory_exceeded",
+            "prefill_memory_aborted",
+        }
 
     @staticmethod
     def _context_limit_error(status: int | None, code: str | None, details: object) -> bool:
@@ -2932,16 +3157,21 @@ class OpenAIBackend(Backend):
         ):
             self._remember_native_compaction(model, supported=False)
             return True
-        return self._context_limit_error(error.status_code, error.code, error.body) or (
-            error.status_code in (400, 422)
-            and error.code
-            in {
-                "invalid_encrypted_content",
-                "unsupported_input_item",
-                "unsupported_attachment",
-                "unsupported_store",
-            }
+        return (
+            self._context_limit_error(error.status_code, error.code, error.body)
+            or self._prefill_memory_limit(error.status_code, error.code)
+            or self._unsupported_compaction_input(error.status_code, error.code)
+            or (error.status_code in (400, 422) and error.code == "unsupported_store")
         )
+
+    @staticmethod
+    def _unsupported_compaction_input(status: int | None, code: str | None) -> bool:
+        """Recognize an explicit item rejection that an isolated transcript can avoid."""
+        return status in (None, 400, 422) and code in {
+            "invalid_encrypted_content",
+            "unsupported_input_item",
+            "unsupported_attachment",
+        }
 
     def _native_compaction_result(
         self,
@@ -2954,7 +3184,12 @@ class OpenAIBackend(Backend):
         except ValueError:
             return None
         self._trace_provider_value("gen_ai.response", response)
-        if not isinstance(response, dict) or response.get("object") != "response.compaction":
+        if not isinstance(response, dict):
+            return None
+        error = response.get("error")
+        if isinstance(error, dict) and self._content_filter_rejection(None, error.get("code")):
+            raise BackendCompactionRefusedError(provider="openai")
+        if response.get("object") != "response.compaction":
             return None
         output = response.get("output")
         if not isinstance(output, list) or any(not isinstance(item, dict) for item in output):
@@ -2971,6 +3206,7 @@ class OpenAIBackend(Backend):
             mode="native",
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
+            cached_tokens=usage.cached_tokens,
         )
         if not self.can_replay_checkpoint(items, model):
             return None
@@ -3906,6 +4142,7 @@ class OpenAIBackend(Backend):
             model=model if isinstance(model, str) else None,
             answer=answer if isinstance(answer, str) else "",
             reasoning=reasoning,
+            refused=refused,
         )
         if watchdog is not None:
             self._raise_watchdog_stop(watchdog.observe((completed,)))

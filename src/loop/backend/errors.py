@@ -104,6 +104,46 @@ class BackendResponseError(BackendError):
     """Indicate that a backend returned an invalid response."""
 
 
+class BackendCompactionRefusedError(BackendResponseError):
+    """Indicate that a provider explicitly declined a context summary.
+
+    The reported failure excludes the provider's response text.
+
+    Args:
+        provider (str): Backend that received the refusal.
+    """
+
+    def __init__(self, *, provider: str) -> None:
+        super().__init__(
+            "The provider refused the context summary.",
+            provider=provider,
+            operation="compact",
+            code="refusal",
+        )
+
+
+class BackendRequestFormatChangedError(BackendResponseError):
+    """Indicate that a fitted request needs to be sized for a different format.
+
+    Identify the newly selected input format so a retry can detect cycles.
+
+    Args:
+        provider (str): Backend that changed its request format.
+        model (str): Selected model.
+        scope (object): Token count scope required by the new format.
+    """
+
+    scope: tuple[str, object]
+
+    def __init__(self, *, provider: str, model: str, scope: object) -> None:
+        super().__init__(
+            "The backend changed the request format after context sizing.",
+            provider=provider,
+            operation="prepare_generation",
+        )
+        self.scope = (model, scope)
+
+
 class BackendStatusError(BackendError):
     """Indicate that a backend rejected or failed an operation."""
 

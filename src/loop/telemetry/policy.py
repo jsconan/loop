@@ -150,18 +150,19 @@ class ModelInputPolicy:
         self._replacement = replacement
         self._reporter = reporter
 
-    def apply(self, value: object) -> object:
+    def apply(self, value: object, *, report: bool = True) -> object:
         """Return model-visible data with known credentials replaced.
 
         Args:
             value (object): Serialized model request value to inspect recursively.
+            report (bool): Report redactions. Use False for a local budget estimate.
 
         Returns:
             object: Structurally equivalent value safe to submit and trace.
         """
         counts = {}
         prepared = self._apply(value, counts=counts)
-        if counts and self._reporter is not None:
+        if report and counts and self._reporter is not None:
             try:
                 self._reporter(MappingProxyType(counts))
             except Exception:  # noqa: BLE001  # Observability must not block model submission.

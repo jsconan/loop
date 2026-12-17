@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from ..backend import (
     Backend,
     BackendCompactionInputLimitError,
+    BackendCompactionRefusedError,
     CompactionHeadroom,
     GenerationHyperparameters,
     estimate_context,
@@ -443,7 +444,11 @@ class ContextCompaction:
                 return self._unfit()
         except NotImplementedError:
             return self._unsupported()
-        except (CompactionLimitError, BackendCompactionInputLimitError) as error:
+        except (
+            CompactionLimitError,
+            BackendCompactionInputLimitError,
+            BackendCompactionRefusedError,
+        ) as error:
             self._interaction.warning(str(error))
             return False
         if not self._context.check_rebuild(window) or self._context.backend is not attempt.backend:
@@ -509,7 +514,11 @@ class ContextCompaction:
             return self._stale()
         except NotImplementedError:
             return self._unsupported()
-        except (CompactionLimitError, BackendCompactionInputLimitError) as error:
+        except (
+            CompactionLimitError,
+            BackendCompactionInputLimitError,
+            BackendCompactionRefusedError,
+        ) as error:
             self._interaction.warning(str(error))
             return False
         checkpoint = self._checkpoint(attempt, result, fit.tokens)
