@@ -886,18 +886,21 @@ def test_small_summary_can_wait_beyond_the_old_fixed_reserve(tmp_path):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("attachment", [False, True])
 def test_compaction_retires_the_completed_active_round_when_measured_replay_is_too_large(
     tmp_path,
     asynchronous,
+    attachment,
 ):
-    """Reuse a prefix on the first summary attempt when an empty rebuild cannot fit."""
-    user = Message(role="user", content="Use the exact release seal from the report.")
+    """Retire the completed round without resending a pinned request's attachment."""
     call = ToolCall(call_id="release", name="read", arguments="{}")
     result = ToolResult(call_id="release", output="The release seal is QUARTZ-82173.")
-    feature, owner, backend, *_, context = _feature(
-        tmp_path,
-        session=Session(messages=[user]),
+    feature, owner, backend, *_, context = _feature(tmp_path)
+    owner.add_user_message(
+        "Use the exact release seal from the report.",
+        (_quoted_attachment(),) if attachment else (),
     )
+    user = owner.session.messages[0]
     context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
     owner.begin_run()
     admitted = context.prepare(None)
@@ -943,7 +946,11 @@ def test_compaction_retires_the_completed_active_round_when_measured_replay_is_t
     assert tool_call.name == call.name
     assert tool_result.output == result.output
     assert tool_result.call_id == tool_call.call_id
-    assert dispatch.call_args.kwargs["replay"].items[-2:] == [call, result]
+    replay = dispatch.call_args.kwargs["replay"]
+    if attachment:
+        assert replay is None
+    else:
+        assert replay.items[-2:] == [call, result]
     assert owner.session.checkpoint().coverage.tail == (0,)
     assert owner.model_context[-2:] == [summary, user]
     assert owner.session.messages == [user, call, result]

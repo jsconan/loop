@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from copy import deepcopy
@@ -953,13 +954,26 @@ class ContextCompaction:
             or self._context.backend is not attempt.backend
         ):
             return None
+        coverage = attempt.retained.coverage
         replay = self._context.compaction_prompt(
             attempt.window,
-            attempt.retained.coverage.cut,
+            coverage.cut,
             input_budget=attempt.available,
             replay_end=attempt.retained.replay_end,
         )
-        if replay is not None and replay.retained_tail:
+        if replay is None:
+            return None
+        history = self._session_manager.session.messages
+        retained = (*coverage.opening, *coverage.tail[: bisect_left(coverage.tail, coverage.cut)])
+        protected = {
+            id(item)
+            for index in retained
+            if isinstance(item := history[index], Message) and item.context
+        }
+        if protected and any(id(item) in protected for item in replay.items):
+            # Trimming the optional tail cannot remove an attachment inside the summary prefix.
+            return None
+        if replay.retained_tail:
             start = len(replay.items) - replay.retained_tail
             end = retained_replay_end(replay.items, start)
             if end < len(replay.items):
