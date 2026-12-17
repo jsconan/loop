@@ -782,12 +782,19 @@ class ContextCompaction:
                 replay_covers_source = previous is None
                 if previous_coverage is not None:
                     covered = len(previous_middle)
-                    if middle[:covered] == previous_middle and backend.can_replay_checkpoint(
+                    contiguous = middle[:covered] == previous_middle
+                    reusable = contiguous or (previous.empty_summary and not previous.context)
+                    if reusable and backend.can_replay_checkpoint(
                         previous.context,
                         window.model,
                         prefix=prefix,
                     ):
-                        remainder = middle[covered:]
+                        if contiguous:
+                            remainder = middle[covered:]
+                        else:
+                            # An empty checkpoint has no summary text to place in order.
+                            discarded = set(previous_middle)
+                            remainder = tuple(index for index in middle if index not in discarded)
                         if (
                             not remainder
                             or native_support is not False
@@ -797,7 +804,7 @@ class ContextCompaction:
                         ):
                             previous_items = previous.context
                             previous_context_tokens = previous.input_tokens_after
-                            has_covered_history = bool(covered)
+                            has_covered_history = len(remainder) < len(middle)
                             uncovered = remainder
                             replay_covers_source = retained.coverage.cut >= previous_coverage.cut
                 yield _Attempt(

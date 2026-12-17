@@ -523,6 +523,64 @@ def test_portable_batches_only_load_the_uncovered_history(
     assert owner.session.checkpoint().boundary > checkpoint.boundary
 
 
+@pytest.mark.parametrize("mode", ["append", "prepend"])
+def test_dropping_the_opening_preserves_empty_checkpoint_coverage(tmp_path, monkeypatch, mode):
+    """Summarize the newly dropped opening without reloading history already discarded."""
+    messages = _history()
+    messages[2] = Message(
+        role="assistant", content="Archived report", context=(_quoted_attachment(),)
+    )
+    store = MemorySessionStore()
+    feature, owner, backend, *_, context = _feature(
+        tmp_path, session=Session(messages=messages), session_store=store, mode=mode
+    )
+    context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
+    backend.native_compaction_support = Mock(return_value=False)
+    backend.compact.return_value = CompactionResult(items=())
+    assert feature.compact()
+    previous = owner.session.checkpoint()
+    assert previous.empty_summary
+    assert previous.coverage.opening == (0, 1)
+    assert 2 < previous.coverage.cut and 2 not in previous.coverage.tail
+
+    owner.add_messages(
+        (Message(role="assistant", content="Finished"), Message(role="user", content="Follow up")),
+    )
+    owner.begin_run()
+    pending = ToolCall(call_id="pending", name="lookup", arguments="{}")
+    request = context.prepare(None)
+    _settle_generation(
+        context,
+        owner,
+        request,
+        Response(answer="", reasoning="", items=(pending,), usage=Usage(input_tokens=4000)),
+    )
+    missing = Mock(return_value=None)
+    monkeypatch.setattr(store, "load_reference", missing)
+    backend.count_generation = Mock(
+        side_effect=lambda items, **kwargs: 40_000 if messages[0] in items else 1_200
+    )
+    backend.compact.reset_mock()
+    backend.compact.side_effect = lambda items, *, replay, **kwargs: _result().model_copy(
+        update={"replayed": replay is not None}
+    )
+
+    assert feature.compact()
+
+    missing.assert_not_called()
+    checkpoint = owner.session.checkpoint()
+    assert checkpoint.coverage.opening == ()
+    summary = backend.compact.call_args
+    assert summary.args[0][:2] == messages[:2]
+    assert summary.args[0][2:] == owner.messages[previous.coverage.cut : checkpoint.coverage.cut]
+    first_replay = backend.compact.call_args_list[0].kwargs["replay"]
+    if mode == "append":
+        assert first_replay.items == request.input
+    else:
+        assert first_replay is None
+    assert owner.session.recovery_state().pending_calls[0].call == pending
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("mode", ["append", "prepend"])
 def test_empty_portable_checkpoint_keeps_the_pending_tool_round(tmp_path, asynchronous, mode):
