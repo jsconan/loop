@@ -792,14 +792,18 @@ def test_context_capacity_matches_native_metadata_to_the_model(
 
 
 @pytest.mark.parametrize(
-    ("output_limit", "reserve"),
-    [(None, 512), (256, 256), (4000, 512), (8192, 512)],
+    ("capacity", "output_limit", "reserve"),
+    [(4096, None, 512), (4096, 256, 256), (4096, 4000, 512), (4096, 8192, 512), (64, 16, 16)],
 )
-def test_generation_reserve_treats_the_output_limit_as_a_ceiling(output_limit, reserve):
-    """Leave room for input on smaller models even with a large maximum output setting."""
+def test_generation_reserve_respects_the_output_ceiling_and_provider_minimum(
+    capacity,
+    output_limit,
+    reserve,
+):
+    """Budget the provider minimum while leaving room for input on smaller models."""
     backend = OpenAIBackend(max_output_tokens=output_limit)
 
-    assert backend.generation_reserve(4096) == reserve
+    assert backend.generation_reserve(capacity) == reserve
 
 
 def test_generation_estimate_allows_for_expanded_tool_formatting(compatibility_endpoint):
@@ -6843,15 +6847,54 @@ def test_sync_stream_stops_after_the_configured_generation_duration(monkeypatch)
     assert raised.value.details["reason"] == "duration"
 
 
-def test_optional_output_token_limit_is_forwarded_to_the_provider():
-    """Configured output-token limits use the portable Responses API parameter."""
+@pytest.mark.parametrize(("base_url", "limit"), [(None, 16), ("https://gateway.test/v1", 12)])
+def test_optional_output_token_limit_is_forwarded_to_the_provider(base_url, limit):
+    """Configured limits use the Responses field with the selected endpoint's minimum."""
     sdk = Mock()
     sdk.responses.create.return_value = sdk_response(output_text="done", output=[], model="model")
+    backend = OpenAIBackend(base_url=base_url, default_model="model", max_output_tokens=limit)
 
     with patch("loop.backend.openai.OpenAI", return_value=sdk):
-        list(OpenAIBackend(default_model="model", max_output_tokens=12).get_response("hello"))
+        list(backend.get_response("hello"))
 
-    assert sdk.responses.create.call_args.kwargs["max_output_tokens"] == 12
+    assert sdk.responses.create.call_args.kwargs["max_output_tokens"] == limit
+
+
+def test_configured_output_limit_must_reach_the_responses_minimum():
+    """Reject an output configuration that cannot generate on the default endpoint."""
+    with pytest.raises(ValueError, match="requires at least 16 output tokens"):
+        OpenAIBackend(max_output_tokens=15)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("remaining", [15, 20])
+def test_generation_respects_the_responses_output_minimum(asynchronous, remaining):
+    """Send the minimum only when it fits the measured context allowance."""
+    backend = OpenAIBackend(default_model="model", max_output_tokens=16)
+    sdk = Mock()
+    mock = AsyncMock if asynchronous else Mock
+    sdk.responses.create = mock(
+        return_value=sdk_response(output_text="done", output=[], model="model"),
+    )
+    sdk.close = mock()
+    operation = (
+        "get_response",
+        ("hello",),
+        {"hyperparameters": GenerationHyperparameters(output_token_ceiling=remaining)},
+    )
+    symbol = "AsyncOpenAI" if asynchronous else "OpenAI"
+
+    with patch(f"loop.backend.openai.{symbol}", return_value=sdk):
+        if remaining < 16:
+            with pytest.raises(BackendBadRequestError, match="requires at least 16 output tokens"):
+                run_wire_operations(backend, asynchronous, operation)
+        else:
+            run_wire_operations(backend, asynchronous, operation)
+
+    if remaining < 16:
+        sdk.responses.create.assert_not_called()
+    else:
+        assert sdk.responses.create.call_args.kwargs["max_output_tokens"] == 16
 
 
 @pytest.mark.parametrize(

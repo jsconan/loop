@@ -143,6 +143,7 @@ _INVALID_JSON = (json.JSONDecodeError, UnicodeDecodeError, RecursionError)
 _TOKEN_COUNT_OPTIONS = {"timeout": 2.0, "max_retries": 0}
 # Compatible endpoints may reserve control tokens beyond the counted prompt.
 _OUTPUT_FRAMING_TOKENS = 16
+_RESPONSES_MIN_OUTPUT_TOKENS = 16
 _METADATA_MAX_BYTES = 2 * 1024 * 1024
 _ROUTE_ERROR_BYTES = 8192
 _RESPONSES_ROUTE_REJECTION = re.compile(
@@ -709,7 +710,7 @@ class OpenAIBackend(Backend):
         return True
 
     def generation_reserve(self, capacity: int) -> int:
-        """Reduce the adaptive generation reserve for a smaller configured output limit.
+        """Fit the adaptive reserve between the provider minimum and the configured limit.
 
         Args:
             capacity (int): Context capacity of the selected model.
@@ -718,7 +719,12 @@ class OpenAIBackend(Backend):
             int: Capacity reserved for generation.
         """
         reserve = super().generation_reserve(capacity)
-        return min(reserve, self._max_output_tokens or reserve)
+        return max(self._minimum_output_tokens, min(reserve, self._max_output_tokens or reserve))
+
+    @property
+    def _minimum_output_tokens(self) -> int:
+        """Use the documented minimum for the default Responses endpoint."""
+        return _RESPONSES_MIN_OUTPUT_TOKENS if self.base_url is None else 1
 
     def estimate_generation(
         self,
@@ -1173,6 +1179,13 @@ class OpenAIBackend(Backend):
             or self._max_output_tokens <= 0
         ):
             raise ValueError("Maximum output tokens must be a positive integer when configured.")
+        if (
+            self._max_output_tokens is not None
+            and self._max_output_tokens < self._minimum_output_tokens
+        ):
+            raise ValueError(
+                f"This endpoint requires at least {self._minimum_output_tokens} output tokens.",
+            )
         validate_term(
             self._repetition_detection,
             ("off", "client", "server", "both", "auto"),
@@ -1947,12 +1960,20 @@ class OpenAIBackend(Backend):
         hyperparameters: GenerationHyperparameters | None,
     ) -> dict[str, int]:
         """Fit a configured output limit to any request-specific context ceiling."""
+        ceiling = hyperparameters.output_token_ceiling if hyperparameters else None
+        minimum = self._minimum_output_tokens
+        if ceiling is not None and ceiling < minimum:
+            raise BackendBadRequestError(
+                f"The selected endpoint requires at least {minimum} output tokens.",
+                provider="openai",
+                operation="prepare_generation",
+                code="context_length_exceeded",
+            )
         if self._max_output_tokens is None:
             return {}
-        ceiling = hyperparameters.output_token_ceiling if hyperparameters else None
         limit = self._max_output_tokens
         if ceiling is not None:
-            limit = min(limit, max(1, ceiling - _OUTPUT_FRAMING_TOKENS))
+            limit = min(limit, max(minimum, ceiling - _OUTPUT_FRAMING_TOKENS))
         return {"max_output_tokens": limit}
 
     def _repetition_request(self, model: str, chat: bool) -> dict[str, object]:
