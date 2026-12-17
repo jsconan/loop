@@ -3123,12 +3123,11 @@ class OpenAIBackend(Backend):
         return self._serialize_tool_result_item(item)
 
     def _serialize_message_item(self, item: Message) -> OpenAIInputItemParam:
-        """Translate one conversation message and its explicit context."""
+        """Translate explicit references before the message they support."""
         if not item.context:
             return OpenAIMessageParam(role=item.role, content=item.content)
         references = item.context
         content = [
-            OpenAIInputTextParam(type="input_text", text=item.content),
             OpenAIInputTextParam(
                 type="input_text",
                 text=(
@@ -3208,6 +3207,7 @@ class OpenAIBackend(Backend):
                     ),
                 ),
             )
+        content.append(OpenAIInputTextParam(type="input_text", text=item.content))
         return OpenAIMessageParam(role=item.role, content=content)
 
     @staticmethod

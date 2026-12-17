@@ -64,7 +64,7 @@ Use `@docs/guide.md#setup` or an inline Markdown link such as `[Setup](docs/guid
 
 When embedding Loop, `Loop.create_default(..., path_marker="%", skill_marker="~")` enables mentions such as `%README.md` and `~review`, including terminal completion. An injected `MentionManager` provides its own handlers, markers, and completion. With `!` as a mention marker, Markdown images stay literal and `![README.md]` is a bracketed mention.
 
-Requests include a compact reference manifest. Compatible endpoints receive referenced text files as `input_text` parts by default. The SDK's default OpenAI endpoint uses `input_file` parts with MIME-qualified base64 data URLs.
+Requests place a compact reference manifest and any inline snapshots before the user's message text. Compatible endpoints receive referenced text files as `input_text` parts by default. The SDK's default OpenAI endpoint uses `input_file` parts with MIME-qualified base64 data URLs.
 
 ### Sessions
 
