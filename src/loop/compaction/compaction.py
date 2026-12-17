@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from .. import constants
 from ..backend import (
@@ -820,7 +820,7 @@ class ContextCompaction:
                     ),
                     retained_request=self._retained_dispatched_request(
                         session.messages,
-                        retained.coverage.tail,
+                        retained.active_request,
                         dispatched_before,
                     )
                     if dispatched_before
@@ -838,19 +838,23 @@ class ContextCompaction:
     @staticmethod
     def _retained_dispatched_request(
         history: Sequence[ConversationItem],
-        tail: tuple[int, ...],
+        request: range,
         dispatched_before: int,
     ) -> str | None:
-        """Select a small textual request already sent to this model and kept in the tail."""
-        for index in reversed(tail):
-            item = history[index]
-            if isinstance(item, Message) and item.role == "user":
-                if index >= dispatched_before or len(item.content) > _RETAINED_REQUEST_BYTES:
-                    return None
-                if item.content.strip() and len(item.content.encode()) <= _RETAINED_REQUEST_BYTES:
-                    return item.content
+        """Quote a complete retained request only after every part has been dispatched."""
+        if request.stop > dispatched_before:
+            return None
+        separator = "\n\n"
+        remaining = _RETAINED_REQUEST_BYTES + len(separator)
+        parts = []
+        for index in request:
+            content = cast(Message, history[index]).content
+            remaining -= len(separator) + len(content)
+            if remaining < 0:
                 return None
-        return None
+            parts.append(content)
+        text = separator.join(parts)
+        return text if text.strip() and len(text.encode()) <= _RETAINED_REQUEST_BYTES else None
 
     def _summarize(self, attempt: _Attempt, *, allow_replay: bool) -> CompactionResult | None:
         """Summarize the middle and retain an eligible prior compacted range."""

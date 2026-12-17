@@ -1866,6 +1866,51 @@ def test_initial_standalone_summary_can_use_the_dispatched_request(tmp_path):
     assert owner.session.messages.index(call) in tail
 
 
+@pytest.mark.parametrize("mode", ["append", "prepend"])
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        (
+            "Which identifier was approved in the earlier report?",
+            "Which identifier was approved in the earlier report?\n\nKeep the answer brief.",
+        ),
+        ("é" * 510, None),
+    ],
+    ids=["complete-group", "over-budget"],
+)
+def test_compaction_focus_uses_the_whole_dispatched_request_group(
+    tmp_path, mode, question, expected
+):
+    """Quote every part of the bound request or summarize without a lookup scope."""
+    feature, owner, backend, *_, context = _feature(
+        tmp_path,
+        session=Session(messages=_history()[:-1]),
+        mode=mode,
+    )
+    context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
+    backend.native_compaction_support = Mock(return_value=False)
+    owner.add_user_message(question)
+    owner.add_user_message("Keep the answer brief.")
+    user_messages = owner.session.messages[-2:]
+    owner.begin_run()
+    call = ToolCall(call_id="pending", name="lookup", arguments="{}")
+    _settle_generation(
+        context,
+        owner,
+        context.prepare(None),
+        Response(answer="", reasoning="", items=(call,), usage=Usage(input_tokens=4000)),
+    )
+    backend.compact.return_value = _result()
+
+    assert feature.compact()
+
+    summary = backend.compact.call_args
+    assert summary.kwargs["retained_request"] == expected
+    assert (summary.kwargs["replay"] is not None) == (mode == "append")
+    assert all(message not in summary.args[0] for message in user_messages)
+    assert owner.session.model_context()[-3:-1] == user_messages
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("complete", [False, True])
 def test_full_prefix_replay_preserves_the_pending_tool_round(tmp_path, asynchronous, complete):

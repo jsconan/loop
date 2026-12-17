@@ -28,11 +28,13 @@ class RetainedContext:
         coverage (CompactionCoverage): Cut and ordered retained indices.
         replay_end (int | None): Last dispatched history boundary when it contains complete
             tool rounds.
+        active_request (range): Canonical indices of the consecutive user messages kept together.
     """
 
     end: int
     coverage: CompactionCoverage
     replay_end: int | None = None
+    active_request: range = range(0)
 
     @property
     def middle(self) -> tuple[int, ...]:
@@ -110,7 +112,7 @@ class RetainedContext:
 
         if budget is None:
             coverage = CompactionCoverage(cut=cut, opening=(), tail=(*pinned, *range(cut, end)))
-            return (cls(end=end, coverage=coverage, replay_end=replay_end),)
+            return (cls(end, coverage, replay_end, active_request),)
 
         opening = []
         opening_budget = min(_OPENING_TOKENS, max(0, remaining))
@@ -152,6 +154,7 @@ class RetainedContext:
             cls(
                 end=end,
                 replay_end=replay_end,
+                active_request=active_request,
                 coverage=CompactionCoverage(
                     cut=cut,
                     opening=tuple(index for index in opening if index < cut),
