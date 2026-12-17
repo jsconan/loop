@@ -12,6 +12,7 @@ from ..session import CompactionCoverage, Session
 
 _OPENING_TOKENS = 1024
 _RECENT_COMPLETE_TURNS = 4
+_RECENT_CONTEXT_TOKENS = 20_000
 
 
 class CompactionLimitError(ValueError):
@@ -41,12 +42,17 @@ class RetainedContext:
         return tuple(index for index in range(self.coverage.cut) if index not in retained)
 
     @classmethod
-    def candidates(cls, session: Session, budget: int) -> tuple[Self, ...]:
+    def candidates(
+        cls,
+        session: Session,
+        budget: int | None,
+    ) -> tuple[Self, ...]:
         """Plan shorter tails while retaining the current request and unfinished rounds.
 
         Args:
             session (Session): Canonical history and run state to capture.
-            budget (int): Portion of the generation context available for retained items.
+            budget (int | None): Estimated space for retained items. None selects the smallest
+                legal tail for provider measurement.
 
         Returns:
             tuple[Self, ...]: Layouts at the captured frontier, longest tail first.
@@ -71,9 +77,9 @@ class RetainedContext:
         active_start = _active_start(session, users)
         active_request = range(0)
         completed_rounds = []
-        cut = end
+        cut = max(legal)
         pinned = ()
-        remaining = budget
+        remaining = budget or 0
         if active_start is not None:
             user_end = active_start + 1
             while user_end < end and _user_message(messages[user_end]):
@@ -95,6 +101,10 @@ class RetainedContext:
             if cut > active_start:
                 pinned = tuple(active_request)
 
+        if budget is None:
+            coverage = CompactionCoverage(cut=cut, opening=(), tail=(*pinned, *range(cut, end)))
+            return (cls(end=end, coverage=coverage),)
+
         opening = []
         opening_budget = min(_OPENING_TOKENS, max(0, remaining))
         if users:
@@ -112,6 +122,7 @@ class RetainedContext:
 
         recent = [index for index in users if index < cut and index != active_start]
         retained_opening = set(opening)
+        recent_budget = min(remaining, _RECENT_CONTEXT_TOKENS)
         cuts = [cut]
         for start in reversed(recent[-_RECENT_COMPLETE_TURNS:]):
             if start not in legal:
@@ -121,9 +132,9 @@ class RetainedContext:
             turn_cost = sum(
                 cost(index) for index in range(start, cut) if index not in retained_opening
             )
-            if turn_cost > remaining:
+            if turn_cost > recent_budget:
                 break
-            remaining -= turn_cost
+            recent_budget -= turn_cost
             cut = start
             cuts.append(cut)
         layouts = [(cut, pinned) for cut in reversed(cuts)]
@@ -262,7 +273,7 @@ def _active_start(session: Session, users: list[int]) -> int | None:
     return None
 
 
-def _complete_boundaries(messages: list[ConversationItem]) -> set[int]:
+def _complete_boundaries(messages: Iterable[ConversationItem]) -> set[int]:
     """Find boundaries that cannot separate a call occurrence from its result."""
     pending: Counter[str] = Counter()
     boundaries = {0}
@@ -284,20 +295,25 @@ def _retain_active(
     boundaries: set[int],
     request: range,
     completed_rounds: list[int],
-    budget: int,
+    budget: int | None,
 ) -> tuple[int, int]:
-    """Retain an unfinished turn or split it at a completed parallel tool round."""
+    """Keep the active request and its latest evidence within the available context."""
     cut = max(boundary for boundary in boundaries if boundary <= request.start)
+    if budget is None:
+        return (completed_rounds[-1] if completed_rounds else cut), 0
     total = sum(cost(index) for index in range(cut, end))
-    if total <= budget:
-        return cut, budget - total
     pin_cost = sum(cost(index) for index in request)
+    target = min(budget, pin_cost + _RECENT_CONTEXT_TOKENS)
+    # Keep the latest completed round when it fits. With only one round, this keeps the whole turn.
+    latest_round_start = completed_rounds[-2] if len(completed_rounds) > 1 else cut
+    if total <= budget and (total <= target or latest_round_start == cut):
+        return cut, budget - total
     start = request.stop
     tail_cost = total - sum(cost(index) for index in range(cut, start))
     for boundary in completed_rounds:
         tail_cost -= sum(cost(index) for index in range(start, boundary))
         required = pin_cost + tail_cost
-        if required <= budget:
+        if required <= budget and (required <= target or boundary >= latest_round_start):
             return boundary, budget - required
         start = boundary
     raise CompactionLimitError("The active request and its tool round exceed the context limit.")

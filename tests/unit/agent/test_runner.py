@@ -3,7 +3,8 @@
 import asyncio
 import json
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from loop import (
     Decision,
     InstructionsManager,
     Interaction,
+    Loop,
     Message,
     ModelRequestCompletedEvent,
     ModelSelectionError,
@@ -59,7 +61,8 @@ from loop import (
 )
 from loop.agent import Agent, AgentContext, AgentRunner, AgentRunRecoveryRequired, AgentRunResult
 from loop.agent import runner as agent_runner_module
-from loop.configuration import ContextSettings
+from loop.backend import Backend, BackendCompactionRefusedError, BackendRequestFormatChangedError
+from loop.configuration import ApplicationSettings, ContextSettings
 from loop.conversation.interaction import ApprovalInteraction, MailboxInteraction
 from loop.execution import CommandExecutionService
 from loop.execution import jobs as command_jobs
@@ -3778,6 +3781,7 @@ def test_runner_queries_backend_asynchronously(tmp_path, streaming):
     runner = file_runner(tmp_path, backend)
     runner.stream = streaming
     runner.compaction.compact_if_needed_async = AsyncMock(return_value=False)
+    runner.compaction.generation_output_budget.return_value = 2048
     sessions = runner.session_manager
     sessions.context_window = 32768
 
@@ -3801,6 +3805,319 @@ def test_runner_queries_backend_asynchronously(tmp_path, streaming):
     backend.get_response_async.assert_called_once()
     backend.get_response.assert_not_called()
     runner.compaction.compact_if_needed_async.assert_awaited_once()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("occupied", [4096, 9000, None])
+def test_generation_admission_respects_the_context_budget(tmp_path, asynchronous, occupied):
+    """Reject oversized or unmeasurable requests and cap output for fitting requests."""
+    completion = ResponseCompleted(answer="Done.")
+
+    async def events():
+        """Supply the completed answer through the asynchronous response contract."""
+        yield completion
+
+    backend = model_backend(
+        get_context_window=Mock(return_value=8192),
+        get_context_window_async=AsyncMock(return_value=8192),
+        count_generation=Mock(return_value=occupied),
+        count_generation_async=AsyncMock(return_value=occupied),
+        get_response=Mock(return_value=iter((completion,))),
+        get_response_async=Mock(side_effect=lambda **kwargs: events()),
+    )
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    runner = loop.agent_runner
+    owner = runner.session_manager
+    owner.add_user_message("Finish this request.")
+    owner.begin_run()
+    if occupied is None:
+        runner.request_context.occupied_tokens = Mock(return_value=None)
+        runner.request_context.occupied_tokens_async = AsyncMock(return_value=None)
+        request = runner.request_context.prepare(None)
+        owner.commit_model_window(
+            request.session_id,
+            request.previous_window,
+            request.previous_checkpoint,
+            request.window,
+            dispatch=request.dispatch,
+        )
+
+    def query():
+        """Query through the selected public runner entry point."""
+        return asyncio.run(runner.query_async()) if asynchronous else runner.query()
+
+    dispatch = backend.get_response_async if asynchronous else backend.get_response
+    if occupied is None or occupied > 8192:
+        with pytest.raises(ProblemException) as captured:
+            query()
+        assert captured.value.problem.code == "agent.context_limit"
+        assert captured.value.problem.detail == (
+            "The backend could not measure the prepared context for the selected model."
+            if occupied is None
+            else "The prepared context leaves insufficient space within the model's limit."
+        )
+        dispatch.assert_not_called()
+        assert len(loop.session.dispatches) == (1 if occupied is None else 0)
+    else:
+        assert query().answer == "Done."
+        assert dispatch.call_args.kwargs["hyperparameters"].output_token_ceiling == 8192 - occupied
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("fits", [False, True])
+def test_refused_compaction_continues_only_when_generation_fits(tmp_path, asynchronous, fits):
+    """Honor a summary refusal while keeping a fitting user request available."""
+    refusal = BackendCompactionRefusedError(provider="recording")
+    reply = ResponseCompleted(answer="Recorded.")
+
+    async def events():
+        """Deliver a reply to the ordinary generation request."""
+        yield reply
+
+    occupied = 4096 if fits else 7500
+    backend = model_backend(
+        get_context_window=Mock(return_value=8192),
+        get_context_window_async=AsyncMock(return_value=8192),
+        count_generation=Mock(return_value=occupied),
+        count_generation_async=AsyncMock(return_value=occupied),
+        compact=Mock(side_effect=refusal),
+        compact_async=AsyncMock(side_effect=refusal),
+        get_response=Mock(return_value=iter((reply,))),
+        get_response_async=Mock(side_effect=lambda **kwargs: events()),
+    )
+    interaction = MagicMock(spec=Interaction)
+    interaction.response_context.side_effect = nullcontext
+    history = [
+        item
+        for index in range(6)
+        for item in (
+            Message(role="user", content=f"Record the result of review {index}."),
+            Message(role="assistant", content="The result is recorded."),
+        )
+    ]
+    loop = Loop.create_default(
+        backend,
+        interaction=interaction,
+        session=Session(messages=history.copy()),
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+        compaction_reserve_tokens=5000,
+    )
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Confirm you received the handoff.")
+
+    result = asyncio.run(runner.run_async()) if asynchronous else runner.run()
+
+    compact = backend.compact_async if asynchronous else backend.compact
+    dispatch = backend.get_response_async if asynchronous else backend.get_response
+    compact.assert_called_once()
+    interaction.warning.assert_called_once_with("The provider refused the context summary.")
+    interaction.confirm.assert_not_called()
+    assert not loop.session.compactions
+    assert loop.session.messages[: len(history)] == history
+    if fits:
+        assert result.final_response.answer == "Recorded."
+        dispatch.assert_called_once()
+        interaction.report.assert_not_called()
+    else:
+        assert result.final_response is None
+        dispatch.assert_not_called()
+        assert interaction.report.call_args.args[0].code == "agent.context_limit"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("fallback_input", [7100, 7500, None, "unstable"])
+def test_generation_refits_an_admitted_dispatch_after_format_change(
+    tmp_path,
+    asynchronous,
+    fallback_input,
+):
+    """Retry sizing without duplicating admission or sending with an obsolete output allowance."""
+    validators = []
+    counts = []
+    sent = []
+    alternate = False
+    allow_fallback = fallback_input is not None
+    fallback_started = False
+
+    @contextmanager
+    def request_validation(validate):
+        """Apply admission guards at each simulated transport submission."""
+        validators.append(validate)
+        try:
+            yield
+        finally:
+            validators.pop()
+
+    def count(*args, **kwargs):
+        """Measure the format selected for the pending wire request."""
+        counts.append(alternate)
+        return fallback_input if alternate and fallback_input != "unstable" else 6000
+
+    def submit(request):
+        """Reject the original format before checking admission on its replacement."""
+        nonlocal alternate, fallback_started
+        for validate in validators:
+            validate()
+        if allow_fallback and (not fallback_started or fallback_input == "unstable"):
+            fallback_started = True
+            alternate = not alternate
+            for validate in validators:
+                validate()
+        sent.append(request)
+        return ResponseCompleted(
+            items=(Message(role="assistant", content="Done."),),
+            answer="Done.",
+            usage=Usage() if allow_fallback else Usage(total_tokens=1400),
+        )
+
+    def events(**request):
+        """Yield the reply after pre-dispatch checks of the bounded request."""
+        yield submit(request)
+
+    async def events_async(**request):
+        """Yield the reply after async-path pre-dispatch checks."""
+        yield submit(request)
+
+    backend = model_backend(
+        get_context_window=Mock(return_value=8192),
+        get_context_window_async=AsyncMock(return_value=8192),
+        count_generation=count,
+        count_generation_async=AsyncMock(side_effect=count),
+        get_response=events,
+        get_response_async=events_async,
+        request_validation=request_validation,
+        token_count_scope=lambda model: alternate,
+    )
+    backend.validate_token_count_scope = partial(Backend.validate_token_count_scope, backend)
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    runner = loop.agent_runner
+
+    def query():
+        """Run the selected public query path with the same admitted request."""
+        return asyncio.run(runner.query_async()) if asynchronous else runner.query()
+
+    sessions = runner.session_manager
+    if fallback_input is None:
+        sessions.add_user_message("Consider the recorded details. " + "sample " * 1000)
+        sessions.add_response(query())
+        assert sessions.tokens == 1400
+        allow_fallback = True
+        counts.clear()
+        sent.clear()
+
+    sessions.add_user_message("Finish this request.")
+    sessions.begin_run()
+
+    if fallback_input == "unstable":
+        with pytest.raises(BackendRequestFormatChangedError, match="changed the request format"):
+            query()
+        assert counts == [False, True, False]
+        assert sent == []
+    elif fallback_input == 7500:
+        with pytest.raises(ProblemException) as captured:
+            query()
+        assert captured.value.problem.code == "agent.context_limit"
+        assert counts == [False, True]
+        assert sent == []
+    elif fallback_input is None:
+        sessions.add_response(query())
+        sessions.add_user_message("Continue after the unmetered reply.")
+        assert query().answer == "Done."
+        assert counts == [False, True, True]
+        assert sessions.tokens == 1400
+        assert len(sent) == 2
+        for request in sent:
+            estimated = backend.estimate_generation(
+                request["input"],
+                instructions=request["instructions"],
+                tools=request["tools"],
+                model=request["model"],
+            )
+            assert request["hyperparameters"].output_token_ceiling == 8192 - estimated
+    else:
+        assert query().answer == "Done."
+        assert counts == [False, True]
+        assert len(sent) == 1
+        assert sent[0]["hyperparameters"].output_token_ceiling == 8192 - fallback_input
+    assert len(loop.session.dispatches) == (3 if fallback_input is None else 1)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generation_rechecks_disclosure_before_adapter_submission(tmp_path, asynchronous):
+    """A durable dispatch can be retried after disclosure is withdrawn during provider discovery."""
+    validators = []
+    sent = Mock()
+    withdrawn = False
+    completed = ResponseCompleted(answer="Done.")
+    backend = model_backend()
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(show_country=True, country="LU"),
+    )
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Finish this request.")
+
+    @contextmanager
+    def request_validation(validate):
+        """Scope the owner's admission guard to a pending provider submission."""
+        validators.append(validate)
+        try:
+            yield
+        finally:
+            validators.pop()
+
+    def submit(**request):
+        """Apply a disclosure change during discovery, then attempt the wire submission."""
+        nonlocal withdrawn
+        if not withdrawn:
+            assert "country: LU" in request["instructions"]
+            loop.configure_context(ApplicationSettings(context=ContextSettings(mode="off")))
+            withdrawn = True
+        for validate in validators:
+            validate()
+        sent(**request)
+
+    def responses(**request):
+        """Prepare then submit a synchronous response."""
+        submit(**request)
+        yield completed
+
+    async def responses_async(**request):
+        """Prepare then submit an asynchronous response."""
+        submit(**request)
+        yield completed
+
+    backend.request_validation = request_validation
+    backend.get_response.side_effect = responses
+    backend.get_response_async = Mock(side_effect=responses_async)
+
+    def query():
+        """Query through the selected public runner entry point."""
+        return asyncio.run(runner.query_async()) if asynchronous else runner.query()
+
+    with pytest.raises(ProblemException, match="request changed before dispatch"):
+        query()
+    sent.assert_not_called()
+    (admitted,) = loop.session.dispatches
+
+    assert query().answer == "Done."
+    sent.assert_called_once()
+    assert "<environment_context>" not in sent.call_args.kwargs["instructions"]
+    assert loop.session.dispatches == [admitted]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

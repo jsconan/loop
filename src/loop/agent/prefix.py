@@ -2,8 +2,13 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 
-from ..backend import Backend, GenerationHyperparameters, estimate_context
+from ..backend import (
+    Backend,
+    BackendRequestFormatChangedError,
+    GenerationHyperparameters,
+)
 from ..configuration import ApplicationSettings, ContextSettings
 from ..errors import Problem, ProblemException
 from ..instructions import InstructionBudgetExceededError, InstructionsManager, PreparedInstructions
@@ -23,6 +28,7 @@ from ..session import (
     InstructionRevision,
     ModelDispatch,
     ModelWindow,
+    ModelWindowConflictError,
     Session,
     SessionManager,
     WindowSettings,
@@ -50,10 +56,12 @@ class AgentRequest:
         dispatch (ModelDispatch): Exact record of model-only changes at this boundary.
         recorded (bool): Whether an uncertain dispatch already committed this record.
         may_compact (bool): Whether this is a fresh request that can compact the active context.
-        check_headroom (bool): Whether this is the first generation using a rebuilt window.
+        check_headroom (bool): Whether to recheck the first dispatch using a checkpoint.
         input (list[ModelContextItem]): Model-visible items before artifact hydration.
+        usage_offsets (dict[int, int]): Canonical usage and checkpoint boundaries mapped into input.
         instructions (str | None): Separate developer instructions when the layout uses them.
         leading (str | None): Countable instructions outside the transient guidance.
+        separate_guidance (str): Transient guidance appended to the separate instruction field.
         trailing_guidance (tuple[DeveloperInput, ...]): Transient items appended to the input.
         hyperparameters (GenerationHyperparameters): Live generation controls.
         effort (ReasoningEffort | None): Live effort before projection onto a pinned prefix.
@@ -72,8 +80,10 @@ class AgentRequest:
     may_compact: bool
     check_headroom: bool
     input: list[ModelContextItem]
+    usage_offsets: dict[int, int]
     instructions: str | None
     leading: str | None
+    separate_guidance: str
     trailing_guidance: tuple[DeveloperInput, ...]
     hyperparameters: GenerationHyperparameters
     effort: ReasoningEffort | None
@@ -94,6 +104,27 @@ class _WindowTarget:
     checkpoint: Compaction | None
     provider_state_start: int
     settings: WindowSettings
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchSample:
+    """Keep transient rendering state for the latest admitted generation."""
+
+    dispatch_id: str
+    disclosure: ContextSettings | None
+    environment: str | None
+    separate_guidance: str
+    trailing_guidance: tuple[DeveloperInput, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchRendering:
+    """Identify the rendering used by the completed generation."""
+
+    window_id: str
+    dispatch_id: str
+    backend: Backend
+    scope: object
 
 
 class AgentContext:
@@ -117,7 +148,9 @@ class AgentContext:
     _working_directory: PathReference
     _saved: WindowSettings
     _disclosure: ContextSettings
-    _environment_sample: tuple[str, str | None] | None
+    _dispatch_sample: _DispatchSample | None
+    _settled_rendering: _DispatchRendering | None
+    _invalidated_usage: tuple[str, int | None] | None
 
     def __init__(
         self,
@@ -144,7 +177,9 @@ class AgentContext:
             },
         )
         self._disclosure = settings
-        self._environment_sample = None
+        self._dispatch_sample = None
+        self._settled_rendering = None
+        self._invalidated_usage = None
 
     def replace_agent(self, agent: Agent) -> None:
         """Capture the agent definition for the next eligible window.
@@ -184,9 +219,13 @@ class AgentContext:
             file_input_mode=settings.backend.file_input_mode,
             **{name: getattr(settings.tools, name) for name in COMMAND_TIMING_FIELDS},
         )
-        if self._disclosure != settings.context:
-            self._disclosure = settings.context
-            self._environment_sample = None
+        if self._disclosure != settings.context and self._dispatch_sample is not None:
+            self._dispatch_sample = replace(
+                self._dispatch_sample,
+                disclosure=None,
+                environment=None,
+            )
+        self._disclosure = settings.context
         self.apply_window(window)
 
     def pending(self, path: str) -> str | None:
@@ -339,6 +378,7 @@ class AgentContext:
         session = self._sessions.session
         previous_window = session.window
         active_checkpoint = session.checkpoint()
+        checkpoint = target.checkpoint
         window = target.current or self._new_window(target, snapshot)
         records = session.model_dispatches(window)
         stored = self._unsettled(session, records)
@@ -380,16 +420,27 @@ class AgentContext:
             revision.snapshot
             if revision is not None
             else self._effective_snapshot(window, records),
-            rebuilt=bool(target.checkpoint and target.checkpoint.coverage),
+            rebuilt=bool(checkpoint and checkpoint.coverage),
         )
-        instructions, trailing = _place_request_guidance(
+        separate, trailing = _place_request_guidance(
             window.layout,
             leading,
             snapshot.suffix,
             environment,
         )
-        context = session.model_context(window=window, dispatch=None if recorded else dispatch)
+        context, usage_offsets = session.generation_context(window, None if recorded else dispatch)
+        first_dispatch = not records or (
+            stored is not None and stored.position == records[0].position
+        )
         context.extend(trailing)
+        check_headroom = (
+            first_dispatch
+            and checkpoint is not None
+            and (
+                (target.current is not None and checkpoint.coverage is not None)
+                or any(isinstance(item, CompactionContextItem) for item in checkpoint.context)
+            )
+        )
         return AgentRequest(
             session_id=session.id,
             previous_window=previous_window.id if previous_window is not None else None,
@@ -398,15 +449,12 @@ class AgentContext:
             dispatch=dispatch,
             recorded=recorded,
             may_compact=stored is None,
-            check_headroom=bool(
-                target.current is not None
-                and target.checkpoint
-                and target.checkpoint.coverage
-                and (not records or stored is not None and stored.position == records[0].position),
-            ),
+            check_headroom=check_headroom,
             input=context,
-            instructions=instructions,
+            usage_offsets=usage_offsets,
+            instructions=((leading or "") + separate) or None,
             leading=leading,
+            separate_guidance=separate,
             trailing_guidance=trailing,
             hyperparameters=hyperparameters,
             effort=effort,
@@ -492,13 +540,117 @@ class AgentContext:
             ),
         )
 
-    def remember_environment(self, request: AgentRequest) -> None:
-        """Keep the environment sample for retries of this logical request.
+    def verify_submission(self, request: AgentRequest, scope: object, *, sized: bool) -> object:
+        """Check admission and identify the format about to be submitted.
+
+        Args:
+            request (AgentRequest): Durably admitted request.
+            scope (object): Input format used during sizing.
+            sized (bool): Whether the request has a checked input budget.
+
+        Returns:
+            object: The input format at submission after any transport discovery.
+
+        Raises:
+            ProblemException: The request policy changed before submission.
+            BackendRequestFormatChangedError: The active format requires a new budget.
+        """
+        self.verify(request, persisted=True)
+        if not sized:
+            return request.backend.token_count_scope(request.window.model)
+        try:
+            request.backend.validate_token_count_scope(request.window.model, scope)
+        except BackendRequestFormatChangedError:
+            self._invalidated_usage = (request.window.id, self._sessions.session.usage_boundary)
+            raise
+        return scope
+
+    def _usage_still_applies(self, window: ModelWindow) -> bool:
+        """Invalidate observed usage on a format change until fresh usage arrives."""
+        observation = (window.id, self._sessions.session.usage_boundary)
+        rendering = self._settled_rendering
+        if (
+            rendering is not None
+            and rendering.window_id == window.id
+            and (
+                rendering.backend is not self.backend
+                or rendering.scope != self.backend.token_count_scope(window.model)
+            )
+        ):
+            self._invalidated_usage = observation
+        return self._invalidated_usage != observation
+
+    def remember_dispatch(self, request: AgentRequest) -> None:
+        """Keep the admitted request's transient rendering state.
 
         Args:
             request (AgentRequest): Durably admitted request.
         """
-        self._environment_sample = (request.dispatch.id, request.environment_sample)
+        self._dispatch_sample = _DispatchSample(
+            dispatch_id=request.dispatch.id,
+            disclosure=request.disclosure,
+            environment=request.environment_sample,
+            separate_guidance=request.separate_guidance,
+            trailing_guidance=request.trailing_guidance,
+        )
+
+    def remember_rendering(
+        self,
+        request: AgentRequest,
+        scope: object,
+    ) -> None:
+        """Associate the completed reply with the submitted request format.
+
+        Args:
+            request (AgentRequest): Generation whose provider reply just completed.
+            scope (object): Input format observed before the successful submission.
+        """
+        self._settled_rendering = _DispatchRendering(
+            request.window.id,
+            request.dispatch.id,
+            request.backend,
+            scope,
+        )
+
+    def _settled_sample(
+        self,
+        window: ModelWindow,
+        records: Sequence[ModelDispatch],
+    ) -> _DispatchSample | None:
+        """Find the latest settled request that used the active renderer."""
+        sample = self._dispatch_sample
+        if (
+            records
+            and sample is not None
+            and sample.dispatch_id == records[-1].id
+            and sample.dispatch_id != self._sessions.session.pending_dispatch
+            and self._settled_rendering
+            == _DispatchRendering(
+                window.id,
+                sample.dispatch_id,
+                self.backend,
+                self.backend.token_count_scope(window.model),
+            )
+        ):
+            return sample
+        return None
+
+    def verify_compaction_target(self, window: ModelWindow, backend: Backend) -> None:
+        """Revalidate the selected destination before sending compaction history.
+
+        Args:
+            window (ModelWindow): Captured rebuild candidate.
+            backend (Backend): Client selected when the candidate was captured.
+
+        Raises:
+            ModelWindowConflictError: If the selected model or client changed.
+            ProblemException: If the route is no longer authorized for this session.
+        """
+        if self.backend is not backend or (window.route, window.model) != (
+            backend.route,
+            self._target_model(),
+        ):
+            raise ModelWindowConflictError("The captured compaction route changed.")
 
     def compaction_capacity(self, window: ModelWindow | None) -> int | None:
         """Return the admitted or newly selected model's context capacity.
@@ -546,13 +698,19 @@ class AgentContext:
             request=request,
         )
         leading = window.leading_instructions(rebuilt=True)
-        instructions, trailing = _place_request_guidance(
+        separate, trailing = _place_request_guidance(
             window.layout,
             leading,
             snapshot.suffix,
             environment,
         )
-        return _guidance_tokens(leading, instructions, trailing)
+        return _guidance_tokens(
+            self.backend,
+            window.model,
+            leading=leading,
+            separate=separate,
+            trailing=trailing,
+        )
 
     def occupied_tokens(self, request: AgentRequest, items: list[ModelContextItem]) -> int | None:
         """Use the provider count or the latest applicable generation usage.
@@ -567,8 +725,12 @@ class AgentContext:
         Raises:
             ProblemException: The request changed before counting or dispatch.
         """
-        self.verify(request)
-        with request.backend.file_projection(request.window.settings.file_input_mode):
+        validate = partial(self.verify, request)
+        validate()
+        with (
+            request.backend.file_projection(request.window.settings.file_input_mode),
+            request.backend.request_validation(validate),
+        ):
             count = request.backend.count_generation(
                 items[: len(items) - len(request.trailing_guidance)],
                 instructions=request.leading,
@@ -576,8 +738,8 @@ class AgentContext:
                 model=request.window.model,
                 hyperparameters=request.hyperparameters,
             )
-        self.verify(request)
-        return self._occupied_tokens(request, items, count)
+            validate()
+            return self._occupied_tokens(request, items, count)
 
     async def occupied_tokens_async(
         self,
@@ -596,8 +758,12 @@ class AgentContext:
         Raises:
             ProblemException: The request changed before counting or dispatch.
         """
-        self.verify(request)
-        with request.backend.file_projection(request.window.settings.file_input_mode):
+        validate = partial(self.verify, request)
+        validate()
+        with (
+            request.backend.file_projection(request.window.settings.file_input_mode),
+            request.backend.request_validation(validate),
+        ):
             count = await request.backend.count_generation_async(
                 items[: len(items) - len(request.trailing_guidance)],
                 instructions=request.leading,
@@ -605,8 +771,8 @@ class AgentContext:
                 model=request.window.model,
                 hyperparameters=request.hyperparameters,
             )
-        self.verify(request)
-        return self._occupied_tokens(request, items, count)
+            validate()
+            return self._occupied_tokens(request, items, count)
 
     def _occupied_tokens(
         self,
@@ -615,17 +781,26 @@ class AgentContext:
         count: int | None,
     ) -> int | None:
         """Reuse observed usage only where the measured replay still applies."""
-        if count is not None:
-            return count + _guidance_tokens(
-                request.leading,
-                request.instructions,
-                request.trailing_guidance,
-            )
+        guidance = _guidance_tokens(
+            request.backend,
+            request.window.model,
+            leading=request.leading,
+            separate=request.separate_guidance,
+            trailing=request.trailing_guidance,
+        )
         window = request.window
-        if request.check_headroom:
+        usage_applies = self._usage_still_applies(window)
+        if count is not None:
+            return count + guidance
+        if request.check_headroom or not usage_applies or len(items) != len(request.input):
             if any(isinstance(item, CompactionContextItem) for item in items):
                 return None
-            return estimate_context(items, instructions=request.instructions, tools=window.tools)
+            return request.backend.estimate_generation(
+                items,
+                instructions=request.instructions,
+                tools=window.tools,
+                model=window.model,
+            )
         session = self._sessions.session
         same_window = (
             request.previous_window in (None, window.id)
@@ -635,25 +810,67 @@ class AgentContext:
         inline = window.layout != "leading"
         rewritten = not inline and dispatch.revision is not None
         observed = max(0, session.tokens) if same_window else 0
+        boundary = session.usage_boundary
+        checkpoint = session.checkpoint(window)
+        if checkpoint is not None:
+            if boundary is not None and boundary < checkpoint.boundary:
+                observed = 0
+            if (
+                not observed
+                and same_window
+                and request.previous_window is not None
+                and checkpoint.coverage is not None
+                and checkpoint.input_tokens_after
+                and session.checkpoint_window_id(checkpoint) == window.id
+            ):
+                observed = checkpoint.input_tokens_after
+                boundary = checkpoint.boundary
         if (
-            same_window
+            observed
             and request.previous_window is not None
-            and session.usage_boundary is not None
+            and boundary is not None
+            and (offset := request.usage_offsets.get(boundary)) is not None
         ):
-            additions: list[ModelContextItem] = list(
-                session.messages[session.usage_boundary : dispatch.position],
-            )
-            additions.extend(dispatch.model_items(inline=inline))
-            observed += estimate_context(additions)
+            records = session.model_dispatches(window)
+            updates = [record for record in records if record.position >= boundary]
+            if not request.recorded:
+                updates.append(dispatch)
+            rewritten = not inline and any(record.revision is not None for record in updates)
+            # Use the prepared tail so redaction and attachment deduplication affect the estimate.
+            additions = items[offset : len(items) - len(request.trailing_guidance)]
+            for record in updates:
+                if record.reasoning_after_checkpoint and record.reasoning is not None:
+                    additions.append(record.reasoning)
             if not rewritten:
-                return observed
-        visible = [item for item in items if not isinstance(item, CompactionContextItem)]
-        projected = estimate_context(
-            visible,
+                same_rendering = request.backend.preserves_prefix_rendering(additions, window.model)
+                if (
+                    guidance
+                    and same_rendering
+                    and (sample := self._settled_sample(window, records)) is not None
+                    and records[-1].position < boundary
+                    and sample.separate_guidance == request.separate_guidance
+                    and sample.trailing_guidance == request.trailing_guidance
+                ):
+                    guidance = 0
+                added = request.backend.estimate_generation(
+                    additions,
+                    instructions=None,
+                    tools=(),
+                    model=window.model,
+                )
+                observed += added + guidance
+                if same_rendering:
+                    return observed
+                # The format can change. Also estimate the full replay before fitting it.
+        if any(isinstance(item, CompactionContextItem) for item in items):
+            return None
+        projected = request.backend.estimate_generation(
+            items,
             instructions=request.instructions,
             tools=window.tools,
+            model=window.model,
         )
-        if rewritten and len(visible) == len(items):
+        if rewritten:
             return projected
         return max(observed, projected)
 
@@ -734,6 +951,7 @@ class AgentContext:
     def _new_window(self, target: _WindowTarget, snapshot: PreparedInstructions) -> ModelWindow:
         """Capture baseline, tools, and the initial effort at a rebuild."""
         previous = self._sessions.session.window
+        checkpoint_id = target.checkpoint.id if target.checkpoint is not None else None
         initial_effort = (
             previous.initial_reasoning_effort
             if previous is not None
@@ -749,7 +967,7 @@ class AgentContext:
             baseline=replace(snapshot, suffix=None),
             tools=self._tools(target.settings),
             initial_reasoning_effort=initial_effort,
-            checkpoint_id=target.checkpoint.id if target.checkpoint is not None else None,
+            checkpoint_id=checkpoint_id,
             provider_state_start=target.provider_state_start,
             follows_default=not self._selection.selected,
         )
@@ -828,15 +1046,19 @@ class AgentContext:
                 "Prepared instructions exceed the configured instruction limit when including "
                 "tool instructions.",
             )
-        cached = self._environment_sample
+        cached = self._dispatch_sample
         if (
             request is not None
             and request.window.layout == window.layout
             and request.disclosure == disclosure
         ):
             sample = request.environment_sample
-        elif cached is not None and cached[0] == dispatch_id:
-            sample = cached[1]
+        elif (
+            cached is not None
+            and cached.dispatch_id == dispatch_id
+            and cached.disclosure == disclosure
+        ):
+            sample = cached.environment
         else:
             sample = render_environment(
                 disclosure,
@@ -856,23 +1078,36 @@ def _place_request_guidance(
     leading: str | None,
     suffix: str | None,
     environment: str | None,
-) -> tuple[str | None, tuple[DeveloperInput, ...]]:
+) -> tuple[str, tuple[DeveloperInput, ...]]:
     """Place transient guidance in the separate field or at the end of the input."""
     trailing = ()
     if layout == "inline" and suffix:
         trailing = (DeveloperInput(suffix),)
         suffix = None
-    sections = (leading, suffix, environment)
-    return "\n\n".join(section for section in sections if section) or None, trailing
+    separate = "\n\n".join(section for section in (suffix, environment) if section)
+    if leading and separate:
+        separate = f"\n\n{separate}"
+    return separate, trailing
 
 
 def _guidance_tokens(
+    backend: Backend,
+    model: str,
+    *,
     leading: str | None,
-    instructions: str | None,
+    separate: str,
     trailing: tuple[DeveloperInput, ...],
 ) -> int:
-    """Budget transient fields locally because they are sent only with generation."""
-    return estimate_context(trailing, instructions=instructions) - estimate_context(
-        (),
-        instructions=leading,
+    """Budget transient guidance with the backend estimator and no prefix scan."""
+    if not trailing and not separate:
+        return 0
+    estimated = backend.estimate_generation(
+        trailing,
+        instructions=separate or None,
+        tools=(),
+        model=model,
     )
+    if leading and separate:
+        # Include the field framing to round the appended part up independently of the prefix.
+        return estimated
+    return estimated - backend.estimate_generation((), instructions=None, tools=(), model=model)

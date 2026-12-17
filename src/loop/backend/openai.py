@@ -534,6 +534,40 @@ class OpenAIBackend(Backend):
             ),
         )
 
+    def preserves_prefix_rendering(
+        self,
+        changes: Iterable[ModelContextItem],
+        model: str,
+    ) -> bool:
+        """Check whether trailing items keep the prefix on the same generation API.
+
+        Args:
+            changes (Iterable[ModelContextItem]): Items between the two input boundaries.
+                File references may be unhydrated.
+            model (str): Model rendering the input.
+
+        Returns:
+            bool: Whether the changed items preserve the shared prefix's rendering.
+        """
+        if model in self._chat_only:
+            return not any(self._requires_responses(item) for item in changes)
+        capabilities = self._endpoint_capabilities
+        different_media = capabilities.chat.media ^ capabilities.responses.media
+        if not different_media - {"input_image"}:
+            return super().preserves_prefix_rendering(changes, model)
+        mode = self._file_projection.get() or self._file_input_mode
+        return not any(
+            self._requires_responses(item)
+            or isinstance(item, Message)
+            and any(
+                reference.kind == "file"
+                and reference.included_bytes
+                and (mode == "native" or not (reference.media_type or "").startswith("text/"))
+                for reference in item.context
+            )
+            for item in changes
+        )
+
     def _count_compaction_prompt(
         self,
         prompt: list[ModelContextItem],
@@ -675,7 +709,7 @@ class OpenAIBackend(Backend):
         return True
 
     def generation_reserve(self, capacity: int) -> int:
-        """Use the configured output budget when estimating rebuilt request headroom.
+        """Reduce the adaptive generation reserve for a smaller configured output limit.
 
         Args:
             capacity (int): Context capacity of the selected model.
@@ -683,7 +717,8 @@ class OpenAIBackend(Backend):
         Returns:
             int: Capacity reserved for generation.
         """
-        return self._max_output_tokens or super().generation_reserve(capacity)
+        reserve = super().generation_reserve(capacity)
+        return min(reserve, self._max_output_tokens or reserve)
 
     def estimate_generation(
         self,

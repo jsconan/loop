@@ -61,6 +61,7 @@ from loop import (
     CompactionResult,
     ContextReference,
     GenerationHyperparameters,
+    Loop,
     Message,
     ModelInfo,
     OpenAIBackend,
@@ -83,6 +84,7 @@ from loop.backend import (
     CompactionPrompt,
     estimate_context,
 )
+from loop.configuration import ContextSettings
 from loop.models import DeveloperInput, ReasoningConfiguration
 from loop.telemetry import MemoryTelemetryAdapter, ModelInputPolicy, Telemetry, set_telemetry
 from loop.telemetry.policy import thaw
@@ -707,6 +709,12 @@ def test_working_chat_route_does_not_dispatch_incomplete_responses_state(compati
     backend = compatibility_endpoint(handle)
     try:
         assert list(backend.get_response("Check"))[-1].answer == "Ready."
+        assert backend.preserves_prefix_rendering(
+            [Message(role="user", content="Continue")],
+            "fixture",
+        )
+        encrypted = Reasoning(content="", encrypted_content="opaque")
+        assert not backend.preserves_prefix_rendering([encrypted], "fixture")
         context = [Reasoning(content="Partial", status="incomplete")]
         assert (
             backend.count_generation(context, model="fixture", instructions=None, tools=()) is None
@@ -781,6 +789,17 @@ def test_context_capacity_matches_native_metadata_to_the_model(
     ]
     assert seen[0] == ("api/v1/models", {})
     assert seen.count((operation, {"model": model} if operation == "props" else {})) == 1
+
+
+@pytest.mark.parametrize(
+    ("output_limit", "reserve"),
+    [(None, 512), (256, 256), (4000, 512), (8192, 512)],
+)
+def test_generation_reserve_treats_the_output_limit_as_a_ceiling(output_limit, reserve):
+    """Leave room for input on smaller models even with a large maximum output setting."""
+    backend = OpenAIBackend(max_output_tokens=output_limit)
+
+    assert backend.generation_reserve(4096) == reserve
 
 
 def test_generation_estimate_allows_for_expanded_tool_formatting(compatibility_endpoint):
@@ -1472,6 +1491,82 @@ def test_advertised_media_uses_chat_and_surfaces_deployment_limits(
     assert len(calls) == 1
     parts = json.loads(calls[0].content)["messages"][0]["content"]
     assert parts[1]["type"] == chat_part
+
+
+@pytest.mark.parametrize(
+    ("advertises_audio", "audio"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_media_controls_whether_the_shared_renderer_can_be_reused(
+    tmp_path,
+    compatibility_endpoint,
+    advertises_audio,
+    audio,
+):
+    """Check the applicable renderer before budgeting a replay with recent attachments."""
+    calls = []
+
+    def handle(request):
+        """Serve ordinary text via Responses and audio via Chat."""
+        if request.method == "GET":
+            return catalog_record("fixture", "arbitrary", context_length=8192)
+        if request.url.path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 200})
+        body = json.loads(request.content)
+        calls.append((request.url.path, body))
+        if request.url.path.endswith("/chat/completions"):
+            return chat_result("I reviewed the sample.")
+        output = [sdk_output_message("<checkpoint>Saved.</checkpoint>")]
+        response = sdk_completion_event(output=output, model="fixture").response
+        return httpx.Response(
+            200,
+            json=response.model_dump(mode="json"),
+        )
+
+    operations = (
+        {"/v1/chat/completions": chat_media_schema("input_audio")} if advertises_audio else {}
+    )
+    backend = compatibility_endpoint(
+        handle,
+        document=protocol_document(operations),
+        context_window=8192,
+    )
+    app = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+    )
+    runner = app.agent_runner
+    owner = runner.session_manager
+    reference = ContextReference(
+        kind="file",
+        path="sample.wav" if audio else "sample.txt",
+        media_type="audio/wav" if audio else "text/plain",
+        content=b"\xffWAV" if audio else "note",
+        size_bytes=4,
+        included_bytes=4,
+        truncated=False,
+    )
+    try:
+        owner.add_user_message("Record the current handoff.")
+        owner.add_message(Message(role="assistant", content="Handoff recorded."))
+        for section in ("method", "materials", "equipment", "analysis"):
+            owner.add_user_message(f"Review the {section}.")
+            owner.add_message(Message(role="assistant", content="Review complete."))
+        owner.add_user_message("Review the latest sample.", context=(reference,))
+        owner.add_response(runner.query())
+        added = Message(role="user", content="Review the latest sample.", context=(reference,))
+        assert backend.preserves_prefix_rendering([added], "fixture") is (not audio)
+        assert runner.compaction.compact()
+    finally:
+        backend.close()
+
+    (generation_wire, _), (summary_wire, summary) = calls
+    assert generation_wire.endswith("/chat/completions" if audio else "/responses")
+    assert summary_wire.endswith("/responses")
+    assert "Perform context compaction only." in summary["instructions"]
+    assert reference.path not in json.dumps(summary["input"])
+    assert len(owner.session.messages) - 2 in owner.session.checkpoint().coverage.tail
 
 
 @pytest.mark.parametrize(

@@ -431,21 +431,51 @@ class Session:
         Returns:
             list[ModelContextItem]: Baseline, eligible checkpoint and history, and model updates.
         """
+        context, _ = self._model_context(window, dispatch)
+        return context
+
+    def generation_context(
+        self,
+        window: ModelWindow,
+        dispatch: ModelDispatch | None,
+    ) -> tuple[list[ModelContextItem], dict[int, int]]:
+        """Project generation input and locate the first item after each measured history prefix.
+
+        Args:
+            window (ModelWindow): Candidate window used to render the generation.
+            dispatch (ModelDispatch | None): Uncommitted dispatch, or None to replay existing
+                records.
+
+        Returns:
+            tuple[list[ModelContextItem], dict[int, int]]: Projected input and offsets for the
+                canonical usage and checkpoint boundaries that occur in the replay.
+        """
+        return self._model_context(window, dispatch, track_usage=True)
+
+    def _model_context(
+        self,
+        window: ModelWindow | None,
+        dispatch: ModelDispatch | None,
+        *,
+        track_usage: bool = False,
+    ) -> tuple[list[ModelContextItem], dict[int, int]]:
+        """Project replay items and optionally locate the measured prefix boundaries."""
         window = window or self.window
         checkpoint = self.checkpoint(window)
+        coverage = checkpoint.coverage if checkpoint is not None else None
+        frontier = checkpoint.boundary if checkpoint is not None else 0
         records = list(self.model_dispatches(window)) if window is not None else []
         if dispatch is not None:
             records.append(dispatch)
         context: list[ModelContextItem] = []
         inline = window is not None and window.layout != "leading"
         if inline:
-            context.append(window.baseline_item(rebuilt=bool(checkpoint and checkpoint.coverage)))
-        frontier = checkpoint.boundary if checkpoint is not None else 0
-        suffix = range(frontier, len(self.messages))
+            context.append(window.baseline_item(rebuilt=coverage is not None))
+        end = len(self.messages)
+        suffix = range(frontier, end)
         provider_state_start = window.provider_state_start if window is not None else 0
         tail = ()
         if checkpoint is not None:
-            coverage = checkpoint.coverage
             if coverage is not None:
                 context.extend(self.messages[index] for index in coverage.opening)
             context.extend(checkpoint.context)
@@ -471,12 +501,18 @@ class Session:
         for record in records:
             items = record_positions.setdefault(record.position, [])
             items.extend(record.model_items(inline=inline))
-        for index in range(frontier, len(self.messages)):
+        usage_boundaries = (self.usage_boundary, frontier) if track_usage else ()
+        usage_offsets = {}
+        for index in suffix:
+            if index in usage_boundaries:
+                usage_offsets[index] = len(context)
             context.extend(record_positions.get(index, ()))
             if index in projected:
                 context.append(projected[index])
-        context.extend(record_positions.get(len(self.messages), ()))
-        return context
+        if end in usage_boundaries:
+            usage_offsets[end] = len(context)
+        context.extend(record_positions.get(end, ()))
+        return context, usage_offsets
 
     def checkpoint(self, window: ModelWindow | None = None) -> Compaction | None:
         """Find the replacement context used by the specified or active window.
@@ -492,6 +528,20 @@ class Session:
             return self.compactions[-1] if self.compactions else None
         return next(
             (item for item in reversed(self.compactions) if item.id == window.checkpoint_id),
+            None,
+        )
+
+    def checkpoint_window_id(self, checkpoint: Compaction) -> str | None:
+        """Find the original model window for a checkpoint's input measurement.
+
+        Args:
+            checkpoint (Compaction): Saved replacement context.
+
+        Returns:
+            str | None: First window using the checkpoint, or None without a recorded window.
+        """
+        return next(
+            (window.id for window in self.windows if window.checkpoint_id == checkpoint.id),
             None,
         )
 

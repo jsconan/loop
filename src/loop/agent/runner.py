@@ -18,6 +18,8 @@ from ..backend import (
     BackendError,
     BackendModelNotFoundError,
     BackendRepetitionError,
+    BackendRequestFormatChangedError,
+    GenerationHyperparameters,
 )
 from ..compaction import ContextCompaction
 from ..control import RunControl, RunInterrupted, RunStopRequested
@@ -1528,29 +1530,50 @@ class AgentRunner:
             return await self._query_async()
 
     def _query(self, recovery: str | None = None) -> Response:
+        """Re-fit a bounded generation when pre-dispatch discovery changes its format."""
+        formats = []
+        while True:
+            try:
+                return self._query_once(recovery)
+            except BackendRequestFormatChangedError as error:
+                if error.scope in formats:
+                    raise
+                formats.append(error.scope)
+
+    def _query_once(self, recovery: str | None) -> Response:
         """Request and collect one response inside the active model-operation span."""
         self._checkpoint(steer=True)
         context = self._request_context
         compacted = retried = False
+        occupied = None
+        format_scope = None
         while True:
             request = context.prepare(recovery)
             self._checkpoint(steer=True)
             model_context = self._model_input(request)
-            can_compact = not compacted and self._can_size_for_compaction(request)
-            if not can_compact and not request.check_headroom:
+            known_capacity = context.compaction_capacity(request.window) is not None
+            sized = known_capacity or request.check_headroom
+            if not sized:
+                format_scope = request.backend.token_count_scope(request.window.model)
                 break
             occupied = context.occupied_tokens(request, model_context)
-            if request.check_headroom and not self._compaction.has_generation_headroom(
+            format_scope = request.backend.token_count_scope(request.window.model)
+            budget = self._compaction.generation_output_budget(
                 occupied,
                 request.window,
-            ):
+            )
+            if budget is None and (request.check_headroom or occupied is None):
                 if retried or not request.may_compact or not self._compaction.compact(retry=True):
-                    self._raise_missing_headroom()
+                    self._raise_missing_headroom(occupied)
                 retried = True
-            elif not can_compact or not self._compaction.compact_if_needed(
-                occupied,
-                request=request,
+            elif (
+                not known_capacity
+                or compacted
+                or not request.may_compact
+                or not self._compaction.compact_if_needed(occupied, request=request)
             ):
+                if budget is None:
+                    self._raise_missing_headroom(occupied)
                 break
             compacted = True
         self._file_observations = FileObservations(
@@ -1569,14 +1592,16 @@ class AgentRunner:
             )
             self._checkpoint(steer=True)
             context.verify(request, persisted=True)
-        if request.check_headroom and not self._compaction.has_generation_headroom(
-            occupied,
-            request.window,
-        ):
-            self._raise_missing_headroom()
-        context.remember_environment(request)
+        controls = self._fit_output(request, occupied) if sized else request.hyperparameters
+        context.remember_dispatch(request)
         context.apply_window(request.window)
         timing = _ResponseTiming(self._stream)
+        submitted_scope = format_scope
+
+        def verify_submission() -> None:
+            """Keep the format checked at the transport boundary for later prefix reuse."""
+            nonlocal submitted_scope
+            submitted_scope = context.verify_submission(request, format_scope, sized=sized)
 
         def measured_events() -> Iterator[ResponseEvent]:
             """Measure each event before checking cancellation and presenting it."""
@@ -1587,6 +1612,7 @@ class AgentRunner:
 
         with (
             request.backend.file_projection(request.window.settings.file_input_mode),
+            request.backend.request_validation(verify_submission),
             ExitStack() as resources,
         ):
             events = request.backend.get_response(
@@ -1594,7 +1620,7 @@ class AgentRunner:
                 instructions=request.instructions,
                 stream=self._stream,
                 model=request.window.model,
-                hyperparameters=request.hyperparameters,
+                hyperparameters=controls,
                 tools=request.window.tools,
             )
             close_stream = getattr(events, "close", None)
@@ -1606,37 +1632,59 @@ class AgentRunner:
                 interaction=self._interaction,
             )
         response.metrics = timing.finish()
+        context.remember_rendering(request, submitted_scope)
         self._response_target = (request.backend, request.window.model)
         return response
 
     async def _query_async(self, recovery: str | None = None) -> Response:
+        """Re-fit an async generation when pre-dispatch discovery changes its format."""
+        formats = []
+        while True:
+            try:
+                return await self._query_once_async(recovery)
+            except BackendRequestFormatChangedError as error:
+                if error.scope in formats:
+                    raise
+                formats.append(error.scope)
+
+    async def _query_once_async(self, recovery: str | None) -> Response:
         """Collect one asynchronous response inside the active model-operation span."""
         await self._checkpoint_async(steer=True)
         context = self._request_context
         compacted = retried = False
+        occupied = None
+        format_scope = None
         while True:
             request = await context.prepare_async(recovery)
             await self._checkpoint_async(steer=True)
             model_context = await self._model_input_async(request)
-            can_compact = not compacted and self._can_size_for_compaction(request)
-            if not can_compact and not request.check_headroom:
+            known_capacity = context.compaction_capacity(request.window) is not None
+            sized = known_capacity or request.check_headroom
+            if not sized:
+                format_scope = request.backend.token_count_scope(request.window.model)
                 break
             occupied = await context.occupied_tokens_async(request, model_context)
-            if request.check_headroom and not self._compaction.has_generation_headroom(
+            format_scope = request.backend.token_count_scope(request.window.model)
+            budget = self._compaction.generation_output_budget(
                 occupied,
                 request.window,
-            ):
+            )
+            if budget is None and (request.check_headroom or occupied is None):
                 if (
                     retried
                     or not request.may_compact
                     or not await self._compaction.compact_async(retry=True)
                 ):
-                    self._raise_missing_headroom()
+                    self._raise_missing_headroom(occupied)
                 retried = True
-            elif not can_compact or not await self._compaction.compact_if_needed_async(
-                occupied,
-                request=request,
+            elif (
+                not known_capacity
+                or compacted
+                or not request.may_compact
+                or not await self._compaction.compact_if_needed_async(occupied, request=request)
             ):
+                if budget is None:
+                    self._raise_missing_headroom(occupied)
                 break
             compacted = True
         self._file_observations = await self._run_blocking_async(
@@ -1656,14 +1704,16 @@ class AgentRunner:
             )
             await self._checkpoint_async(steer=True)
             context.verify(request, persisted=True)
-        if request.check_headroom and not self._compaction.has_generation_headroom(
-            occupied,
-            request.window,
-        ):
-            self._raise_missing_headroom()
-        context.remember_environment(request)
+        controls = self._fit_output(request, occupied) if sized else request.hyperparameters
+        context.remember_dispatch(request)
         context.apply_window(request.window)
         timing = _ResponseTiming(self._stream)
+        submitted_scope = format_scope
+
+        def verify_submission() -> None:
+            """Keep the format checked at the transport boundary for later prefix reuse."""
+            nonlocal submitted_scope
+            submitted_scope = context.verify_submission(request, format_scope, sized=sized)
 
         async def measured_events_async() -> AsyncIterator[ResponseEvent]:
             """Measure each event before checking cancellation and presenting it."""
@@ -1672,13 +1722,16 @@ class AgentRunner:
                 await self._checkpoint_async()
                 yield event
 
-        with request.backend.file_projection(request.window.settings.file_input_mode):
+        with (
+            request.backend.file_projection(request.window.settings.file_input_mode),
+            request.backend.request_validation(verify_submission),
+        ):
             events = request.backend.get_response_async(
                 input=model_context,
                 instructions=request.instructions,
                 stream=self._stream,
                 model=request.window.model,
-                hyperparameters=request.hyperparameters,
+                hyperparameters=controls,
                 tools=request.window.tools,
             )
             async with aclosing(measured_events_async()) as stream:
@@ -1693,6 +1746,7 @@ class AgentRunner:
                     if callable(closer):
                         await closer()
         response.metrics = timing.finish()
+        context.remember_rendering(request, submitted_scope)
         self._response_target = (request.backend, request.window.model)
         return response
 
@@ -1705,22 +1759,25 @@ class AgentRunner:
         hydrated = await self._session_manager.hydrate_context_async(request.input)
         return request.backend.prepare_context(hydrated)
 
-    def _can_size_for_compaction(self, request: AgentRequest) -> bool:
-        """Count only when compaction could advance this window."""
-        return (
-            request.may_compact
-            and self._compaction.can_compact(request.window)
-            and self._request_context.compaction_capacity(request.window) is not None
-        )
+    def _fit_output(self, request: AgentRequest, occupied: int | None) -> GenerationHyperparameters:
+        """Recheck live capacity at dispatch and apply the remaining output limit."""
+        budget = self._compaction.generation_output_budget(occupied, request.window)
+        if budget is None:
+            self._raise_missing_headroom(occupied)
+        return request.hyperparameters.limit_output(budget)
 
     @staticmethod
-    def _raise_missing_headroom() -> None:
-        """Report a rebuilt request that cannot safely enter generation."""
+    def _raise_missing_headroom(occupied: int | None) -> Never:
+        """Explain whether generation headroom is unknown or insufficient."""
         raise ProblemException(
             Problem(
                 code="agent.context_limit",
                 title="Could not prepare the request",
-                detail="There is insufficient verified space to generate from the rebuilt context.",
+                detail=(
+                    "The backend could not measure the prepared context for the selected model."
+                    if occupied is None
+                    else "The prepared context leaves insufficient space within the model's limit."
+                ),
                 operation="prepare_generation",
             ),
         )

@@ -187,7 +187,7 @@ class Compaction(BaseModel):
         context (tuple[CompactionItem, ...]): Exact portable or native replacement context.
         instructions (InstructionSnapshot): Instruction state used for compaction.
         input_tokens_before (int | None): Last known context usage before compaction.
-        input_tokens_after (int | None): Estimated usage of the rebuilt generation request.
+        input_tokens_after (int | None): Estimated input tokens in the saved replay.
         coverage (CompactionCoverage | None): Retained references, absent for legacy windows.
     """
 

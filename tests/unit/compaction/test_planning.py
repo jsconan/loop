@@ -4,7 +4,11 @@ import pytest
 
 from loop import Message, Session, ToolCall, ToolResult
 from loop.backend import estimate_context
-from loop.compaction.planning import CompactionLimitError, RetainedContext, portable_batches
+from loop.compaction.planning import (
+    CompactionLimitError,
+    RetainedContext,
+    portable_batches,
+)
 
 
 def test_long_active_turn_splits_only_after_a_completed_parallel_round():
@@ -69,6 +73,83 @@ def test_opening_is_deduplicated_when_it_also_belongs_to_recent_tail():
     assert retained.coverage.opening == ()
     assert retained.middle == ()
     assert retained.coverage.tail == (0, 1, 2, 3)
+
+
+def test_large_completed_turn_is_summarized_when_the_window_can_still_hold_it():
+    """Keep the recent complete turn while moving older bulk output into the summary input."""
+    messages = [
+        Message(role="user", content="Review the evidence"),
+        ToolCall(call_id="evidence", name="read_report", arguments="{}"),
+        ToolResult(call_id="evidence", output="Historical observations from the report. " * 3000),
+        Message(role="assistant", content="Reviewed the evidence."),
+        Message(role="user", content="Check the final result"),
+        Message(role="assistant", content="The final result was confirmed."),
+    ]
+    session = Session(messages=messages)
+
+    retained = RetainedContext.candidates(session, estimate_context(messages) + 10_000)[0]
+
+    assert retained.coverage.opening == (0,)
+    assert retained.coverage.tail == (4, 5)
+    assert retained.middle == (1, 2, 3)
+
+
+def test_large_active_turn_keeps_its_newest_completed_and_unfinished_rounds():
+    """Move older round output to the summary while preserving the newest result verbatim."""
+    messages = [
+        Message(role="user", content="Investigate the active problem"),
+        ToolCall(call_id="earlier", name="read_report", arguments="{}"),
+        ToolResult(call_id="earlier", output="Earlier report observations. " * 4000),
+        ToolCall(call_id="latest", name="read_report", arguments="{}"),
+        ToolResult(call_id="latest", output="Newest report observations. " * 4000),
+        ToolCall(call_id="pending", name="read_report", arguments="{}"),
+    ]
+    session = Session(messages=messages)
+
+    retained = RetainedContext.candidates(session, estimate_context(messages) + 10_000)[0]
+
+    assert retained.coverage.tail == (0, 3, 4, 5)
+    assert retained.middle == (1, 2)
+
+
+def test_minimal_replay_keeps_the_active_request_and_the_unfinished_parallel_round():
+    """Measure the mandatory tail without including earlier complete rounds or optional opening."""
+    session = Session(
+        messages=[
+            Message(role="user", content="Opening request"),
+            Message(role="assistant", content="Opening reply"),
+            Message(role="user", content="Active request"),
+            ToolCall(call_id="earlier", name="lookup", arguments="{}"),
+            ToolResult(call_id="earlier", output="Earlier result"),
+            ToolCall(call_id="pending-a", name="lookup", arguments="{}"),
+            ToolCall(call_id="pending-b", name="lookup", arguments="{}"),
+            ToolResult(call_id="pending-a", output="First result of the parallel round"),
+        ],
+    )
+
+    (retained,) = RetainedContext.candidates(session, None)
+
+    assert retained.coverage.opening == ()
+    assert retained.coverage.tail == (2, 5, 6, 7)
+    assert retained.middle == (0, 1, 3, 4)
+
+
+@pytest.mark.parametrize("budget", [1000, None])
+def test_replay_preserves_an_unfinished_round_without_a_user_message(budget):
+    """Keep the unfinished round intact even in history without a user request to pin."""
+    session = Session(
+        messages=[
+            Message(role="assistant", content="Earlier reply"),
+            ToolCall(call_id="pending-a", name="lookup", arguments="{}"),
+            ToolCall(call_id="pending-b", name="lookup", arguments="{}"),
+            ToolResult(call_id="pending-a", output="First result of the parallel round"),
+        ],
+    )
+
+    (retained,) = RetainedContext.candidates(session, budget)
+
+    assert retained.coverage.tail == (1, 2, 3)
+    assert retained.middle == (0,)
 
 
 def test_summary_batches_keep_each_parallel_tool_round_whole():

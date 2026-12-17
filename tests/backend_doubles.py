@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock
 
-from loop.backend import Backend, CompactionHeadroom
+from loop.backend import Backend, CompactionHeadroom, estimate_context
 
 
 async def _unavailable_async(*args, **kwargs):
@@ -11,7 +11,7 @@ async def _unavailable_async(*args, **kwargs):
 
 
 def model_backend(backend=None, **properties):
-    """Supply stable route capabilities and file projection to an isolated transport mock."""
+    """Supply stable route capabilities and request scopes to an isolated transport mock."""
     defaults = {
         "default_model": "default-model",
         "route": "recording:model",
@@ -19,6 +19,7 @@ def model_backend(backend=None, **properties):
         "file_input_mode": None,
         "resolve_file_input_mode": lambda mode: mode,
         "file_projection": lambda mode: nullcontext(),
+        "request_validation": lambda validate: nullcontext(),
         "instruction_layout": lambda model: "leading",
         "supports_reasoning_updates": lambda model: False,
         "native_compaction_support": lambda model, **kwargs: True,
@@ -27,9 +28,15 @@ def model_backend(backend=None, **properties):
         "generation_reserve": lambda capacity: max(1, min(2048, capacity // 8)),
         "portable_compaction_budget": lambda capacity: capacity,
         "token_count_scope": lambda model: None,
+        "preserves_prefix_rendering": lambda changes, model: True,
         "compaction_headroom": Mock(return_value=CompactionHeadroom(1)),
         "compaction_headroom_async": AsyncMock(return_value=CompactionHeadroom(1)),
         "prepare_context": list,
+        "estimate_generation": lambda items, instructions, tools, model: estimate_context(
+            items,
+            instructions=instructions,
+            tools=tools,
+        ),
         "count_generation": lambda *args, **kwargs: None,
         "count_generation_async": _unavailable_async,
         "get_context_window": Mock(return_value=None),

@@ -556,6 +556,23 @@ class Backend(ABC):
                 scope=current,
             )
 
+    def preserves_prefix_rendering(
+        self,
+        changes: Iterable[ModelContextItem],
+        model: str,
+    ) -> bool:
+        """Check whether adding or removing trailing items preserves the shared input format.
+
+        Args:
+            changes (Iterable[ModelContextItem]): Items between the two input boundaries.
+                References may be unhydrated.
+            model (str): Model rendering the input.
+
+        Returns:
+            bool: Whether the changed items leave the shared prefix in the same format.
+        """
+        return True
+
     def estimate_generation(
         self,
         items: Iterable[ModelContextItem],

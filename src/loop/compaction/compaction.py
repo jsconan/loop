@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,7 @@ from ..models import (
     CompactionItem,
     CompactionResult,
     ConversationItem,
+    Message,
     ModelContextItem,
     ReasoningConfiguration,
     ReasoningEffort,
@@ -37,13 +39,19 @@ from ..session import (
 )
 from ..telemetry import telemetry_activity, telemetry_error
 from ..utils import PathHolder, PathReference, new_uuid, utc_now
-from .planning import CompactionLimitError, PortableBatch, RetainedContext, portable_batches
+from .planning import (
+    CompactionLimitError,
+    PortableBatch,
+    RetainedContext,
+    portable_batches,
+)
 
 if TYPE_CHECKING:
     from ..agent import AgentContext, AgentRequest
 
 _UNDECLARED_CAPACITY = 32_768
 _INITIAL_CHECKPOINT_ALLOWANCE = 1024
+_RETAINED_REQUEST_BYTES = 1024
 
 
 @dataclass(frozen=True)
@@ -54,7 +62,9 @@ class _Attempt:
     previous_window: str | None
     previous_checkpoint: str | None
     backend: Backend
+    validate_target: Callable[[], None]
     window: ModelWindow
+    hyperparameters: GenerationHyperparameters
     retained: RetainedContext
     opening: list[ModelContextItem]
     tail: list[ModelContextItem]
@@ -63,6 +73,8 @@ class _Attempt:
     previous_items: tuple[CompactionItem, ...]
     previous_context_tokens: int | None
     uncovered: list[ConversationItem]
+    retained_request: str | None
+    check_retained: bool
     available: int
     capacity: int
     capacity_known: bool
@@ -95,11 +107,17 @@ class _PortablePlan:
 
 @dataclass(frozen=True)
 class _FitEstimate:
-    """Bind measured input and local guidance to the generation controls they describe."""
+    """Bind the input budget to its rendering, reasoning controls, and local guidance."""
 
-    tokens: int
+    prefix_tokens: int
     reasoning: tuple[ReasoningEffort | None, ReasoningConfiguration | None]
     guidance: int
+    scope: object
+
+    @property
+    def total_tokens(self) -> int:
+        """Include transient guidance when checking whether generation fits."""
+        return self.prefix_tokens + self.guidance
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +226,7 @@ class ContextCompaction:
 
         Raises:
             ProblemException: If the model route is unauthorized or the previewed request changed.
+            ModelWindowConflictError: If a preview without a generation request loses its target.
         """
         decision = self._automatic_candidate(occupied, request)
         if not isinstance(decision, _Attempt):
@@ -220,17 +239,21 @@ class ContextCompaction:
             history = self._session_manager.hydrate_context(list(source))
         except ValueError:
             return self._preview_unavailable()
-        if request is not None:
-            self._context.verify(request)
-        with decision.backend.file_projection(decision.window.settings.file_input_mode):
+        validate = partial(self._validate_preview, decision, request)
+        validate()
+        with (
+            decision.backend.file_projection(decision.window.settings.file_input_mode),
+            decision.backend.request_validation(validate),
+        ):
             headroom = decision.backend.compaction_headroom(
                 history,
                 capacity=decision.capacity,
                 model=decision.window.model,
                 prefix=decision.has_prefix,
+                hyperparameters=decision.hyperparameters,
+                checkpoint_items=len(decision.previous_items),
             )
-        if request is not None:
-            self._context.verify(request)
+        validate()
         self._remember_summary_measurement(decision, source, headroom)
         return headroom.tokens <= 0
 
@@ -239,6 +262,13 @@ class ContextCompaction:
         """Keep a fitting generation request when its speculative summary source is unreadable."""
         telemetry_activity("compaction.preview_unavailable", component="compaction")
         return False
+
+    def _validate_preview(self, attempt: _Attempt, request: AgentRequest | None) -> None:
+        """Check the owning generation request or the standalone preview target."""
+        if request is None:
+            attempt.validate_target()
+        else:
+            self._context.verify(request)
 
     def _automatic_candidate(
         self,
@@ -265,7 +295,7 @@ class ContextCompaction:
             )
         except CompactionLimitError, InstructionBudgetExceededError:
             return False
-        if not attempt.uncovered:
+        if attempt.check_retained or not attempt.uncovered:
             return False
         if attempt.has_opaque_checkpoint:
             return (
@@ -290,6 +320,8 @@ class ContextCompaction:
             attempt.native_support,
             attempt.capacity,
             attempt.available,
+            attempt.hyperparameters.reasoning_effort,
+            len(attempt.previous_items),
             attempt.backend.token_count_scope(window.model),
         )
 
@@ -339,6 +371,7 @@ class ContextCompaction:
 
         Raises:
             ProblemException: If the model route is unauthorized or the previewed request changed.
+            ModelWindowConflictError: If a preview without a generation request loses its target.
             ValueError: If a required rebuild cannot hydrate a source attachment.
         """
         return self.needed(occupied, request=request) and self.compact()
@@ -360,6 +393,7 @@ class ContextCompaction:
 
         Raises:
             ProblemException: If the model route is unauthorized or the previewed request changed.
+            ModelWindowConflictError: If a preview without a generation request loses its target.
             ValueError: If a required rebuild cannot hydrate a source attachment.
             asyncio.CancelledError: If preview or compaction is cancelled.
         """
@@ -374,32 +408,38 @@ class ContextCompaction:
             history = await self._session_manager.hydrate_context_async(list(source))
         except ValueError:
             return self._preview_unavailable()
-        if request is not None:
-            self._context.verify(request)
-        with decision.backend.file_projection(decision.window.settings.file_input_mode):
+        validate = partial(self._validate_preview, decision, request)
+        validate()
+        with (
+            decision.backend.file_projection(decision.window.settings.file_input_mode),
+            decision.backend.request_validation(validate),
+        ):
             headroom = await decision.backend.compaction_headroom_async(
                 history,
                 capacity=decision.capacity,
                 model=decision.window.model,
                 prefix=decision.has_prefix,
+                hyperparameters=decision.hyperparameters,
+                checkpoint_items=len(decision.previous_items),
             )
-        if request is not None:
-            self._context.verify(request)
+        validate()
         self._remember_summary_measurement(decision, source, headroom)
         return headroom.tokens <= 0 and await self.compact_async()
 
-    def has_generation_headroom(self, occupied: int | None, window: ModelWindow) -> bool:
-        """Check whether a measured rebuilt request leaves room to generate.
+    def generation_output_budget(self, occupied: int | None, window: ModelWindow) -> int | None:
+        """Leave the required generation reserve and bound output by the remaining capacity.
 
         Args:
-            occupied (int | None): Projected input tokens, or None if they cannot be measured.
-            window (ModelWindow): Window prepared for the next generation.
+            occupied (int | None): Measured or estimated input tokens, when available.
+            window (ModelWindow): Window prepared for the next generation request.
 
         Returns:
-            bool: Whether its input fits after reserving output space.
+            int | None: Available output tokens, or None when the required reserve cannot fit.
         """
         capacity = self._context.compaction_capacity(window) or _UNDECLARED_CAPACITY
-        return occupied is not None and occupied <= self._generation_input_budget(capacity)
+        if occupied is None or occupied > self._generation_input_budget(capacity):
+            return None
+        return capacity - occupied
 
     def _generation_input_budget(self, capacity: int) -> int:
         """Keep the backend's output allowance available for generation."""
@@ -409,12 +449,13 @@ class ContextCompaction:
         """Capture, build, and atomically commit a fresh model context.
 
         Args:
-            retry (bool): Rebuild an existing checkpoint whose first request cannot fit.
+            retry (bool): Rebuild an existing checkpoint whose replay cannot be sized or fitted.
 
         Returns:
             bool: Whether an eligible rebuilt context was committed.
 
         Raises:
+            ProblemException: If the model route is unauthorized.
             SessionExecutionConflictError: If another execution owns the session.
             ValueError: If working storage or the captured context is invalid.
             OSError: If working storage cannot be inspected or locked.
@@ -431,79 +472,20 @@ class ContextCompaction:
                 return False
             for attempt in attempts:
                 with attempt.backend.file_projection(window.settings.file_input_mode):
+                    if attempt.check_retained and not self._fits(
+                        attempt,
+                        self._estimate(attempt, CompactionResult(items=())),
+                    ):
+                        return self._unfit()
                     result = self._summarize(attempt)
                     if result is None or (attempt.middle and not result.items):
                         return self._empty_result()
                     fit = self._estimate(attempt, result)
                     if not self._fits(attempt, fit) and self._native_result(result):
                         result = self._portable(attempt)
-                        fit = self._estimate(attempt, result) if result is not None else None
-                if self._fits(attempt, fit):
-                    break
-            else:
-                return self._unfit()
-        except NotImplementedError:
-            return self._unsupported()
-        except (
-            CompactionLimitError,
-            BackendCompactionInputLimitError,
-            BackendCompactionRefusedError,
-        ) as error:
-            self._interaction.warning(str(error))
-            return False
-        if not self._context.check_rebuild(window) or self._context.backend is not attempt.backend:
-            return self._stale()
-        checkpoint = self._checkpoint(attempt, result, fit.tokens)
-        try:
-            self._session_manager.commit_model_window(
-                attempt.session_id,
-                attempt.previous_window,
-                attempt.previous_checkpoint,
-                attempt.window,
-                checkpoint=checkpoint,
-            )
-        except ModelWindowConflictError:
-            return self._stale()
-        self._context.apply_window(attempt.window)
-        self._report_completion(checkpoint)
-        return True
-
-    async def compact_async(self, *, retry: bool = False) -> bool:
-        """Capture and commit a rebuilt context using asynchronous provider operations.
-
-        Args:
-            retry (bool): Rebuild an existing checkpoint whose first request cannot fit.
-
-        Returns:
-            bool: Whether an eligible rebuilt context was committed.
-
-        Raises:
-            SessionExecutionConflictError: If another execution owns the session.
-            ValueError: If working storage or the captured context is invalid.
-            OSError: If working storage cannot be inspected or locked.
-            asyncio.CancelledError: Rebuild or checkpoint persistence was cancelled.
-        """
-        with self._session_manager.execution():
-            return await self._compact_async(retry=retry)
-
-    async def _compact_async(self, *, retry: bool) -> bool:
-        """Build a checkpoint asynchronously under the session's execution lease."""
-        window = await self._context.capture_async()
-        try:
-            attempts = self._attempts(window, retry=retry)
-            if attempts is None:
-                return False
-            for attempt in attempts:
-                with attempt.backend.file_projection(window.settings.file_input_mode):
-                    result = await self._summarize_async(attempt)
-                    if result is None or (attempt.middle and not result.items):
-                        return self._empty_result()
-                    fit = await self._estimate_async(attempt, result)
-                    if not self._fits(attempt, fit) and self._native_result(result):
-                        result = await self._portable_async(attempt)
                         fit = (
-                            await self._estimate_async(attempt, result)
-                            if result is not None
+                            self._estimate(attempt, result)
+                            if result is not None and result.items
                             else None
                         )
                 if self._fits(attempt, fit):
@@ -521,7 +503,84 @@ class ContextCompaction:
         ) as error:
             self._interaction.warning(str(error))
             return False
-        checkpoint = self._checkpoint(attempt, result, fit.tokens)
+        if not self._context.check_rebuild(window):
+            return self._stale()
+        checkpoint = self._checkpoint(attempt, result, fit.prefix_tokens)
+        try:
+            self._validate_fit(attempt, fit)
+            self._session_manager.commit_model_window(
+                attempt.session_id,
+                attempt.previous_window,
+                attempt.previous_checkpoint,
+                attempt.window,
+                checkpoint=checkpoint,
+            )
+        except ModelWindowConflictError:
+            return self._stale()
+        self._context.apply_window(attempt.window)
+        self._report_completion(checkpoint)
+        return True
+
+    async def compact_async(self, *, retry: bool = False) -> bool:
+        """Capture and commit a rebuilt context using asynchronous provider operations.
+
+        Args:
+            retry (bool): Rebuild an existing checkpoint whose replay cannot be sized or fitted.
+
+        Returns:
+            bool: Whether an eligible rebuilt context was committed.
+
+        Raises:
+            ProblemException: If the model route is unauthorized.
+            SessionExecutionConflictError: If another execution owns the session.
+            ValueError: If working storage or the captured context is invalid.
+            OSError: If working storage cannot be inspected or locked.
+            asyncio.CancelledError: Rebuild or checkpoint persistence was cancelled.
+        """
+        with self._session_manager.execution():
+            return await self._compact_async(retry=retry)
+
+    async def _compact_async(self, *, retry: bool) -> bool:
+        """Build a checkpoint asynchronously under the session's execution lease."""
+        window = await self._context.capture_async()
+        try:
+            attempts = self._attempts(window, retry=retry)
+            if attempts is None:
+                return False
+            for attempt in attempts:
+                with attempt.backend.file_projection(window.settings.file_input_mode):
+                    if attempt.check_retained and not self._fits(
+                        attempt,
+                        await self._estimate_async(attempt, CompactionResult(items=())),
+                    ):
+                        return self._unfit()
+                    result = await self._summarize_async(attempt)
+                    if result is None or (attempt.middle and not result.items):
+                        return self._empty_result()
+                    fit = await self._estimate_async(attempt, result)
+                    if not self._fits(attempt, fit) and self._native_result(result):
+                        result = await self._portable_async(attempt)
+                        fit = (
+                            await self._estimate_async(attempt, result)
+                            if result is not None and result.items
+                            else None
+                        )
+                if self._fits(attempt, fit):
+                    break
+            else:
+                return self._unfit()
+        except ModelWindowConflictError:
+            return self._stale()
+        except NotImplementedError:
+            return self._unsupported()
+        except (
+            CompactionLimitError,
+            BackendCompactionInputLimitError,
+            BackendCompactionRefusedError,
+        ) as error:
+            self._interaction.warning(str(error))
+            return False
+        checkpoint = self._checkpoint(attempt, result, fit.prefix_tokens)
         try:
             await self._session_manager.commit_model_window_async(
                 attempt.session_id,
@@ -572,40 +631,73 @@ class ContextCompaction:
         """Apply the same retention rules to previews and rebuilds at the captured frontier."""
         session = self._session_manager.session
         backend = self._context.backend
+        hyperparameters = replace(self._context.agent.hyperparameters)
         previous = session.checkpoint()
         current = session.window
+        active_request = request is None and session.active_run is not None
+        dispatch = None
+        if (
+            current is not None
+            and active_request
+            and (current.route, current.model) == (window.route, window.model)
+        ):
+            dispatches = session.model_dispatches(current)
+            dispatch = dispatches[-1] if dispatches else None
+        dispatched_before = (
+            dispatch.position
+            if active_request and dispatch is not None and dispatch.id != session.pending_dispatch
+            else 0
+        )
+        retain = partial(RetainedContext.candidates, session)
         checkpoint_id = window.checkpoint_id
         window = window.model_copy(update={"checkpoint_id": str(new_uuid())})
+        validate_target = partial(self._context.verify_compaction_target, window, backend)
         limit = self._context.compaction_capacity(window)
         capacity = limit or _UNDECLARED_CAPACITY
         available = self._generation_input_budget(capacity)
         baseline = [window.baseline_item(rebuilt=True)] if window.layout != "leading" else []
-        overhead = estimate_context(
+        overhead = backend.estimate_generation(
             baseline,
             instructions=window.leading_instructions(rebuilt=True),
             tools=window.tools,
+            model=window.model,
         )
         guidance_tokens = self._context.rebuild_guidance_tokens(window, request=request)
         retain_budget = available - overhead - guidance_tokens
-        if retain_budget < 0:
-            raise CompactionLimitError("Instructions and tools exceed the available context limit.")
-        candidates = RetainedContext.candidates(
-            session,
-            retain_budget - min(_INITIAL_CHECKPOINT_ALLOWANCE, retain_budget // 4),
-        )
+        candidates = ()
+        if retain_budget >= 0:
+            allowance = min(_INITIAL_CHECKPOINT_ALLOWANCE, retain_budget // 4)
+            with suppress(CompactionLimitError):
+                candidates = retain(retain_budget - allowance)
+            # The active request takes priority over speculative space for a summary.
+            if not candidates and allowance:
+                with suppress(CompactionLimitError):
+                    candidates = retain(retain_budget)
         previous_coverage = (
             previous.coverage if previous is not None and previous.id == checkpoint_id else None
         )
+        previous_middle = (
+            RetainedContext(previous.boundary, previous_coverage).middle
+            if previous_coverage is not None
+            else ()
+        )
+        if previous_middle and not previous.context:
+            previous_coverage = None
+        minimum_cut = 0
         if retry and previous_coverage is not None and previous.boundary == len(session.messages):
-            candidates = tuple(
-                retained
-                for retained in candidates
-                if retained.coverage.cut >= previous_coverage.cut
-            )
+            minimum_cut = previous_coverage.cut
 
         def project() -> Iterator[_Attempt]:
             """Replay each alternative against the same captured history frontier."""
-            for retained in candidates:
+            for retained in (*candidates, None):
+                check_retained = retained is None
+                if retained is None:
+                    # Measure the mandatory tail after exhausting the optional retention plans.
+                    (retained,) = retain(None)
+                    if retained in candidates:
+                        break
+                if retained.coverage.cut < minimum_cut:
+                    continue
                 middle = retained.middle
                 opening = [session.messages[index] for index in retained.coverage.opening]
                 prefix = bool(opening) or window.layout != "leading"
@@ -618,13 +710,13 @@ class ContextCompaction:
                 previous_context_tokens = None
                 uncovered = middle
                 if previous_coverage is not None:
-                    earlier = RetainedContext(previous.boundary, previous_coverage).middle
-                    if middle[: len(earlier)] == earlier and backend.can_replay_checkpoint(
+                    covered = len(previous_middle)
+                    if middle[:covered] == previous_middle and backend.can_replay_checkpoint(
                         previous.context,
                         window.model,
                         prefix=prefix,
                     ):
-                        remainder = middle[len(earlier) :]
+                        remainder = middle[covered:]
                         if (
                             not remainder
                             or native_support is not False
@@ -640,7 +732,9 @@ class ContextCompaction:
                     previous_window=current.id if current is not None else None,
                     previous_checkpoint=previous.id if previous is not None else None,
                     backend=backend,
+                    validate_target=validate_target,
                     window=window,
+                    hyperparameters=hyperparameters,
                     retained=retained,
                     opening=opening,
                     tail=session.rebuilt_items(retained.coverage.tail),
@@ -661,6 +755,14 @@ class ContextCompaction:
                         if window.layout != "leading"
                         else None,
                     ),
+                    retained_request=self._retained_dispatched_request(
+                        session.messages,
+                        retained.coverage.tail,
+                        dispatched_before,
+                    )
+                    if dispatched_before
+                    else None,
+                    check_retained=check_retained,
                     available=available,
                     capacity=capacity,
                     capacity_known=limit is not None,
@@ -669,24 +771,49 @@ class ContextCompaction:
 
         return project()
 
+    @staticmethod
+    def _retained_dispatched_request(
+        history: Sequence[ConversationItem],
+        tail: tuple[int, ...],
+        dispatched_before: int,
+    ) -> str | None:
+        """Select a small textual request already sent to this model and kept in the tail."""
+        for index in reversed(tail):
+            item = history[index]
+            if isinstance(item, Message) and item.role == "user":
+                if index >= dispatched_before or len(item.content) > _RETAINED_REQUEST_BYTES:
+                    return None
+                if item.content.strip() and len(item.content.encode()) <= _RETAINED_REQUEST_BYTES:
+                    return item.content
+                return None
+        return None
+
     def _summarize(self, attempt: _Attempt) -> CompactionResult | None:
-        """Summarize only the middle and retain an eligible prior compacted range."""
+        """Summarize the middle and retain an eligible prior compacted range."""
         if not attempt.middle or (attempt.previous_items and not attempt.uncovered):
             return CompactionResult(items=attempt.previous_items)
         measured = self._measured_summary_headroom(attempt)
         if measured is not None and measured < 0:
             return self._split_portable(attempt)
-        middle = self._summary_input(attempt, measured=measured is not None)
-        if middle is None:
+        summary = self._summary_input(
+            attempt,
+            measured=measured is not None,
+        )
+        if summary is None:
             return self._portable(attempt)
+        middle, native = summary
         hydrated = self._session_manager.hydrate_context(middle)
         try:
             result = attempt.backend.compact(
                 hydrated,
                 model=attempt.window.model,
                 capacity=attempt.capacity,
-                native=attempt.native_support is not False and measured is None,
+                native=native,
                 prefix=attempt.has_prefix,
+                hyperparameters=attempt.hyperparameters,
+                validate_target=attempt.validate_target,
+                checkpoint_items=len(attempt.previous_items),
+                retained_request=attempt.retained_request,
             )
         except BackendCompactionInputLimitError:
             return self._split_portable(attempt)
@@ -694,24 +821,35 @@ class ContextCompaction:
             return self._portable(attempt)
         return result
 
-    async def _summarize_async(self, attempt: _Attempt) -> CompactionResult | None:
+    async def _summarize_async(
+        self,
+        attempt: _Attempt,
+    ) -> CompactionResult | None:
         """Summarize the captured middle via async hydration and provider APIs."""
         if not attempt.middle or (attempt.previous_items and not attempt.uncovered):
             return CompactionResult(items=attempt.previous_items)
         measured = self._measured_summary_headroom(attempt)
         if measured is not None and measured < 0:
             return await self._split_portable_async(attempt)
-        middle = self._summary_input(attempt, measured=measured is not None)
-        if middle is None:
+        summary = self._summary_input(
+            attempt,
+            measured=measured is not None,
+        )
+        if summary is None:
             return await self._portable_async(attempt)
+        middle, native = summary
         hydrated = await self._session_manager.hydrate_context_async(middle)
         try:
             result = await attempt.backend.compact_async(
                 hydrated,
                 model=attempt.window.model,
                 capacity=attempt.capacity,
-                native=attempt.native_support is not False and measured is None,
+                native=native,
                 prefix=attempt.has_prefix,
+                hyperparameters=attempt.hyperparameters,
+                validate_target=attempt.validate_target,
+                checkpoint_items=len(attempt.previous_items),
+                retained_request=attempt.retained_request,
             )
         except BackendCompactionInputLimitError:
             return await self._split_portable_async(attempt)
@@ -719,18 +857,20 @@ class ContextCompaction:
             return await self._portable_async(attempt)
         return result
 
-    def _summary_input(self, attempt: _Attempt, *, measured: bool) -> list[ModelContextItem] | None:
-        """Preflight native or undeclared windows and let the backend size portable input."""
+    def _summary_input(
+        self,
+        attempt: _Attempt,
+        *,
+        measured: bool,
+    ) -> tuple[list[ModelContextItem], bool] | None:
+        """Select summary input and whether the native request has room to be tried."""
         if not attempt.capacity_known and not measured:
             return None
         middle = [*attempt.previous_items, *attempt.uncovered]
-        if (
-            attempt.native_support is not False
-            and not measured
-            and (self._native_summary_tokens(attempt, middle) > attempt.capacity)
-        ):
+        native = attempt.native_support is not False and not measured
+        if native and self._native_summary_tokens(attempt, middle) > attempt.capacity:
             return None
-        return middle
+        return middle, native
 
     @staticmethod
     def _native_summary_tokens(attempt: _Attempt, history: list[ModelContextItem]) -> int:
@@ -789,6 +929,10 @@ class ContextCompaction:
                     model=attempt.window.model,
                     capacity=attempt.capacity,
                     native=False,
+                    hyperparameters=attempt.hyperparameters,
+                    validate_target=attempt.validate_target,
+                    checkpoint_items=len(summary),
+                    retained_request=attempt.retained_request,
                 )
             except BackendCompactionInputLimitError:
                 if not batch.split():
@@ -818,6 +962,10 @@ class ContextCompaction:
                     model=attempt.window.model,
                     capacity=attempt.capacity,
                     native=False,
+                    hyperparameters=attempt.hyperparameters,
+                    validate_target=attempt.validate_target,
+                    checkpoint_items=len(summary),
+                    retained_request=attempt.retained_request,
                 )
             except BackendCompactionInputLimitError:
                 if not batch.split():
@@ -851,23 +999,25 @@ class ContextCompaction:
         ):
             return None
         reasoning = self._context.reasoning_configuration(attempt.window)
-        context = attempt.backend.prepare_context(
-            self._session_manager.hydrate_context(
-                self._rebuilt_items(attempt, result, reasoning[1]),
-            ),
+        hydrated = self._session_manager.hydrate_context(
+            self._rebuilt_items(attempt, result, reasoning[1]),
         )
-        tokens = attempt.backend.count_generation(
-            context,
-            instructions=attempt.window.leading_instructions(rebuilt=True),
-            tools=attempt.window.tools,
-            model=attempt.window.model,
-            hyperparameters=GenerationHyperparameters(reasoning_effort=reasoning[0]),
-        )
+        attempt.validate_target()
+        context = attempt.backend.prepare_context(hydrated)
+        with attempt.backend.request_validation(attempt.validate_target):
+            tokens = attempt.backend.count_generation(
+                context,
+                instructions=attempt.window.leading_instructions(rebuilt=True),
+                tools=attempt.window.tools,
+                model=attempt.window.model,
+                hyperparameters=GenerationHyperparameters(reasoning_effort=reasoning[0]),
+            )
+        scope = attempt.backend.token_count_scope(attempt.window.model)
         tokens = self._replay_tokens(attempt, context, tokens)
         if tokens is None:
             return None
         guidance = self._context.rebuild_guidance_tokens(attempt.window)
-        return _FitEstimate(tokens + guidance, reasoning, guidance)
+        return _FitEstimate(tokens, reasoning, guidance, scope)
 
     async def _estimate_async(
         self,
@@ -885,14 +1035,17 @@ class ContextCompaction:
         hydrated = await self._session_manager.hydrate_context_async(
             self._rebuilt_items(attempt, result, reasoning[1]),
         )
+        attempt.validate_target()
         context = attempt.backend.prepare_context(hydrated)
-        tokens = await attempt.backend.count_generation_async(
-            context,
-            instructions=attempt.window.leading_instructions(rebuilt=True),
-            tools=attempt.window.tools,
-            model=attempt.window.model,
-            hyperparameters=GenerationHyperparameters(reasoning_effort=reasoning[0]),
-        )
+        with attempt.backend.request_validation(attempt.validate_target):
+            tokens = await attempt.backend.count_generation_async(
+                context,
+                instructions=attempt.window.leading_instructions(rebuilt=True),
+                tools=attempt.window.tools,
+                model=attempt.window.model,
+                hyperparameters=GenerationHyperparameters(reasoning_effort=reasoning[0]),
+            )
+        scope = attempt.backend.token_count_scope(attempt.window.model)
         tokens = self._replay_tokens(attempt, context, tokens)
         if tokens is None:
             return None
@@ -903,7 +1056,7 @@ class ContextCompaction:
         ):
             raise ModelWindowConflictError("The captured model window changed during compaction.")
         guidance = self._context.rebuild_guidance_tokens(attempt.window)
-        return _FitEstimate(tokens + guidance, reasoning, guidance)
+        return _FitEstimate(tokens, reasoning, guidance, scope)
 
     @staticmethod
     def _replay_tokens(
@@ -914,17 +1067,20 @@ class ContextCompaction:
         """Use a local fallback only when all replayed context can be projected."""
         if count is not None or any(isinstance(item, CompactionContextItem) for item in items):
             return count
-        return estimate_context(
+        return attempt.backend.estimate_generation(
             items,
             instructions=attempt.window.leading_instructions(rebuilt=True),
             tools=attempt.window.tools,
+            model=attempt.window.model,
         )
 
     def _validate_fit(self, attempt: _Attempt, fit: _FitEstimate) -> None:
-        """Recheck live token-bearing inputs at the snapshot's commit boundary."""
+        """Recheck the current target, renderer, capacity, and prompt controls before publishing."""
+        attempt.validate_target()
         window = attempt.window
         if (
-            self._context.backend is not attempt.backend
+            self.generation_output_budget(fit.total_tokens, window) is None
+            or attempt.backend.token_count_scope(window.model) != fit.scope
             or self._context.reasoning_configuration(window) != fit.reasoning
             or self._context.rebuild_guidance_tokens(window) != fit.guidance
         ):
@@ -952,14 +1108,19 @@ class ContextCompaction:
     @staticmethod
     def _fits(attempt: _Attempt, fit: _FitEstimate | None) -> bool:
         """Accept only a measured or bounded request with room for generation."""
-        return fit is not None and fit.tokens <= attempt.available
+        return fit is not None and fit.total_tokens <= attempt.available
 
     @staticmethod
     def _native_result(result: CompactionResult) -> bool:
         """Check whether the candidate may require canonical portable fallback."""
         return any(isinstance(item, CompactionContextItem) for item in result.items)
 
-    def _checkpoint(self, attempt: _Attempt, result: CompactionResult, tokens: int) -> Compaction:
+    def _checkpoint(
+        self,
+        attempt: _Attempt,
+        result: CompactionResult,
+        prefix_tokens: int,
+    ) -> Compaction:
         """Record captured coverage and a refreshed baseline in one window transition."""
         snapshot = attempt.window.baseline
         return Compaction(
@@ -987,7 +1148,7 @@ class ContextCompaction:
                 ),
             ),
             input_tokens_before=self._session_manager.tokens,
-            input_tokens_after=tokens,
+            input_tokens_after=prefix_tokens,
         )
 
     def _report_completion(self, checkpoint: Compaction) -> None:
@@ -1026,6 +1187,6 @@ class ContextCompaction:
     def _stale(self) -> bool:
         """Keep the current window when the rebuild lost its captured state."""
         self._interaction.warning(
-            "The session or its instruction sources changed during compaction.",
+            "The session, model settings, or instruction sources changed during compaction.",
         )
         return False

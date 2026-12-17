@@ -4305,6 +4305,10 @@ def test_query_compacts_when_generation_needs_room_and_retains_the_active_reques
         capacity=32768,
         native=True,
         prefix=True,
+        hyperparameters=GenerationHyperparameters(),
+        validate_target=ANY,
+        checkpoint_items=0,
+        retained_request=None,
     )
     assert backend.get_response.call_args.kwargs["input"] == [messages[0], compacted, *messages[6:]]
     assert "estimated" in interaction.info.call_args.args[0]
@@ -4509,7 +4513,7 @@ def test_run_requeries_after_a_tool_call_and_records_local_items(tmp_path):
     registry.register(echo)
     call = ToolCall(call_id="call", name="echo", arguments='{"text":"done"}', id="fc")
     backend = model_backend(default_model="requested-model", prepare_context=Mock(side_effect=list))
-    backend.get_context_window.return_value = 1000
+    backend.get_context_window.return_value = 8192
     backend.get_response.side_effect = [
         [
             ToolCallCompleted(call=call),
@@ -4550,7 +4554,7 @@ def test_run_requeries_after_a_tool_call_and_records_local_items(tmp_path):
     metrics = interaction.run_metrics.call_args.args[0]
     assert metrics.model == "requested-model"
     assert metrics.context_tokens == 12
-    assert metrics.context_window == 1000
+    assert metrics.context_window == 8192
     assert len(metrics.model_calls) == 2
     assert [call.usage.total_tokens for call in metrics.model_calls] == [10, 12]
     assert metrics.usage.total_tokens == 22

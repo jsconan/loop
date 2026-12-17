@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from loop import Message, Reasoning, ResponseCompleted, Session, ToolRegistry, tool
-from loop.backend import BackendConnectionError, CompactionHeadroom
+from loop import Message, OpenAIBackend, Reasoning, ResponseCompleted, Session, ToolRegistry, tool
+from loop.backend import BackendConnectionError, CompactionHeadroom, estimate_context
 from loop.configuration import ApplicationSettings, ContextSettings
 from loop.errors import ProblemException
 from loop.instructions import InstructionsManager
@@ -16,13 +16,19 @@ from loop.loop import Loop
 from loop.models import (
     CompactionContextItem,
     CompactionResult,
+    ContextReference,
     DeveloperInput,
     ReasoningConfiguration,
     ToolCall,
     ToolResult,
     Usage,
 )
-from loop.session import Compaction, InstructionSnapshot, SessionManager, SQLiteSessionStore
+from loop.session import (
+    Compaction,
+    InstructionSnapshot,
+    SessionManager,
+    SQLiteSessionStore,
+)
 from loop.tools import BUILTIN_TOOLS, activate_skill, manage_skills
 from loop.tools.system import poll_command_job, run_command
 from loop.utils import sha256_digest, utc_now
@@ -208,11 +214,19 @@ def test_instruction_edits_and_removal_append_in_replay_order(tmp_path):
 
 
 def test_uncertain_dispatch_reuses_committed_positions_after_reopen(tmp_path):
-    """A lost transport result cannot insert a different revision into the same request."""
+    """A resumed retry reuses and budgets the revision already admitted for that request."""
     source = tmp_path / "AGENTS.md"
     source.write_text("First rules.", encoding="utf-8")
     backend = _backend()
-    loop = Loop.create_default(backend, working_directory=tmp_path)
+    usage = Usage(input_tokens=1800, output_tokens=200, total_tokens=2000)
+    completion = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=usage,
+    )
+    backend.get_response.return_value = iter((completion,))
+    backend.get_response.side_effect = None
+    disclosure = ContextSettings(mode="off")
+    loop = Loop.create_default(backend, working_directory=tmp_path, context_settings=disclosure)
     _turn(loop, "First")
     source.write_text("Committed revision.", encoding="utf-8")
     loop.agent_runner.session_manager.add_user_message("Ambiguous delivery")
@@ -229,7 +243,18 @@ def test_uncertain_dispatch_reuses_committed_positions_after_reopen(tmp_path):
     restored = Session.deserialize(loop.session.serialize())
     source.write_text("Later revision.", encoding="utf-8")
     replay_backend = _backend()
-    resumed = Loop.create_default(replay_backend, working_directory=tmp_path, session=restored)
+    resumed = Loop.create_default(
+        replay_backend,
+        working_directory=tmp_path,
+        session=restored,
+        context_settings=disclosure,
+    )
+    context = resumed.agent_runner.request_context
+    prepared = context.prepare(None)
+    assert context.occupied_tokens(
+        prepared,
+        prepared.input,
+    ) == usage.total_tokens + estimate_context(sent[-2:])
     response = resumed.agent_runner.query()
     assert replay_backend.get_response.call_args.kwargs["input"] == sent
     assert resumed.session.dispatches[-1] == original
@@ -366,11 +391,11 @@ def test_preparing_a_request_keeps_the_last_provider_assignment(tmp_path, asynch
 def test_backend_switch_keeps_the_in_flight_response_assignment(tmp_path, reported_model):
     """A response uses the model and capacity of the deployment that produced it."""
     origin = _backend(layout="leading", route="origin", model="origin-model")
-    origin.get_context_window.return_value = 2000
-    origin.get_context_window_async.return_value = 2000
+    origin.get_context_window.return_value = 8192
+    origin.get_context_window_async.return_value = 8192
     replacement = _backend(layout="leading", route="replacement", model="next-model")
-    replacement.get_context_window_async.return_value = 8192
-    loop = Loop.create_default(origin, working_directory=tmp_path)
+    replacement.get_context_window_async.return_value = 16384
+    loop = Loop.create_default(origin, working_directory=tmp_path, tool_registry=ToolRegistry([]))
 
     async def respond(**kwargs):
         """Apply a backend change as the old request streams its response."""
@@ -388,14 +413,14 @@ def test_backend_switch_keeps_the_in_flight_response_assignment(tmp_path, report
         await runner.session_manager.add_user_message_async("First request")
         await runner.run_async()
         assert loop.session.model == (reported_model or "origin-model")
-        assert loop.session.context_window == 2000
+        assert loop.session.context_window == 8192
         assert (
             runner.session_manager.store.load(loop.session.id).assignment == loop.session.assignment
         )
         await runner.session_manager.add_user_message_async("Next request")
         await runner.run_async()
         assert replacement.get_response_async.call_args.kwargs["model"] == "next-model"
-        assert loop.session.context_window == 8192
+        assert loop.session.context_window == 16384
 
     asyncio.run(scenario())
 
@@ -627,6 +652,78 @@ def test_backend_switch_replays_locally_without_summarizing_after_a_checkpoint(t
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("verified_first", [False, True])
+def test_withdrawn_tool_rebuilds_native_checkpoint_without_a_count(
+    tmp_path,
+    asynchronous,
+    verified_first,
+):
+    """Keep relying on an opaque checkpoint only while its new window can size it."""
+
+    @tool
+    def lookup() -> str:
+        """Return the recorded fixture status."""
+        return "available"
+
+    backend = _backend(layout="leading")
+    backend.get_context_window.return_value = backend.get_context_window_async.return_value = 8192
+    backend.count_generation = Mock(return_value=6000)
+    backend.count_generation_async = AsyncMock(return_value=6000)
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([lookup]),
+    )
+    for index in range(7):
+        _turn(loop, f"Record observation {index}.")
+    native = CompactionContextItem(
+        route=backend.route,
+        model="model",
+        data={"type": "compaction", "encrypted_content": "opaque checkpoint"},
+    )
+    backend.compact.return_value = CompactionResult(items=(native,))
+    assert loop.agent_runner.compaction.compact()
+    checkpoint = loop.session.checkpoint()
+    assert checkpoint.context == (native,)
+
+    portable = _portable("Current project observations.")
+    backend.compact.reset_mock()
+    backend.compact.return_value = backend.compact_async.return_value = portable
+    backend.native_compaction_support = Mock(return_value=False)
+    reopened = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        session=Session.deserialize(loop.session.serialize()),
+        tool_registry=ToolRegistry([]),
+    )
+    summary = backend.compact_async if asynchronous else backend.compact
+    generation = backend.get_response_async if asynchronous else backend.get_response
+
+    def turn(text):
+        """Continue the reopened session through the selected public runner path."""
+        if asynchronous:
+            asyncio.run(_turn_async(reopened, text))
+        else:
+            _turn(reopened, text)
+
+    if verified_first:
+        turn("Continue with the available tools.")
+        assert native in generation.call_args.kwargs["input"]
+        assert reopened.session.checkpoint() == checkpoint
+        summary.assert_not_called()
+
+    backend.count_generation.return_value = backend.count_generation_async.return_value = None
+    turn("Continue the task.")
+
+    summary.assert_called_once()
+    assert not any(isinstance(item, CompactionContextItem) for item in summary.call_args.args[0])
+    assert native not in generation.call_args.kwargs["input"]
+    assert generation.call_args.kwargs["tools"] == ()
+    assert reopened.session.checkpoint().context == portable.items
+    assert reopened.session.compactions[0] == checkpoint
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 def test_first_request_after_switch_uses_target_compaction_capacity(tmp_path, asynchronous):
     """The first target request can compact with the new route's smaller capacity."""
     previous = _backend(layout="leading")
@@ -680,6 +777,390 @@ def test_compaction_charges_only_new_input_when_usage_is_known(tmp_path):
     backend.compact.assert_not_called()
     assert not loop.session.compactions
     assert "Keep these instructions." in backend.get_response.call_args.kwargs["instructions"]
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_observed_generation_budget_charges_the_attachment_payload_sent_on_resume(tmp_path, reused):
+    """Use hydrated attachment content and deduplication when estimating new input."""
+    payload = "1234567890" * 240
+    reference = ContextReference(
+        kind="file",
+        path="numbers.txt",
+        content=payload,
+        included_bytes=len(payload),
+        size_bytes=len(payload),
+        truncated=False,
+    )
+    usage = Usage(input_tokens=5900, output_tokens=100, total_tokens=6000)
+    completion = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=usage,
+    )
+    backend = _backend(layout="leading")
+    backend.get_response.side_effect = lambda **kwargs: iter((completion,))
+    manager = SessionManager(
+        session_store=SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="fixture"),
+    )
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        session_manager=manager,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+    manager.add_user_message("First request", (reference,) if reused else ())
+    manager.add_response(loop.agent_runner.query())
+    manager.add_user_message("Read the attached numbers.", (reference,))
+    manager.add_user_message("Continue the same task.")
+    manager.load_session(manager.session.id)
+
+    context = loop.agent_runner.request_context
+    request = context.prepare(None)
+    items = backend.prepare_context(manager.hydrate_context(request.input))
+    assert items[-2].context[0].reused is reused
+    assert context.occupied_tokens(request, items) == usage.total_tokens + estimate_context(
+        items[-2:],
+    )
+
+
+@pytest.mark.parametrize("observed", [2500, 7000])
+def test_observed_generation_budget_reestimates_a_prefix_on_a_different_renderer(
+    tmp_path,
+    observed,
+):
+    """Check both estimates when new input might change the format of the measured prefix."""
+    backend = _backend(layout="leading")
+    audio = b"sample audio"
+    reference = ContextReference(
+        kind="file",
+        path="recording.wav",
+        content=audio,
+        included_bytes=len(audio),
+        size_bytes=len(audio),
+        truncated=False,
+        media_type="audio/wav",
+    )
+
+    def preserves_rendering(changes, model):
+        """Select a different format for a conversation that adds an audio attachment."""
+        return all(not isinstance(item, Message) or not item.context for item in changes)
+
+    backend.preserves_prefix_rendering = preserves_rendering
+    completion = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=Usage(input_tokens=observed - 100, output_tokens=100),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((completion,))
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+    _turn(loop, "Review the handoff.\n" + "Keep these earlier notes in view.\n" * 250)
+    sessions = loop.agent_runner.session_manager
+    sessions.add_user_message("Compare these notes with the recording.", (reference,))
+    context = loop.agent_runner.request_context
+    request = context.prepare(None)
+    items = backend.prepare_context(sessions.hydrate_context(request.input))
+
+    occupied = context.occupied_tokens(request, items)
+
+    assert occupied == max(
+        estimate_context(items, instructions=request.instructions),
+        observed + estimate_context(items[-1:]),
+    )
+
+
+def test_observed_generation_budget_charges_the_policy_prepared_tool_result(tmp_path):
+    """Include the added tokens from redaction when a tool round resumes without a count."""
+    backend = _backend(layout="leading")
+    backend.prepare_context = OpenAIBackend(api_key="tiny-key").prepare_context
+    usage = Usage(input_tokens=5900, output_tokens=100, total_tokens=6000)
+    call = ToolCall(call_id="call_lookup", name="lookup", arguments="{}")
+    completion = ResponseCompleted(items=(call,), usage=usage)
+    backend.get_response.side_effect = lambda **kwargs: iter((completion,))
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+    _turn(loop, "Find the recorded configuration.")
+    runner = loop.agent_runner
+    sessions = runner.session_manager
+    sessions.add_tool_call(
+        call.call_id,
+        json.dumps({"ok": True, "result": {"content": "api_key=tiny-key\n" * 100}}),
+        str(tmp_path),
+        (),
+    )
+    context = runner.request_context
+    request = context.prepare(None)
+    items = backend.prepare_context(sessions.hydrate_context(request.input))
+
+    occupied = context.occupied_tokens(request, items)
+
+    assert isinstance(items[-1], ToolResult)
+    assert "<redacted:secret>" in items[-1].output
+    assert estimate_context(items[-1:]) > estimate_context(request.input[-1:])
+    assert occupied == usage.total_tokens + estimate_context(items[-1:])
+
+
+@pytest.mark.parametrize("keep_prefix", [False, True])
+def test_observed_generation_budget_estimates_changed_input_shape(tmp_path, keep_prefix):
+    """Re-estimate shorter prepared input even when old messages can fill the gap."""
+    backend = _backend(layout="leading")
+    completion = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=Usage(input_tokens=5900, output_tokens=100, total_tokens=6000),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((completion,))
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+    _turn(loop, "First request")
+    runner = loop.agent_runner
+    for text in ("One addition", "Another addition", "Keep this addition"):
+        runner.session_manager.add_user_message(text)
+    context = runner.request_context
+    request = context.prepare(None)
+    items = [*request.input[:2], request.input[-1]] if keep_prefix else request.input[-1:]
+
+    occupied = context.occupied_tokens(request, items)
+
+    assert occupied == estimate_context(items, instructions=request.instructions)
+
+
+@pytest.mark.parametrize("initial_disclosure", ["off", "basic"])
+def test_observed_generation_budget_includes_request_guidance_once(tmp_path, initial_disclosure):
+    """Reserve newly disclosed guidance and reuse measured guidance when it stays the same."""
+    backend = _backend(layout="leading")
+    result = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=Usage(input_tokens=1100, output_tokens=100, total_tokens=1200),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((result,))
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode=initial_disclosure),
+        tool_registry=ToolRegistry([]),
+    )
+    _turn(loop, "First request")
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Follow-up")
+    context = runner.request_context
+    request = context.prepare(None)
+    base = result.usage.total_tokens + estimate_context(request.input[-1:])
+    assert context.occupied_tokens(request, request.input) == base
+
+    loop.configure_context(ApplicationSettings(context=ContextSettings(mode="basic")))
+    disclosed = context.prepare(None)
+    after = context.occupied_tokens(disclosed, disclosed.input)
+
+    assert disclosed.instructions and "<environment_context>" in disclosed.instructions
+    guidance = context.rebuild_guidance_tokens(disclosed.window, request=disclosed)
+    assert guidance > 0
+    assert after == base + (guidance if initial_disclosure == "off" else 0)
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_generation_budget_includes_redaction_in_request_guidance(tmp_path, measured):
+    """Budget disclosed request guidance as sent when usage only covers the durable prefix."""
+    working_directory = tmp_path / "api_key=dummy" / "api_key=dummy"
+    working_directory.mkdir(parents=True)
+    backend = _backend(layout="leading")
+    estimator = OpenAIBackend(api_key="dummy")
+    backend.estimate_generation = estimator.estimate_generation
+    usage = Usage(input_tokens=1100, output_tokens=100, total_tokens=1200)
+    result = ResponseCompleted(items=(Message(role="assistant", content="Recorded."),), usage=usage)
+    backend.get_response.side_effect = lambda **kwargs: iter((result,))
+    loop = Loop.create_default(
+        backend,
+        working_directory=working_directory,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+    _turn(loop, "First request")
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Follow-up")
+    loop.configure_context(
+        ApplicationSettings(context=ContextSettings(show_workspace_path=True)),
+    )
+    context = runner.request_context
+    request = context.prepare(None)
+    continuation = estimate_context(request.input[-1:])
+    if measured:
+        backend.count_generation = Mock(return_value=usage.total_tokens + continuation)
+
+    occupied = context.occupied_tokens(request, request.input)
+
+    assert "api_key=dummy" in request.instructions
+    prepared = request.instructions.replace("api_key=dummy", "api_key=<redacted:secret>")
+    guidance = estimate_context((), instructions=prepared) - estimate_context(
+        (),
+        instructions=request.leading,
+    )
+    expected = usage.total_tokens + continuation + guidance
+    assert expected <= occupied <= expected + 1
+
+
+@pytest.mark.parametrize("layout", ["leading", "inline"])
+def test_observed_generation_budget_includes_admitted_edits_after_the_last_usage(tmp_path, layout):
+    """Account for instruction changes admitted by a response without token usage."""
+    policy = tmp_path / "AGENTS.md"
+    policy.write_text("Keep the initial rule.", encoding="utf-8")
+    backend = _backend(layout=layout)
+    usage = Usage(input_tokens=1800, output_tokens=200, total_tokens=2000)
+    measured = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=usage,
+    )
+    unmeasured = ResponseCompleted(items=measured.items)
+    backend.get_response.side_effect = [iter((measured,)), iter((unmeasured,))]
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+    _turn(loop, "First request")
+    policy.write_text("Use the newly adopted project rule. " * 180, encoding="utf-8")
+    _turn(loop, "Take note of the new rule")
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Continue")
+
+    context = runner.request_context
+    request = context.prepare(None)
+    occupied = context.occupied_tokens(request, request.input)
+
+    assert request.dispatch.revision is None
+    if layout == "leading":
+        assert "newly adopted project rule" in request.instructions
+        assert occupied == estimate_context(request.input, instructions=request.instructions)
+    else:
+        assert any(
+            "newly adopted project rule" in item.content
+            for item in request.input[-4:]
+            if isinstance(item, DeveloperInput)
+        )
+        assert occupied == usage.total_tokens + estimate_context(request.input[-4:])
+
+
+def test_observed_generation_budget_estimates_the_full_prompt_for_zero_usage(tmp_path):
+    """An empty usage report cannot stand in for the measured cost of a nonempty prefix."""
+    backend = _backend(layout="leading")
+    completion = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=Usage(input_tokens=0, output_tokens=0, total_tokens=0),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((completion,))
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+    _turn(loop, "Initial project details " * 300)
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Continue")
+
+    context = runner.request_context
+    request = context.prepare(None)
+    occupied = context.occupied_tokens(request, request.input)
+
+    assert occupied == estimate_context(request.input, instructions=request.instructions)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("disclosure", ["off", "basic"])
+def test_observed_generation_budget_preserves_the_native_checkpoint_cost(
+    tmp_path,
+    restore,
+    disclosure,
+):
+    """Reuse a measured native replay and budget the current guidance once after zero usage."""
+    backend = _backend(layout="leading")
+    backend.get_context_window.return_value = 32_768
+    options = {
+        "working_directory": tmp_path,
+        "context_settings": ContextSettings(mode=disclosure),
+        "tool_registry": ToolRegistry([]),
+    }
+    loop = Loop.create_default(backend, **options)
+    for index in range(7):
+        _turn(loop, f"Record observation {index}.")
+    native = CompactionContextItem(
+        route=backend.route,
+        model="model",
+        data={"type": "compaction", "encrypted_content": "opaque checkpoint"},
+    )
+    measured = 30_000
+    backend.compact.return_value = CompactionResult(items=(native,))
+    backend.count_generation = Mock(return_value=measured)
+    assert loop.agent_runner.compaction.compact()
+    zero_usage = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=Usage(input_tokens=0, output_tokens=0, total_tokens=0),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((zero_usage,))
+    _turn(loop, "Continue from the checkpoint.")
+
+    if restore:
+        payload = json.loads(loop.session.serialize())
+        payload.update(tokens=0, usage_boundary=len(loop.session.messages))
+        loop = Loop.create_default(
+            backend,
+            session=Session.deserialize(json.dumps(payload)),
+            **options,
+        )
+    backend.count_generation.return_value = None
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Next request.")
+    context = runner.request_context
+    request = context.prepare(None)
+    occupied = context.occupied_tokens(request, request.input)
+
+    assert native in request.input
+    guidance = context.rebuild_guidance_tokens(request.window, request=request)
+    assert bool(guidance) is (disclosure == "basic")
+    assert occupied == measured + estimate_context(request.input[-3:]) + guidance
+
+
+def test_observed_generation_budget_includes_effort_added_after_a_checkpoint(tmp_path):
+    """Include a reasoning update placed before the replayed tail after compaction."""
+    backend = _backend()
+    backend.supports_reasoning_updates = lambda model: True
+    backend.count_generation = Mock(return_value=2500)
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        reasoning_effort="low",
+        tool_registry=ToolRegistry([]),
+    )
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Earlier request")
+    assert runner.compaction.compact()
+    loop.apply_runtime_settings(
+        "app.reasoning_effort",
+        ApplicationSettings.model_validate({"app": {"reasoning_effort": "high"}}),
+    )
+    _turn(loop, "Continue after compaction")
+    backend.count_generation.return_value = None
+    runner.session_manager.add_user_message("Next request")
+
+    context = runner.request_context
+    request = context.prepare(None)
+    occupied = context.occupied_tokens(request, request.input)
+
+    update = ReasoningConfiguration("high")
+    assert request.input[1] == update
+    assert occupied == 2500 + estimate_context([update, *request.input[-3:]])
 
 
 def test_shorter_leading_instructions_release_context_before_automatic_compaction(tmp_path):
@@ -1375,6 +1856,46 @@ def test_compatible_legacy_checkpoint_gets_a_fresh_baseline(tmp_path):
     assert request[1:] == [item, later]
     assert loop.session.window.checkpoint_id == "old"
     assert loop.session.messages == [older, later]
+
+
+def test_generation_budget_ignores_usage_from_before_a_restored_checkpoint(tmp_path):
+    """Size the active replay when a restored checkpoint supersedes the last usage report."""
+    covered = [Message(role="user", content=f"Old request {index}") for index in range(8)]
+    checkpoint = Compaction(
+        id="older-checkpoint",
+        created_at=utc_now(),
+        boundary=len(covered),
+        model="model",
+        context=(Message(role="user", content="Summary of the old requests."),),
+        instructions=InstructionSnapshot(
+            working_directory=str(tmp_path),
+            content=None,
+            digest=sha256_digest(""),
+        ),
+    )
+    session = Session(
+        messages=covered,
+        compactions=[checkpoint],
+        model="model",
+        tokens=28_000,
+        usage_boundary=1,
+    )
+    loop = Loop.create_default(
+        _backend(layout="leading"),
+        working_directory=tmp_path,
+        session=Session.deserialize(session.serialize()),
+        context_settings=ContextSettings(mode="off"),
+        tool_registry=ToolRegistry([]),
+    )
+    _turn(loop, "Continue from the checkpoint")
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Next request")
+
+    context = runner.request_context
+    request = context.prepare(None)
+    occupied = context.occupied_tokens(request, request.input)
+
+    assert occupied == estimate_context(request.input, instructions=request.instructions)
 
 
 def test_legacy_session_replays_without_unattributed_provider_state(tmp_path):
