@@ -509,7 +509,7 @@ class Session:
                 None excludes it from all selected items.
 
         Returns:
-            list[ConversationItem]: Selected content without incompatible item identifiers.
+            list[ConversationItem]: Selected content with portable history normalized for replay.
         """
         frontier = len(self.messages) if provider_state_start is None else provider_state_start
         return list(self._project_history(indices, rebuilt_end=frontier).values())
@@ -520,7 +520,7 @@ class Session:
         *,
         rebuilt_end: int,
     ) -> dict[int, ConversationItem]:
-        """Keep call occurrences paired while removing foreign identifiers from retained history."""
+        """Preserve tool pairs while normalizing retained history for a new provider prefix."""
         items = {}
         pending: dict[str, deque[str]] = defaultdict(deque)
         for index in indices:
@@ -531,6 +531,19 @@ class Session:
             if isinstance(item, ToolCall):
                 call_id = item.call_id
                 if portable:
+                    preamble = items.get(index - 1)
+                    if (
+                        isinstance(preamble, Message)
+                        and preamble.role == "assistant"
+                        and not preamble.context
+                        and preamble.content.strip() in ("", "...", "…")
+                        and preamble.metadata is not None
+                        and preamble.metadata.response_id
+                        and item.metadata is not None
+                        and item.metadata.response_id == preamble.metadata.response_id
+                    ):
+                        # The placeholder stays in the transcript, outside model replay.
+                        del items[index - 1]
                     item = item.model_copy(update={"id": None, "call_id": f"call_loop_{index}"})
                 pending[call_id].append(item.call_id)
             elif isinstance(item, ToolResult):

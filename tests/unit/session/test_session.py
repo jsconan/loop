@@ -44,7 +44,7 @@ from loop import (
     Usage,
 )
 from loop.instructions import InstructionsManager
-from loop.session import ModelDispatch, ModelWindow, WindowSettings
+from loop.session import CompactionCoverage, ModelDispatch, ModelWindow, WindowSettings
 from loop.session.models import (
     SESSION_NAME_SOURCE_INITIAL,
     SESSION_NAME_SOURCE_USER,
@@ -2192,8 +2192,6 @@ def test_committed_checkpoint_formats_preserve_routes_and_wire_items(version, ro
 
 def test_rebuilt_archive_preserves_coverage_and_drops_later_orphan_outputs():
     """Unpaired outputs never travel across a rebuilt prefix after the captured index."""
-    from loop.session import CompactionCoverage
-
     first = Message(role="user", content="opening")
     orphan = ToolResult(call_id="orphan", output="no original call")
     checkpoint = Compaction(
@@ -2215,13 +2213,90 @@ def test_rebuilt_archive_preserves_coverage_and_drops_later_orphan_outputs():
     assert restored.model_context() == [first]
 
 
+@pytest.mark.parametrize(
+    ("text", "message_metadata", "call_metadata", "attached", "omitted"),
+    [
+        ("...", "model-reply", "model-reply", False, True),
+        (" …\n", "model-reply", "model-reply", False, True),
+        ("I found the historical entry.", "model-reply", "model-reply", False, False),
+        ("...", "earlier-reply", "model-reply", False, False),
+        ("...", None, "model-reply", False, False),
+        ("...", "", "model-reply", False, False),
+        ("...", "model-reply", None, False, False),
+        ("...", "model-reply", "model-reply", True, False),
+    ],
+)
+def test_portable_replay_only_omits_placeholders_from_the_same_tool_response(
+    text,
+    message_metadata,
+    call_metadata,
+    attached,
+    omitted,
+):
+    """Keep a pending call and its later result while preserving substantive transcript text."""
+    query = Message(role="user", content="Check the record.")
+    handle, version = content_identity("record")
+    preamble = Message(
+        role="assistant",
+        content=text,
+        metadata=ResponseMetadata(response_id=message_metadata)
+        if message_metadata is not None
+        else None,
+        context=(
+            ContextReference(
+                kind="file",
+                path="record.txt",
+                size_bytes=6,
+                included_bytes=6,
+                truncated=False,
+                handle=handle,
+                version=version,
+            ),
+        )
+        if attached
+        else (),
+    )
+    call = function_call().model_copy(
+        update={"metadata": ResponseMetadata(response_id=call_metadata) if call_metadata else None},
+    )
+    checkpoint = Compaction(
+        id="portable",
+        boundary=3,
+        model="model",
+        created_at=datetime.now(UTC),
+        context=(),
+        coverage=CompactionCoverage(cut=0, opening=(), tail=(0, 1, 2)),
+        instructions=InstructionSnapshot(working_directory="/project", content=None, digest=""),
+    )
+    session = Session(messages=[query, preamble, call], compactions=[checkpoint])
+    restored = Session.deserialize(session.serialize())
+
+    pending = restored.model_context()
+    result = ToolResult(call_id=call.call_id, output="The requested record is available.")
+    restored.add_message(result)
+
+    replayed_call = call.model_copy(update={"id": None, "call_id": "call_loop_2"})
+    assert pending == ([query, replayed_call] if omitted else [query, preamble, replayed_call])
+    assert restored.model_context() == [
+        *pending,
+        result.model_copy(update={"call_id": replayed_call.call_id}),
+    ]
+    assert restored.messages == [query, preamble, call, result]
+
+
 def test_compatible_native_checkpoint_retains_reasoning_and_matching_call_ids():
     """Native replay keeps the original reasoning and completed tool pair in a retained tail."""
-    from loop.session import CompactionCoverage
-
     query = Message(role="user", content="original task")
     reasoning = Reasoning(content="", encrypted_content="provider state")
-    call = ToolCall(call_id="original-call", name="search", arguments="{}", id="original-id")
+    metadata = ResponseMetadata(response_id="model-reply")
+    preamble = Message(role="assistant", content="...", metadata=metadata)
+    call = ToolCall(
+        call_id="original-call",
+        name="search",
+        arguments="{}",
+        id="original-id",
+        metadata=metadata,
+    )
     output = ToolResult(call_id=call.call_id, output="complete")
     item = CompactionContextItem(
         route="route",
@@ -2230,15 +2305,17 @@ def test_compatible_native_checkpoint_retains_reasoning_and_matching_call_ids():
     )
     checkpoint = Compaction(
         id="native",
-        boundary=4,
+        boundary=5,
         model="model",
         created_at=datetime.now(UTC),
         context=(item,),
-        coverage=CompactionCoverage(cut=1, opening=(0,), tail=(1, 2, 3), preserve_reasoning=True),
+        coverage=CompactionCoverage(
+            cut=1, opening=(0,), tail=(1, 2, 3, 4), preserve_reasoning=True
+        ),
         instructions=InstructionSnapshot(working_directory="/project", content=None, digest=""),
     )
-    session = Session(messages=[query, reasoning, call, output], compactions=[checkpoint])
+    session = Session(messages=[query, reasoning, preamble, call, output], compactions=[checkpoint])
 
     restored = Session.deserialize(session.serialize())
 
-    assert restored.model_context() == [query, item, reasoning, call, output]
+    assert restored.model_context() == [query, item, reasoning, preamble, call, output]

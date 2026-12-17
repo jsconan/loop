@@ -28,8 +28,21 @@ COMMAND_TIMING_FIELDS = (
 
 
 _HISTORY_GUIDANCE = (
-    "Opening messages and checkpoints from a rebuilt window are historical context. "
-    "Continue the latest actual user request or the tool round already in progress."
+    "Answer the most recent user message. A tool call for that message and its matching result "
+    "are part of the same turn. Use older messages and the checkpoint as historical evidence. "
+    "Continue an earlier task only when the current request calls for it. Include only "
+    "information needed for the answer and give later corrections priority. For a requested "
+    "fact, use the exact name or value and preserve what the evidence says about it, including "
+    "the direction of any correction. Describe resolved issues as history, including what was "
+    "fixed. Mention older status and checks only when "
+    "they answer a part of the current request. Recommend only actions the user asks for or "
+    "that active work still needs. A present-state claim needs evidence about that same state "
+    "from this request. Mark a requested check unverified when current evidence is absent. "
+    "A recorded tool result completes its matching call for the "
+    "current request and takes precedence over checkpoint plans. Report only what the recorded "
+    "result establishes. Assistant text emitted alongside the call was "
+    "generated before its result. If a requested action still lacks a matching result, call "
+    "the registered tool and wait for its result before reporting an outcome."
 )
 
 

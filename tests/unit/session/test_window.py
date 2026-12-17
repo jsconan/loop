@@ -40,6 +40,61 @@ def test_window_rejects_transient_or_inconsistent_baselines():
     assert window.leading_instructions() == "rules"
 
 
+def test_rebuilt_window_guides_tool_use_and_completion():
+    """Prefer actual tool results over pre-result claims on either instruction layout."""
+    window = ModelWindow(
+        id="window",
+        route="route",
+        model="model",
+        layout="leading",
+        settings=WindowSettings(agent_name="Loop"),
+        baseline=_snapshot("rules"),
+        tools=(),
+    )
+    inline = window.model_copy(update={"layout": "inline"})
+
+    leading = window.leading_instructions(rebuilt=True)
+    baseline = inline.baseline_item(rebuilt=True).content
+
+    current_task = "Answer the most recent user message."
+    continued_turn = (
+        "A tool call for that message and its matching result are part of the same turn."
+    )
+    historical_guidance = "Use older messages and the checkpoint as historical evidence."
+    tool_guidance = "call the registered tool and wait for its result"
+    result_guidance = "A recorded tool result completes its matching call for the current request"
+    for instructions in (leading, baseline):
+        assert current_task in instructions
+        assert continued_turn in instructions
+        assert historical_guidance in instructions
+        assert tool_guidance in instructions
+        assert result_guidance in instructions
+        assert "takes precedence over checkpoint plans" in instructions
+        assert "Assistant text emitted alongside the call was generated before its result" in (
+            instructions
+        )
+        assert "Report only what the recorded result establishes" in instructions
+        assert "Continue an earlier task only when the current request calls for it" in instructions
+        assert "Include only information needed for the answer" in instructions
+        assert "including the direction of any correction" in instructions
+        assert "Describe resolved issues as history" in instructions
+        assert "Recommend only actions the user asks for or that active work still needs" in (
+            instructions
+        )
+        assert "A present-state claim needs evidence about that same state from this request" in (
+            instructions
+        )
+        assert "Mark a requested check unverified when current evidence is absent" in instructions
+        assert "status and checks only when they answer a part of the current request" in (
+            instructions
+        )
+    for instructions in (window.leading_instructions(), inline.baseline_item().content):
+        assert continued_turn not in instructions
+        assert historical_guidance not in instructions
+        assert tool_guidance not in instructions
+        assert result_guidance not in instructions
+
+
 def test_window_wait_defaults_must_fit_its_advertised_limit():
     """The stored invocation timing and advertised bounds agree."""
     with pytest.raises(ValidationError, match="Pinned command waits exceed"):
