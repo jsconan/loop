@@ -191,12 +191,28 @@ def _checkpoint_block(answer: str) -> str | None:
     return answer[body:end].strip()
 
 
-def _is_checkpoint_record(value: object) -> bool:
-    """Recognize record fields in replies using the earlier unkeyed format."""
+def _is_checkpoint_record(value: object, *, legacy_array: bool = False) -> bool:
+    """Distinguish control fields from ordinary JSON outside a legacy record array."""
     if not isinstance(value, dict):
         return False
     fields = {"subject", "value"} & value.keys()
-    return len(fields) == 2 or bool(fields and {"retain", "evidence"} & value.keys())
+    return (legacy_array and len(fields) == 2) or bool(
+        fields and {"retain", "evidence"} & value.keys()
+    )
+
+
+def _contains_checkpoint_records(payload: object) -> bool:
+    """Detect structured checkpoint data inside an invalid JSON wrapper."""
+    pending = [payload]
+    while pending:
+        entry = pending.pop()
+        if isinstance(entry, dict):
+            if _CHECKPOINT_RECORDS in entry or _is_checkpoint_record(entry):
+                return True
+            pending.extend(entry.values())
+        elif isinstance(entry, list):
+            pending.extend(entry)
+    return False
 
 
 def _checkpoint_text(answer: str, *, marked: bool, replayed: bool) -> str | None:
@@ -220,23 +236,14 @@ def _checkpoint_text(answer: str, *, marked: bool, replayed: bool) -> str | None
         records = payload[_CHECKPOINT_RECORDS]
         if len(payload) != 1 or not isinstance(records, list):
             return None
-    elif isinstance(payload, list):
-        if not payload and not marked:
-            return None
-        if payload and not any(map(_is_checkpoint_record, payload)):
-            return prose
-        records = payload
-    elif isinstance(payload, dict) and (
-        _is_checkpoint_record(payload)
-        or any(
-            _is_checkpoint_record(entry)
-            or (isinstance(entry, list) and any(map(_is_checkpoint_record, entry)))
-            for entry in payload.values()
-        )
+    elif payload == []:
+        return "" if marked else None
+    elif isinstance(payload, list) and any(
+        _is_checkpoint_record(entry, legacy_array=True) for entry in payload
     ):
-        return None
+        records = payload
     else:
-        return prose
+        return None if _contains_checkpoint_records(payload) else prose
     entries = []
     for record in records:
         if not isinstance(record, dict):

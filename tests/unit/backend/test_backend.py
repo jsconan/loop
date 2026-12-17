@@ -280,6 +280,8 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         '{"checkpoint_records":{"subject":"Version","value":"current"}}',
         '{"checkpoint_records":[],"comment":"Extra field"}',
         '{"checkpoint_records":[],"checkpoint_records":[]}',
+        '[{"checkpoint_records":[{"subject":"Old","value":"retired","retain":false}]}]',
+        '{"checkpoint":{"checkpoint_records":[{"subject":"Old","value":"retired","retain":false}]}}',
         '{"checkpoint_records":[{"subject":"Version","value":"current"},null]}',
         '{"checkpoint_records":[{"subject":"Earlier value","retain":false}]}',
         '```json\n{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}',
@@ -297,6 +299,8 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         "wrong-envelope-value",
         "extra-envelope-field",
         "duplicate-envelope-field",
+        "array-wrapped-envelope",
+        "object-wrapped-envelope",
         "invalid-envelope-record",
         "malformed-discarded-record",
         "unterminated-json-fence",
@@ -329,8 +333,9 @@ def test_portable_compaction_rejects_malformed_structured_records(body, replay):
         '[{"stage":"deployment","status":"ready"}]',
         '{"settings":{"records":[{"value":12}]}}',
         '[12,"ready"]',
+        '{"subject":"Deployment status","value":"Ready"}',
     ],
-    ids=["literal-list", "literal-object", "literal-scalars"],
+    ids=["literal-list", "literal-object", "literal-scalars", "literal-subject-and-value"],
 )
 def test_portable_compaction_preserves_legacy_json_as_literal_text(replay, literal):
     """Keep JSON artifacts supplied as legacy checkpoint prose."""
