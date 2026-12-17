@@ -1,6 +1,7 @@
 """Project durable conversation data onto the explicit model-visible contract."""
 
 import json
+import re
 from collections.abc import Iterable
 
 from ..models import (
@@ -14,6 +15,9 @@ from ..models import (
     ToolDefinition,
     ToolResult,
 )
+
+_NON_DIGIT_BYTES = bytes(value for value in range(256) if value not in b"0123456789")
+_NUMERIC_SEPARATOR = re.compile(rb"(?<=[0-9])[ .,:;/_-](?=[0-9])")
 
 
 def project_context(item: ModelContextItem) -> dict:
@@ -123,7 +127,7 @@ def estimate_context(
         tools (Iterable[ToolDefinition]): Ordered function definitions.
 
     Returns:
-        int: Conservative request estimate for budgeting, independent of billing.
+        int: Request estimate for budgeting, independent of billing.
     """
     tokens = 0
     for item in items:
@@ -154,8 +158,14 @@ def estimate_context(
 
 def _estimate_text(content: str, include_bytes: int) -> int:
     """Estimate tokens for text content, falling back to included bytes if empty."""
-    size = len(content.encode()) if content else include_bytes
-    return (size + 2) // 3
+    if not content:
+        return (include_bytes + 2) // 3
+    payload = content.encode()
+    numeric = len(payload.translate(None, _NON_DIGIT_BYTES))
+    # A separator between numeric fields can consume its own token just like a digit.
+    if numeric:
+        numeric += len(_NUMERIC_SEPARATOR.findall(payload))
+    return numeric + (len(payload) - numeric + 2) // 3
 
 
 def _estimate_json(value: object) -> int:

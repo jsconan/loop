@@ -139,6 +139,20 @@ def test_estimate_budgets_hydrated_text_or_its_recorded_prefix():
 
 
 @pytest.mark.parametrize(
+    "digits",
+    ["1234567890" * 100, " ".join(["123"] * 400), ",".join(["123"] * 400)],
+)
+def test_context_estimate_accounts_for_digit_dense_text(digits):
+    """Budget digits and separators that a tokenizer can split into individual tokens."""
+    letters = "a" * len(digits)
+
+    numeric = estimate_context([Message(role="user", content=digits)])
+    prose = estimate_context([Message(role="user", content=letters)])
+
+    assert prose < len(digits) <= numeric
+
+
+@pytest.mark.parametrize(
     ("item", "wire"),
     [
         (DeveloperInput("rules"), {"role": "developer", "content": "rules"}),
