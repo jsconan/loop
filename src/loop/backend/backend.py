@@ -286,6 +286,8 @@ class CompactionPrompt:
             before adding the summary task. The exact provider count takes precedence.
         retained_tail (int): Number of trailing items included for prefix reuse and kept in the
             rebuilt window. These items can be dropped from the summary request if needed.
+        input_token_estimate_is_upper_bound (bool): Whether the measurement includes input outside
+            the selected prefix. If the bound cannot establish fit, estimate the actual candidate.
     """
 
     items: list[ModelContextItem]
@@ -295,6 +297,7 @@ class CompactionPrompt:
     still_eligible: Callable[[], bool] | None = None
     input_token_estimate: int | None = None
     retained_tail: int = 0
+    input_token_estimate_is_upper_bound: bool = False
 
 
 class Backend(ABC):
@@ -1205,6 +1208,7 @@ class Backend(ABC):
                     replay,
                     items=replay.items[: -replay.retained_tail],
                     retained_tail=0,
+                    input_token_estimate_is_upper_bound=True,
                 )
             short_task = Message(
                 role="user",
@@ -1271,6 +1275,7 @@ class Backend(ABC):
         """Fit portable output to the context left by the serialized summary request."""
         if capacity is None:
             return prompt.hyperparameters
+        input_limit = self._portable_input_limit(capacity)
         if count is None and (measured := prompt.input_token_estimate) is not None:
             # The measured prefix already includes the instructions and tools.
             count = measured + self.estimate_generation(
@@ -1279,6 +1284,8 @@ class Backend(ABC):
                 tools=(),
                 model=model,
             )
+            if count > input_limit and prompt.input_token_estimate_is_upper_bound:
+                count = None
         if count is None:
             count = self.estimate_generation(
                 prompt.items,
@@ -1286,7 +1293,7 @@ class Backend(ABC):
                 tools=prompt.tools,
                 model=model,
             )
-        if count > self._portable_input_limit(capacity):
+        if count > input_limit:
             raise BackendCompactionInputLimitError(
                 "The portable summary input leaves too little room for output.",
             )

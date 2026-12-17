@@ -963,7 +963,12 @@ class ContextCompaction:
             start = len(replay.items) - replay.retained_tail
             end = retained_replay_end(replay.items, start)
             if end < len(replay.items):
-                return replace(replay, items=replay.items[:end], retained_tail=end - start)
+                return replace(
+                    replay,
+                    items=replay.items[:end],
+                    retained_tail=end - start,
+                    input_token_estimate_is_upper_bound=True,
+                )
         return replay
 
     def _prepare_replay(

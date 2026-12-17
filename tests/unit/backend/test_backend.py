@@ -628,6 +628,43 @@ def test_full_compaction_prefix_shortens_only_when_it_does_not_fit(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+def test_shortened_compaction_fits_when_the_full_prefix_measurement_does_not(asynchronous):
+    """Set aside the full-prefix bound when estimating a shorter uncountable input."""
+    backend = OpenAIBackend()
+    mock = AsyncMock if asynchronous else Mock
+    count = mock(return_value=None)
+    backend.count_generation = backend.count_generation_async = count
+    history = [Message(role="user", content="The team decided to retain the original date.")]
+    retained = Message(role="assistant", content="Detailed context for the recent turn. " * 650)
+    replay = CompactionPrompt(
+        [*history, retained],
+        "Original instructions",
+        input_token_estimate=7167,
+        retained_tail=1,
+    )
+    completion = ResponseCompleted(answer="<checkpoint>Retain the original date.</checkpoint>")
+
+    async def respond_async(*_args, **_kwargs):
+        """Yield the completed portable result."""
+        yield completion
+
+    dispatch = Mock(side_effect=respond_async) if asynchronous else Mock(return_value=[completion])
+    backend.get_response = backend.get_response_async = dispatch
+    options = {"model": "model", "capacity": 8192, "replay": replay}
+
+    result = (
+        asyncio.run(Backend.compact_async(backend, history, **options))
+        if asynchronous
+        else Backend.compact(backend, history, **options)
+    )
+
+    assert result is not None and result.replayed
+    assert [call.args[0][:-1] for call in count.call_args_list] == [replay.items, history]
+    dispatch.assert_called_once()
+    assert dispatch.call_args.args[0] == count.call_args.args[0]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("outcome", ["append", "prepend", "refusal"])
 def test_portable_compaction_checks_tool_events_outside_the_terminal_history(asynchronous, outcome):
     """Reject a summary with a separate tool event and honor any terminal refusal."""

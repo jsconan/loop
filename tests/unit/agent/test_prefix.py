@@ -1651,6 +1651,7 @@ def test_compaction_stops_at_the_coverage_boundary(tmp_path, case):
         return
     assert replay.items == recent[:2]
     assert replay.input_token_estimate == (None if case == "budget" else 7000)
+    assert replay.input_token_estimate_is_upper_bound == (case != "budget")
 
 
 @pytest.mark.parametrize("output_tokens", [None, 1500])
@@ -1678,8 +1679,10 @@ def test_compaction_uses_input_usage_only_through_the_dispatch_boundary(tmp_path
 
     assert prefix.items == backend.get_response.call_args.kwargs["input"]
     assert prefix.input_token_estimate == 5500
+    assert not prefix.input_token_estimate_is_upper_bound
     assert extended.items[-1] == response.items[0]
     assert extended.input_token_estimate == (None if output_tokens is None else 7000)
+    assert extended.input_token_estimate_is_upper_bound == (output_tokens is not None)
 
 
 def test_compaction_has_no_optional_tail_when_replay_omits_an_orphan_result(tmp_path):

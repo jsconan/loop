@@ -742,6 +742,8 @@ class AgentContext:
             return None
         observed = session.usage_boundary
         occupied = None
+        measured_dispatch = False
+        without_request_guidance = not (sample.separate_guidance or sample.trailing_guidance)
         rendering = self._settled_rendering
         if (
             before <= position
@@ -750,6 +752,7 @@ class AgentContext:
             and 0 < measured_input < input_budget
         ):
             occupied = measured_input
+            measured_dispatch = without_request_guidance
         elif (
             observed is not None
             # Usage at the dispatch position can belong to an earlier reply.
@@ -769,14 +772,14 @@ class AgentContext:
             replay_end == position
             and before < position
             and occupied is not None
-            and not sample.separate_guidance
-            and not sample.trailing_guidance
+            and without_request_guidance
         ):
             settled = session.model_context(window=current, before=position)
             tail = settled[len(items) :]
             if tail and settled[: len(items)] == items:
                 items = settled
                 retained_tail = len(tail)
+        prefix_end = position if retained_tail else before
         return CompactionPrompt(
             items=items,
             instructions=leading,
@@ -784,6 +787,8 @@ class AgentContext:
             hyperparameters=replace(self.agent.hyperparameters, reasoning_effort=effort),
             input_token_estimate=occupied,
             retained_tail=retained_tail,
+            input_token_estimate_is_upper_bound=occupied is not None
+            and (not measured_dispatch or prefix_end != position),
         )
 
     def rebuild_guidance_tokens(
