@@ -288,6 +288,11 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         '{"checkpoint_records":[{"subject":"Earlier value","retain":false}]}',
         '```json\n{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}',
         'The checkpoint follows.\n```json\n{"checkpoint_records":[]}\n```',
+        'The checkpoint follows.\n[{"checkpoint_records":[{"subject":"Old","value":"retired"}]}]',
+        (
+            "The checkpoint follows.\n```json\n"
+            '[{"checkpoint_records":[{"subject":"Old","value":"retired","retain":false}]}]'
+        ),
         "The checkpoint follows.\n"
         + snippet(
             '[{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}]',
@@ -330,6 +335,8 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         "malformed-discarded-record",
         "unterminated-json-fence",
         "envelope-in-prose",
+        "unfenced-wrapper-after-preamble",
+        "unclosed-fenced-wrapper-after-preamble",
         "array-wrapped-envelope-after-preamble",
         "object-wrapped-envelope-after-bracketed-preamble",
         "fenced-wrapper-with-duplicate-key",

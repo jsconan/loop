@@ -86,8 +86,7 @@ _CHECKPOINT_LABEL = "Conversation checkpoint:"
 _CHECKPOINT_UNCHANGED = "<unchanged/>"
 _CHECKPOINT_MARKERS = (_CHECKPOINT_OPEN, _CHECKPOINT_CLOSE, _CHECKPOINT_UNCHANGED)
 _CHECKPOINT_RECORDS = "checkpoint_records"
-_CHECKPOINT_JSON_KEY = rf'"{_CHECKPOINT_RECORDS}"\s*:'
-_CHECKPOINT_ENVELOPE = re.compile(rf"^[ \t]*\{{\s*{_CHECKPOINT_JSON_KEY}", re.MULTILINE)
+_CHECKPOINT_ENVELOPE = re.compile(rf'[{{,]\s*"{_CHECKPOINT_RECORDS}"\s*:')
 _CHECKPOINT_DUPLICATE_FIELD = "Repeated checkpoint field."
 _CHECKPOINT_FORMAT = (
     f'Return one JSON object with "{_CHECKPOINT_RECORDS}" as its only key and an array as its '
@@ -230,9 +229,6 @@ def _contains_embedded_checkpoint(text: str) -> bool:
         try:
             payload = load_unique_json(body, duplicate_message=_CHECKPOINT_DUPLICATE_FIELD)
         except ValueError, RecursionError:
-            # Malformed JSON can still claim the reserved key.
-            if re.search(rf"[{{,]\s*{_CHECKPOINT_JSON_KEY}", body):
-                return True
             continue
         if _contains_checkpoint_records(payload):
             return True
