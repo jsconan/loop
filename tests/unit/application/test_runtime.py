@@ -4,6 +4,8 @@ import asyncio
 import gc
 import logging
 import warnings
+from dataclasses import replace
+from sqlite3 import OperationalError
 from threading import Event, get_ident
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 
@@ -121,6 +123,19 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
     assert dependencies["PermissionManager"].call_args.kwargs["bootstrap_pristine_policy"]
     loop_kwargs = dependencies["Loop"].create_default.call_args.kwargs
     assert loop_kwargs["context_settings"] == settings.context
+    renamed = replace(workspace, name="Renamed workspace", name_source="user")
+    relocated = replace(workspace, root=workspace.root.parent)
+    repository.list_by_path.side_effect = (
+        renamed,
+        None,
+        replace(workspace, id="different"),
+        relocated,
+    )
+    assert loop_kwargs["export_workspace"]() == renamed
+    assert loop_kwargs["export_workspace"]() is workspace
+    assert loop_kwargs["export_workspace"]() is workspace
+    assert loop_kwargs["export_workspace"]() is workspace
+    assert repository.list_by_path.call_args_list == [call(workspace.root)] * 4
     tool_kwargs = dependencies["create_default_tool_registry"].call_args.kwargs
     assert tool_kwargs["settings"].user_agent == settings.web.user_agent
     assert (
@@ -188,6 +203,44 @@ def test_trusted_persistent_yolo_is_announced_before_runtime_use(dependencies, a
     assert dependencies["PermissionManager"].call_args.kwargs["yolo"] is True
     assert "YOLO mode is active (source: user)" in interaction.warning.call_args.args[0]
     runtime.close()
+
+
+@pytest.mark.parametrize(
+    "lookup_error",
+    [OperationalError("locked catalog"), PermissionError("restricted catalog")],
+)
+def test_export_workspace_uses_bound_metadata_if_the_catalog_is_unavailable(
+    dependencies,
+    assembled,
+    caplog,
+    lookup_error,
+):
+    """Keep exporting from the bound workspace and report a failed metadata refresh safely."""
+    workspace, paths, workspace_paths, settings = assembled
+    repository = Mock()
+    repository.list_by_path.side_effect = lookup_error
+    runtime = ApplicationRuntime.create(
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        repository,
+        Mock(),
+    )
+    export_workspace = dependencies["Loop"].create_default.call_args.kwargs["export_workspace"]
+
+    try:
+        with caplog.at_level(logging.WARNING):
+            exported = export_workspace()
+
+        assert exported is workspace
+        assert [record.__dict__["error.type"] for record in caplog.records] == [
+            "workspace.export_metadata_unavailable",
+        ]
+        assert str(lookup_error) not in caplog.text
+    finally:
+        runtime.close()
 
 
 def test_managed_yolo_suppression_is_announced_at_startup(dependencies, assembled):

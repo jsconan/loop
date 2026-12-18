@@ -1,6 +1,7 @@
 """Expose session lifecycle operations as user commands."""
 
 import hashlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -14,6 +15,7 @@ from ..completion import (
     CompletionValue,
     SchemaCompletionProviderRegistration,
 )
+from ..workspace import Workspace
 from .exporter import SessionExportFormat, export_session
 from .models import SessionNameGenerator
 from .session import Session
@@ -71,15 +73,24 @@ class SessionCommands:
         session_manager (SessionManager): Session lifecycle owner controlled by the commands.
         session_name_generator (SessionNameGenerator): Service used to automatically name the
             active session.
+        export_workspace (Callable[[], Workspace] | None): Resolve the owning workspace's
+            current display metadata for exports.
     """
+
+    _session_manager: SessionManager
+    _session_name_generator: SessionNameGenerator
+    _export_workspace: Callable[[], Workspace] | None
 
     def __init__(
         self,
         session_manager: SessionManager,
         session_name_generator: SessionNameGenerator,
+        *,
+        export_workspace: Callable[[], Workspace] | None = None,
     ) -> None:
         self._session_manager = session_manager
         self._session_name_generator = session_name_generator
+        self._export_workspace = export_workspace
 
     def get_commands(self) -> tuple[CommandRegistration, ...]:
         """Return session command registrations.
@@ -278,12 +289,14 @@ class SessionCommands:
             CommandArgumentError: If the session ID is unknown, the destination or export format
                 is invalid, or writing the export fails.
         """
-        session = self._session_manager.session
-        if session_id is not None:
-            try:
-                session = self._session_manager.load_persisted_session(session_id)
-            except ValueError as error:
-                raise CommandArgumentError(str(error)) from error
+        try:
+            session = (
+                self._session_manager.snapshot_active_session()
+                if session_id is None
+                else self._session_manager.load_persisted_session(session_id)
+            )
+        except ValueError as error:
+            raise CommandArgumentError(str(error)) from error
         self._export_session(
             context,
             session,
@@ -323,11 +336,13 @@ class SessionCommands:
                         context.interaction.info("Session export stopped.")
                         return
                     overwrite = True
+                workspace = self._export_workspace() if self._export_workspace is not None else None
                 try:
                     export_session(
                         session,
                         store,
                         target,
+                        workspace=workspace,
                         format=format,
                         overwrite=overwrite,
                     )
@@ -468,11 +483,7 @@ class SessionCommands:
                 raise CommandArgumentError(
                     "The export operation accepts a destination, not a name.",
                 )
-            try:
-                session = self._session_manager.load_persisted_session(session_id)
-            except ValueError as error:
-                raise CommandArgumentError(str(error)) from error
-            self._export_session(context, session, destination, format)
+            self.export(context, session_id=session_id, destination=destination, format=format)
             return
         if session_id is None:
             raise CommandArgumentError(f"The {action} operation requires a session ID.")

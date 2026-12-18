@@ -49,12 +49,14 @@ from loop.session import (
     ModelDispatch,
     ModelWindow,
     SessionStore,
+    SessionWorkspaceMismatchError,
     UnsupportedConversationItemError,
     WindowSettings,
 )
 from loop.session import exporter as exporter_module
 from loop.session.models import SessionPersistenceSnapshot
 from loop.utils import content_digest, content_identity, encode_content_cursor
+from loop.workspace import Workspace
 
 
 def _context_reference(content: bytes) -> ContextReference:
@@ -927,6 +929,18 @@ def test_markdown_export_uses_fallback_metadata_and_rejects_unknown_items(tmp_pa
         export_session(invalid, MemorySessionStore(), tmp_path / "invalid.md")
 
 
+def test_export_rejects_metadata_from_a_different_workspace(tmp_path):
+    """Reject workspace metadata that would misidentify the selected session."""
+    session = Session(workspace_id="other")
+    workspace = Workspace(tmp_path, tmp_path, "work-id", "Research", "user", 1, 1)
+    target = tmp_path / "wrong.md"
+
+    with pytest.raises(SessionWorkspaceMismatchError, match="does not own session"):
+        export_session(session, MemorySessionStore(), target, workspace=workspace)
+
+    assert not target.exists()
+
+
 @pytest.mark.parametrize("format", ["markdown", "archive"])
 def test_export_preserves_sessions_with_malformed_unicode_identifiers(tmp_path, format):
     """Export safely represents an identifier containing an unpaired surrogate."""
@@ -1040,14 +1054,24 @@ def test_archive_export_includes_empty_references_without_a_store_blob(tmp_path,
 
 
 def test_archive_export_writes_a_manifest_without_referenced_artifacts(tmp_path):
-    """Archive export keeps a valid empty artifact catalog for ordinary sessions."""
+    """Keep an empty artifact catalog and export only available workspace and date fields."""
     target = tmp_path / "plain.zip"
 
-    export_session(Session(), MemorySessionStore(), target, format="archive")
+    export_session(
+        Session(),
+        MemorySessionStore(),
+        target,
+        format="archive",
+        workspace=Workspace(tmp_path, tmp_path),
+    )
 
     with ZipFile(target) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         assert manifest["artifacts"] == []
+        assert "created_at" in manifest
+        assert "updated_at" not in manifest
+        assert manifest["workspace_path"] == str(tmp_path.resolve())
+        assert "workspace_name" not in manifest
         assert archive.namelist() == ["manifest.json", "session.json"]
 
 

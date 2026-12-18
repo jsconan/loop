@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+from datetime import datetime
 from io import StringIO
 from threading import Event, get_ident
 from unittest.mock import AsyncMock, Mock, patch
@@ -50,6 +51,7 @@ from loop.conversation.interaction import ApprovalInteraction
 from loop.interaction import prompt_with_context
 from loop.session import LocalSessionNameGenerator
 from loop.tooling import ToolContext
+from loop.workspace import Workspace
 from tests.backend_doubles import model_backend
 
 pytestmark = pytest.mark.integration
@@ -1073,11 +1075,12 @@ def test_native_edit_draft_keeps_the_selected_message_as_work_advances(tmp_path,
 
 @pytest.mark.parametrize("from_history", [False, True])
 def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, from_history):
-    """A new or explicitly selected export command still dispatches from a recalled draft."""
+    """Export the session and its provenance through the native editor after recalling a draft."""
     output = StringIO()
     release = Event()
     requests = []
     destination = tmp_path / "recalled-export.md"
+    workspace = Workspace(tmp_path, tmp_path, "work-id", "Native export", "user", 1, 1)
     with create_pipe_input() as pipe:
         prompt = PromptSession(input=pipe, output=DummyOutput())
         source = ConsoleInteraction(session=prompt, console=Console(file=output), markdown=False)
@@ -1127,7 +1130,15 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
                 prepare_context=list,
                 get_response=get_response,
             )
-            sessions = SessionManager(interaction=interaction)
+            store = SQLiteSessionStore(
+                tmp_path / "store" / "sessions.db",
+                workspace_id=workspace.id,
+            )
+            sessions = SessionManager(
+                interaction=interaction,
+                session_store=store,
+                workspace_id=workspace.id,
+            )
             loop = Loop.create_default(
                 backend,
                 interaction=interaction,
@@ -1136,6 +1147,7 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
                 session_manager=sessions,
                 working_directory=tmp_path,
                 session_name_generator=LocalSessionNameGenerator(),
+                export_workspace=lambda: workspace,
                 reasoning_effort="medium",
             )
             controller.bind_session_manager(sessions)
@@ -1178,6 +1190,19 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
     assert destination.is_file()
     transcript = destination.read_text(encoding="utf-8")
     assert "first" in transcript
+    assert "- Workspace: `Native export`" in transcript
+    assert f"- Workspace path: `{workspace.root}`" in transcript
+    assert f"- Created at: {loop.session.created_at.isoformat()}" in transcript
+    timestamps = {
+        label: datetime.fromisoformat(value)
+        for label, value in re.findall(
+            r"^- (Last updated at|Exported at): (.+)$",
+            transcript,
+            re.MULTILINE,
+        )
+    }
+    assert loop.session.created_at <= timestamps["Last updated at"] <= timestamps["Exported at"]
+    assert timestamps["Last updated at"] <= loop.session.updated_at
     assert "- Requested reasoning effort: medium" in transcript
     assert [message.content for message in loop.messages] == ["first", "done"]
 

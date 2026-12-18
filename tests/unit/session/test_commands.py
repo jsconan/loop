@@ -3,6 +3,7 @@
 import asyncio
 import json
 import shlex
+from datetime import UTC, datetime, timedelta
 from threading import Event, get_ident
 from unittest.mock import Mock, call
 from zipfile import ZipFile
@@ -26,6 +27,9 @@ from loop.interaction import ConsoleInteraction
 from loop.session import SessionCommands
 from loop.session import commands as session_commands_module
 from loop.session.store import SQLiteSessionStore
+from loop.session.store import memory as memory_store_module
+from loop.session.store import sqlite as sqlite_store_module
+from loop.workspace import Workspace
 
 
 def test_session_commands_list_resume_rename_and_reset_sessions():
@@ -454,24 +458,67 @@ def test_resume_reports_unknown_session_ids():
 
 
 def test_export_command_writes_a_markdown_transcript_for_the_active_session(tmp_path):
-    """Export writes the active session as a readable transcript and reports its destination."""
+    """Export includes the owning workspace and known timestamps for the active session."""
     interaction = Mock(spec=ConsoleInteraction)
+    workspace = Workspace(tmp_path, tmp_path, "work-id", "Research\n# Notes", "user", 1, 1)
     active = Session(
         name="Current session",
         name_source="user",
+        workspace_id=workspace.id,
+        created_at=datetime(2026, 8, 20, tzinfo=UTC),
         messages=[Message(role="user", content="Export this conversation.")],
     )
     manager = CommandManager(interaction=interaction)
-    manager.register_provider(SessionCommands(SessionManager(session=active), Mock()))
+    manager.register_provider(
+        SessionCommands(SessionManager(session=active), Mock(), export_workspace=lambda: workspace),
+    )
     target = tmp_path / "current.md"
 
     manager.call("session", f"export {shlex.quote(str(target))}")
 
-    assert "Export this conversation." in target.read_text(encoding="utf-8")
+    transcript = target.read_text(encoding="utf-8")
+    assert "Export this conversation." in transcript
+    assert '- Workspace: JSON `"Research\\n# Notes"`' in transcript
+    assert f"- Workspace path: `{workspace.root}`" in transcript
+    assert "- Created at: 2026-08-20T00:00:00+00:00" in transcript
+    assert "- Last updated at:" not in transcript
     interaction.info.assert_called_once_with(
         f"Exported session 'Current session' to {target.resolve()}.",
     )
     interaction.prompt.assert_not_called()
+
+
+def test_active_export_keeps_metadata_and_conversation_from_one_revision(tmp_path, monkeypatch):
+    """Keep the selected snapshot consistent when a session update lands during export."""
+    interaction = Mock(spec=ConsoleInteraction)
+    active_at = datetime(2026, 8, 20, tzinfo=UTC)
+    renamed_at = active_at + timedelta(seconds=1)
+    monkeypatch.setattr(memory_store_module, "utc_now", Mock(side_effect=(active_at, renamed_at)))
+    workspace = Workspace(tmp_path, tmp_path, "work-id", "Research", "user", 1, 1)
+    sessions = SessionManager(
+        session=Session(name="Original", name_source="user", created_at=active_at),
+        workspace_id=workspace.id,
+    )
+    sessions.add_user_message("Original conversation.")
+
+    def export_workspace():
+        """Settle a pending name update while workspace metadata is being read."""
+        sessions.rename_session("New session name")
+        return workspace
+
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(SessionCommands(sessions, Mock(), export_workspace=export_workspace))
+    target = tmp_path / "session.zip"
+
+    manager.call("session", f'export "{target}" format=archive')
+
+    with ZipFile(target) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        serialized = json.loads(archive.read("session.json"))
+    assert serialized["name"] == "Original"
+    assert manifest["updated_at"] == active_at.isoformat()
+    assert sessions.session.name == "New session name"
+    assert sessions.session.updated_at == renamed_at
 
 
 def test_export_command_generates_a_markdown_filename_when_destination_is_omitted(
@@ -588,24 +635,44 @@ def test_export_command_prompts_before_replacing_generated_destination(tmp_path,
     )
 
 
+@pytest.mark.parametrize("use_sqlite", [False, True])
 def test_export_command_reads_saved_session_without_resuming_and_writes_archive(
     tmp_path,
     monkeypatch,
+    use_sqlite,
 ):
-    """Export can archive a selected saved session without replacing the active session."""
+    """Archive a saved session with its owning workspace and durable activity timestamps."""
     interaction = Mock(spec=ConsoleInteraction)
-    store = MemorySessionStore()
+    workspace = Workspace(tmp_path, tmp_path, "work-id", "Research", "user", 1, 1)
+    if use_sqlite:
+        store = SQLiteSessionStore(tmp_path / "store" / "sessions.db", workspace_id=workspace.id)
+        store_module = sqlite_store_module
+    else:
+        store = MemorySessionStore()
+        store_module = memory_store_module
+    created = datetime(2026, 8, 20, tzinfo=UTC)
+    first_save = created + timedelta(hours=1)
+    activity = created + timedelta(days=1)
+    bookkeeping = activity + timedelta(days=1)
     active = Session(id="active", name="Active", name_source="user")
     saved = Session(
         id="saved",
         name="Saved",
         name_source="user",
+        workspace_id=workspace.id,
+        created_at=created,
         messages=[Message(role="user", content="Saved conversation.")],
     )
+    clock = Mock(side_effect=(first_save, activity, bookkeeping))
+    monkeypatch.setattr(store_module, "utc_now", clock)
     store.save(saved)
-    sessions = SessionManager(session=active, session_store=store)
+    saved.add_message(Message(role="assistant", content="Saved response."))
+    store.save(saved)
+    saved.rename("Updated name")
+    store.save(saved, preserve_updated_at=True)
+    sessions = SessionManager(session=active, session_store=store, workspace_id=workspace.id)
     manager = CommandManager(interaction=interaction)
-    manager.register_provider(SessionCommands(sessions, Mock()))
+    manager.register_provider(SessionCommands(sessions, Mock(), export_workspace=lambda: workspace))
     monkeypatch.chdir(tmp_path)
 
     manager.call("sessions", "export saved format=archive")
@@ -616,8 +683,14 @@ def test_export_command_reads_saved_session_without_resuming_and_writes_archive(
         manifest = json.loads(archive.read("manifest.json"))
         serialized = json.loads(archive.read("session.json"))
     assert manifest["session_id"] == "saved"
+    assert manifest["workspace_name"] == workspace.name
+    assert manifest["workspace_path"] == str(workspace.root)
+    assert manifest["created_at"] == saved.created_at.isoformat() == created.isoformat()
+    assert manifest["updated_at"] == saved.updated_at.isoformat() == activity.isoformat()
     assert serialized["id"] == "saved"
-    interaction.info.assert_called_once_with(f"Exported session 'Saved' to {target.resolve()}.")
+    interaction.info.assert_called_once_with(
+        f"Exported session 'Updated name' to {target.resolve()}.",
+    )
 
 
 def test_sessions_export_writes_a_saved_session_to_a_quoted_destination(tmp_path):
@@ -653,7 +726,10 @@ def test_export_command_preserves_existing_destination_when_replacement_is_decli
     interaction = Mock(spec=ConsoleInteraction)
     interaction.confirm.return_value = response
     manager = CommandManager(interaction=interaction)
-    manager.register_provider(SessionCommands(SessionManager(), Mock()))
+    export_workspace = Mock()
+    manager.register_provider(
+        SessionCommands(SessionManager(), Mock(), export_workspace=export_workspace),
+    )
     target = tmp_path / "existing.md"
     target.write_text("Keep this file.", encoding="utf-8")
 
@@ -665,6 +741,7 @@ def test_export_command_preserves_existing_destination_when_replacement_is_decli
         default=False,
     )
     interaction.info.assert_called_once_with("Session export stopped.")
+    export_workspace.assert_not_called()
 
 
 def test_async_export_dispatch_keeps_file_work_off_the_event_loop(tmp_path, monkeypatch):
@@ -679,12 +756,12 @@ def test_async_export_dispatch_keeps_file_work_off_the_event_loop(tmp_path, monk
     loop_released_worker = []
     original_export = session_commands_module.export_session
 
-    def wait_then_export(session, store, destination, *, format="markdown", overwrite=False):
+    def wait_then_export(session, store, destination, **kwargs):
         """Pause the file operation until the async owner gets a scheduling turn."""
         export_threads.append(get_ident())
         started.set()
         loop_released_worker.append(release.wait(timeout=5))
-        return original_export(session, store, destination, format=format, overwrite=overwrite)
+        return original_export(session, store, destination, **kwargs)
 
     monkeypatch.setattr(session_commands_module, "export_session", wait_then_export)
 
@@ -747,14 +824,14 @@ def test_export_command_prompts_if_the_destination_appears_during_export(tmp_pat
     original_export = session_commands_module.export_session
     attempts = 0
 
-    def race_once(session, store, destination, *, format="markdown", overwrite=False):
+    def race_once(session, store, destination, **kwargs):
         """Create one concurrent destination before allowing the next export attempt."""
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             target.write_text("Concurrent file.", encoding="utf-8")
             raise FileExistsError(target)
-        return original_export(session, store, destination, format=format, overwrite=overwrite)
+        return original_export(session, store, destination, **kwargs)
 
     monkeypatch.setattr(session_commands_module, "export_session", race_once)
 
@@ -798,6 +875,24 @@ def test_export_command_reports_write_collisions_after_replacement_confirmation(
         f"Replace the existing file at '{target.resolve()}'?",
         default=False,
     )
+
+
+def test_export_command_reports_workspace_lookup_conflicts_without_retrying(tmp_path):
+    """Treat a metadata lookup failure separately from an output file collision."""
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = CommandManager(interaction=interaction)
+    workspace = Workspace(tmp_path, tmp_path, "work-id", "Research", "user", 1, 1)
+    export_workspace = Mock(side_effect=(FileExistsError("Workspace metadata conflict"), workspace))
+    manager.register_provider(
+        SessionCommands(SessionManager(), Mock(), export_workspace=export_workspace),
+    )
+    target = tmp_path / "session.md"
+
+    manager.call("session", f"export {shlex.quote(str(target))}")
+
+    export_workspace.assert_called_once_with()
+    assert "Workspace metadata conflict" in interaction.report.call_args.args[0].detail
+    assert not target.exists()
 
 
 def test_export_command_rejects_directories_and_the_session_database(tmp_path):

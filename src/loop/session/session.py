@@ -108,6 +108,8 @@ class Session:
         dispatches (list[ModelDispatch]): Committed model-only updates in dispatch order.
         pending_dispatch (str | None): Unsettled logical request, if any.
         revision (int): Store-managed persisted snapshot revision. New sessions start at zero.
+        created_at (datetime | None): UTC time when the session began, when known.
+        updated_at (datetime | None): Store-managed time of the latest saved session activity.
     """
 
     id: str = field(default_factory=lambda: str(new_uuid()))
@@ -127,6 +129,8 @@ class Session:
     dispatches: list[ModelDispatch] = field(default_factory=list)
     pending_dispatch: str | None = None
     revision: int = field(default=0, compare=False, repr=False)
+    created_at: datetime | None = field(default_factory=utc_now, compare=False, repr=False)
+    updated_at: datetime | None = field(default=None, compare=False, repr=False)
 
     @property
     def has_history(self) -> bool:
@@ -1710,6 +1714,7 @@ class Session:
             instruction_working_directory=instruction_working_directory,
             active_skills=[tuple(identity) for identity in active_skills],
             events=events,
+            created_at=None,
         )
 
     @staticmethod

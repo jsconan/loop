@@ -51,6 +51,7 @@ from .session import (
 from .telemetry import telemetry_activity
 from .tooling import ToolCommands, ToolRegistry
 from .utils import PathHolder, PathReference, find_project_root, has_running_event_loop
+from .workspace import Workspace
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -152,6 +153,7 @@ class Loop:
         session: Session | str | None = None,
         session_manager: SessionManager | None = None,
         session_name_generator: SessionNameGenerator | None = None,
+        export_workspace: Callable[[], Workspace] | None = None,
         stream: bool = False,
         debug: bool = False,
         compaction_mode: CompactionMode = constants.DEFAULT_COMPACTION_MODE,
@@ -195,6 +197,8 @@ class Loop:
             session (Session | str | None): Initial session or persisted identifier.
             session_manager (SessionManager | None): Injected session state owner.
             session_name_generator (SessionNameGenerator | None): Injected session naming service.
+            export_workspace (Callable[[], Workspace] | None): Current metadata for the owning
+                workspace to include in session exports.
             stream (bool): Whether model response events are streamed.
             debug (bool): Whether raw model events are displayed.
             compaction_mode (CompactionMode): Portable summary mode. Append reuses an eligible
@@ -353,7 +357,11 @@ class Loop:
             async_blocking_runner=configured_commands.run_blocking_async,
         )
         providers = (
-            SessionCommands(configured_sessions, configured_name_generator),
+            SessionCommands(
+                configured_sessions,
+                configured_name_generator,
+                export_workspace=export_workspace,
+            ),
             PermissionCommands(configured_permissions),
             SkillCommands(
                 configured_instructions,

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ...models import Message
 from ...utils import (
+    as_utc,
     content_digest,
     ensure_private_directory,
     sha256_digest,
@@ -218,7 +219,7 @@ class SQLiteSessionStore:
             session.name = initial_session_name()
             session.name_source = SESSION_NAME_SOURCE_INITIAL
 
-        now = utc_now().isoformat()
+        now = utc_now()
         snapshot = session.persistence_snapshot()
         new_revision = session.revision + 1
         with closing(sqlite3.connect(self._path)) as connection:
@@ -247,8 +248,8 @@ class SQLiteSessionStore:
                                 session.id,
                                 session.name,
                                 session.name_source or SESSION_NAME_SOURCE_INITIAL,
-                                now,
-                                now,
+                                as_utc(session.created_at or now).isoformat(),
+                                now.isoformat(),
                                 len(session.messages),
                                 snapshot.payload,
                                 new_revision,
@@ -281,7 +282,7 @@ class SQLiteSessionStore:
                                 "name": session.name,
                                 "name_source": session.name_source or SESSION_NAME_SOURCE_INITIAL,
                                 "preserve_updated_at": preserve_updated_at,
-                                "now": now,
+                                "now": now.isoformat(),
                                 "message_count": len(session.messages),
                                 "payload": snapshot.payload,
                                 "new_revision": new_revision,
@@ -327,10 +328,21 @@ class SQLiteSessionStore:
                     """,
                     ((session.id, digest) for digest in digests),
                 )
+                with closing(
+                    connection.execute(
+                        "SELECT created_at, updated_at FROM sessions WHERE id = ?",
+                        (session.id,),
+                    ),
+                ) as cursor:
+                    created_at, updated_at = (
+                        as_utc(datetime.fromisoformat(value)) for value in cursor.fetchone()
+                    )
                 if validate is not None:
                     validate()
         self._enforce_private_modes()
         session.revision = new_revision
+        session.created_at = created_at
+        session.updated_at = updated_at
         return session.id
 
     def load_reference(self, digest: str) -> bytes | None:
@@ -456,7 +468,8 @@ class SQLiteSessionStore:
             self._create_schema(connection)
             with closing(
                 connection.execute(
-                    "SELECT name, name_source, session, revision FROM sessions WHERE id = ?",
+                    "SELECT name, name_source, session, revision, created_at, updated_at "
+                    "FROM sessions WHERE id = ?",
                     (session_id,),
                 ),
             ) as cursor:
@@ -469,6 +482,8 @@ class SQLiteSessionStore:
             session.name = row[0]
             session.name_source = row[1]
             session.revision = row[3]
+            session.created_at = as_utc(datetime.fromisoformat(row[4]))
+            session.updated_at = as_utc(datetime.fromisoformat(row[5]))
         needs_workspace = session.workspace_id is None
         if needs_workspace:
             session.workspace_id = self._workspace_id

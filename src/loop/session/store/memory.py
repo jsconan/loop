@@ -8,7 +8,7 @@ from weakref import finalize
 
 from ... import constants
 from ...models import Message
-from ...utils import content_digest, utc_now, validate_content_handle
+from ...utils import as_utc, content_digest, utc_now, validate_content_handle
 from ..models import (
     SESSION_NAME_SOURCE_INITIAL,
     SessionInfo,
@@ -190,8 +190,6 @@ class MemorySessionStore:
                     digests.add(reference.version)
             if validate is not None:
                 validate()
-            self._references = references
-            self._reference_handles = handles
             if stored_session:
                 if not preserve_updated_at and stored_session["session"] != snapshot.payload:
                     stored_session["updated_at"] = now
@@ -201,20 +199,23 @@ class MemorySessionStore:
                 stored_session["session"] = snapshot.payload
                 stored_session["revision"] = new_revision
             else:
-                self._sessions.append(
-                    StoredSession(
-                        id=session.id,
-                        name=session.name,
-                        name_source=session.name_source or SESSION_NAME_SOURCE_INITIAL,
-                        created_at=now,
-                        updated_at=now,
-                        message_count=len(session.messages),
-                        session=snapshot.payload,
-                        revision=new_revision,
-                    ),
+                stored_session = StoredSession(
+                    id=session.id,
+                    name=session.name,
+                    name_source=session.name_source or SESSION_NAME_SOURCE_INITIAL,
+                    created_at=as_utc(session.created_at or now),
+                    updated_at=now,
+                    message_count=len(session.messages),
+                    session=snapshot.payload,
+                    revision=new_revision,
                 )
+                self._sessions.append(stored_session)
+            self._references = references
+            self._reference_handles = handles
             self._session_references[session.id] = digests
-        session.revision = new_revision
+            session.revision = new_revision
+            session.created_at = stored_session["created_at"]
+            session.updated_at = stored_session["updated_at"]
         return session.id
 
     def load(self, session_id: str) -> Session:
@@ -243,6 +244,8 @@ class MemorySessionStore:
             session.name = stored_session["name"]
             session.name_source = stored_session["name_source"]
             session.revision = stored_session["revision"]
+            session.created_at = stored_session["created_at"]
+            session.updated_at = stored_session["updated_at"]
         if needs_migration:
             self.save(session, preserve_updated_at=True)
         return session

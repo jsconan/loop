@@ -19,7 +19,8 @@ from markdown_it import MarkdownIt
 
 from ..interaction import format_model_call_metrics, format_run_metrics
 from ..models import Message, ModelCallMetrics, Reasoning, ResponseMetadata, ToolCall, ToolResult
-from ..utils import content_digest, utc_now
+from ..utils import as_utc, content_digest, utc_now
+from ..workspace import Workspace
 from .models import (
     CompactionEvent,
     ConversationItemEvent,
@@ -30,6 +31,7 @@ from .models import (
     ReferenceArtifact,
     RunCompletedEvent,
     RunStartedEvent,
+    SessionWorkspaceMismatchError,
     ToolExecutionCompletedEvent,
     TurnRecalledEvent,
     UnsupportedConversationItemError,
@@ -54,6 +56,7 @@ def export_session(
     store: SessionStore,
     destination: Path | str,
     *,
+    workspace: Workspace | None = None,
     format: SessionExportFormat = "markdown",
     overwrite: bool = False,
 ) -> None:
@@ -63,17 +66,23 @@ def export_session(
         session (Session): Session to export.
         store (SessionStore): Store used to read persisted reference artifacts.
         destination (Path | str): File to create or replace.
+        workspace (Workspace | None): Current identity and canonical root of the owning workspace.
         format (SessionExportFormat): Export representation. Defaults to ``"markdown"``.
         overwrite (bool): Whether to replace an existing destination. Defaults to ``False``.
 
     Raises:
         FileExistsError: If the destination exists and replacement was not authorized.
         OSError: If the destination cannot be written.
+        SessionWorkspaceMismatchError: If a supplied workspace does not own the session.
         UnsupportedConversationItemError: If the session contains an unsupported item type.
         ValueError: If the format, session artifacts, or destination is invalid.
     """
     if format not in {"markdown", "archive"}:
         raise ValueError(f"Unsupported session export format: {format!r}.")
+    if workspace is not None and session.workspace_id not in {None, workspace.id}:
+        raise SessionWorkspaceMismatchError(
+            f"Workspace '{workspace.id}' does not own session '{session.id}'.",
+        )
 
     target = Path(destination).expanduser().resolve()
     store_path = getattr(store, "path", None)
@@ -92,14 +101,15 @@ def export_session(
         temporary_path = Path(temporary_directory) / "export.tmp"
         temporary_path.touch(mode=0o600)
         os.chmod(temporary_path, 0o600)
+        metadata = _export_metadata(session, workspace)
         if format == "markdown":
             temporary_path.write_text(
-                _render_markdown(session),
+                _render_markdown(session, metadata),
                 encoding="utf-8",
                 errors="backslashreplace",
             )
         else:
-            _write_archive(temporary_path, session, store)
+            _write_archive(temporary_path, session, store, metadata)
         with temporary_path.open("rb+") as completed_file:
             completed_file.flush()
             os.fsync(completed_file.fileno())
@@ -109,17 +119,45 @@ def export_session(
             os.link(temporary_path, target)
 
 
-def _render_markdown(session: Session) -> str:
+def _export_metadata(session: Session, workspace: Workspace | None) -> dict[str, str]:
+    """Collect known session and workspace metadata for both export formats."""
+    metadata = {"session_id": session.id, "exported_at": utc_now().isoformat()}
+    if workspace is not None:
+        metadata["workspace_path"] = str(workspace.root)
+        if workspace.name is not None:
+            metadata["workspace_name"] = workspace.name
+    for key, timestamp in (("created_at", session.created_at), ("updated_at", session.updated_at)):
+        if timestamp is not None:
+            metadata[key] = as_utc(timestamp).isoformat()
+    if session.model:
+        metadata["model"] = session.model
+    return metadata
+
+
+def _render_markdown(session: Session, metadata: dict[str, str]) -> str:
     """Render reasoning and safe decisions without exposing encrypted provider state."""
     title = (session.name or "Untitled session").replace("\r", " ").replace("\n", " ")
     lines = [
         f"# {title}",
         "",
-        f"- Session ID: {_inline_code(session.id)}",
-        f"- Model: {_inline_code(session.model or 'unknown')}",
-        f"- Exported at: {utc_now().isoformat()}",
-        "",
+        f"- Session ID: {_inline_code(metadata['session_id'])}",
+        f"- Model: {_inline_code(metadata.get('model', 'unknown'))}",
     ]
+    lines.extend(
+        f"- {label}: {_inline_code(metadata[key])}"
+        for key, label in (("workspace_name", "Workspace"), ("workspace_path", "Workspace path"))
+        if key in metadata
+    )
+    lines.extend(
+        f"- {label}: {metadata[key]}"
+        for key, label in (
+            ("created_at", "Created at"),
+            ("updated_at", "Last updated at"),
+            ("exported_at", "Exported at"),
+        )
+        if key in metadata
+    )
+    lines.append("")
     item_events = {
         event.item_index: index
         for index, event in enumerate(session.events)
@@ -512,7 +550,12 @@ def _code_block(value: str, language: str = "text") -> str:
     return f"{fence}{language}\n{value}{separator}{fence}"
 
 
-def _write_archive(path: Path, session: Session, store: SessionStore) -> None:
+def _write_archive(
+    path: Path,
+    session: Session,
+    store: SessionStore,
+    metadata: dict[str, str],
+) -> None:
     """Write versioned session data and all referenced immutable artifacts to a ZIP file."""
     snapshot = session.persistence_snapshot()
     artifacts = _collect_artifacts(session, snapshot.reference_artifacts, store)
@@ -527,8 +570,7 @@ def _write_archive(path: Path, session: Session, store: SessionStore) -> None:
     manifest = {
         "format": "loop-session-archive",
         "format_version": 1,
-        "exported_at": utc_now().isoformat(),
-        "session_id": session.id,
+        **metadata,
         "session_file": "session.json",
         "artifacts": artifact_entries,
     }

@@ -203,6 +203,15 @@ class SessionManager:
         with self._state_lock:
             return self._session
 
+    def snapshot_active_session(self) -> Session:
+        """Capture the active session between commits for a consistent read.
+
+        Returns:
+            Session: Detached conversation and metadata from the same revision.
+        """
+        with self._state_lock:
+            return deepcopy(self._session)
+
     @property
     def temporary_directory(self) -> PathReference:
         """Return the stable path reference following the active session.
@@ -2648,7 +2657,7 @@ class SessionManager:
 
     def _commit(self, mutation: Callable[[Session], bool | None]) -> None:
         """Apply and persist one mutation atomically unless it returns false to skip the write."""
-        with self._commit_lock:
+        with self._commit_lock, self._state_lock:
             current = self._session
             previous = deepcopy(current)
             try:
@@ -2763,21 +2772,25 @@ class SessionManager:
                             component="session_manager",
                         )
                     else:
-                        current.revision = previous.revision
+                        with self._state_lock:
+                            current.revision = previous.revision
+                            current.created_at = previous.created_at
+                            current.updated_at = previous.updated_at
                         raise cancellation
 
-                if self._session is not current:
-                    if cancellation is not None:
-                        raise cancellation
-                    raise RuntimeError(
-                        "The active session changed while its snapshot was being saved.",
-                    )
-                for session_field in fields(Session):
-                    setattr(
-                        current,
-                        session_field.name,
-                        deepcopy(getattr(candidate, session_field.name)),
-                    )
+                with self._state_lock:
+                    if self._session is not current:
+                        if cancellation is not None:
+                            raise cancellation
+                        raise RuntimeError(
+                            "The active session changed while its snapshot was being saved.",
+                        )
+                    for session_field in fields(Session):
+                        setattr(
+                            current,
+                            session_field.name,
+                            deepcopy(getattr(candidate, session_field.name)),
+                        )
                 telemetry_activity("session.persistence.completed", component="session_manager")
                 committed_session_id = current.id
             finally:

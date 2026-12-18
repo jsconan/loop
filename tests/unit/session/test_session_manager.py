@@ -1212,15 +1212,25 @@ def test_manager_constructs_and_persists_complete_user_messages():
 
 
 def test_async_session_commit_uses_a_bounded_worker_and_detached_session():
-    """Async persistence sends a detached snapshot to the configured worker."""
+    """Keep the previous published snapshot readable while async persistence uses a worker."""
     store = MemorySessionStore()
     executor = ThreadPoolExecutor(max_workers=1)
     worker_sessions = []
+    published_before_save = []
 
     async def run_blocking_async(function, *args):
         """Run persistence on the controlled worker and capture submitted sessions."""
-        worker_sessions.extend(argument for argument in args if isinstance(argument, Session))
-        return await asyncio.get_running_loop().run_in_executor(executor, function, *args)
+        loop = asyncio.get_running_loop()
+        submitted = [argument for argument in args if isinstance(argument, Session)]
+        if submitted:
+            worker_sessions.extend(submitted)
+            published_before_save.append(
+                await asyncio.wait_for(
+                    loop.run_in_executor(executor, manager.snapshot_active_session),
+                    timeout=5,
+                ),
+            )
+        return await loop.run_in_executor(executor, function, *args)
 
     manager = SessionManager(
         session_store=store,
@@ -1234,6 +1244,9 @@ def test_async_session_commit_uses_a_bounded_worker_and_detached_session():
         executor.shutdown(wait=True)
 
     assert manager.session is active
+    assert len(published_before_save) == 1
+    assert published_before_save[0].messages == []
+    assert published_before_save[0].updated_at is None
     assert len(worker_sessions) == 1
     assert worker_sessions[0] is not active
     assert worker_sessions[0].messages == active.messages

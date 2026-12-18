@@ -96,6 +96,8 @@ class SessionStore(Protocol):
 
         Fresh sessions without history stay in memory. Unchanged snapshots retain their date.
 
+        Successful saves of durable snapshots refresh the session's store-managed timestamps.
+
         Args:
             session (Session): Session to persist.
             validate (Callable[[], None] | None): Guard invoked before completing the save.
@@ -111,7 +113,7 @@ class SessionStore(Protocol):
         """
 
     def load(self, session_id: str) -> Session:
-        """Load a persisted session.
+        """Load a persisted session with its stored creation and activity timestamps.
 
         Args:
             session_id (str): Identifier of the session to load.

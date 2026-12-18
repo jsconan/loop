@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sqlite3
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import TracebackType
@@ -14,6 +15,7 @@ from ..backend import OpenAIBackend
 from ..configuration import ApplicationSettings, ConfigurationCommands, ConfigurationManager
 from ..conversation import ConversationCommands, ConversationRecoveryCommands, SessionController
 from ..conversation.interaction import ApprovalInteraction
+from ..errors import Problem, log_problem
 from ..execution import CommandExecutionService
 from ..instructions import InstructionsManager
 from ..interaction import AsyncInteractionInput, Interaction
@@ -40,6 +42,8 @@ from ..workspace import Workspace, WorkspaceCommands, WorkspaceRepository
 from .commands import ApplicationCommands
 from .paths import ApplicationPaths, WorkspacePaths
 from .verification import VerificationCommands
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class RuntimeRollbackError(RuntimeError):
@@ -334,6 +338,32 @@ class ApplicationRuntime:
                 session_store=session_store,
                 workspace_id=workspace.id,
             )
+
+            def export_workspace() -> Workspace:
+                """Resolve the current name of the workspace bound to this runtime."""
+                try:
+                    registered = workspace_repository.list_by_path(workspace.root)
+                except (OSError, sqlite3.Error) as error:
+                    log_problem(
+                        _LOGGER,
+                        Problem(
+                            code="workspace.export_metadata_unavailable",
+                            title="Could not refresh workspace metadata for export",
+                            detail="The export uses the workspace metadata captured at startup.",
+                            severity="warning",
+                            operation="export_session",
+                        ),
+                        error,
+                    )
+                    return workspace
+                if (
+                    registered is not None
+                    and registered.id == workspace.id
+                    and registered.root == workspace.root
+                ):
+                    return registered
+                return workspace
+
             loop = Loop.create_default(
                 backend,
                 interaction=active_interaction,
@@ -346,6 +376,7 @@ class ApplicationRuntime:
                 ),
                 permission_manager=permission_manager,
                 session_manager=session_manager,
+                export_workspace=export_workspace,
                 agent_name=settings.app.agent_name,
                 model=settings.app.model,
                 temperature=settings.app.temperature,

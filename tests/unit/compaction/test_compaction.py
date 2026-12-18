@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import timedelta
 from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
@@ -37,6 +38,7 @@ from loop.session import (
     SQLiteSessionStore,
     WindowSettings,
 )
+from loop.session.store import sqlite as sqlite_store_module
 from loop.utils import PathHolder, content_identity
 from tests.backend_doubles import model_backend
 
@@ -1796,7 +1798,7 @@ def test_async_cancellation_keeps_checkpoint_and_effective_window(tmp_path):
 
 @pytest.mark.parametrize("outcome", ["queued", "persisted", "restore_fails"])
 def test_async_cancellation_at_sqlite_checkpoint_replacement(tmp_path, monkeypatch, outcome):
-    """Keep the old window on cancellation and report an interrupted restoration accurately."""
+    """Keep the restored window and storage metadata aligned after cancellation."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="fixture")
     feature, owner, backend, *_, context = _feature(
         tmp_path,
@@ -1808,6 +1810,11 @@ def test_async_cancellation_at_sqlite_checkpoint_replacement(tmp_path, monkeypat
     owner.add_message(Message(role="assistant", content="Finish the previous turn"))
     owner.add_user_message("Continue from the saved context")
     saved = store.load(owner.session.id)
+    monkeypatch.setattr(
+        sqlite_store_module,
+        "utc_now",
+        Mock(return_value=saved.updated_at + timedelta(seconds=1)),
+    )
     context.configure(ApplicationSettings(app=AppSettings(agent_name="Pending name")))
     if outcome == "restore_fails":
         save = store.save
@@ -1847,6 +1854,9 @@ def test_async_cancellation_at_sqlite_checkpoint_replacement(tmp_path, monkeypat
                 "Restoring the previous checkpoint failed with OSError.",
             ]
             return
+        restored = await asyncio.to_thread(store.load, saved.id)
+        assert owner.session.created_at == restored.created_at
+        assert owner.session.updated_at == restored.updated_at
         await owner.add_user_message_async("The writer can continue after cancellation")
 
     asyncio.run(cancel_at_write())
