@@ -1969,12 +1969,11 @@ class OpenAIBackend(Backend):
                 operation="prepare_generation",
                 code="context_length_exceeded",
             )
-        if self._max_output_tokens is None:
-            return {}
         limit = self._max_output_tokens
         if ceiling is not None:
-            limit = min(limit, max(minimum, ceiling - _OUTPUT_FRAMING_TOKENS))
-        return {"max_output_tokens": limit}
+            bounded = max(minimum, ceiling - _OUTPUT_FRAMING_TOKENS)
+            limit = bounded if limit is None else min(limit, bounded)
+        return {"max_output_tokens": limit} if limit is not None else {}
 
     def _repetition_request(self, model: str, chat: bool) -> dict[str, object]:
         """Return optional server extensions through the SDK extra-body mechanism."""

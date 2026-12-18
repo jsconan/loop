@@ -3763,8 +3763,14 @@ def test_native_compaction_stops_on_a_refusal_after_keepalive(compatibility_endp
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize(("configured", "expected"), [(None, None), (900, 900), (4096, 1176)])
-def test_portable_summary_output_fits_the_measured_input(asynchronous, configured, expected):
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(("configured", "expected"), [(None, 1176), (900, 900), (4096, 1176)])
+def test_portable_summary_output_fits_the_measured_input(
+    asynchronous,
+    configured,
+    expected,
+    replay,
+):
     """Portable output can use the remaining window within the configured provider ceiling."""
     backend = OpenAIBackend(default_model="model", max_output_tokens=configured)
     sdk = Mock()
@@ -3787,6 +3793,9 @@ def test_portable_summary_output_fits_the_measured_input(asynchronous, configure
             model="model",
             capacity=8192,
             native=False,
+            replay=CompactionPrompt([Message(role="user", content="history")], None)
+            if replay
+            else None,
         )
         if asynchronous:
             result = asyncio.run(result)
