@@ -81,6 +81,7 @@ from loop import (
 from loop.backend import (
     BackendCompactionInputLimitError,
     BackendCompactionRefusedError,
+    BackendRequestFormatChangedError,
     CompactionPrompt,
     estimate_context,
 )
@@ -3760,6 +3761,32 @@ def test_native_compaction_stops_on_a_refusal_after_keepalive(compatibility_endp
 
     assert raised.value.operation == "compact"
     assert paths == ["/loop-gateway/v1/responses/compact"]
+
+
+def test_compatible_generation_refits_after_trailing_guidance_is_rejected():
+    """Request a rebuilt prompt after a compatible provider rejects the developer role."""
+    backend = OpenAIBackend(base_url="http://example.test/v1", default_model="model")
+    sdk = Mock()
+    sdk.responses.create.side_effect = APIStatusError(
+        "Unsupported role developer",
+        response=httpx.Response(400, request=httpx.Request("POST", "http://example.test/v1")),
+        body=None,
+    )
+    scope = backend.token_count_scope("model")
+    assert backend.supports_trailing_guidance("model")
+    with (
+        patch("loop.backend.openai.OpenAI", return_value=sdk),
+        pytest.raises(BackendRequestFormatChangedError),
+    ):
+        list(
+            backend.get_response(
+                [Message(role="user", content="Request"), DeveloperInput("Local guidance")],
+                model="model",
+            ),
+        )
+    assert not backend.supports_trailing_guidance("model")
+    assert backend.token_count_scope("model") != scope
+    sdk.responses.create.assert_called_once()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

@@ -21,6 +21,7 @@ def model_backend(backend=None, **properties):
         "file_projection": lambda mode: nullcontext(),
         "request_validation": lambda validate: nullcontext(),
         "instruction_layout": lambda model: "leading",
+        "supports_trailing_guidance": lambda model: False,
         "supports_reasoning_updates": lambda model: False,
         "native_compaction_support": lambda model, **kwargs: True,
         "can_replay_checkpoint": lambda items, model, **kwargs: True,

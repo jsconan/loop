@@ -430,6 +430,9 @@ class AgentContext:
             leading,
             snapshot.suffix,
             environment,
+            trailing_environment=(
+                window.layout == "leading" and self.backend.supports_trailing_guidance(window.model)
+            ),
         )
         context, usage_offsets = session.generation_context(window, None if recorded else dispatch)
         first_dispatch = not records or (
@@ -772,7 +775,7 @@ class AgentContext:
             replay_end == position
             and before < position
             and occupied is not None
-            and without_request_guidance
+            and not sample.separate_guidance
         ):
             settled = session.model_context(window=current, before=position)
             tail = settled[len(items) :]
@@ -820,6 +823,9 @@ class AgentContext:
             leading,
             snapshot.suffix,
             environment,
+            trailing_environment=(
+                window.layout == "leading" and self.backend.supports_trailing_guidance(window.model)
+            ),
         )
         return _guidance_tokens(
             self.backend,
@@ -1195,12 +1201,17 @@ def _place_request_guidance(
     leading: str | None,
     suffix: str | None,
     environment: str | None,
+    *,
+    trailing_environment: bool,
 ) -> tuple[str, tuple[DeveloperInput, ...]]:
     """Place transient guidance in the separate field or at the end of the input."""
     trailing = ()
     if layout == "inline" and suffix:
         trailing = (DeveloperInput(suffix),)
         suffix = None
+    if trailing_environment and environment:
+        trailing = (DeveloperInput(environment),)
+        environment = None
     separate = "\n\n".join(section for section in (suffix, environment) if section)
     if leading and separate:
         separate = f"\n\n{separate}"

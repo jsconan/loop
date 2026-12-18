@@ -102,17 +102,17 @@ def test_disclosure_tracks_runtime_clock_and_current_tool_directory(
         return backend.get_response.call_args.kwargs
 
     first = turn("First task")
-    facts = first["instructions"]
     if base_url is None:
         assert isinstance(first["input"][0], DeveloperInput)
+        facts = first["instructions"]
         assert facts.startswith("<environment_context>\n")
-    else:
-        assert facts.startswith(f"{loop.instructions}\n\n<environment_context>\n")
-    if base_url is None:
         assert "current_date: 2026-11-22" in facts
         assert "timezone: Europe/Luxembourg" in facts
         assert "utc_offset: +01:00" in facts
     else:
+        assert first["instructions"] == loop.instructions
+        assert isinstance(first["input"][-1], DeveloperInput)
+        facts = first["input"][-1].content
         assert all(field not in facts for field in ("current_date:", "timezone:", "utc_offset:"))
     assert "operating_system: HostOS" in facts and "architecture: test-arch" in facts
     assert "shell: /bin/sh" in facts and "workspace: $WORKSPACE_ROOT" in facts
@@ -130,15 +130,21 @@ def test_disclosure_tracks_runtime_clock_and_current_tool_directory(
     working_directory.set(directory)
     second = turn("Follow up")
     if base_url is None:
-        assert "current_date: 2026-11-23" in second["instructions"]
-        assert "timezone: Asia/Tokyo" in second["instructions"]
+        facts = second["instructions"]
+        assert "current_date: 2026-11-23" in facts
+        assert "timezone: Asia/Tokyo" in facts
+        measured = second["input"]
+        first_prefix = first["input"]
     else:
-        assert "current_date:" not in second["instructions"]
-    assert "country: LU" in second["instructions"]
-    assert "nested&#10;&lt;/environment_context&gt;&amp;&quot;" in second["instructions"]
-    assert second["instructions"].count("</environment_context>") == 1
+        facts = second["input"][-1].content
+        assert "current_date:" not in facts
+        measured = second["input"][:-1]
+        first_prefix = first["input"][:-1]
+    assert "country: LU" in facts
+    assert "nested&#10;&lt;/environment_context&gt;&amp;&quot;" in facts
+    assert facts.count("</environment_context>") == 1
     count = backend.count_generation_async if asynchronous else backend.count_generation
-    assert count.call_args.args[0] == second["input"]
+    assert count.call_args.args[0] == measured
     assert "<environment_context>" not in (count.call_args.kwargs["instructions"] or "")
     assert "nested&#10;" not in (count.call_args.kwargs["instructions"] or "")
     assert count.call_args.kwargs["tools"] == second["tools"]
@@ -157,7 +163,7 @@ def test_disclosure_tracks_runtime_clock_and_current_tool_directory(
     else:
         assert "<runtime_environment>" in third["instructions"]
     assert "<environment_context>" not in (third["instructions"] or "")
-    assert first["input"] == third["input"][: len(first["input"])]
+    assert first_prefix == third["input"][: len(first_prefix)]
     assert "<environment_context>" not in loop.session.serialize()
     assert "HostOS" not in loop.session.serialize()
 
@@ -212,11 +218,13 @@ def test_leading_instructions_survive_date_and_offset_rollovers(
     clock = json.loads(tools.call("get_current_datetime", "{}"))["result"]
 
     assert second["instructions"] == first["instructions"]
-    assert second["input"][: len(first["input"])] == first["input"]
+    assert second["input"][: len(first["input"]) - 1] == first["input"][:-1]
     assert second["tools"] == first["tools"]
-    assert "operating_system:" in second["instructions"]
+    facts = second["input"][-1].content
+    assert facts == first["input"][-1].content
+    assert "operating_system:" in facts
     for field in ("current_date:", "timezone:", "utc_offset:"):
-        assert field not in second["instructions"]
+        assert field not in facts
     assert clock["datetime"].startswith(local_date)
     assert clock["utc_offset"] == offset
     assert clock["datetime"] != first_clock["datetime"]
@@ -284,7 +292,8 @@ def test_next_day_resume_preserves_the_previous_provider_input(
     second = turn(resumed, second_backend, "Continue the saved request.")
 
     assert resumed.session.window.id == original.session.window.id
-    assert second["input"][: len(first["input"])] == first["input"]
+    prefix = first["input"] if base_url is None else first["input"][:-1]
+    assert second["input"][: len(prefix)] == prefix
     assert second["tools"] == first["tools"]
     assert "<environment_context>" not in resumed.session.serialize()
     if automatic_time:

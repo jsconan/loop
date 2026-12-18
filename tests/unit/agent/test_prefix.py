@@ -1522,6 +1522,37 @@ def test_compaction_projects_only_the_generation_prefix_without_request_guidance
         assert replay.hyperparameters == sent["hyperparameters"]
 
 
+def test_trailing_environment_allows_append_to_reuse_the_full_stable_prefix(tmp_path):
+    """Reuse the dispatched history without its request-local environment item."""
+    backend = _backend(layout="leading")
+    backend.supports_trailing_guidance = lambda model: True
+    reply = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=Usage(input_tokens=1800, output_tokens=20),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((reply,))
+    loop = Loop.create_default(backend, working_directory=tmp_path)
+    context = loop.agent_runner.request_context
+    _turn(loop, "First request")
+    _turn(loop, "Retained request")
+    request = backend.get_response.call_args.kwargs
+    position = loop.session.model_dispatches(loop.session.window)[-1].position
+
+    replay = context.compaction_prompt(
+        context.capture(),
+        before=2,
+        input_budget=8192,
+        replay_end=position,
+    )
+
+    assert "<environment_context>" in request["input"][-1].content
+    assert replay.items == request["input"][:-1]
+    assert replay.instructions == request["instructions"]
+    assert replay.retained_tail == 1
+    assert replay.input_token_estimate_is_upper_bound
+    assert "<environment_context>" not in loop.session.serialize()
+
+
 def test_rebuilt_context_keeps_generation_input_and_tool_catalog_unchanged(tmp_path):
     """Send ordinary user and tool-result messages after a rebuild with stable instructions."""
 

@@ -555,6 +555,17 @@ class Backend(ABC):
         """
         return "leading"
 
+    def supports_trailing_guidance(self, model: str) -> bool:
+        """Check whether generation can put request-local guidance after the history.
+
+        Args:
+            model (str): Requested model identifier.
+
+        Returns:
+            bool: Whether to use a trailing developer message with a leading baseline.
+        """
+        return False
+
     def supports_reasoning_updates(self, model: str) -> bool:
         """Check whether live reasoning changes can be appended to history.
 

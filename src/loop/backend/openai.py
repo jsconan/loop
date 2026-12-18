@@ -126,6 +126,7 @@ from .errors import (
     BackendPermissionDeniedError,
     BackendRateLimitError,
     BackendRepetitionError,
+    BackendRequestFormatChangedError,
     BackendResponseError,
     BackendServerError,
     BackendStatusError,
@@ -253,6 +254,7 @@ class OpenAIBackend(Backend):
     _endpoint_capabilities: EndpointCapabilities
     _endpoint_capabilities_expire: float
     _chat_only: set[str]
+    _leading_guidance_only: set[str]
     _compaction_counts: dict[FileInputMode, tuple[_CompactionCount, ...]]
     _native_compaction_observations: dict[str, tuple[float, bool]]
     _unavailable_chat: dict[str, float]
@@ -329,6 +331,7 @@ class OpenAIBackend(Backend):
         self._endpoint_capabilities = _UNKNOWN_CAPABILITIES
         self._endpoint_capabilities_expire = 0.0
         self._chat_only = set()
+        self._leading_guidance_only = set()
         self._compaction_counts = {}
         self._native_compaction_observations = {}
         self._unavailable_chat = {}
@@ -427,6 +430,17 @@ class OpenAIBackend(Backend):
             return "suffix"
         return "inline"
 
+    def supports_trailing_guidance(self, model: str) -> bool:
+        """Use a transient developer message unless the compatible route rejects it.
+
+        Args:
+            model (str): Requested model identifier.
+
+        Returns:
+            bool: Whether to append request-local guidance on the compatible route.
+        """
+        return self.base_url is not None and model not in self._leading_guidance_only
+
     def supports_reasoning_updates(self, model: str) -> bool:
         """Check whether the selected Responses route accepts configuration updates.
 
@@ -520,6 +534,7 @@ class OpenAIBackend(Backend):
         capabilities = self._endpoint_capabilities
         return (
             model in self._chat_only,
+            self.supports_trailing_guidance(model),
             capabilities.responses,
             capabilities.chat,
             capabilities.template,
@@ -1906,6 +1921,20 @@ class OpenAIBackend(Backend):
                 route.chat = True
                 route.schema_error = error
                 return True
+        items = request["input"]
+        if (
+            self.supports_trailing_guidance(model)
+            and isinstance(items, list)
+            and items
+            and items[-1].get("role") == "developer"
+            and self._rejects_developer_role(error.status_code, str(error))
+        ):
+            self._leading_guidance_only.add(model)
+            raise BackendRequestFormatChangedError(
+                provider="openai",
+                model=model,
+                scope=self.token_count_scope(model),
+            ) from error
         if route.chat and self._retry_chat_fields(error, model, request):
             return True
         self._raise_retention_error(error)
