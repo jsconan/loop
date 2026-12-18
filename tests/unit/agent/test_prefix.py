@@ -528,23 +528,38 @@ def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
     assert latest["tools"] != first["tools"]
 
 
-def test_live_reasoning_replays_updates_and_restores_effort_after_rebuild(tmp_path):
-    """Append effort and default-reset items while preserving the top-level setting."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_live_reasoning_replays_updates_and_restores_effort_after_rebuild(tmp_path, asynchronous):
+    """Preserve each requested effort through replay, export, and a context rebuild."""
     backend = _backend()
     backend.supports_reasoning_updates = lambda model: True
-    loop = Loop.create_default(backend, working_directory=tmp_path, reasoning_effort="low")
-    _turn(loop, "First")
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        reasoning_effort="low",
+        temperature=0.4,
+    )
+    submitted = backend.get_response_async if asynchronous else backend.get_response
+
+    def turn(text):
+        """Complete a turn through the selected dispatch path."""
+        if asynchronous:
+            asyncio.run(_turn_async(loop, text))
+        else:
+            _turn(loop, text)
+
+    turn("First")
     loop.apply_runtime_settings(
         "app.reasoning_effort",
         ApplicationSettings.model_validate({"app": {"reasoning_effort": "high"}}),
     )
-    _turn(loop, "Second")
-    request = backend.get_response.call_args.kwargs
+    turn("Second")
+    request = submitted.call_args.kwargs
     assert request["hyperparameters"].reasoning_effort == "low"
     assert request["input"][-1] == ReasoningConfiguration("high")
     loop.apply_runtime_settings("app.reasoning_effort", ApplicationSettings())
-    _turn(loop, "Reset effort")
-    request = backend.get_response.call_args.kwargs
+    turn("Reset effort")
+    request = submitted.call_args.kwargs
     reasoning = [item for item in request["input"] if isinstance(item, ReasoningConfiguration)]
     assert reasoning == [ReasoningConfiguration("high"), ReasoningConfiguration(None)]
     backend.compact.return_value = _portable("Old history")
@@ -554,11 +569,23 @@ def test_live_reasoning_replays_updates_and_restores_effort_after_rebuild(tmp_pa
     assert [item for item in measured if isinstance(item, ReasoningConfiguration)] == [
         ReasoningConfiguration(None),
     ]
-    _turn(loop, "After compaction")
-    request = backend.get_response.call_args.kwargs
+    turn("After compaction")
+    request = submitted.call_args.kwargs
     reasoning = [item for item in request["input"] if isinstance(item, ReasoningConfiguration)]
     assert request["hyperparameters"].reasoning_effort == "low"
     assert reasoning == [ReasoningConfiguration(None)]
+    destination = tmp_path / "transcript.md"
+    loop.command_manager.call("export", f'destination="{destination}"')
+    transcript = destination.read_text(encoding="utf-8")
+    assert [
+        line for line in transcript.splitlines() if line.startswith("- Requested reasoning effort")
+    ] == [
+        "- Requested reasoning effort: low",
+        "- Requested reasoning effort: high",
+        "- Requested reasoning effort: default",
+        "- Requested reasoning effort: default",
+    ]
+    assert transcript.count("- Requested temperature: 0.4") == 4
 
 
 def test_unavailable_pinned_route_requires_explicit_switch_and_projects_semantic_pairs(tmp_path):

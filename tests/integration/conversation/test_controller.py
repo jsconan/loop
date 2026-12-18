@@ -1136,6 +1136,7 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
                 session_manager=sessions,
                 working_directory=tmp_path,
                 session_name_generator=LocalSessionNameGenerator(),
+                reasoning_effort="medium",
             )
             controller.bind_session_manager(sessions)
             loop.register_command_provider(ConversationCommands(controller))
@@ -1175,7 +1176,9 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
 
     assert len(requests) == 1
     assert destination.is_file()
-    assert "first" in destination.read_text(encoding="utf-8")
+    transcript = destination.read_text(encoding="utf-8")
+    assert "first" in transcript
+    assert "- Requested reasoning effort: medium" in transcript
     assert [message.content for message in loop.messages] == ["first", "done"]
 
 

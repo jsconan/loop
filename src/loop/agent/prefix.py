@@ -21,6 +21,7 @@ from ..models import (
     ModelContextItem,
     ReasoningConfiguration,
     ReasoningEffort,
+    RequestedGenerationSettings,
     ToolDefinition,
 )
 from ..session import (
@@ -65,7 +66,8 @@ class AgentRequest:
         separate_guidance (str): Transient guidance appended to the separate instruction field.
         trailing_guidance (tuple[DeveloperInput, ...]): Transient items appended to the input.
         hyperparameters (GenerationHyperparameters): Live generation controls.
-        effort (ReasoningEffort | None): Live effort before projection onto a pinned prefix.
+        requested_settings (RequestedGenerationSettings): Settings selected before projecting
+            provider input.
         environment_sample (str | None): Environment captured before applying the prompt budget.
         backend (Backend): Candidate provider client selected for this request.
         disclosure (ContextSettings): Disclosure policy used to capture this request.
@@ -87,7 +89,7 @@ class AgentRequest:
     separate_guidance: str
     trailing_guidance: tuple[DeveloperInput, ...]
     hyperparameters: GenerationHyperparameters
-    effort: ReasoningEffort | None
+    requested_settings: RequestedGenerationSettings
     environment_sample: str | None
     backend: Backend
     disclosure: ContextSettings
@@ -386,7 +388,10 @@ class AgentContext:
         records = session.model_dispatches(window)
         stored = self._unsettled(session, records)
         hyperparameters = replace(self.agent.hyperparameters)
-        effort = hyperparameters.reasoning_effort
+        requested_settings = RequestedGenerationSettings(
+            reasoning_effort=hyperparameters.reasoning_effort,
+            temperature=hyperparameters.temperature,
+        )
         hyperparameters.reasoning_effort, reasoning = self.reasoning_configuration(window, records)
         revision = None
         if target.current is not None and stored is None:
@@ -463,7 +468,7 @@ class AgentContext:
             separate_guidance=separate,
             trailing_guidance=trailing,
             hyperparameters=hyperparameters,
-            effort=effort,
+            requested_settings=requested_settings,
             environment_sample=sample,
             backend=target.backend,
             disclosure=disclosure,
@@ -529,7 +534,7 @@ class AgentContext:
             )
             or self._target_model() != request.window.model
             or live.temperature != request.hyperparameters.temperature
-            or live.reasoning_effort != request.effort
+            or live.reasoning_effort != request.requested_settings.reasoning_effort
             or not self._tools_still_eligible(request.window)
         ):
             self._raise_stale_request()

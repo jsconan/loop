@@ -43,6 +43,7 @@ from loop import (
     Usage,
     export_session,
 )
+from loop.models import RequestedGenerationSettings
 from loop.permissions import AuthorizationResult
 from loop.session import (
     ModelDispatch,
@@ -427,7 +428,7 @@ def test_export_places_only_attributable_legacy_measurements(tmp_path, boundary)
 
 @pytest.mark.parametrize("finished", [False, True])
 def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finished):
-    """Request measurements survive independently of run completion and export exactly once."""
+    """Request measurements and settings survive archive round trips and export in order."""
     when = datetime(2026, 8, 20, tzinfo=UTC)
     run = RunStartedEvent(id="start", created_at=when, run_id="run-1", started_at=when)
     session = Session(events=[run])
@@ -448,6 +449,7 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
             model="first-model",
             usage=first_usage,
             metrics=ResponseMetrics(duration_seconds=2, time_to_first_chunk_seconds=0.25),
+            requested_settings=RequestedGenerationSettings(reasoning_effort="high", temperature=0),
         ),
     )
     session.add_tool_call_event("call")
@@ -523,6 +525,9 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
     first = transcript.index("### Model request")
     second = transcript.index("### Model request", first + 1)
     assert transcript.index("Looking it up.") < first < transcript.index("### Tool call")
+    assert first < transcript.index("- Requested reasoning effort: high") < second
+    assert first < transcript.index("- Requested temperature: 0.0") < second
+    assert transcript.count("- Requested reasoning effort:") == 1
     assert transcript.index("- Tool execution `call`: 0.500s · failed") < transcript.index("Done.")
     assert transcript.index("Done.") < second
     assert ("### Run completed" in transcript) is finished

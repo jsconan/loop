@@ -412,6 +412,18 @@ class ResponseMetrics(BaseModel):
     time_to_first_chunk_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
+class RequestedGenerationSettings(BaseModel, frozen=True):
+    """Capture the sampling and reasoning settings selected for one generation.
+
+    Args:
+        reasoning_effort (ReasoningEffort | None): Requested effort, or ``None`` for the default.
+        temperature (float | None): Requested temperature, or ``None`` for the default.
+    """
+
+    reasoning_effort: ReasoningEffort | None = None
+    temperature: float | None = Field(default=None, ge=0, le=2)
+
+
 class ModelCallMetrics(BaseModel):
     """Describe one completed model operation.
 
@@ -421,12 +433,18 @@ class ModelCallMetrics(BaseModel):
         time_to_first_chunk_seconds (float | None): Time from dispatch to the first streamed
             output observed by Loop, when known.
         usage (Usage): Provider-reported token usage.
+        requested_settings (RequestedGenerationSettings | None): Loop's request settings when
+            recorded. An absent record represents unknown settings.
     """
 
     model: str | None = None
     duration_seconds: float = Field(ge=0, allow_inf_nan=False)
     time_to_first_chunk_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     usage: Usage = Field(default_factory=Usage)
+    requested_settings: RequestedGenerationSettings | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class ToolExecutionMetrics(BaseModel):
@@ -876,6 +894,8 @@ class Response(BaseModel):
         assignment (ModelAssignment | None): Resolved model and capacity of the admitted request.
         structured_output (Any | None): Validated structured answer, when requested.
         metrics (ResponseMetrics | None): Client-observed operation timing, when measured.
+        requested_settings (RequestedGenerationSettings | None): Settings captured by the
+            agent for the completed request.
     """
 
     answer: str
@@ -887,6 +907,7 @@ class Response(BaseModel):
     assignment: ModelAssignment | None = Field(default=None, exclude=True)
     structured_output: Any | None = Field(default=None, exclude_if=lambda value: value is None)
     metrics: ResponseMetrics | None = Field(default=None, exclude_if=lambda value: value is None)
+    requested_settings: RequestedGenerationSettings | None = Field(default=None, exclude=True)
 
 
 class ToolResultPresentation(StrEnum):

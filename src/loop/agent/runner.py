@@ -1636,6 +1636,7 @@ class AgentRunner:
                 interaction=self._interaction,
             )
         response.metrics = timing.finish()
+        response.requested_settings = request.requested_settings
         context.remember_rendering(
             request,
             submitted_scope,
@@ -1754,6 +1755,7 @@ class AgentRunner:
                     if callable(closer):
                         await closer()
         response.metrics = timing.finish()
+        response.requested_settings = request.requested_settings
         context.remember_rendering(
             request,
             submitted_scope,
