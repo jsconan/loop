@@ -68,6 +68,7 @@ from loop.execution import CommandExecutionService
 from loop.execution import jobs as command_jobs
 from loop.execution.sandbox import CommandProcessResult, SandboxOutcome
 from loop.execution.sandbox.linux.backend import LinuxNativeBackend
+from loop.models import CompactionResult
 from loop.session.models import RunCompletedEvent, RunStartedEvent
 from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
 from loop.tooling import (
@@ -3932,7 +3933,7 @@ def test_refused_compaction_continues_only_when_generation_fits(tmp_path, asynch
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("fallback_input", [7100, 7500, None, "unstable"])
+@pytest.mark.parametrize("fallback_input", [7100, 7500, None, "unstable", "compact"])
 def test_generation_refits_an_admitted_dispatch_after_format_change(
     tmp_path,
     asynchronous,
@@ -3945,6 +3946,8 @@ def test_generation_refits_an_admitted_dispatch_after_format_change(
     alternate = False
     allow_fallback = fallback_input is not None
     fallback_started = False
+    archive = Message(role="assistant", content="Older report")
+    summary = CompactionResult(items=(Message(role="assistant", content="Retained facts"),))
 
     @contextmanager
     def request_validation(validate):
@@ -3955,9 +3958,11 @@ def test_generation_refits_an_admitted_dispatch_after_format_change(
         finally:
             validators.pop()
 
-    def count(*args, **kwargs):
+    def count(items, **kwargs):
         """Measure the format selected for the pending wire request."""
         counts.append(alternate)
+        if alternate and fallback_input == "compact":
+            return 7500 if archive in items else 1200
         return fallback_input if alternate and fallback_input != "unstable" else 6000
 
     def submit(request):
@@ -3993,6 +3998,8 @@ def test_generation_refits_an_admitted_dispatch_after_format_change(
         get_response=events,
         get_response_async=events_async,
         request_validation=request_validation,
+        compact=Mock(return_value=summary),
+        compact_async=AsyncMock(return_value=summary),
         token_count_scope=lambda model: alternate,
     )
     backend.validate_token_count_scope = partial(Backend.validate_token_count_scope, backend)
@@ -4017,6 +4024,22 @@ def test_generation_refits_an_admitted_dispatch_after_format_change(
         counts.clear()
         sent.clear()
 
+    if fallback_input == "compact":
+        sessions.add_messages(
+            (
+                Message(role="user", content="Opening"),
+                archive,
+                Message(role="user", content="Discuss the next topic"),
+                Message(role="assistant", content="Recorded"),
+            ),
+        )
+        for index in range(5):
+            sessions.add_messages(
+                (
+                    Message(role="user", content=f"Topic {index}"),
+                    Message(role="assistant", content="Recorded"),
+                ),
+            )
     sessions.add_user_message("Finish this request.")
     sessions.begin_run()
 
@@ -4029,8 +4052,14 @@ def test_generation_refits_an_admitted_dispatch_after_format_change(
         with pytest.raises(ProblemException) as captured:
             query()
         assert captured.value.problem.code == "agent.context_limit"
-        assert counts == [False, True]
+        assert counts == [False, True, True]
         assert sent == []
+    elif fallback_input == "compact":
+        assert query().answer == "Done."
+        assert len(sent) == 1
+        assert len(loop.session.compactions) == 1
+        assert archive not in sent[0]["input"]
+        assert sent[0]["hyperparameters"].output_token_ceiling == 8192 - 1200
     elif fallback_input is None:
         sessions.add_response(query())
         sessions.add_user_message("Continue after the unmetered reply.")
@@ -4051,7 +4080,7 @@ def test_generation_refits_an_admitted_dispatch_after_format_change(
         assert counts == [False, True]
         assert len(sent) == 1
         assert sent[0]["hyperparameters"].output_token_ceiling == 8192 - fallback_input
-    assert len(loop.session.dispatches) == (3 if fallback_input is None else 1)
+    assert len(loop.session.dispatches) == {None: 3, "compact": 2}.get(fallback_input, 1)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

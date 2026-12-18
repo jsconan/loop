@@ -1534,13 +1534,13 @@ class AgentRunner:
         formats = []
         while True:
             try:
-                return self._query_once(recovery)
+                return self._query_once(recovery, refitting=bool(formats))
             except BackendRequestFormatChangedError as error:
                 if error.scope in formats:
                     raise
                 formats.append(error.scope)
 
-    def _query_once(self, recovery: str | None) -> Response:
+    def _query_once(self, recovery: str | None, *, refitting: bool) -> Response:
         """Request and collect one response inside the active model-operation span."""
         self._checkpoint(steer=True)
         context = self._request_context
@@ -1562,8 +1562,12 @@ class AgentRunner:
                 occupied,
                 request.window,
             )
-            if budget is None and (request.check_headroom or occupied is None):
-                if retried or not request.may_compact or not self._compaction.compact(retry=True):
+            if budget is None and (request.check_headroom or occupied is None or refitting):
+                if (
+                    retried
+                    or not (request.may_compact or refitting)
+                    or not self._compaction.compact(retry=True)
+                ):
                     self._raise_missing_headroom(occupied)
                 retried = True
             elif (
@@ -1645,13 +1649,13 @@ class AgentRunner:
         formats = []
         while True:
             try:
-                return await self._query_once_async(recovery)
+                return await self._query_once_async(recovery, refitting=bool(formats))
             except BackendRequestFormatChangedError as error:
                 if error.scope in formats:
                     raise
                 formats.append(error.scope)
 
-    async def _query_once_async(self, recovery: str | None) -> Response:
+    async def _query_once_async(self, recovery: str | None, *, refitting: bool) -> Response:
         """Collect one asynchronous response inside the active model-operation span."""
         await self._checkpoint_async(steer=True)
         context = self._request_context
@@ -1673,10 +1677,10 @@ class AgentRunner:
                 occupied,
                 request.window,
             )
-            if budget is None and (request.check_headroom or occupied is None):
+            if budget is None and (request.check_headroom or occupied is None or refitting):
                 if (
                     retried
-                    or not request.may_compact
+                    or not (request.may_compact or refitting)
                     or not await self._compaction.compact_async(retry=True)
                 ):
                     self._raise_missing_headroom(occupied)
