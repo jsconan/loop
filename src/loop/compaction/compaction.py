@@ -717,8 +717,27 @@ class ContextCompaction:
             if active_request and dispatch is not None and dispatch.id != session.pending_dispatch
             else 0
         )
-        retain = partial(RetainedContext.candidates, session, replay_end=replay_end)
         checkpoint_id = window.checkpoint_id
+        previous_coverage = (
+            previous.coverage if previous is not None and previous.id == checkpoint_id else None
+        )
+        previous_middle = (
+            RetainedContext(previous.boundary, previous_coverage).middle
+            if previous_coverage is not None
+            else ()
+        )
+        if previous_middle and not previous.context and not previous.empty_summary:
+            previous_coverage = None
+        retain = partial(
+            RetainedContext.candidates,
+            session,
+            replay_end=replay_end,
+            discarded_coverage=(
+                previous_coverage
+                if previous and previous.empty_summary and not previous.context
+                else None
+            ),
+        )
         window = window.model_copy(update={"checkpoint_id": str(new_uuid())})
         validate_target = partial(self._context.verify_compaction_target, window, backend)
         limit = self._context.compaction_capacity(window)
@@ -742,16 +761,6 @@ class ContextCompaction:
             if not candidates and allowance:
                 with suppress(CompactionLimitError):
                     candidates = retain(retain_budget)
-        previous_coverage = (
-            previous.coverage if previous is not None and previous.id == checkpoint_id else None
-        )
-        previous_middle = (
-            RetainedContext(previous.boundary, previous_coverage).middle
-            if previous_coverage is not None
-            else ()
-        )
-        if previous_middle and not previous.context and not previous.empty_summary:
-            previous_coverage = None
         minimum_cut = 0
         if retry and previous_coverage is not None and previous.boundary == len(session.messages):
             minimum_cut = previous_coverage.cut

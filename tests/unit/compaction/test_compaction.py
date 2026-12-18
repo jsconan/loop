@@ -586,6 +586,65 @@ def test_dropping_the_opening_preserves_empty_checkpoint_coverage(tmp_path, monk
     assert owner.session.recovery_state().pending_calls[0].call == pending
 
 
+@pytest.mark.parametrize("mode", ["append", "prepend"])
+@pytest.mark.parametrize("drop_opening", [False, True])
+def test_wider_rebuild_keeps_empty_checkpoint_history_discarded(
+    tmp_path,
+    monkeypatch,
+    mode,
+    drop_opening,
+):
+    """Expanding the budget must not pull a discarded snapshot into the retained tail."""
+    messages = _history()
+    archived_index = 12
+    messages[archived_index] = Message(
+        role="assistant",
+        content="Superseded report",
+        context=(_quoted_attachment(),),
+    )
+    store = MemorySessionStore()
+    feature, owner, backend, *_ = _feature(
+        tmp_path,
+        session=Session(messages=messages),
+        session_store=store,
+        mode=mode,
+    )
+    backend.compact.return_value = CompactionResult(items=())
+    backend.count_generation = Mock(
+        side_effect=lambda items, **kwargs: (
+            40_000 if drop_opening and messages[0] in items else 1200
+        ),
+    )
+    owner.context_window = 8192
+    assert feature.compact()
+    previous = owner.session.checkpoint()
+    assert previous.empty_summary and archived_index < previous.coverage.cut
+    assert archived_index not in previous.coverage.tail
+    assert bool(previous.coverage.opening) is not drop_opening
+
+    owner.context_window = 32768
+    owner.add_messages(
+        (
+            Message(role="assistant", content="Finished"),
+            Message(role="user", content="Follow-up request"),
+        ),
+    )
+    owner.begin_run()
+    pending = ToolCall(call_id="pending", name="lookup", arguments="{}")
+    owner.add_message(pending)
+    missing = Mock(return_value=None)
+    monkeypatch.setattr(store, "load_reference", missing)
+
+    assert feature.compact()
+
+    missing.assert_not_called()
+    current = owner.session.checkpoint()
+    assert current.coverage.cut >= previous.coverage.cut
+    assert archived_index not in current.coverage.tail
+    assert current.coverage.opening == previous.coverage.opening
+    assert owner.session.recovery_state().pending_calls[0].call == pending
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("mode", ["append", "prepend"])
 def test_empty_portable_checkpoint_keeps_the_pending_tool_round(tmp_path, asynchronous, mode):

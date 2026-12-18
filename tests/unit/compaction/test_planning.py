@@ -11,6 +11,7 @@ from loop.compaction.planning import (
     retained_replay_end,
 )
 from loop.models import ContextReference, Reasoning
+from loop.session import CompactionCoverage
 
 
 def test_long_active_turn_splits_only_after_a_completed_parallel_round():
@@ -112,6 +113,41 @@ def test_large_active_turn_keeps_its_newest_completed_and_unfinished_rounds():
 
     assert retained.coverage.tail == (0, 3, 4, 5)
     assert retained.middle == (1, 2)
+
+
+def test_active_replay_keeps_newly_completed_rounds_after_empty_coverage():
+    """Start at the prior cutoff without losing fresh evidence or the pending call."""
+    session = Session(
+        messages=[
+            Message(role="user", content="Active request"),
+            ToolCall(call_id="earlier", name="lookup", arguments="{}"),
+            ToolResult(call_id="earlier", output="Superseded"),
+            ToolCall(call_id="latest", name="lookup", arguments="{}"),
+            ToolResult(call_id="latest", output="Current result"),
+            ToolCall(call_id="pending", name="lookup", arguments="{}"),
+        ],
+    )
+    discarded = CompactionCoverage(cut=3, opening=(), tail=(0,))
+
+    retained = RetainedContext.candidates(session, 1000, discarded_coverage=discarded)[0]
+
+    assert retained.coverage.cut == 3
+    assert retained.coverage.tail == (0, 3, 4, 5)
+    assert retained.middle == (1, 2)
+
+
+def test_discarded_coverage_cannot_split_a_tool_round():
+    """Reject invalid coverage instead of replaying a tool result without its call."""
+    session = Session(
+        messages=[
+            ToolCall(call_id="completed", name="lookup", arguments="{}"),
+            ToolResult(call_id="completed", output="Previous result"),
+        ],
+    )
+    discarded = CompactionCoverage(cut=1, opening=(), tail=(1,))
+
+    with pytest.raises(CompactionLimitError, match="crosses an unfinished tool round"):
+        RetainedContext.candidates(session, None, discarded_coverage=discarded)
 
 
 def test_minimal_replay_keeps_the_active_request_and_the_unfinished_parallel_round():

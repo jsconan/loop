@@ -53,6 +53,7 @@ class RetainedContext:
         budget: int | None,
         *,
         replay_end: int | None = None,
+        discarded_coverage: CompactionCoverage | None = None,
     ) -> tuple[Self, ...]:
         """Plan shorter tails while retaining the current request and unfinished rounds.
 
@@ -61,6 +62,7 @@ class RetainedContext:
             budget (int | None): Estimated space for retained items. None selects the smallest
                 legal tail for provider measurement.
             replay_end (int | None): End of the last dispatched history to check for replay.
+            discarded_coverage (CompactionCoverage | None): Coverage of a reusable empty checkpoint.
 
         Returns:
             tuple[Self, ...]: Layouts at the captured frontier, longest tail first.
@@ -82,6 +84,11 @@ class RetainedContext:
             return estimate_context((messages[index],))
 
         legal = _complete_boundaries(messages)
+        minimum_cut = discarded_coverage.cut if discarded_coverage is not None else 0
+        if minimum_cut not in legal:
+            raise CompactionLimitError(
+                "Prior checkpoint coverage crosses an unfinished tool round.",
+            )
         replay_end = replay_end if replay_end in legal else None
         active_start = _active_start(session, users)
         active_request = range(0)
@@ -97,7 +104,9 @@ class RetainedContext:
             completed_rounds = [
                 index
                 for index in range(user_end, end + 1)
-                if index in legal and isinstance(messages[index - 1], ToolResult)
+                if index > minimum_cut
+                and index in legal
+                and isinstance(messages[index - 1], ToolResult)
             ]
             cut, remaining = _retain_active(
                 end,
@@ -106,9 +115,9 @@ class RetainedContext:
                 active_request,
                 completed_rounds,
                 budget,
+                minimum_cut,
             )
-            if cut > active_start:
-                pinned = tuple(active_request)
+            pinned = tuple(range(active_start, min(user_end, cut)))
 
         if budget is None:
             coverage = CompactionCoverage(cut=cut, opening=(), tail=(*pinned, *range(cut, end)))
@@ -116,11 +125,16 @@ class RetainedContext:
 
         opening = []
         opening_budget = min(_OPENING_TOKENS, max(0, remaining))
+        previously_retained = (
+            set(discarded_coverage.opening) | set(discarded_coverage.tail)
+            if discarded_coverage is not None
+            else set()
+        )
         if users:
             for index in range(users[0], cut):
                 if not _user_message(messages[index]):
                     break
-                if index in pinned:
+                if index in pinned or (index < minimum_cut and index not in previously_retained):
                     continue
                 tokens = cost(index)
                 if tokens > opening_budget:
@@ -129,7 +143,7 @@ class RetainedContext:
                 opening_budget -= tokens
                 remaining -= tokens
 
-        recent = [index for index in users if index < cut and index != active_start]
+        recent = [index for index in users if minimum_cut <= index < cut and index != active_start]
         retained_opening = set(opening)
         recent_budget = min(remaining, _RECENT_CONTEXT_TOKENS)
         cuts = [cut]
@@ -326,20 +340,23 @@ def _retain_active(
     request: range,
     completed_rounds: list[int],
     budget: int | None,
+    minimum_cut: int,
 ) -> tuple[int, int]:
     """Keep the active request and its latest evidence within the available context."""
-    cut = max(boundary for boundary in boundaries if boundary <= request.start)
+    cut = max(minimum_cut, max(boundary for boundary in boundaries if boundary <= request.start))
     if budget is None:
         return (completed_rounds[-1] if completed_rounds else cut), 0
-    total = sum(cost(index) for index in range(cut, end))
+    total = sum(cost(index) for index in range(cut, end)) + sum(
+        cost(index) for index in range(request.start, min(request.stop, cut))
+    )
     pin_cost = sum(cost(index) for index in request)
     target = min(budget, pin_cost + _RECENT_CONTEXT_TOKENS)
     # Keep the latest completed round when it fits. With only one round, this keeps the whole turn.
     latest_round_start = completed_rounds[-2] if len(completed_rounds) > 1 else cut
     if total <= budget and (total <= target or latest_round_start == cut):
         return cut, budget - total
-    start = request.stop
-    tail_cost = total - sum(cost(index) for index in range(cut, start))
+    start = max(cut, request.stop)
+    tail_cost = total - pin_cost - sum(cost(index) for index in range(cut, request.start))
     for boundary in completed_rounds:
         tail_cost -= sum(cost(index) for index in range(start, boundary))
         required = pin_cost + tail_cost
