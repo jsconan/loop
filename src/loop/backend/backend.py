@@ -191,12 +191,12 @@ def _checkpoint_block(answer: str) -> str | None:
     return answer[body:end].strip()
 
 
-def _is_checkpoint_record(value: object, *, legacy_array: bool = False) -> bool:
-    """Distinguish control fields from ordinary JSON outside a legacy record array."""
+def _is_checkpoint_record(value: object, *, array_entry: bool = False) -> bool:
+    """Recognize record fields in a candidate checkpoint."""
     if not isinstance(value, dict):
         return False
     fields = {"subject", "value"} & value.keys()
-    return (legacy_array and len(fields) == 2) or bool(
+    return (array_entry and len(fields) == 2) or bool(
         fields and {"retain", "evidence"} & value.keys()
     )
 
@@ -211,6 +211,8 @@ def _contains_checkpoint_records(payload: object) -> bool:
                 return True
             pending.extend(entry.values())
         elif isinstance(entry, list):
+            if any(_is_checkpoint_record(item, array_entry=True) for item in entry):
+                return True
             pending.extend(entry)
     return False
 
@@ -232,18 +234,11 @@ def _checkpoint_text(answer: str, *, marked: bool, replayed: bool) -> str | None
     except ValueError, RecursionError:
         # A leading bracket can also be prose, such as a Markdown link.
         return None if body[1:].lstrip().startswith(("{", '"', "[", "]", "}")) else prose
-    if isinstance(payload, dict) and _CHECKPOINT_RECORDS in payload:
-        records = payload[_CHECKPOINT_RECORDS]
-        if len(payload) != 1 or not isinstance(records, list):
-            return None
-    elif payload == []:
-        return "" if marked else None
-    elif isinstance(payload, list) and any(
-        _is_checkpoint_record(entry, legacy_array=True) for entry in payload
-    ):
-        records = payload
-    else:
-        return None if _contains_checkpoint_records(payload) else prose
+    if not isinstance(payload, dict) or _CHECKPOINT_RECORDS not in payload:
+        return None if payload == [] or _contains_checkpoint_records(payload) else prose
+    records = payload[_CHECKPOINT_RECORDS]
+    if len(payload) != 1 or not isinstance(records, list):
+        return None
     entries = []
     for record in records:
         if not isinstance(record, dict):

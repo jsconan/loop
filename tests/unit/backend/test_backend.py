@@ -213,8 +213,8 @@ def test_standalone_compaction_preserves_unmarked_markdown(answer):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("framing", ["bare", "marked", "legacy-list"])
-def test_portable_compaction_saves_selected_values_without_evidence(asynchronous, replay, framing):
+@pytest.mark.parametrize("marked", [False, True])
+def test_portable_compaction_saves_selected_values_without_evidence(asynchronous, replay, marked):
     """Keep the chosen historical and current values while omitting supporting provenance."""
     backend = OpenAIBackend()
     records = [
@@ -224,11 +224,11 @@ def test_portable_compaction_saves_selected_values_without_evidence(asynchronous
         {"subject": "Original pilot release", "value": "1.8", "evidence": "Archived pilot log."},
         {"subject": "User requirement", "value": "Retain the rollback notes."},
     ]
-    body = json.dumps(records if framing == "legacy-list" else {"checkpoint_records": records})
+    body = json.dumps({"checkpoint_records": records})
     if not replay:
         body = snippet(body, "json")
     completion = ResponseCompleted(
-        answer=f"<checkpoint>\n{body}\n</checkpoint>" if framing == "marked" else body
+        answer=f"<checkpoint>\n{body}\n</checkpoint>" if marked else body
     )
 
     async def responses(*_args, **_kwargs):
@@ -265,7 +265,7 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
     """Select the saved fields when a provider wraps the records in a Markdown heading."""
     backend = OpenAIBackend()
     records = [{"subject": "Approved release", "value": "2.4", "evidence": "Replaced release 2.3."}]
-    response = f"**Checkpoint**\n\n{snippet(json.dumps(records), 'json')}"
+    response = f"**Checkpoint**\n\n{snippet(json.dumps({'checkpoint_records': records}), 'json')}"
     backend.get_response = Mock(return_value=[ResponseCompleted(answer=response)])
 
     result = Backend.compact(backend, [], model="model")
@@ -289,10 +289,13 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         '{"subject":"Current value","value":"retained","evidence":"old"}',
         '{"records":[{"subject":"Earlier value","value":"old","retain":false}]}',
         '{"checkpoint":{"subject":"Earlier value","value":"old","retain":false}}',
+        '{"records":[{"subject":"Current value","value":"retained","previous_value":"old"}]}',
+        '[{"subject":"Current value","value":"retained"}]',
+        "[]",
         '[{"subject":"Current value","value":"retained","evidence":"old"}',
         '[{"subject":"Current value","value":"retained"},null]',
-        '[{"subject":"Current value","value":" " ,"evidence":"old"}]',
-        '[{"subject":"Current value","value":"retained","retain":"false"}]',
+        '{"checkpoint_records":[{"subject":"Current value","value":" ","evidence":"old"}]}',
+        '{"checkpoint_records":[{"subject":"Current value","value":"retained","retain":"false"}]}',
     ],
     ids=[
         "unclosed-envelope",
@@ -308,6 +311,9 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         "unwrapped-object",
         "wrong-wrapper",
         "wrong-single-record-wrapper",
+        "wrapped-unkeyed-record-array",
+        "unkeyed-record-array",
+        "marked-empty-unkeyed-array",
         "unclosed-list",
         "invalid-record",
         "no-value",
@@ -358,9 +364,9 @@ def test_portable_compaction_preserves_legacy_json_as_literal_text(replay, liter
     [
         '{"checkpoint_records":[]}',
         '{"checkpoint_records":[{"subject":"Old","value":"retired","retain":false}]}',
-        "<checkpoint>[]</checkpoint>",
+        '<checkpoint>{"checkpoint_records":[]}</checkpoint>',
     ],
-    ids=["empty-records", "all-discarded", "empty-legacy-list"],
+    ids=["empty-records", "all-discarded", "marked-empty-records"],
 )
 def test_portable_compaction_returns_an_empty_checkpoint_for_an_empty_selection(
     asynchronous, replay, body
