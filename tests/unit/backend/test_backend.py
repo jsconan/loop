@@ -121,7 +121,8 @@ def test_default_backend_compaction_returns_a_portable_continuation_checkpoint(m
 
     assert result.items == (
         Message(
-            role="assistant", content="Conversation checkpoint:\n```\nKeep the current task.\n```"
+            role="assistant",
+            content="Conversation checkpoint:\n```\nKeep the current task.\n```",
         ),
     )
     assert result.usage.total_tokens == 102
@@ -229,7 +230,7 @@ def test_portable_compaction_saves_selected_values_without_evidence(asynchronous
     if not replay:
         body = snippet(body, "json")
     completion = ResponseCompleted(
-        answer=f"<checkpoint>\n{body}\n</checkpoint>" if marked else body
+        answer=f"<checkpoint>\n{body}\n</checkpoint>" if marked else body,
     )
 
     async def responses(*_args, **_kwargs):
@@ -294,7 +295,7 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         ),
         "[Checkpoint] The checkpoint follows.\n"
         + snippet(
-            '{"checkpoint":{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}}'
+            '{"checkpoint":{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}}',
         ),
         "The checkpoint follows.\n"
         + snippet(
@@ -350,7 +351,7 @@ def test_portable_compaction_rejects_malformed_structured_records(body, replay):
     """Discard invalid structured output rather than saving its raw evidence or a partial list."""
     backend = OpenAIBackend()
     backend.get_response = Mock(
-        return_value=[ResponseCompleted(answer=f"<checkpoint>\n{body}\n</checkpoint>")]
+        return_value=[ResponseCompleted(answer=f"<checkpoint>\n{body}\n</checkpoint>")],
     )
     prompt = CompactionPrompt([], None) if replay else None
 
@@ -394,7 +395,9 @@ def test_portable_compaction_preserves_legacy_json_as_literal_text(replay, liter
     ids=["empty-records", "all-discarded", "marked-empty-records"],
 )
 def test_portable_compaction_returns_an_empty_checkpoint_for_an_empty_selection(
-    asynchronous, replay, body
+    asynchronous,
+    replay,
+    body,
 ):
     """A completed structured reply can deliberately leave nothing to replay."""
     backend = OpenAIBackend()
@@ -431,7 +434,8 @@ def test_standalone_compaction_reuses_only_an_existing_portable_checkpoint():
     result = Backend.compact(backend, iter((previous, new)), model="model", checkpoint_items=1)
 
     quoted = Message(
-        role="assistant", content="Conversation checkpoint:\n```\nUse the saved release ID.\n```"
+        role="assistant",
+        content="Conversation checkpoint:\n```\nUse the saved release ID.\n```",
     )
     assert result.items == (quoted,)
     unchanged = Backend.compact(backend, [quoted, new], model="model", checkpoint_items=1)
@@ -472,7 +476,8 @@ def test_default_backend_async_compaction_uses_the_async_response_contract():
 
     assert result.items == (
         Message(
-            role="assistant", content="Conversation checkpoint:\n```\nKeep the current task.\n```"
+            role="assistant",
+            content="Conversation checkpoint:\n```\nKeep the current task.\n```",
         ),
     )
     request = backend.get_response_async.call_args
@@ -884,7 +889,8 @@ def test_focused_compaction_rejects_an_unchanged_checkpoint(asynchronous, append
     """Require a fresh summary when the prompt calls for reassessed evidence."""
     backend = OpenAIBackend()
     previous = Message(
-        role="assistant", content="Conversation checkpoint:\nThe review was approved."
+        role="assistant",
+        content="Conversation checkpoint:\nThe review was approved.",
     )
     correction = Message(role="assistant", content="The reviewer withdrew their approval.")
     history = [previous, correction]

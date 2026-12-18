@@ -2314,7 +2314,10 @@ def test_compatible_native_checkpoint_retains_reasoning_and_matching_call_ids():
         created_at=datetime.now(UTC),
         context=(item,),
         coverage=CompactionCoverage(
-            cut=1, opening=(0,), tail=(1, 2, 3, 4), preserve_reasoning=True
+            cut=1,
+            opening=(0,),
+            tail=(1, 2, 3, 4),
+            preserve_reasoning=True,
         ),
         instructions=InstructionSnapshot(working_directory="/project", content=None, digest=""),
     )

@@ -579,7 +579,9 @@ def test_private_directory_reopen_never_creates_missing_components(tmp_path):
     ],
 )
 def test_filesystem_uuid_requires_a_complete_native_volume_attribute(
-    monkeypatch, platform, outcome
+    monkeypatch,
+    platform,
+    outcome,
 ):
     """A persistent volume identifier requires a valid UUID from the pinned descriptor."""
     identifier = bytes(range(1, 17))

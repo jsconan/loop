@@ -199,7 +199,7 @@ def _is_checkpoint_record(value: object, *, array_entry: bool = False) -> bool:
         return False
     fields = {"subject", "value"} & value.keys()
     return (array_entry and len(fields) == 2) or bool(
-        fields and {"retain", "evidence"} & value.keys()
+        fields and {"retain", "evidence"} & value.keys(),
     )
 
 
@@ -1502,7 +1502,7 @@ class Backend(ABC):
                     update={
                         "role": "assistant",
                         "content": _quoted_checkpoint(
-                            item.content.removeprefix(_CHECKPOINT_LABEL).strip()
+                            item.content.removeprefix(_CHECKPOINT_LABEL).strip(),
                         ),
                     },
                 )

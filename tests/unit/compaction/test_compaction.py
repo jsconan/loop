@@ -528,11 +528,16 @@ def test_dropping_the_opening_preserves_empty_checkpoint_coverage(tmp_path, monk
     """Summarize the newly dropped opening without reloading history already discarded."""
     messages = _history()
     messages[2] = Message(
-        role="assistant", content="Archived report", context=(_quoted_attachment(),)
+        role="assistant",
+        content="Archived report",
+        context=(_quoted_attachment(),),
     )
     store = MemorySessionStore()
     feature, owner, backend, *_, context = _feature(
-        tmp_path, session=Session(messages=messages), session_store=store, mode=mode
+        tmp_path,
+        session=Session(messages=messages),
+        session_store=store,
+        mode=mode,
     )
     context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
     backend.native_compaction_support = Mock(return_value=False)
@@ -558,11 +563,11 @@ def test_dropping_the_opening_preserves_empty_checkpoint_coverage(tmp_path, monk
     missing = Mock(return_value=None)
     monkeypatch.setattr(store, "load_reference", missing)
     backend.count_generation = Mock(
-        side_effect=lambda items, **kwargs: 40_000 if messages[0] in items else 1_200
+        side_effect=lambda items, **kwargs: 40_000 if messages[0] in items else 1_200,
     )
     backend.compact.reset_mock()
     backend.compact.side_effect = lambda items, *, replay, **kwargs: _result().model_copy(
-        update={"replayed": replay is not None}
+        update={"replayed": replay is not None},
     )
 
     assert feature.compact()
@@ -586,7 +591,9 @@ def test_dropping_the_opening_preserves_empty_checkpoint_coverage(tmp_path, monk
 def test_empty_portable_checkpoint_keeps_the_pending_tool_round(tmp_path, asynchronous, mode):
     """Publish an empty summary with its coverage and preserve the pending call on reload."""
     feature, owner, backend, interaction, *_, context = _feature(
-        tmp_path, session=Session(messages=_history(), tokens=31_000), mode=mode
+        tmp_path,
+        session=Session(messages=_history(), tokens=31_000),
+        mode=mode,
     )
     context.configure(ApplicationSettings(context=ContextSettings(mode="off")))
     backend.native_compaction_support = Mock(return_value=False)
@@ -1996,7 +2003,10 @@ def test_initial_standalone_summary_can_use_the_dispatched_request(tmp_path):
     ids=["complete-group", "over-budget"],
 )
 def test_compaction_focus_uses_the_whole_dispatched_request_group(
-    tmp_path, mode, question, expected
+    tmp_path,
+    mode,
+    question,
+    expected,
 ):
     """Quote every part of the bound request or summarize without a lookup scope."""
     feature, owner, backend, *_, context = _feature(
@@ -2098,7 +2108,10 @@ def test_append_replays_the_safe_tail_before_a_retained_attachment(tmp_path, asy
         owner,
         prior,
         Response(
-            answer=answer.content, reasoning="", items=(answer,), usage=Usage(input_tokens=4000)
+            answer=answer.content,
+            reasoning="",
+            items=(answer,),
+            usage=Usage(input_tokens=4000),
         ),
     )
     owner.add_user_message("Look up the current record", (_quoted_attachment(),))
@@ -2379,7 +2392,9 @@ def test_portable_summary_without_reported_capacity(tmp_path, asynchronous, empt
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("empty_first_batch", [False, True])
 def test_oversized_standalone_input_replans_with_portable_batches(
-    tmp_path, asynchronous, empty_first_batch
+    tmp_path,
+    asynchronous,
+    empty_first_batch,
 ):
     """After a full rejection, retry only the smaller portable requests."""
     feature, owner, backend, *_ = _feature(tmp_path, session=Session(messages=_history()))
