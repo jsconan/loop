@@ -199,6 +199,7 @@ def test_default_backend_compaction_requires_a_textual_completion(events):
         "```text\nLiteral example:\n<discard>Example tag.</discard>\n````",
         "[Decision] Keep the handoff reference.",
         '```json\n{"project":"release"}\n```\nThe source shows the release project.',
+        'The source ended with incomplete JSON.\n```json\n{"project":\n```',
     ],
 )
 def test_standalone_compaction_preserves_unmarked_markdown(answer):
@@ -286,6 +287,26 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         '{"checkpoint_records":[{"subject":"Earlier value","retain":false}]}',
         '```json\n{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}',
         'The checkpoint follows.\n```json\n{"checkpoint_records":[]}\n```',
+        "The checkpoint follows.\n"
+        + snippet(
+            '[{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}]',
+            "json",
+        ),
+        "[Checkpoint] The checkpoint follows.\n"
+        + snippet(
+            '{"checkpoint":{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}]}}'
+        ),
+        "The checkpoint follows.\n"
+        + snippet(
+            '[{"checkpoint_records":[{"subject":"Before","value":"old","retain":false}],'
+            '"checkpoint_records":[]}]',
+            "json",
+        ),
+        "The checkpoint follows.\n"
+        + snippet(
+            '{"records":[{"subject":"Current value","value":"retained","previous_value":"old"}]}',
+            "json",
+        ),
         '{"subject":"Current value","value":"retained","evidence":"old"}',
         '{"records":[{"subject":"Earlier value","value":"old","retain":false}]}',
         '{"checkpoint":{"subject":"Earlier value","value":"old","retain":false}}',
@@ -308,6 +329,10 @@ def test_standalone_compaction_projects_records_under_a_checkpoint_heading():
         "malformed-discarded-record",
         "unterminated-json-fence",
         "envelope-in-prose",
+        "array-wrapped-envelope-after-preamble",
+        "object-wrapped-envelope-after-bracketed-preamble",
+        "fenced-wrapper-with-duplicate-key",
+        "fenced-unkeyed-wrapper-after-preamble",
         "unwrapped-object",
         "wrong-wrapper",
         "wrong-single-record-wrapper",
@@ -325,7 +350,7 @@ def test_portable_compaction_rejects_malformed_structured_records(body, replay):
     """Discard invalid structured output rather than saving its raw evidence or a partial list."""
     backend = OpenAIBackend()
     backend.get_response = Mock(
-        return_value=[ResponseCompleted(answer=f"<checkpoint>{body}</checkpoint>")]
+        return_value=[ResponseCompleted(answer=f"<checkpoint>\n{body}\n</checkpoint>")]
     )
     prompt = CompactionPrompt([], None) if replay else None
 

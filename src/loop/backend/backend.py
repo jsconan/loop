@@ -86,7 +86,9 @@ _CHECKPOINT_LABEL = "Conversation checkpoint:"
 _CHECKPOINT_UNCHANGED = "<unchanged/>"
 _CHECKPOINT_MARKERS = (_CHECKPOINT_OPEN, _CHECKPOINT_CLOSE, _CHECKPOINT_UNCHANGED)
 _CHECKPOINT_RECORDS = "checkpoint_records"
-_CHECKPOINT_ENVELOPE = re.compile(rf'^[ \t]*\{{\s*"{_CHECKPOINT_RECORDS}"\s*:', re.MULTILINE)
+_CHECKPOINT_JSON_KEY = rf'"{_CHECKPOINT_RECORDS}"\s*:'
+_CHECKPOINT_ENVELOPE = re.compile(rf"^[ \t]*\{{\s*{_CHECKPOINT_JSON_KEY}", re.MULTILINE)
+_CHECKPOINT_DUPLICATE_FIELD = "Repeated checkpoint field."
 _CHECKPOINT_FORMAT = (
     f'Return one JSON object with "{_CHECKPOINT_RECORDS}" as its only key and an array as its '
     "value. Use an empty array if nothing needs to carry forward. Write one object per fact or "
@@ -217,6 +219,26 @@ def _contains_checkpoint_records(payload: object) -> bool:
     return False
 
 
+def _contains_embedded_checkpoint(text: str) -> bool:
+    """Recognize checkpoint data mixed into prose or an embedded code fence."""
+    if _CHECKPOINT_ENVELOPE.search(text):
+        return True
+    for opening, closing in _checkpoint_fences(text):
+        body = text[opening.end() + 1 : closing.start()].strip()
+        if not body.startswith(("{", "[")):
+            continue
+        try:
+            payload = load_unique_json(body, duplicate_message=_CHECKPOINT_DUPLICATE_FIELD)
+        except ValueError, RecursionError:
+            # Malformed JSON can still claim the reserved key.
+            if re.search(rf"[{{,]\s*{_CHECKPOINT_JSON_KEY}", body):
+                return True
+            continue
+        if _contains_checkpoint_records(payload):
+            return True
+    return False
+
+
 def _checkpoint_text(answer: str, *, marked: bool, replayed: bool) -> str | None:
     """Return selected records, legacy text, or None for an unusable reply."""
     prose = answer if answer and (marked or not replayed) else None
@@ -227,15 +249,23 @@ def _checkpoint_text(answer: str, *, marked: bool, replayed: bool) -> str | None
         else answer
     )
     body = _enclosing_fence_body(body) or body
-    if not body.startswith(("{", "[")):
-        return None if _CHECKPOINT_ENVELOPE.search(body) else prose
-    try:
-        payload = load_unique_json(body, duplicate_message="Repeated checkpoint field.")
-    except ValueError, RecursionError:
-        # A leading bracket can also be prose, such as a Markdown link.
-        return None if body[1:].lstrip().startswith(("{", '"', "[", "]", "}")) else prose
+    payload = None
+    if body.startswith(("{", "[")):
+        try:
+            payload = load_unique_json(body, duplicate_message=_CHECKPOINT_DUPLICATE_FIELD)
+        except ValueError, RecursionError:
+            # A leading bracket can also be prose, such as a Markdown link.
+            if body[1:].lstrip().startswith(("{", '"', "[", "]", "}")):
+                return None
     if not isinstance(payload, dict) or _CHECKPOINT_RECORDS not in payload:
-        return None if payload == [] or _contains_checkpoint_records(payload) else prose
+        if (
+            prose is None
+            or payload == []
+            or _contains_checkpoint_records(payload)
+            or (payload is None and _contains_embedded_checkpoint(body))
+        ):
+            return None
+        return prose
     records = payload[_CHECKPOINT_RECORDS]
     if len(payload) != 1 or not isinstance(records, list):
         return None
