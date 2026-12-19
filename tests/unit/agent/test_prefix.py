@@ -1213,6 +1213,104 @@ def test_dispatch_recovers_when_rolling_checkpoint_crowds_out_a_slice(
     assert manager.store.load(loop.session.id).messages == history
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("outcome", ["fits", "empty", "still_large", "no_headroom", "no_replay"])
+def test_dispatch_refits_the_final_slice_summary_beside_the_active_request(
+    tmp_path,
+    asynchronous,
+    outcome,
+):
+    """Try one final checkpoint reduction and dispatch only with a fitting replay."""
+    archived = Message(role="assistant", content="x" * 36_000)
+    pending = Message(role="user", content="Continue the saved request. " * 400)
+    history = [archived, pending]
+    manager = SessionManager(session=Session(messages=deepcopy(history)))
+    backend = _backend(layout="leading")
+    backend.get_context_window.return_value = backend.get_context_window_async.return_value = 8192
+    backend.native_compaction_support = Mock(return_value=False)
+    backend.compaction_evidence = OpenAIBackend().compaction_evidence
+    loop = Loop.create_default(
+        backend,
+        session_manager=manager,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    manager.begin_run()
+    growing = _portable("Earlier evidence " + "y" * 14_000)
+    rolling = _portable("Earlier evidence in progress")
+    reduced = _portable("Earlier evidence, compressed")
+    accepted = []
+    reductions = []
+
+    def count(items, **kwargs):
+        """Report an exact fit for the retained request in the no-headroom case."""
+        if outcome == "no_headroom" and items == [pending]:
+            return 8192 - backend.generation_reserve(8192)
+        return None
+
+    backend.count_generation = Mock(side_effect=count)
+    backend.count_generation_async = AsyncMock(side_effect=count)
+    if outcome == "no_replay":
+        backend.can_replay_checkpoint = Mock(side_effect=lambda items, *args, **kwargs: bool(items))
+
+    def compact(items, *, checkpoint_items, hyperparameters, **kwargs):
+        """Grow after the final slice, when the active request still needs generation space."""
+        if tuple(items) == growing.items:
+            assert checkpoint_items == 0
+            reductions.append(hyperparameters.output_token_ceiling)
+            if outcome == "empty":
+                return CompactionResult(items=())
+            if outcome == "still_large":
+                return growing
+            return reduced
+        item = items[-1]
+        if not isinstance(item, Message) or not item.content.startswith("Historical item excerpt."):
+            raise BackendCompactionInputLimitError("The complete history exceeds the limit.")
+        assert tuple(items[:checkpoint_items]) == (rolling.items if accepted else ())
+        fragment = json.loads(item.content.split("\n", 1)[1])
+        accepted.append(fragment)
+        return growing if fragment["end"] == fragment["length"] else rolling
+
+    summary = backend.compact_async if asynchronous else backend.compact
+    summary.side_effect = compact
+
+    def query():
+        """Dispatch the retained request through the selected transport."""
+        if asynchronous:
+            asyncio.run(loop.agent_runner.query_async())
+        else:
+            loop.agent_runner.query()
+
+    if outcome == "fits":
+        query()
+    else:
+        with pytest.raises(ProblemException) as error:
+            query()
+        assert error.value.problem.code == "agent.context_limit"
+
+    assert len(accepted) > 1
+    assert json.loads("".join(fragment["json_fragment"] for fragment in accepted)) == {
+        "role": "assistant",
+        "content": archived.content,
+        "context": [],
+    }
+    generation = backend.get_response_async if asynchronous else backend.get_response
+    saved = manager.store.load(loop.session.id)
+    assert saved.messages == history
+    if outcome == "fits":
+        generation.assert_called_once()
+        assert generation.call_args.kwargs["input"][-2:] == [*reduced.items, pending]
+        assert saved.checkpoint().context == reduced.items
+    else:
+        generation.assert_not_called()
+        assert not saved.compactions
+    if outcome in ("no_headroom", "no_replay"):
+        assert not reductions
+    else:
+        assert len(reductions) == 1 and 0 < reductions[0] < 8192
+
+
 def test_compaction_charges_only_new_input_when_usage_is_known(tmp_path):
     """A small follow-up does not re-estimate a prefix already measured by the model."""
     (tmp_path / "AGENTS.md").write_text("Keep these instructions.", encoding="utf-8")

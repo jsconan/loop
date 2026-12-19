@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypeGuard, cast
 
 from .. import constants
 from ..backend import (
@@ -532,6 +532,7 @@ class ContextCompaction:
             if attempts is None:
                 return False
             allow_replay = True
+            result = None
             for attempt in attempts:
                 with (
                     attempt.backend.file_projection(window.settings.file_input_mode),
@@ -565,7 +566,20 @@ class ContextCompaction:
                     break
                 allow_replay = allow_replay and not attempt.uncovered
             else:
-                return self._unfit()
+                if not self._text_checkpoint(result) or not attempt.slice_oversized:
+                    return self._unfit()
+                with (
+                    attempt.backend.file_projection(window.settings.file_input_mode),
+                    attempt.backend.generation_warnings(self._interaction.warning),
+                ):
+                    baseline = self._estimate(attempt, CompactionResult(items=()))
+                    plan = self._checkpoint_refit_plan(attempt, result, baseline)
+                    if plan is None:
+                        return self._unfit()
+                    result = self._portable(attempt, plan)
+                    fit = self._estimate(attempt, result) if self._text_checkpoint(result) else None
+                if not self._fits(attempt, fit):
+                    return self._unfit()
         except ModelWindowConflictError:
             return self._stale()
         except NotImplementedError:
@@ -623,6 +637,7 @@ class ContextCompaction:
             if attempts is None:
                 return False
             allow_replay = True
+            result = None
             for attempt in attempts:
                 with (
                     attempt.backend.file_projection(window.settings.file_input_mode),
@@ -660,7 +675,24 @@ class ContextCompaction:
                     break
                 allow_replay = allow_replay and not attempt.uncovered
             else:
-                return self._unfit()
+                if not self._text_checkpoint(result) or not attempt.slice_oversized:
+                    return self._unfit()
+                with (
+                    attempt.backend.file_projection(window.settings.file_input_mode),
+                    attempt.backend.generation_warnings(self._interaction.warning),
+                ):
+                    baseline = await self._estimate_async(attempt, CompactionResult(items=()))
+                    plan = self._checkpoint_refit_plan(attempt, result, baseline)
+                    if plan is None:
+                        return self._unfit()
+                    result = await self._portable_async(attempt, plan)
+                    fit = (
+                        await self._estimate_async(attempt, result)
+                        if self._text_checkpoint(result)
+                        else None
+                    )
+                if not self._fits(attempt, fit):
+                    return self._unfit()
         except ModelWindowConflictError:
             return self._stale()
         except NotImplementedError:
@@ -1214,12 +1246,9 @@ class ContextCompaction:
         smaller: CompactionResult | None,
     ) -> bool:
         """Retry untouched evidence after a smaller, nonempty checkpoint is produced."""
-        if (
-            smaller is not None
-            and smaller.items
-            and all(isinstance(item, Message) for item in smaller.items)
-            and estimate_context(smaller.items) < estimate_context(summary)
-        ):
+        if ContextCompaction._text_checkpoint(smaller) and estimate_context(
+            smaller.items,
+        ) < estimate_context(summary):
             summary[:] = smaller.items
             batch.retry()
             return True
@@ -1322,6 +1351,29 @@ class ContextCompaction:
             summary_tokens=lambda: estimate_context(summary),
             split_full=plan.split_full,
             slice_oversized=attempt.slice_oversized,
+        )
+
+    @staticmethod
+    def _text_checkpoint(result: CompactionResult | None) -> TypeGuard[CompactionResult]:
+        """Check whether a nonempty checkpoint can be summarized as portable text."""
+        return (
+            result is not None
+            and bool(result.items)
+            and all(isinstance(item, Message) for item in result.items)
+        )
+
+    @staticmethod
+    def _checkpoint_refit_plan(
+        attempt: _Attempt,
+        result: CompactionResult,
+        baseline: _FitEstimate | None,
+    ) -> _PortablePlan | None:
+        """Budget the final checkpoint beside the smallest measured retained request."""
+        if baseline is None or (available := attempt.available - baseline.total_tokens) <= 0:
+            return None
+        return _PortablePlan(
+            [item for item in result.items if isinstance(item, Message)],
+            output_limit=available,
         )
 
     @staticmethod
