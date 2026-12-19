@@ -269,7 +269,11 @@ The CLI supplies its configured `backend.base_url` to the adapter and defaults t
 
 Loop reads explicit reasoning effort choices from the configured endpoint's model catalog. When that catalog is silent, it can read graded settings from a matching native model record, llama.cpp template metadata, or Ollama model details. Native discovery targets one model and does not send an inference request.
 
-`temperature` and `reasoning_effort` are optional per-agent settings, so agents can share a backend with different controls. With `hyperparameter_policy = "fallback"`, Loop retries a request without a parameter if the selected model rejects it. Use `"strict"` to keep the provider error instead. Loop also checks compatible-provider model metadata when available and omits controls declared unsupported. Set either `temperature` or `top_p`; the OpenAI API recommends changing one sampling control at a time.
+`temperature` and `reasoning_effort` are optional per-agent settings, so agents can share a backend with different controls.
+
+Loop warns and uses Provider default if the configured reasoning effort is outside a known model's choices or the provider explicitly rejects it before generation. A rejection affects only the current generation, and a rejected mid-conversation effort update resets to Provider default at its position. The configured preference remains in place for later requests. A deployment with incomplete or stale metadata may require another retry.
+
+`hyperparameter_policy` controls sampling settings such as temperature. Its default `"fallback"` omits temperature when the provider declares or reports it as unsupported. `"strict"` sends the configured temperature and preserves provider errors for that control. Reasoning fallback applies under either policy. Set either `temperature` or `top_p`. The OpenAI API recommends changing one sampling control at a time.
 
 Connection, timeout, conflict, rate-limit, and server failures use bounded exponential-backoff retries from the OpenAI SDK. If retries run out, the interactive loop offers to retry the response. If the selected model is missing, Loop discovers available models and lets the user choose a replacement. Python callers receive normalized backend exceptions and can handle them directly.
 

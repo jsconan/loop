@@ -412,6 +412,17 @@ class ResponseMetrics(BaseModel):
     time_to_first_chunk_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
+@dataclass(frozen=True)
+class ReasoningConfiguration:
+    """Carry one explicit reasoning setting or a reset to the provider default.
+
+    Args:
+        effort (ReasoningEffort | None): Reasoning effort, or None for the model default.
+    """
+
+    effort: ReasoningEffort | None
+
+
 class RequestedGenerationSettings(BaseModel, frozen=True):
     """Capture the sampling and reasoning settings selected for one generation.
 
@@ -722,17 +733,6 @@ class DeveloperInput:
     content: str
 
 
-@dataclass(frozen=True)
-class ReasoningConfiguration:
-    """Carry a provider reasoning update independently of instruction revisions.
-
-    Args:
-        effort (ReasoningEffort | None): Requested effort, or None for the model default.
-    """
-
-    effort: ReasoningEffort | None
-
-
 type ModelContextItem = (
     ConversationItem | CompactionContextItem | DeveloperInput | ReasoningConfiguration
 )
@@ -863,6 +863,8 @@ class ResponseCompleted(BaseModel):
         reasoning (str): Completed reasoning text.
         refused (bool): Whether the provider refused or filtered the response.
         structured_output (Any | None): Validated structured answer, when requested.
+        submitted_reasoning (ReasoningConfiguration | None): Reasoning setting submitted for
+            generation, when recorded.
     """
 
     items: tuple[ConversationItem, ...] = Field(default_factory=tuple)
@@ -872,6 +874,10 @@ class ResponseCompleted(BaseModel):
     reasoning: str = ""
     refused: bool = Field(default=False, exclude_if=lambda value: value is False)
     structured_output: Any | None = Field(default=None, exclude_if=lambda value: value is None)
+    submitted_reasoning: ReasoningConfiguration | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 type ResponseEvent = (

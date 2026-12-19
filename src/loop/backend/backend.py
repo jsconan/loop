@@ -6,6 +6,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import chain
@@ -413,6 +414,8 @@ class Backend(ABC):
         api_key (str | None): Credential used privately by the backend implementation.
     """
 
+    _generation_warning: ContextVar[Callable[[str], None] | None]
+
     def _portable_compaction_limits(self, replayed: bool) -> AbstractContextManager[None]:
         """Let adapters translate provider errors for replayed and standalone summaries."""
         return nullcontext()
@@ -427,6 +430,7 @@ class Backend(ABC):
         self._base_url = base_url
         self._default_model = default_model
         self._api_key = api_key
+        self._generation_warning = ContextVar("generation_warning", default=None)
 
     @property
     def async_close_required(self) -> bool:
@@ -543,6 +547,27 @@ class Backend(ABC):
             None: Scope in which the adapter applies the guard.
         """
         yield
+
+    @contextmanager
+    def generation_warnings(self, report: Callable[[str], None]) -> Generator[None]:
+        """Report adapter warnings within one generation.
+
+        Args:
+            report (Callable[[str], None]): Receiver for safe user-facing diagnostics.
+
+        Yields:
+            None: Request scope, isolated from other tasks sharing the backend.
+        """
+        token = self._generation_warning.set(report)
+        try:
+            yield
+        finally:
+            self._generation_warning.reset(token)
+
+    def _warn_generation(self, message: str) -> None:
+        """Send a safe generation warning to the active caller, if attached."""
+        if report := self._generation_warning.get():
+            report(message)
 
     def instruction_layout(self, model: str) -> InstructionLayout:
         """Return the verified placement of developer and request-specific guidance.

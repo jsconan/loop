@@ -20,6 +20,7 @@ def model_backend(backend=None, **properties):
         "resolve_file_input_mode": lambda mode: mode,
         "file_projection": lambda mode: nullcontext(),
         "request_validation": lambda validate: nullcontext(),
+        "generation_warnings": lambda report: nullcontext(),
         "instruction_layout": lambda model: "leading",
         "supports_trailing_guidance": lambda model: False,
         "supports_reasoning_updates": lambda model: False,

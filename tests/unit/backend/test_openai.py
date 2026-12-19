@@ -580,11 +580,17 @@ def test_native_schema_selection_and_control_rejection_are_wire_specific(compati
 
     assert first[-1].structured_output == second[-1].structured_output == Person(name="Ada", age=36)
     assert isinstance(plain[-1], ResponseCompleted)
-    assert [body.get("text") is not None for body in requests] == [True, False, False, False, False]
+    assert [body.get("text") is not None for body in requests] == [
+        True,
+        False,
+        False,
+        False,
+        False,
+        False,
+    ]
     assert requests[1]["response_format"]["type"] == "json_schema"
-    assert requests[1]["reasoning_effort"] == "low"
-    assert "reasoning_effort" not in requests[2] and "reasoning_effort" not in requests[3]
-    assert requests[4]["reasoning"] == {"effort": "low"}
+    assert [body.get("reasoning_effort") for body in requests[1:5]] == ["low", None, "low", None]
+    assert requests[5]["reasoning"] == {"effort": "low"}
     assert all(body["temperature"] == 0.25 for body in requests)
 
 
@@ -667,12 +673,20 @@ def test_chat_retries_optional_usage_and_token_limit_spelling(compatibility_endp
     assert first[-1].answer == second[-1].answer == "Ready."
     assert first[-1].usage == Usage()
     assert counted == 15
-    assert len(requests) == 6
+    assert len(requests) == 7
     assert requests[0]["max_tokens"] == 37
     assert requests[1]["stream_options"] == {"include_usage": True}
     assert all(body["max_completion_tokens"] == 37 for body in requests[1:-1])
     assert all("stream_options" not in body for body in requests[2:])
-    assert all("reasoning_effort" not in body for body in requests[3:])
+    assert [body.get("reasoning_effort") for body in requests] == [
+        "low",
+        "low",
+        "low",
+        None,
+        "low",
+        None,
+        "low",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -685,6 +699,8 @@ def test_chat_control_retry_does_not_hide_unrelated_statuses(compatibility_endpo
 
     def handle(request):
         """Return a retryable or unrelated error without identifying any rejected field."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local")
         seen.append(request.url.path)
         if request.url.path.endswith("/responses"):
             return httpx.Response(405)
@@ -692,7 +708,18 @@ def test_chat_control_retry_does_not_hide_unrelated_statuses(compatibility_endpo
 
     backend = compatibility_endpoint(handle, max_output_tokens=37)
     with pytest.raises(error):
-        run_wire_operations(backend, False, ("get_response", ("Check",), {"stream": True}))
+        run_wire_operations(
+            backend,
+            False,
+            (
+                "get_response",
+                ("Check",),
+                {
+                    "stream": True,
+                    "hyperparameters": GenerationHyperparameters(temperature=0.25),
+                },
+            ),
+        )
     assert len(seen) == 2
 
 
@@ -2652,15 +2679,15 @@ def test_portable_compaction_discards_a_count_when_the_render_route_changes(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_portable_compaction_discards_a_count_after_reasoning_is_rejected(
+def test_portable_compaction_keeps_its_rendering_after_request_local_reasoning_fallback(
     compatibility_endpoint,
     asynchronous,
 ):
-    """Count the transcript again when the provider stops rendering its reasoning control."""
+    """A generation retry leaves the normal rendering and its cached count intact."""
     counts = []
 
     def handle(request):
-        """Count both renderings, and reject reasoning on the first inference."""
+        """Report distinct counts by rendering, and reject reasoning in generation."""
         if request.method == "GET":
             return catalog_record("fixture", "local")
         body = json.loads(request.content)
@@ -2683,7 +2710,7 @@ def test_portable_compaction_discards_a_count_after_reasoning_is_rejected(
     )
     reply = ("get_response", (history,), {"hyperparameters": controls})
 
-    first, _, updated, repeated = run_wire_operations(
+    first, events, updated, repeated = run_wire_operations(
         backend,
         asynchronous,
         preview,
@@ -2693,8 +2720,9 @@ def test_portable_compaction_discards_a_count_after_reasoning_is_rejected(
     )
 
     assert first.tokens == 8192 - 1024 - 6000
-    assert updated.tokens == repeated.tokens == 8192 - 1024 - 7300
-    assert counts == [{"effort": "none"}, None]
+    assert updated.tokens == repeated.tokens == first.tokens
+    assert counts == [{"effort": "none"}]
+    assert events[-1].submitted_reasoning == ReasoningConfiguration(None)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -4556,6 +4584,505 @@ def test_reasoning_discovery_uses_an_alternate_source_after_a_probe_fails(
     )
 
     assert result == ("low",)
+
+
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("effort", ["low", "none"])
+def test_template_efforts_use_the_same_wire_for_counting_and_generation(
+    compatibility_endpoint,
+    chat,
+    effort,
+):
+    """Template-backed levels explicitly set thinking on the effective request and its count."""
+    wire = []
+
+    def native(operation, request):
+        """Publish the deployed template levels without autoloading the model."""
+        if operation != "props":
+            return httpx.Response(404, json={"detail": "Not Found"})
+        assert request.url.params == httpx.QueryParams({"model": "fixture", "autoload": "false"})
+        return httpx.Response(
+            200,
+            json={
+                "model_alias": "fixture",
+                "chat_template_caps": {"reasoning_effort_levels": ["low", "none"]},
+            },
+        )
+
+    def handle(request):
+        """Record effective generation and count requests on the accepted wire."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local")
+        if chat and request.url.path.endswith("/responses"):
+            return httpx.Response(405)
+        wire.append(json.loads(request.content))
+        if request.url.path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 64})
+        if chat:
+            return chat_result()
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    backend = compatibility_endpoint(handle, native=native)
+    controls = GenerationHyperparameters(reasoning_effort=effort)
+    options, _, count, _ = run_wire_operations(
+        backend,
+        False,
+        ("reasoning_efforts", (ModelInfo(id="fixture"),), {}),
+        ("get_response", ("Hello",), {"hyperparameters": controls}),
+        (
+            "count_generation",
+            ([Message(role="user", content="Hello")],),
+            {
+                "model": "fixture",
+                "tools": (),
+                "instructions": None,
+                "hyperparameters": controls,
+            },
+        ),
+        ("get_response", ("Backend default",), {}),
+    )
+
+    assert options == ("low", "none")
+    assert count == 64
+    expected = {"chat_template_kwargs": {"enable_thinking": effort != "none"}}
+    for request in wire[:2]:
+        if chat:
+            assert request["reasoning_effort"] == effort
+            assert request["chat_template_kwargs"] == expected["chat_template_kwargs"]
+        else:
+            assert request["reasoning"] == {"effort": effort}
+            assert request["extra_params"] == expected
+    assert "chat_template_kwargs" not in repr(wire[-1])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("rejection", ["value", "field", "nested", "legacy"])
+def test_reasoning_rejection_recovers_at_the_reported_scope(
+    compatibility_endpoint,
+    asynchronous,
+    chat,
+    rejection,
+):
+    """A field rejection can trigger fallback without blocking a later compatible request."""
+    efforts = []
+    field = "reasoning_effort" if chat else "reasoning"
+    error = (
+        {"message": f"Unsupported parameter: {field} cannot be used with this effort"}
+        if rejection == "legacy"
+        else {
+            "message": "The reasoning field cannot be used with this request.",
+            "code": "unsupported_value" if rejection == "value" else "unsupported_parameter",
+            "param": "reasoning.effort" if rejection == "nested" else field,
+        }
+    )
+
+    def handle(request):
+        """Reject the first call's reasoning, then accept the same value on the next call."""
+        if request.method == "GET":
+            return catalog_record(
+                "fixture",
+                "local",
+                supported_reasoning_efforts=["low", "deep-v2"],
+            )
+        if chat and request.url.path.endswith("/responses"):
+            return httpx.Response(405)
+        body = json.loads(request.content)
+        effort = body.get("reasoning_effort") if chat else body.get("reasoning", {}).get("effort")
+        efforts.append(effort)
+        if len(efforts) == 1:
+            return httpx.Response(400, json={"error": error})
+        if chat:
+            return chat_result()
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    backend = compatibility_endpoint(handle)
+    operations = tuple(
+        (
+            "get_response",
+            ("Hello",),
+            {
+                "hyperparameters": GenerationHyperparameters(
+                    reasoning_effort=effort,
+                ),
+            },
+        )
+        for effort in ("deep-v2", "deep-v2", "low")
+    )
+    *replies, models = run_wire_operations(
+        backend,
+        asynchronous,
+        *operations,
+        ("get_models", (), {}),
+    )
+
+    assert all(isinstance(events[-1], ResponseCompleted) for events in replies)
+    assert efforts == ["deep-v2", None, "deep-v2", "low"]
+    assert [events[-1].submitted_reasoning for events in replies] == [
+        ReasoningConfiguration(None),
+        ReasoningConfiguration("deep-v2"),
+        ReasoningConfiguration("low"),
+    ]
+    assert models[0].reasoning_efforts == ("low", "deep-v2")
+
+
+@pytest.mark.parametrize(
+    ("error", "recovered"),
+    [
+        (
+            {"message": "Unsupported parameter: temperature cannot be combined with reasoning"},
+            "temperature",
+        ),
+        (
+            {"param": "temperature", "code": "unsupported_parameter"},
+            "temperature",
+        ),
+        ({"param": "temperature", "message": "Temperature is not supported"}, "temperature"),
+        ({"message": "Temperature cannot be set with reasoning"}, "temperature"),
+        ({"message": "Unsupported value: 'temperature' only accepts the default"}, "temperature"),
+        ({"param": "temperature", "message": "Gateway validation failed"}, None),
+        ({"message": "Invalid reasoning value: 'high' (must be 'low')"}, "reasoning"),
+        ({"param": "reasoning.effort", "message": "Input should be 'low' or 'high'"}, "reasoning"),
+        ({"param": "reasoning.effort", "message": "Gateway validation failed"}, None),
+        (
+            {
+                "param": "model",
+                "message": "Unsupported model for this reasoning and temperature policy",
+            },
+            None,
+        ),
+        ({"message": "Unsupported model for this reasoning and temperature policy"}, None),
+    ],
+)
+def test_generation_fallback_requires_the_rejected_control_to_be_identified(
+    compatibility_endpoint,
+    error,
+    recovered,
+):
+    """An unrelated validation failure never changes the request's generation controls."""
+    requests = []
+
+    def handle(request):
+        """Return the chosen validation error before any generation output."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local", supported_reasoning_efforts=["low", "high"])
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return httpx.Response(400, json={"error": error})
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    backend = compatibility_endpoint(handle)
+    operation = (
+        "get_response",
+        ("Hello",),
+        {
+            "hyperparameters": GenerationHyperparameters(temperature=0.25, reasoning_effort="high"),
+        },
+    )
+    if recovered is None:
+        with pytest.raises(BackendBadRequestError):
+            run_wire_operations(backend, False, operation)
+        assert len(requests) == 1
+    else:
+        run_wire_operations(backend, False, operation)
+        assert requests[1] == {key: value for key, value in requests[0].items() if key != recovered}
+
+
+def test_model_catalog_refresh_reenables_temperature_when_declared(compatibility_endpoint):
+    """A previous catalog omission cannot override a refreshed control declaration."""
+    catalog_reads = 0
+    requested_temperatures = []
+
+    def handle(request):
+        """Replace the model's declared capabilities between explicit catalog reads."""
+        nonlocal catalog_reads
+        if request.method == "GET":
+            catalog_reads += 1
+            parameters = ["reasoning"] if catalog_reads == 1 else ["reasoning", "temperature"]
+            return catalog_record("fixture", "local", supported_parameters=parameters)
+        requested_temperatures.append(json.loads(request.content).get("temperature"))
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    generate = (
+        "get_response",
+        ("Hello",),
+        {"hyperparameters": GenerationHyperparameters(temperature=0.25)},
+    )
+    list_models = ("get_models", (), {})
+
+    run_wire_operations(
+        compatibility_endpoint(handle),
+        False,
+        list_models,
+        generate,
+        list_models,
+        generate,
+    )
+
+    assert requested_temperatures == [None, 0.25]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("policy", ["fallback", "strict"])
+def test_known_unsupported_effort_warns_and_falls_back_under_either_sampling_policy(
+    compatibility_endpoint,
+    asynchronous,
+    policy,
+):
+    """Reasoning resolves before submission while temperature retains its own policy."""
+    requests = []
+    warnings = []
+
+    def handle(request):
+        """Advertise a narrower effort list than the configured preference."""
+        if request.method == "GET":
+            return catalog_record(
+                "fixture",
+                "local",
+                supported_reasoning_efforts=["low"],
+                supported_parameters=["reasoning"],
+            )
+        assert len(warnings) == len(requests) + 1
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    backend = compatibility_endpoint(handle, hyperparameter_policy=policy)
+    controls = GenerationHyperparameters(reasoning_effort="high", temperature=0.25)
+    operation = ("get_response", ("Hello",), {"hyperparameters": controls})
+    with backend.generation_warnings(warnings.append):
+        run_wire_operations(backend, asynchronous, operation, operation)
+
+    assert (
+        warnings
+        == [
+            (
+                "Configured reasoning effort 'high' is not advertised by this model. "
+                "Using Provider default for that setting in this request."
+            ),
+        ]
+        * 2
+    )
+    assert requests[0].get("temperature") == (0.25 if policy == "strict" else None)
+    assert "reasoning" not in requests[0]
+    assert requests[0] == requests[1]
+
+
+def test_reasoning_metadata_warning_is_safe_and_only_emitted_once_on_retry(compatibility_endpoint):
+    """A retry of another control neither repeats the warning nor exposes an invalid label."""
+    warnings = []
+    requests = []
+
+    def handle(request):
+        """Require one extra attempt by rejecting a separate sampling control."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local", supported_reasoning_efforts=["low"])
+        body = json.loads(request.content)
+        requests.append(body)
+        if "temperature" in body:
+            return httpx.Response(400, json={"error": {"message": "Unsupported temperature"}})
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    backend = compatibility_endpoint(handle)
+    control = GenerationHyperparameters(temperature=0.25, reasoning_effort="bad label\x1b[31m")
+    with backend.generation_warnings(warnings.append):
+        run_wire_operations(
+            backend,
+            False,
+            ("get_response", ("Hello",), {"hyperparameters": control}),
+        )
+
+    assert len(requests) == 2
+    assert all("reasoning" not in request for request in requests)
+    assert warnings == [
+        (
+            "Configured reasoning effort is not advertised by this model. "
+            "Using Provider default for that setting in this request."
+        ),
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("policy", ["fallback", "strict"])
+def test_reasoning_rejection_is_visible_even_without_a_completed_response(
+    compatibility_endpoint,
+    asynchronous,
+    policy,
+):
+    """A rejected setting has a safe diagnostic even if its fallback also fails."""
+    warnings = []
+    efforts = []
+
+    def handle(request):
+        """Reject the initial effort and make the fallback fail independently."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local", supported_reasoning_efforts=["high"])
+        effort = json.loads(request.content).get("reasoning")
+        efforts.append(effort)
+        if effort:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "param": "reasoning",
+                        "code": "unsupported_parameter",
+                        "message": "private provider data",
+                    },
+                },
+            )
+        assert warnings == [
+            (
+                "Configured reasoning effort 'high' was rejected by the provider. "
+                "Retrying with Provider default for that setting."
+            ),
+        ]
+        return httpx.Response(503)
+
+    backend = compatibility_endpoint(handle, hyperparameter_policy=policy)
+    control = GenerationHyperparameters(reasoning_effort="high")
+    with backend.generation_warnings(warnings.append), pytest.raises(BackendServerError) as caught:
+        run_wire_operations(
+            backend,
+            asynchronous,
+            ("get_response", ("Hello",), {"hyperparameters": control}),
+        )
+
+    assert efforts == [{"effort": "high"}, None]
+    assert caught.value.response_started is False
+
+
+@pytest.mark.parametrize("advertised", [False, True])
+def test_reasoning_update_falls_back_at_its_original_position(compatibility_endpoint, advertised):
+    """An incompatible update resets effort without changing the saved input or a valid effort."""
+    requests = []
+    counts = []
+    warnings = []
+
+    def handle(request):
+        """Accept low and reject an unsupported configuration update value."""
+        if request.method == "GET":
+            efforts = {"supported_reasoning_efforts": ["low"]} if advertised else {}
+            return catalog_record("fixture", "local", **efforts)
+        body = json.loads(request.content)
+        if request.url.path.endswith("/input_tokens"):
+            counts.append(body)
+            return httpx.Response(200, json={"input_tokens": 64})
+        requests.append(body)
+        if body["input"][1]["reasoning"]["effort"] == "deep-v2":
+            return httpx.Response(
+                422,
+                json={
+                    "error": {
+                        "message": "Invalid setting.",
+                        "code": "invalid_value",
+                        "param": "input[1].reasoning.effort",
+                    },
+                },
+            )
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    backend = compatibility_endpoint(handle)
+    history = [
+        ReasoningConfiguration("low"),
+        ReasoningConfiguration("deep-v2"),
+        ReasoningConfiguration("deep-v2"),
+        Message(role="user", content="Hello"),
+    ]
+    with backend.generation_warnings(warnings.append):
+        _, first, second = run_wire_operations(
+            backend,
+            False,
+            (
+                "count_generation",
+                (history,),
+                {"model": "fixture", "tools": (), "instructions": None},
+            ),
+            ("get_response", (history,), {}),
+            (
+                "get_response",
+                (history,),
+                {"hyperparameters": GenerationHyperparameters(reasoning_effort="low")},
+            ),
+        )
+
+    assert len(warnings) == (4 if advertised else 2)
+    assert all("Reasoning effort 'deep-v2' in the update at input position" in w for w in warnings)
+    assert sum("input position 3" in warning for warning in warnings) == (2 if advertised else 0)
+    assert len(requests) == (2 if advertised else 4)
+    assert requests[-1]["reasoning"] == {"effort": "low"}
+    assert [item["reasoning"]["effort"] for item in requests[-1]["input"][:3]] == [
+        "low",
+        None,
+        None if advertised else "deep-v2",
+    ]
+    assert counts[0]["input"] == requests[0]["input"]
+    assert (
+        first[-1].submitted_reasoning
+        == second[-1].submitted_reasoning
+        == ReasoningConfiguration(None if advertised else "deep-v2")
+    )
+    assert history[1].effort == "deep-v2"
+
+
+def test_reasoning_update_rejection_requires_a_submitted_position(compatibility_endpoint):
+    """An error path pointing outside the submitted input does not justify retrying it."""
+    requests = []
+
+    def handle(request):
+        """Return a rejection for an update index absent from the request."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local")
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Invalid setting.",
+                    "code": "unsupported_value",
+                    "param": "input[8].reasoning.effort",
+                },
+            },
+        )
+
+    backend = compatibility_endpoint(handle)
+    with pytest.raises(BackendBadRequestError, match="Invalid setting"):
+        run_wire_operations(
+            backend,
+            False,
+            ("get_response", ([ReasoningConfiguration("low")],), {}),
+        )
+
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_effort_controls_reject_credentials_before_generation(compatibility_endpoint, update):
+    """A credential in either effort position never reaches the provider or diagnostic."""
+    secret = "fixture-registered-key"
+    attempts = []
+
+    def handle(request):
+        """Advertise a model and record any unexpected inference request."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local", supported_reasoning_efforts=["low"])
+        attempts.append(request)
+        return httpx.Response(500)
+
+    backend = compatibility_endpoint(handle, api_key=secret)
+    history = [ReasoningConfiguration(secret)] if update else "Hello"
+    controls = None if update else GenerationHyperparameters(reasoning_effort=secret)
+
+    with pytest.raises(
+        BackendBadRequestError,
+        match="A reasoning effort contains a credential",
+    ) as error:
+        run_wire_operations(
+            backend,
+            False,
+            ("get_response", (history,), {"hyperparameters": controls}),
+        )
+
+    assert not attempts
+    assert secret not in str(error.value)
 
 
 def test_declared_model_hyperparameters_avoid_an_unsupported_initial_request():
@@ -8513,6 +9040,7 @@ def test_count_generation_uses_available_provider_capability(asynchronous, endpo
         ToolDefinition(name="fixture", description="Tool description", parameters={}, strict=True),
     )
     attachment_text = None
+    catalog_requests = []
 
     def handle(request):
         """Expose only the counting capability under test at the actual SDK wire boundary."""
@@ -8520,6 +9048,10 @@ def test_count_generation_uses_available_provider_capability(asynchronous, endpo
         if request.url.path == "/openapi.json":
             assert request.method == "GET" and not request.content
             return httpx.Response(404)
+        if request.url.path == "/v1/models":
+            assert request.method == "GET" and not request.content
+            catalog_requests.append(request.url.path)
+            return catalog_record("fixture-model", "local")
         path = request.url.path
         paths.append(path)
         body = json.loads(request.content)
@@ -8625,6 +9157,7 @@ def test_count_generation_uses_available_provider_capability(asynchronous, endpo
     )
     expected = None if endpoint in unavailable else 123
     assert counts == [expected, expected]
+    assert catalog_requests == ["/v1/models"]
     if endpoint == "absent":
         prepare.assert_called_once()
 

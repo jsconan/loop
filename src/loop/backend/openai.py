@@ -5,11 +5,20 @@ import json
 import os
 import re
 from base64 import b64decode
-from collections.abc import AsyncIterator, Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import aclosing, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from inspect import isawaitable
@@ -170,15 +179,34 @@ _MODEL_METADATA_OPERATIONS = ("api/v1/models", "props", "api/ps")
 _UNKNOWN_CAPABILITIES = EndpointCapabilities()
 _CAPABILITY_CACHE_SECONDS = 60.0
 _EFFORT_LIST = TypeAdapter(tuple[ReasoningEffort, ...])
+_UPDATE_EFFORT_PATH = re.compile(r"input\[([0-9]{1,9})\]\.reasoning\.effort")
 _REASONING_NAMES = ("reasoning", "reasoning_effort", "reasoning.effort")
+_LEGACY_CONTROL_REJECTION = (
+    r"^\s*(?:(?:unsupported|unknown|unrecognized)\s+(?:(?:parameter|value)\s*)?"
+    r":?\s*{field}|{field}\s+(?:is\s+)?"
+    r"(?:unsupported|not supported|not allowed|cannot be set with)\b"
+    r"|(?:this|the selected) model does not support {field})"
+)
+_LEGACY_REASONING_REJECTION = re.compile(
+    _LEGACY_CONTROL_REJECTION.format(
+        field=r"['\x22`]?reasoning(?:_effort|\.effort)?(?![\w.])['\x22`]?",
+    ),
+)
+_LEGACY_TEMPERATURE_REJECTION = re.compile(
+    _LEGACY_CONTROL_REJECTION.format(field=r"['\x22`]?temperature(?![\w.])['\x22`]?"),
+)
+_REJECTED_EFFORT_VALUE = ("invalid value", "must be one of", "input should be")
+_CONTROL_REJECTION_CODES = ("unsupported_parameter", "unsupported_value", "invalid_value")
 
 
 @dataclass(slots=True)
 class _GenerationRoute:
-    """Track the wire and the original rejection during a single generation."""
+    """Track the wire and rejected controls during a single generation."""
 
     chat: bool
     schema_error: APIStatusError | None = None
+    rejected_reasoning: set[tuple[bool, int | None]] = dataclass_field(default_factory=set)
+    declared_reasoning_warnings: set[int | None] = dataclass_field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +216,27 @@ class _NativeEffortOptions:
     expires: float
     efforts: tuple[ReasoningEffort, ...] | None = None
     template: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _GenerationReply:
+    """Keep the received stream or response with the effort submitted for that attempt."""
+
+    response: Any
+    reasoning: ReasoningConfiguration | None
+
+    def annotate(self, event: ResponseEvent) -> ResponseEvent:
+        """Attach the submitted effort to terminal metadata.
+
+        Args:
+            event (ResponseEvent): Normalized event from the associated response.
+
+        Returns:
+            ResponseEvent: Event with submitted reasoning recorded when terminal.
+        """
+        if isinstance(event, ResponseCompleted):
+            event.submitted_reasoning = self.reasoning
+        return event
 
 
 class OpenAIBackend(Backend):
@@ -223,8 +272,8 @@ class OpenAIBackend(Backend):
         repetition_min_pattern_size (int): Smallest repeated exact suffix to detect.
         repetition_max_pattern_size (int): Largest repeated exact suffix to detect.
         repetition_min_count (int): Adjacent suffix repetitions required to stop.
-        hyperparameter_policy (HyperparameterPolicy): Whether to retry without a
-            hyperparameter explicitly rejected as unsupported, or preserve that rejection.
+        hyperparameter_policy (HyperparameterPolicy): Whether to omit unsupported sampling
+            controls such as temperature or preserve their errors. Reasoning has its own fallback.
         retention_policy (RetentionPolicy | None): Provider retention capability. Defaults to
             requiring ``store=False`` for OpenAI and provider-managed retention for custom URLs.
 
@@ -556,14 +605,8 @@ class OpenAIBackend(Backend):
             capabilities.template,
             capabilities.tokenizer_tools,
             self._model_metadata_contracts.get(model),
-            tuple(
-                frozenset(
-                    parameter
-                    for parameter in self._unsupported_hyperparameters.get((model, wire), ())
-                    if parameter == "reasoning"
-                )
-                for wire in (None, False, True)
-            ),
+            self._reasoning_efforts(model),
+            bool((native := self._native_efforts.get(model)) and native.template),
         )
 
     def preserves_prefix_rendering(
@@ -830,6 +873,7 @@ class OpenAIBackend(Backend):
             int | None: Positive provider input count, or None without a usable measurement.
         """
         self._discover_capabilities()
+        self._discover_hyperparameters(model, hyperparameters, items)
         scope = self.token_count_scope(model)
         for path, body, field in self._count_requests(
             items,
@@ -893,6 +937,7 @@ class OpenAIBackend(Backend):
             int | None: Positive provider input count, or None without a usable measurement.
         """
         await self._discover_capabilities_async()
+        await self._discover_hyperparameters_async(model, hyperparameters, items)
         scope = self.token_count_scope(model)
         for path, body, field in self._count_requests(
             items,
@@ -981,24 +1026,26 @@ class OpenAIBackend(Backend):
         if not (can_count or can_render or (portable and token_path is not None)):
             return
 
-        controls = self._generation_controls(model, hyperparameters)
+        controls = {"input": serialized, **self._generation_controls(model, hyperparameters)}
         self._apply_generation_support(controls, model, chat)
         request = self._prepared_request(
             trace=False,
             model=model,
-            input=serialized,
+            input=controls["input"],
             tools=self._serialize_tools(tools),
             **({"instructions": instructions} if instructions else {}),
             **({"reasoning": controls["reasoning"]} if "reasoning" in controls else {}),
         )
+        template = self._effort_template(request)
+        responses_request = {**request, "extra_params": template} if template else request
         if can_count:
             if not chat:
-                yield responses_path, request, "input_tokens"
+                yield responses_path, responses_request, "input_tokens"
             elif self._chat_messages(request, "reasoning_content", media=True) is not None:
                 counting = self._retention_request({**request, "stream": False})
-                yield chat_path, self._chat_request(counting), "input_tokens"
+                yield chat_path, {**self._chat_request(counting), **template}, "input_tokens"
         if can_render:
-            yield render_path, {**request, "store": False}, "token_ids"
+            yield render_path, {**responses_request, "store": False}, "token_ids"
         if (
             not portable
             or token_path is None
@@ -1011,7 +1058,14 @@ class OpenAIBackend(Backend):
         if use_template:
             # Responses can normalize tool schemas differently from the Chat renderer.
             if chat or not tool_prompt:
-                yield token_path, self._chat_request({**request, "stream": False}), "prompt"
+                yield (
+                    token_path,
+                    {
+                        **self._chat_request({**request, "stream": False}),
+                        **template,
+                    },
+                    "prompt",
+                )
         elif self._endpoint_capabilities.tokenizer_tools is not False or not tool_prompt:
             yield token_path, tokenizer, "count"
 
@@ -1577,6 +1631,15 @@ class OpenAIBackend(Backend):
                     item[field] = self._model_input_policy.apply(content)
         return prepared
 
+    def _validate_effort_input(self, effort: str) -> None:
+        """Reject a credential in an effort field before tracing or submission."""
+        if self._model_input_policy.apply(effort) != effort:
+            raise BackendBadRequestError(
+                "A reasoning effort contains a credential.",
+                provider="openai",
+                operation="prepare_context",
+            )
+
     def _generation_controls(
         self,
         model: str,
@@ -1591,38 +1654,40 @@ class OpenAIBackend(Backend):
             and "temperature" not in unsupported
         ):
             parameters["temperature"] = hyperparameters.temperature
-        if (
-            hyperparameters is not None
-            and hyperparameters.reasoning_effort is not None
-            and "reasoning" not in unsupported
-        ):
+        if hyperparameters is not None and hyperparameters.reasoning_effort is not None:
             parameters["reasoning"] = {"effort": hyperparameters.reasoning_effort}
         return parameters
 
-    @staticmethod
     def _requested_hyperparameters(
+        self,
         hyperparameters: GenerationHyperparameters | None,
-    ) -> tuple[str, ...]:
-        """Return the names of explicitly requested hyperparameters."""
-        if hyperparameters is None:
-            return ()
-        return tuple(
-            name
-            for name, value in (
-                ("temperature", hyperparameters.temperature),
-                ("reasoning", hyperparameters.reasoning_effort),
+        items: str | Sequence[ModelContextItem | dict],
+    ) -> bool:
+        """Check whether generation requests a control governed by capability metadata."""
+        return (
+            hyperparameters is not None
+            and (
+                hyperparameters.reasoning_effort is not None
+                or hyperparameters.temperature is not None
+                and self._hyperparameter_policy == "fallback"
             )
-            if value is not None
+            or not isinstance(items, str)
+            and any(
+                item.effort is not None
+                if isinstance(item, ReasoningConfiguration)
+                else isinstance(item, dict) and self._update_effort(item) is not None
+                for item in items
+            )
         )
 
     def _discover_hyperparameters(
         self,
         model: str,
         hyperparameters: GenerationHyperparameters | None,
+        items: str | Sequence[ModelContextItem | dict],
     ) -> None:
         """Discover and cache explicitly declared model hyperparameter support."""
-        requested = self._requested_hyperparameters(hyperparameters)
-        if not requested or self._hyperparameter_policy != "fallback":
+        if not self._requested_hyperparameters(hyperparameters, items):
             return
         if model not in self._hyperparameter_discovery_attempted:
             try:
@@ -1630,30 +1695,16 @@ class OpenAIBackend(Backend):
             except BackendError, TypeError:
                 return
             self._hyperparameter_discovery_attempted.add(model)
-        declared = self._declared_hyperparameters.get(model)
-        if declared is None:
-            return
-        unsupported = self._unsupported_hyperparameters.setdefault((model, None), set())
-        for parameter in requested:
-            if parameter in declared or parameter in unsupported:
-                continue
-            unsupported.add(parameter)
-            telemetry_activity(
-                "gen_ai.hyperparameter_unsupported",
-                severity="info",
-                model=model,
-                hyperparameter=parameter,
-                discovery="metadata",
-            )
+        self._apply_declared_temperature_support(model, hyperparameters)
 
     async def _discover_hyperparameters_async(
         self,
         model: str,
         hyperparameters: GenerationHyperparameters | None,
+        items: str | Sequence[ModelContextItem | dict],
     ) -> None:
         """Asynchronously discover and cache explicitly declared hyperparameter support."""
-        requested = self._requested_hyperparameters(hyperparameters)
-        if not requested or self._hyperparameter_policy != "fallback":
+        if not self._requested_hyperparameters(hyperparameters, items):
             return
         if model not in self._hyperparameter_discovery_attempted:
             try:
@@ -1661,23 +1712,42 @@ class OpenAIBackend(Backend):
             except BackendError, TypeError:
                 return
             self._hyperparameter_discovery_attempted.add(model)
+        self._apply_declared_temperature_support(model, hyperparameters)
+
+    def _apply_declared_temperature_support(
+        self,
+        model: str,
+        hyperparameters: GenerationHyperparameters | None,
+    ) -> None:
+        """Remember a metadata-based temperature omission and report it once."""
         declared = self._declared_hyperparameters.get(model)
-        if declared is None:
+        if (
+            self._hyperparameter_policy != "fallback"
+            or declared is None
+            or "temperature" in declared
+            or hyperparameters is None
+            or hyperparameters.temperature is None
+        ):
             return
+        # None applies catalog declarations to both wires. Runtime rejections use a wire key.
         unsupported = self._unsupported_hyperparameters.setdefault((model, None), set())
-        for parameter in requested:
-            if parameter in declared or parameter in unsupported:
-                continue
-            unsupported.add(parameter)
+        if "temperature" not in unsupported:
+            unsupported.add("temperature")
             telemetry_activity(
                 "gen_ai.hyperparameter_unsupported",
                 severity="info",
                 model=model,
-                hyperparameter=parameter,
+                hyperparameter="temperature",
                 discovery="metadata",
             )
 
-    def _create_response(self, request: dict, model: str, *, portable: bool = True) -> Any:
+    def _create_response(
+        self,
+        request: dict,
+        model: str,
+        *,
+        portable: bool = True,
+    ) -> _GenerationReply:
         """Resolve and create a generation on the configured deployment."""
         route = _GenerationRoute(chat=portable and self._prefers_chat(request, model))
         client = self._get_client()
@@ -1690,12 +1760,13 @@ class OpenAIBackend(Backend):
                 self._validate_input_submission()
                 prepared = self._prepared_request(chat=route.chat, **effective)
                 if route.chat:
-                    return self._chat_reply(
+                    response = self._chat_reply(
                         client.chat.completions.create(**prepared),
                         model,
                         route,
                         bool(request["tools"]),
                     )
+                    return _GenerationReply(response, self._submitted_reasoning(request, effective))
                 response = client.responses.create(**prepared)
                 raw = self._unexpected_stream(response)
                 if raw is not None:
@@ -1707,7 +1778,7 @@ class OpenAIBackend(Backend):
                 if self._unhandled_route(response):
                     self._use_chat_for_missing_responses(model, portable, route)
                     continue
-                return response
+                return _GenerationReply(response, self._submitted_reasoning(request, effective))
             except APIStatusError as error:
                 if not self._recover_generation(error, model, portable, route, effective):
                     raise
@@ -1718,7 +1789,7 @@ class OpenAIBackend(Backend):
         model: str,
         *,
         portable: bool = True,
-    ) -> Any:
+    ) -> _GenerationReply:
         """Resolve and create a generation using the same asynchronous SDK client."""
         route = _GenerationRoute(chat=portable and self._prefers_chat(request, model))
         client = self._get_async_client()
@@ -1732,7 +1803,8 @@ class OpenAIBackend(Backend):
                 prepared = self._prepared_request(chat=route.chat, **effective)
                 if route.chat:
                     response = await client.chat.completions.create(**prepared)
-                    return self._chat_reply(response, model, route, bool(request["tools"]))
+                    response = self._chat_reply(response, model, route, bool(request["tools"]))
+                    return _GenerationReply(response, self._submitted_reasoning(request, effective))
                 response = await client.responses.create(**prepared)
                 raw = self._unexpected_stream(response)
                 if raw is not None:
@@ -1744,10 +1816,26 @@ class OpenAIBackend(Backend):
                 if self._unhandled_route(response):
                     self._use_chat_for_missing_responses(model, portable, route)
                     continue
-                return response
+                return _GenerationReply(response, self._submitted_reasoning(request, effective))
             except APIStatusError as error:
                 if not self._recover_generation(error, model, portable, route, effective):
                     raise
+
+    @staticmethod
+    def _submitted_reasoning(request: dict, effective: dict) -> ReasoningConfiguration | None:
+        """Record the final update or top-level effort, including a fallback to default."""
+        items = effective["input"]
+        if isinstance(items, list):
+            for item in reversed(items):
+                if (
+                    item.get("type") == "configuration_update"
+                    and isinstance(reasoning := item.get("reasoning"), dict)
+                    and "effort" in reasoning
+                ):
+                    return ReasoningConfiguration(reasoning["effort"])
+        if "reasoning" in request:
+            return ReasoningConfiguration(effective.get("reasoning", {}).get("effort"))
+        return None
 
     def _effective_generation_request(
         self,
@@ -1757,19 +1845,91 @@ class OpenAIBackend(Backend):
     ) -> dict:
         """Apply retention and omit controls rejected on an earlier attempt."""
         effective = self._retention_request(request)
-        self._apply_generation_support(effective, model, route.chat)
+        self._apply_generation_support(effective, model, route.chat, route)
         effective.update(self._repetition_request(model, route.chat))
+        if template := self._effort_template(effective):
+            body = effective.setdefault("extra_body", {})
+            body.update(template if route.chat else {"extra_params": template})
         return effective
+
+    def _effort_template(self, request: dict) -> dict:
+        """Set a chat-template switch only when the model declares this native protocol."""
+        native = self._native_efforts.get(request["model"])
+        effort = request.get("reasoning", {}).get("effort")
+        if native is None or not native.template or effort not in (native.efforts or ()):
+            return {}
+        return {"chat_template_kwargs": {"enable_thinking": effort != "none"}}
 
     def _apply_generation_support(
         self,
         controls: dict,
         model: str,
         chat: bool,
+        route: _GenerationRoute | None = None,
     ) -> None:
-        """Apply learned generation capabilities before counting or submission."""
+        """Apply model declarations and any rejected positions in this generation."""
         for parameter in self._unsupported_hyperparameters.get((model, chat), ()):
             controls.pop(parameter, None)
+        allowed = self._reasoning_efforts(model)
+        if (reasoning := controls.get("reasoning")) and self._omit_reasoning_effort(
+            reasoning["effort"],
+            allowed,
+            route,
+        ):
+            del controls["reasoning"]
+        items = controls["input"]
+        if not chat and isinstance(items, list):
+            for index, item in enumerate(items):
+                effort = self._update_effort(item)
+                if effort is not None and self._omit_reasoning_effort(
+                    effort,
+                    allowed,
+                    route,
+                    index,
+                ):
+                    if controls["input"] is items:
+                        controls["input"] = items.copy()
+                    controls["input"][index] = {
+                        **item,
+                        "reasoning": {**item["reasoning"], "effort": None},
+                    }
+
+    def _omit_reasoning_effort(
+        self,
+        effort: str,
+        allowed: tuple[ReasoningEffort, ...] | None,
+        route: _GenerationRoute | None,
+        index: int | None = None,
+    ) -> bool:
+        """Check an effort before submission and report declared mismatches during generation."""
+        self._validate_effort_input(effort)
+        unavailable = allowed is not None and effort not in allowed
+        if unavailable and route is not None and index not in route.declared_reasoning_warnings:
+            route.declared_reasoning_warnings.add(index)
+            setting = self._reasoning_setting(effort, index)
+            self._warn_generation(
+                f"{setting} is not advertised by this model. "
+                "Using Provider default for that setting in this request.",
+            )
+        return unavailable or (
+            route is not None and (route.chat, index) in route.rejected_reasoning
+        )
+
+    def _reasoning_setting(self, effort: str, index: int | None) -> str:
+        """Name a setting for display without including arbitrary strings."""
+        level = f" '{effort}'" if self._parse_effort_list((effort,)) else ""
+        if index is None:
+            return f"Configured reasoning effort{level}"
+        return f"Reasoning effort{level} in the update at input position {index + 1}"
+
+    @staticmethod
+    def _update_effort(item: dict) -> str | None:
+        """Read the explicit effort in a serialized configuration update."""
+        if item.get("type") == "configuration_update":
+            reasoning = item.get("reasoning")
+            if isinstance(reasoning, dict) and isinstance(effort := reasoning.get("effort"), str):
+                return effort
+        return None
 
     def _chat_reply(
         self,
@@ -1955,7 +2115,8 @@ class OpenAIBackend(Backend):
             return True
         self._raise_retention_error(error)
         return (
-            self._unsupported_hyperparameter(error, model, route.chat, request) is not None
+            self._recover_reasoning_effort(error, model, route, request)
+            or self._recover_temperature(error, model, route.chat, request)
             or self._unsupported_extension(error, model, route.chat, request) is not None
         )
 
@@ -2063,38 +2224,90 @@ class OpenAIBackend(Backend):
             details=error.body,
         ) from error
 
-    def _unsupported_hyperparameter(
+    def _recover_reasoning_effort(
+        self,
+        error: APIStatusError,
+        model: str,
+        route: _GenerationRoute,
+        request: dict,
+    ) -> bool:
+        """Recover an explicitly rejected effort at its request or update position."""
+        if error.status_code not in (400, 422):
+            return False
+        param = error.param if isinstance(error.param, str) else ""
+        update = _UPDATE_EFFORT_PATH.fullmatch(param)
+        index = None
+        if update:
+            items = request["input"]
+            index = int(update[1])
+            if route.chat or not isinstance(items, list) or index >= len(items):
+                return False
+            effort = self._update_effort(items[index])
+        elif param in _REASONING_NAMES or not param:
+            effort = request.get("reasoning", {}).get("effort")
+        else:
+            return False
+        if not isinstance(effort, str):
+            return False
+        message = self._control_rejection_message(error)
+        if param:
+            if error.code not in _CONTROL_REJECTION_CODES and not any(
+                marker in message for marker in (*_REJECTED_PARAMETER, *_REJECTED_EFFORT_VALUE)
+            ):
+                return False
+        elif not _LEGACY_REASONING_REJECTION.match(message) and not message.startswith(
+            "invalid reasoning value:",
+        ):
+            return False
+        rejection = f"{self._reasoning_setting(effort, index)} was rejected by the provider."
+        route.rejected_reasoning.add((route.chat, index))
+        self._warn_generation(f"{rejection} Retrying with Provider default for that setting.")
+        telemetry_activity(
+            "gen_ai.hyperparameter_unsupported",
+            severity="info",
+            model=model,
+            hyperparameter="reasoning",
+        )
+        return True
+
+    def _recover_temperature(
         self,
         error: APIStatusError,
         model: str,
         chat: bool,
         request: dict[str, object],
-    ) -> str | None:
-        """Cache and return one explicitly rejected generation parameter, if any."""
-        if error.status_code not in (400, 422):
-            return None
-        body_message = error.body.get("message") if isinstance(error.body, dict) else None
-        message = f"{error} {body_message or ''}".lower()
-        if not any(marker in message for marker in _REJECTED_PARAMETER):
-            return None
-        candidates = (
-            parameter
-            for parameter in ("temperature", "reasoning")
-            if self._hyperparameter_policy == "fallback"
-            and parameter in request
-            and parameter in message
-        )
-        parameter = next(candidates, None)
-        if parameter is None:
-            return None
-        self._unsupported_hyperparameters.setdefault((model, chat), set()).add(parameter)
+    ) -> bool:
+        """Recover an explicitly rejected temperature control."""
+        if (
+            self._hyperparameter_policy != "fallback"
+            or error.status_code not in (400, 422)
+            or "temperature" not in request
+            or isinstance(error.param, str)
+            and error.param not in ("", "temperature")
+        ):
+            return False
+        message = self._control_rejection_message(error)
+        if error.param == "temperature":
+            if error.code not in _CONTROL_REJECTION_CODES and not any(
+                marker in message for marker in _REJECTED_PARAMETER
+            ):
+                return False
+        elif _LEGACY_TEMPERATURE_REJECTION.match(message) is None:
+            return False
+        self._unsupported_hyperparameters.setdefault((model, chat), set()).add("temperature")
         telemetry_activity(
             "gen_ai.hyperparameter_unsupported",
             severity="info",
             model=model,
-            hyperparameter=parameter,
+            hyperparameter="temperature",
         )
-        return parameter
+        return True
+
+    @staticmethod
+    def _control_rejection_message(error: APIStatusError) -> str:
+        """Read the provider diagnostic without matching echoed objects in an exception repr."""
+        message = error.body.get("message") if isinstance(error.body, dict) else None
+        return (message if isinstance(message, str) else error.message).casefold()
 
     def _unsupported_extension(
         self,
@@ -2277,7 +2490,7 @@ class OpenAIBackend(Backend):
             self._discover_capabilities()
             if self._context_expired(selected_model):
                 self._discover_model_compatibility(selected_model)
-        self._discover_hyperparameters(selected_model, hyperparameters)
+        self._discover_hyperparameters(selected_model, hyperparameters, serialized)
         request = self._generation_request(
             selected_model,
             serialized,
@@ -2288,7 +2501,8 @@ class OpenAIBackend(Backend):
             output_format,
         )
         if output_format is None:
-            response = self._create_response(request, selected_model, portable=portable)
+            reply = self._create_response(request, selected_model, portable=portable)
+            response = reply.response
             if stream:
                 with closing(
                     self._stream_events(
@@ -2297,9 +2511,11 @@ class OpenAIBackend(Backend):
                         self._generation_watchdog(selected_model, response),
                     ),
                 ) as events:
-                    yield from events
+                    yield from (reply.annotate(event) for event in events)
             else:
-                yield from self._completed_events(response, None)
+                yield from (
+                    reply.annotate(event) for event in self._completed_events(response, None)
+                )
             return
 
         aggregate_usage = Usage()
@@ -2309,13 +2525,14 @@ class OpenAIBackend(Backend):
             mode = self._structured_mode(variant)
             request.update(self._structured_output_request(output_format, mode))
             try:
-                response = self._create_response(request, selected_model, portable=portable)
+                reply = self._create_response(request, selected_model, portable=portable)
             except APIStatusError as error:
                 if mode != "native" or not self._fallback_from_native(error, variant):
                     raise
                 mode = "prompt"
                 request.pop("text")
-                response = self._create_response(request, selected_model, portable=portable)
+                reply = self._create_response(request, selected_model, portable=portable)
+            response = reply.response
             try:
                 events = (
                     list(
@@ -2341,7 +2558,7 @@ class OpenAIBackend(Backend):
                 attempt += 1
                 continue
             self._finish_structured_events(events, aggregate_usage)
-            yield from events
+            yield from (reply.annotate(event) for event in events)
             return
 
     async def get_response_async(
@@ -2430,7 +2647,7 @@ class OpenAIBackend(Backend):
             await self._discover_capabilities_async()
             if self._context_expired(selected_model):
                 await self._discover_model_compatibility_async(selected_model)
-        await self._discover_hyperparameters_async(selected_model, hyperparameters)
+        await self._discover_hyperparameters_async(selected_model, hyperparameters, serialized)
         request = self._generation_request(
             selected_model,
             serialized,
@@ -2441,7 +2658,8 @@ class OpenAIBackend(Backend):
             output_format,
         )
         if output_format is None:
-            response = await self._create_response_async(request, selected_model, portable=portable)
+            reply = await self._create_response_async(request, selected_model, portable=portable)
+            response = reply.response
             if stream:
                 async with aclosing(
                     self._stream_events_async(
@@ -2451,10 +2669,10 @@ class OpenAIBackend(Backend):
                     ),
                 ) as events:
                     async for event in events:
-                        yield event
+                        yield reply.annotate(event)
             else:
                 for event in self._completed_events(response, None):
-                    yield event
+                    yield reply.annotate(event)
             return
 
         aggregate_usage = Usage()
@@ -2464,7 +2682,7 @@ class OpenAIBackend(Backend):
             mode = self._structured_mode(variant)
             request.update(self._structured_output_request(output_format, mode))
             try:
-                response = await self._create_response_async(
+                reply = await self._create_response_async(
                     request,
                     selected_model,
                     portable=portable,
@@ -2474,11 +2692,12 @@ class OpenAIBackend(Backend):
                     raise
                 mode = "prompt"
                 request.pop("text")
-                response = await self._create_response_async(
+                reply = await self._create_response_async(
                     request,
                     selected_model,
                     portable=portable,
                 )
+            response = reply.response
             try:
                 events = (
                     [
@@ -2506,7 +2725,7 @@ class OpenAIBackend(Backend):
                 continue
             self._finish_structured_events(events, aggregate_usage)
             for event in events:
-                yield event
+                yield reply.annotate(event)
             return
 
     def _generation_input(

@@ -515,7 +515,10 @@ class ContextCompaction:
                 return False
             allow_replay = True
             for attempt in attempts:
-                with attempt.backend.file_projection(window.settings.file_input_mode):
+                with (
+                    attempt.backend.file_projection(window.settings.file_input_mode),
+                    attempt.backend.generation_warnings(self._interaction.warning),
+                ):
                     if attempt.check_retained and not self._fits(
                         attempt,
                         self._estimate(attempt, CompactionResult(items=())),
@@ -602,7 +605,10 @@ class ContextCompaction:
                 return False
             allow_replay = True
             for attempt in attempts:
-                with attempt.backend.file_projection(window.settings.file_input_mode):
+                with (
+                    attempt.backend.file_projection(window.settings.file_input_mode),
+                    attempt.backend.generation_warnings(self._interaction.warning),
+                ):
                     if attempt.check_retained and not self._fits(
                         attempt,
                         await self._estimate_async(attempt, CompactionResult(items=())),

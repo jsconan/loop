@@ -1,6 +1,7 @@
 """Exercise captured compaction ranges, fallback, and atomic context publication."""
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import ANY, AsyncMock, Mock
@@ -2244,6 +2245,49 @@ def test_repeated_compaction_requires_content_for_the_previously_covered_middle(
     else:
         assert messages[2] in summary.kwargs["replay"].items
     assert owner.session.messages == messages
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_portable_compaction_reports_reasoning_fallback(tmp_path, asynchronous):
+    """Portable summary generation exposes fallback warnings and keeps the configured effort."""
+    feature, owner, backend, interaction, _, agent, _ = _feature(
+        tmp_path,
+        session=Session(messages=_history()),
+        mode="prepend",
+    )
+    owner.context_window = 32768
+    backend.native_compaction_support = Mock(return_value=False)
+    agent.hyperparameters.reasoning_effort = "high"
+    warning = "Configured reasoning effort 'high' was rejected by the provider."
+    reporter = None
+
+    @contextmanager
+    def generation_warnings(report):
+        """Attach the summary request's user-facing warning sink."""
+        nonlocal reporter
+        reporter = report
+        try:
+            yield
+        finally:
+            reporter = None
+
+    def compact(*_args, hyperparameters, **_kwargs):
+        """Simulate a completed summary after falling back."""
+        if reporter is not None:
+            reporter(warning)
+        assert hyperparameters.reasoning_effort == "high"
+        return _result()
+
+    backend.generation_warnings = generation_warnings
+    backend.compact.side_effect = compact
+    backend.compact_async = AsyncMock(side_effect=compact)
+
+    compacted = asyncio.run(feature.compact_async()) if asynchronous else feature.compact()
+
+    assert compacted
+    interaction.warning.assert_called_once_with(warning)
+    assert reporter is None
+    assert agent.hyperparameters.reasoning_effort == "high"
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

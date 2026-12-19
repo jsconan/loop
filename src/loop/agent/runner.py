@@ -1617,6 +1617,7 @@ class AgentRunner:
         with (
             request.backend.file_projection(request.window.settings.file_input_mode),
             request.backend.request_validation(verify_submission),
+            request.backend.generation_warnings(self._interaction.warning),
             ExitStack() as resources,
         ):
             events = request.backend.get_response(
@@ -1734,6 +1735,7 @@ class AgentRunner:
         with (
             request.backend.file_projection(request.window.settings.file_input_mode),
             request.backend.request_validation(verify_submission),
+            request.backend.generation_warnings(self._interaction.warning),
         ):
             events = request.backend.get_response_async(
                 input=model_context,
