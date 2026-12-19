@@ -577,13 +577,11 @@ def test_live_reasoning_replays_updates_and_restores_effort_after_rebuild(tmp_pa
     destination = tmp_path / "transcript.md"
     loop.command_manager.call("export", f'destination="{destination}"')
     transcript = destination.read_text(encoding="utf-8")
-    assert [
-        line for line in transcript.splitlines() if line.startswith("- Requested reasoning effort")
-    ] == [
-        "- Requested reasoning effort: low",
-        "- Requested reasoning effort: high",
-        "- Requested reasoning effort: default",
-        "- Requested reasoning effort: default",
+    assert [line for line in transcript.splitlines() if line.startswith("- Reasoning")] == [
+        "- Reasoning: low",
+        "- Reasoning: high",
+        "- Reasoning: default",
+        "- Reasoning: default",
     ]
     assert transcript.count("- Requested temperature: 0.4") == 4
 

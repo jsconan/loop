@@ -283,6 +283,7 @@ class Session:
                             time_to_first_chunk_seconds=message.metrics.time_to_first_chunk_seconds,
                             usage=message.usage,
                             requested_settings=message.requested_settings,
+                            submitted_reasoning=message.submitted_reasoning,
                         ),
                     ),
                 )

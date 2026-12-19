@@ -61,8 +61,16 @@ def format_run_metrics(metrics: RunMetrics, *, model_label: str) -> list[str]:
     """
     used = f"{metrics.context_tokens:,}" if metrics.context_tokens is not None else "?"
     capacity = f"{metrics.context_window:,}" if metrics.context_window is not None else "?"
+    context = f"Model: {model_label}"
+    if metrics.model_calls:
+        requested, submitted = _reasoning_values(metrics.model_calls[-1])
+        if effort := submitted or requested:
+            context += f" · Reasoning: {effort}"
+            if submitted is not None and requested is not None:
+                context += f" (requested {requested})"
+    context += f" · Context: {used} / {capacity} tokens"
     lines = [
-        f"Model: {model_label} · Context: {used} / {capacity} tokens",
+        context,
         (
             f"Run: {len(metrics.model_calls)} model calls · {metrics.message_count} messages · "
             f"{metrics.item_count} items · {metrics.active_duration_seconds:.2f}s active"
@@ -87,17 +95,46 @@ def format_model_call_metrics(metrics: ModelCallMetrics, *, model_label: str) ->
         model_label (str): Display-ready model identifier or an unknown placeholder.
 
     Returns:
-        list[str]: Model, token usage, and request timing lines.
+        list[str]: Model, token usage, request timing, and recorded generation settings.
     """
     timing = f"Time: {metrics.duration_seconds:.3f}s total"
     if metrics.time_to_first_chunk_seconds is not None:
         timing += f" · {metrics.time_to_first_chunk_seconds:.3f}s to first output"
     timing += _format_output_rate(metrics.usage, metrics.duration_seconds)
-    return [
+    lines = [
         f"Model: {model_label}",
         f"Tokens: {_format_tokens(metrics.usage) or 'unavailable'}",
         timing,
+        *_reasoning_labels(metrics),
     ]
+    if (settings := metrics.requested_settings) is not None:
+        temperature = "default" if settings.temperature is None else str(settings.temperature)
+        lines.append(f"Requested temperature: {temperature}")
+    return lines
+
+
+def _reasoning_labels(metrics: ModelCallMetrics) -> list[str]:
+    """Distinguish a recorded preference from a different submitted setting."""
+    requested, submitted = _reasoning_values(metrics)
+    labels = []
+    if requested is not None:
+        labels.append(f"Reasoning: {requested}")
+    if submitted is not None:
+        labels.append(f"Submitted reasoning: {submitted}")
+    return labels
+
+
+def _reasoning_values(metrics: ModelCallMetrics) -> tuple[str | None, str | None]:
+    """Return display-ready requested and distinct submitted efforts when recorded."""
+    requested = metrics.requested_settings
+    submitted = metrics.submitted_reasoning
+    requested_value = (requested.reasoning_effort or "default") if requested is not None else None
+    submitted_value = None
+    if submitted is not None and (
+        requested is None or requested.reasoning_effort != submitted.effort
+    ):
+        submitted_value = submitted.effort or "default"
+    return requested_value, submitted_value
 
 
 def _format_tokens(usage: Usage) -> str:

@@ -49,6 +49,7 @@ from loop.configuration import ConfigurationCommands, ConfigurationManager
 from loop.conversation import ConversationCommands
 from loop.conversation.interaction import ApprovalInteraction
 from loop.interaction import prompt_with_context
+from loop.models import ReasoningConfiguration
 from loop.session import LocalSessionNameGenerator
 from loop.tooling import ToolContext
 from loop.workspace import Workspace
@@ -1120,6 +1121,7 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
                     ResponseCompleted(
                         answer="done",
                         items=(Message(role="assistant", content="done"),),
+                        submitted_reasoning=ReasoningConfiguration(None),
                     ),
                 ]
 
@@ -1203,7 +1205,9 @@ def test_native_recalled_message_can_be_replaced_by_export_command(tmp_path, fro
     }
     assert loop.session.created_at <= timestamps["Last updated at"] <= timestamps["Exported at"]
     assert timestamps["Last updated at"] <= loop.session.updated_at
-    assert "- Requested reasoning effort: medium" in transcript
+    assert "- Reasoning: medium" in transcript
+    assert "- Submitted reasoning: default" in transcript
+    assert "Model: local · Reasoning: default (requested medium) · Context:" in output.getvalue()
     assert [message.content for message in loop.messages] == ["first", "done"]
 
 

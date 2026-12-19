@@ -43,7 +43,7 @@ from loop import (
     Usage,
     export_session,
 )
-from loop.models import RequestedGenerationSettings
+from loop.models import ReasoningConfiguration, RequestedGenerationSettings
 from loop.permissions import AuthorizationResult
 from loop.session import (
     ModelDispatch,
@@ -452,6 +452,7 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
             usage=first_usage,
             metrics=ResponseMetrics(duration_seconds=2, time_to_first_chunk_seconds=0.25),
             requested_settings=RequestedGenerationSettings(reasoning_effort="high", temperature=0),
+            submitted_reasoning=ReasoningConfiguration(None),
         ),
     )
     session.add_tool_call_event("call")
@@ -527,9 +528,10 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
     first = transcript.index("### Model request")
     second = transcript.index("### Model request", first + 1)
     assert transcript.index("Looking it up.") < first < transcript.index("### Tool call")
-    assert first < transcript.index("- Requested reasoning effort: high") < second
+    assert first < transcript.index("- Reasoning: high") < second
+    assert first < transcript.index("- Submitted reasoning: default") < second
     assert first < transcript.index("- Requested temperature: 0.0") < second
-    assert transcript.count("- Requested reasoning effort:") == 1
+    assert transcript.count("- Reasoning:") == 1
     assert transcript.index("- Tool execution `call`: 0.500s · failed") < transcript.index("Done.")
     assert transcript.index("Done.") < second
     assert ("### Run completed" in transcript) is finished

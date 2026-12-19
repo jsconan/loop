@@ -446,6 +446,8 @@ class ModelCallMetrics(BaseModel):
         usage (Usage): Provider-reported token usage.
         requested_settings (RequestedGenerationSettings | None): Loop's request settings when
             recorded. An absent record represents unknown settings.
+        submitted_reasoning (ReasoningConfiguration | None): Reasoning setting submitted for
+            the completed request, when recorded.
     """
 
     model: str | None = None
@@ -453,6 +455,10 @@ class ModelCallMetrics(BaseModel):
     time_to_first_chunk_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     usage: Usage = Field(default_factory=Usage)
     requested_settings: RequestedGenerationSettings | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    submitted_reasoning: ReasoningConfiguration | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )
@@ -905,6 +911,8 @@ class Response(BaseModel):
         metrics (ResponseMetrics | None): Client-observed operation timing, when measured.
         requested_settings (RequestedGenerationSettings | None): Settings captured by the
             agent for the completed request.
+        submitted_reasoning (ReasoningConfiguration | None): Reasoning setting submitted for
+            the completed request, when recorded.
     """
 
     answer: str
@@ -917,6 +925,7 @@ class Response(BaseModel):
     structured_output: Any | None = Field(default=None, exclude_if=lambda value: value is None)
     metrics: ResponseMetrics | None = Field(default=None, exclude_if=lambda value: value is None)
     requested_settings: RequestedGenerationSettings | None = Field(default=None, exclude=True)
+    submitted_reasoning: ReasoningConfiguration | None = Field(default=None, exclude=True)
 
 
 class ToolResultPresentation(StrEnum):

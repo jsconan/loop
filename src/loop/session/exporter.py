@@ -436,15 +436,6 @@ def _append_model_request(
     label = _inline_code(metrics.model) if metrics.model else "?"
     lines.extend((heading, ""))
     lines.extend(f"- {line}" for line in format_model_call_metrics(metrics, model_label=label))
-    if (settings := metrics.requested_settings) is not None:
-        effort = settings.reasoning_effort or "default"
-        temperature = "default" if settings.temperature is None else str(settings.temperature)
-        lines.extend(
-            (
-                f"- Requested reasoning effort: {effort}",
-                f"- Requested temperature: {temperature}",
-            ),
-        )
     lines.append("")
 
 

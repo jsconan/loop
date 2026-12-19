@@ -14,11 +14,13 @@ from loop import (
     ReasoningDelta,
     ResponseCompleted,
     ResponsePresenter,
+    RunMetrics,
     ToolCall,
     ToolCallCompleted,
     Usage,
 )
-from loop.interaction import format_model_call_metrics
+from loop.interaction import format_model_call_metrics, format_run_metrics
+from loop.models import ReasoningConfiguration, RequestedGenerationSettings
 
 
 @pytest.mark.parametrize("channel", ["answer", "reasoning"])
@@ -103,3 +105,54 @@ def test_model_request_stats_preserve_zero_usage_and_avoid_division_by_zero():
         "Tokens: 0 input · 0 output · 0 total",
         "Time: 0.000s total · 0.000s to first output",
     ]
+
+
+@pytest.mark.parametrize(
+    ("requested", "submitted", "labels"),
+    [
+        (
+            "deep",
+            ReasoningConfiguration(None),
+            (
+                "Reasoning: deep",
+                "Submitted reasoning: default",
+            ),
+        ),
+        ("high", ReasoningConfiguration("high"), ("Reasoning: high",)),
+        ("high", None, ("Reasoning: high",)),
+        (None, ReasoningConfiguration("low"), ("Submitted reasoning: low",)),
+    ],
+)
+def test_effort_reporting_uses_the_completed_request_and_run_context(requested, submitted, labels):
+    """Request and run output identify the latest effort and any fallback."""
+    earlier = ModelCallMetrics(
+        duration_seconds=1,
+        requested_settings=RequestedGenerationSettings(reasoning_effort="medium"),
+    )
+    latest = ModelCallMetrics(
+        duration_seconds=1,
+        requested_settings=RequestedGenerationSettings(reasoning_effort=requested)
+        if requested
+        else None,
+        submitted_reasoning=submitted,
+    )
+    run = RunMetrics(
+        active_duration_seconds=2,
+        model_duration_seconds=2,
+        tool_duration_seconds=0,
+        message_count=3,
+        item_count=3,
+        model_calls=(earlier, latest),
+    )
+
+    context, *_ = format_run_metrics(run, model_label="model")
+    request = format_model_call_metrics(latest, model_label="model")
+
+    expected = (submitted.effort if submitted is not None else requested) or "default"
+    if submitted is not None and requested is not None and requested != submitted.effort:
+        expected += f" (requested {requested})"
+    assert context == f"Model: model · Reasoning: {expected} · Context: ? / ? tokens"
+    assert (
+        tuple(line for line in request if line.startswith(("Reasoning:", "Submitted reasoning:")))
+        == labels
+    )

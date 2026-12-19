@@ -87,4 +87,5 @@ class ResponseCollector:
             usage=completion.usage,
             model=completion.model,
             structured_output=completion.structured_output,
+            submitted_reasoning=completion.submitted_reasoning,
         )
