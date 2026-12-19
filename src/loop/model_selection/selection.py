@@ -485,7 +485,7 @@ class ModelSelection:
         if not models:
             interaction.warning("The backend reported no available models.")
             return False
-        failing_model = self.selected
+        failing_model = self.selected or backend.default_model
         while True:
             selection = interaction.prompt(
                 "Select a replacement model:",
@@ -553,7 +553,7 @@ class ModelSelection:
         if not models:
             interaction.warning("The backend reported no available models.")
             return False
-        failing_model = self.selected
+        failing_model = self.selected or backend.default_model
         while True:
             prompt_kwargs = {"choices": {model.id: model.id for model in models}}
             selection = await async_interaction.prompt_async(

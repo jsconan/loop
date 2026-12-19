@@ -224,6 +224,31 @@ def test_selection_does_not_change_when_its_durable_writer_fails():
     assert session_manager.model == "default"
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_fallback_does_not_automatically_reselect_the_rejected_backend_default(asynchronous):
+    """Automatic model recovery stops when its picker offers only the already rejected model."""
+    models = [ModelInfo(id="default")]
+    service = backend(
+        get_models=Mock(return_value=models),
+        get_models_async=AsyncMock(return_value=models),
+    )
+    interaction = MagicMock(spec=ConsoleInteraction)
+    interaction.yolo = True
+    interaction.prompt.return_value = "default"
+    interaction.prompt_async.return_value = "default"
+    selection = ModelSelection(service, SessionManager())
+
+    recovered = (
+        asyncio.run(selection.select_fallback_async(interaction))
+        if asynchronous
+        else selection.select_fallback(interaction)
+    )
+
+    assert recovered is False
+    interaction.warning.assert_any_call("Select a different model to continue recovery.")
+    interaction.info.assert_not_called()
+
+
 def test_selection_reuses_a_recent_non_empty_model_catalog(monkeypatch):
     """Available models are reused until the short catalog cache expires."""
     models = [ModelInfo(id="first")]
