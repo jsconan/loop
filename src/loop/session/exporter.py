@@ -131,6 +131,10 @@ def _export_metadata(session: Session, workspace: Workspace | None) -> dict[str,
             metadata[key] = as_utc(timestamp).isoformat()
     if session.model:
         metadata["model"] = session.model
+    preference = session.model_preference
+    if preference is not None:
+        metadata["preferred_model"] = preference.model
+        metadata["reasoning_effort"] = preference.reasoning_effort or "default"
     return metadata
 
 
@@ -143,6 +147,11 @@ def _render_markdown(session: Session, metadata: dict[str, str]) -> str:
         f"- Session ID: {_inline_code(metadata['session_id'])}",
         f"- Model: {_inline_code(metadata.get('model', 'unknown'))}",
     ]
+    if "preferred_model" in metadata:
+        lines.append(
+            f"- Preferred model: {_inline_code(metadata['preferred_model'])}"
+            f" · Reasoning: {_inline_code(metadata['reasoning_effort'])}",
+        )
     lines.extend(
         f"- {label}: {_inline_code(metadata[key])}"
         for key, label in (("workspace_name", "Workspace"), ("workspace_path", "Workspace path"))

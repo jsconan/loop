@@ -62,8 +62,10 @@ from loop import (
     Usage,
 )
 from loop.constants import MAX_TOOL_RESULT_BYTES
+from loop.errors import ProblemException
 from loop.instructions import CapturedInstruction, PreparedInstructions
 from loop.interaction import Interaction, InteractionOutput
+from loop.models import ModelPreference
 from loop.session import (
     BackendSessionNameGenerator,
     ModelDispatch,
@@ -3791,6 +3793,46 @@ def test_manager_ignores_unregistered_handles_in_tool_output():
     )
 
     assert manager.messages[0].artifacts == ()
+
+
+@pytest.mark.parametrize("failure", ["wrong-session", "store"])
+def test_manager_keeps_model_settings_on_failed_session_save(failure):
+    """A stale selection or failed store write leaves the previous session settings active."""
+    previous = ModelPreference(model="model", reasoning_effort="low")
+    session = Session(
+        messages=[Message(role="user", content="History")],
+        model_preference=previous,
+    )
+    store = Mock(spec=SessionStore)
+    store.save.side_effect = OSError("private database path")
+    manager = SessionManager(session=session, session_store=store)
+    session_id = session.id if failure == "store" else "different"
+    requested = ModelPreference(model="replacement", reasoning_effort="high")
+
+    with pytest.raises(ProblemException) as error:
+        manager.save_model_preference(session_id, requested)
+
+    assert error.value.problem.code == "session.model_preference_save_failed"
+    assert "private database path" not in error.value.problem.detail
+    assert manager.session.model_preference == previous
+    assert store.save.call_count == int(failure == "store")
+
+
+def test_manager_saves_an_explicit_provider_default_once():
+    """A saved default is restored independently of model history and repeated edits."""
+    store = MemorySessionStore()
+    manager = SessionManager(session_store=store)
+    manager.add_user_message("History")
+    session_id = manager.session.id
+    preference = ModelPreference(model="next-model")
+
+    manager.save_model_preference(session_id, preference)
+    saved = store.load(session_id)
+    manager.save_model_preference(session_id, preference)
+
+    assert saved.model_preference == preference
+    assert saved.model is None
+    assert store.load(session_id).revision == saved.revision
 
 
 @pytest.mark.parametrize("with_history", [False, True])

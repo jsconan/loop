@@ -43,7 +43,7 @@ from loop import (
     Usage,
     export_session,
 )
-from loop.models import ReasoningConfiguration, RequestedGenerationSettings
+from loop.models import ModelPreference, ReasoningConfiguration, RequestedGenerationSettings
 from loop.permissions import AuthorizationResult
 from loop.session import (
     ModelDispatch,
@@ -111,6 +111,30 @@ def _external_reference_session(content: bytes) -> Session:
         ],
     )
     return Session.deserialize(session.serialize())
+
+
+def test_markdown_and_archive_export_the_saved_model_and_reasoning(tmp_path):
+    """The exported preference identifies the next model alongside historical requests."""
+    preference = ModelPreference(model="next-model")
+    session = Session(model="used-model", model_preference=preference)
+    markdown = tmp_path / "session.md"
+    archive_path = tmp_path / "session.zip"
+    store = MemorySessionStore()
+
+    export_session(session, store, markdown)
+    export_session(session, store, archive_path, format="archive")
+
+    rendered = markdown.read_text(encoding="utf-8")
+    assert "- Model: `used-model`" in rendered
+    assert "- Preferred model: `next-model` · Reasoning: `default`" in rendered
+    with ZipFile(archive_path) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["preferred_model"] == "next-model"
+        assert manifest["reasoning_effort"] == "default"
+        assert (
+            Session.deserialize(archive.read("session.json").decode()).model_preference
+            == preference
+        )
 
 
 def test_markdown_export_keeps_the_recall_marker_without_the_recalled_turn(tmp_path):

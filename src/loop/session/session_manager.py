@@ -28,6 +28,7 @@ from ..models import (
     Message,
     ModelAssignment,
     ModelContextItem,
+    ModelPreference,
     Reasoning,
     Response,
     ResponseEvent,
@@ -2493,6 +2494,39 @@ class SessionManager:
                 file_sources=metadata.get("file_sources"),
             ),
         )
+
+    def save_model_preference(self, session_id: str, preference: ModelPreference) -> None:
+        """Save the user's next-request choices without changing model history.
+
+        Args:
+            session_id (str): Session active when the change was requested.
+            preference (ModelPreference): Model and effort to restore together.
+
+        Raises:
+            ProblemException: If the preference cannot be saved to the expected session.
+        """
+
+        def update(session: Session) -> bool:
+            """Apply this preference only to the session that requested it."""
+            if session.id != session_id:
+                raise ValueError("The active session changed.")
+            if session.model_preference == preference:
+                return False
+            session.model_preference = preference
+            return session.has_history or session.revision > 0
+
+        try:
+            self._commit(update)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            raise ProblemException(
+                Problem.from_exception(
+                    error,
+                    code="session.model_preference_save_failed",
+                    title="Could not save session model settings",
+                    detail="Retry the model or reasoning command.",
+                    operation="save_model_preference",
+                ),
+            ) from error
 
     def update_instruction_state(
         self,

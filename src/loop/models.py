@@ -796,6 +796,20 @@ class ModelInfo(BaseModel):
     reasoning_efforts: tuple[ReasoningEffort, ...] | None = None
 
 
+class ModelPreference(BaseModel):
+    """Describe the preferred model and reasoning for future requests.
+
+    Args:
+        model (str): Model identifier the reasoning effort belongs to.
+        reasoning_effort (ReasoningEffort | None): Preferred effort or provider default.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str = Field(min_length=1)
+    reasoning_effort: ReasoningEffort | None = None
+
+
 class ModelAssignment(BaseModel):
     """Carry the resolved model used for one backend operation.
 

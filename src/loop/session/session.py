@@ -17,6 +17,7 @@ from ..models import (
     ModelAssignment,
     ModelCallMetrics,
     ModelContextItem,
+    ModelPreference,
     Reasoning,
     Response,
     ToolCall,
@@ -96,6 +97,7 @@ class Session:
             or ``None`` when unknown. Defaults to ``None``.
         context_window (int | None): Context-window size in the latest successfully used
             assignment, or ``None`` when unknown. Defaults to ``None``.
+        model_preference (ModelPreference | None): Saved selection for future requests.
         workspace_id (str | None): Durable identity of the owning workspace. Defaults to ``None``
             for sessions constructed outside a workspace-aware manager.
         instruction_working_directory (str | None): Last effective instruction directory.
@@ -121,6 +123,7 @@ class Session:
     usage_boundary: int | None = None
     model: str | None = None
     context_window: int | None = None
+    model_preference: ModelPreference | None = None
     workspace_id: str | None = None
     instruction_working_directory: str | None = None
     active_skills: list[tuple[str, str]] = field(default_factory=list)
@@ -1352,6 +1355,11 @@ class Session:
                 instruction_working_directory=self.instruction_working_directory,
                 active_skills=[list(identity) for identity in self.active_skills],
                 events=[event.model_dump(mode="json") for event in self.events],
+                **(
+                    {"model_preference": self.model_preference.model_dump(mode="json")}
+                    if self.model_preference is not None
+                    else {}
+                ),
             ),
             separators=(",", ":"),
         )
@@ -1695,6 +1703,11 @@ class Session:
                 len(messages),
             )
 
+            model_preference = (
+                ModelPreference.model_validate(payload["model_preference"])
+                if "model_preference" in payload
+                else None
+            )
         except (KeyError, TypeError, ValidationError) as error:
             raise ValueError("Invalid serialized session.") from error
 
@@ -1711,6 +1724,7 @@ class Session:
             usage_boundary=usage_boundary,
             model=model,
             context_window=context_window,
+            model_preference=model_preference,
             workspace_id=workspace_id,
             instruction_working_directory=instruction_working_directory,
             active_skills=[tuple(identity) for identity in active_skills],
