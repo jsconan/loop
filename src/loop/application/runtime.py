@@ -6,12 +6,13 @@ import asyncio
 import inspect
 import logging
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import Self, cast
 
 from ..backend import OpenAIBackend
+from ..commands import CommandContext
 from ..configuration import ApplicationSettings, ConfigurationCommands, ConfigurationManager
 from ..conversation import ConversationCommands, ConversationRecoveryCommands, SessionController
 from ..conversation.interaction import ApprovalInteraction
@@ -364,6 +365,22 @@ class ApplicationRuntime:
                     return registered
                 return workspace
 
+            # The loop registers this callback before the configuration command owner exists.
+            # Dispatch starts after create() has bound that owner and returned the runtime.
+            async def set_model_effort_async(
+                context: CommandContext,
+                model: str,
+                level: str,
+                select: Callable[[], Awaitable[None]],
+            ) -> None:
+                """Apply the combined command through the same configuration owner."""
+                await configuration_commands.apply_reasoning_async(
+                    context,
+                    level,
+                    model_name=model,
+                    select=select,
+                )
+
             loop = Loop.create_default(
                 backend,
                 interaction=active_interaction,
@@ -386,6 +403,7 @@ class ApplicationRuntime:
                     if configuration.source_for("app.model") == "environment"
                     else lambda model: configuration.set("app.model", model)
                 ),
+                set_model_effort=set_model_effort_async,
                 stream=settings.app.stream,
                 debug=settings.app.debug,
                 compaction_mode=settings.app.compaction_mode,
@@ -412,19 +430,19 @@ class ApplicationRuntime:
                 loop.register_command_provider(ConversationCommands(session_controller))
                 loop.register_command_provider(ConversationRecoveryCommands(loop))
                 session_controller.bind_command_manager(loop.command_manager)
-            loop.register_command_provider(
-                ConfigurationCommands(
-                    configuration,
-                    runtime.apply_configuration,
-                    runtime.apply_configuration_changes,
-                    apply_async=runtime.apply_configuration_async,
-                    apply_many_async=runtime.apply_configuration_changes_async,
-                    validate_yolo=permission_manager.validate_yolo_activation,
-                    yolo_active=lambda: permission_manager.yolo,
-                    yolo_gate=permission_manager.suspend_yolo_decisions,
-                    pending=loop.configuration_status,
-                ),
+            configuration_commands = ConfigurationCommands(
+                configuration,
+                runtime.apply_configuration,
+                runtime.apply_configuration_changes,
+                apply_async=runtime.apply_configuration_async,
+                apply_many_async=runtime.apply_configuration_changes_async,
+                validate_yolo=permission_manager.validate_yolo_activation,
+                yolo_active=lambda: permission_manager.yolo,
+                yolo_gate=permission_manager.suspend_yolo_decisions,
+                pending=loop.configuration_status,
+                model_selection=loop.model_selection,
             )
+            loop.register_command_provider(configuration_commands)
             loop.register_command_provider(
                 ApplicationCommands(
                     paths,

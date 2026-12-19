@@ -3,9 +3,10 @@
 import asyncio
 from threading import get_ident
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
+from prompt_toolkit.document import Document
 
 from loop import (
     AsyncInteractionInput,
@@ -15,9 +16,12 @@ from loop import (
     Interaction,
     ModelInfo,
     ModelSelection,
+    ModelSelectionError,
     OpenAIBackend,
     SessionManager,
 )
+from loop.commands import CommandArgumentError, CommandContext
+from loop.completion import CompletionManager
 from loop.model_selection.commands import ModelCommands
 
 
@@ -36,9 +40,10 @@ def test_model_commands_list_show_and_select_available_models():
     interaction = Mock(spec=Interaction)
     selection = model_selection_mock()
     selection.selected = None
+    selection.effective = "model-a"
     models = [
-        ModelInfo(id="model-a", context_window="10"),
-        ModelInfo(id="model-b", context_window="20"),
+        ModelInfo(id="model-a", context_window="10", reasoning_efforts=("low", "deep")),
+        ModelInfo(id="model-b", context_window="20", reasoning_efforts=()),
         ModelInfo(id="model-c"),
     ]
     selection.available.return_value = models
@@ -54,14 +59,28 @@ def test_model_commands_list_show_and_select_available_models():
 
     interaction.table.assert_called_once_with(
         [
-            SimpleNamespace(id="model-a", context_window="10 tokens"),
-            SimpleNamespace(id="model-b", context_window="20 tokens"),
-            SimpleNamespace(id="model-c", context_window="Not reported"),
+            SimpleNamespace(
+                id="model-a",
+                context_window="10 tokens",
+                reasoning_efforts="low, deep",
+            ),
+            SimpleNamespace(
+                id="model-b",
+                context_window="20 tokens",
+                reasoning_efforts="Provider default",
+            ),
+            SimpleNamespace(
+                id="model-c",
+                context_window="Not reported",
+                reasoning_efforts="Not reported",
+            ),
         ],
         title="Available models:",
-        columns=("id", "context_window"),
+        columns=("id", "context_window", "reasoning_efforts"),
     )
-    assert interaction.info.call_args_list[0].args[0] == "Using the backend default model."
+    assert interaction.info.call_args_list[0].args[0] == (
+        "Model: model-a (backend default) · Reasoning: default"
+    )
     selection.select_async.assert_awaited_once_with("model-b")
     on_select.assert_called_once_with()
     assert manager.commands[-1].completion.provider == "models"
@@ -71,6 +90,112 @@ def test_model_commands_list_show_and_select_available_models():
         ("model-b", "20 tokens"),
         ("model-c", "Not reported"),
     ]
+
+
+@pytest.mark.parametrize("catalog_error", [False, True])
+def test_model_effort_completion_uses_the_named_model(catalog_error):
+    """The second argument completes the target model's choices, including provider default."""
+    selection = model_selection_mock()
+    error = (
+        BackendConnectionError("Unavailable", provider="test", operation="list_models")
+        if catalog_error
+        else None
+    )
+    selection.reasoning_model = Mock(
+        return_value=ModelInfo(id="target", reasoning_efforts=("deep-v2",)),
+        side_effect=error,
+    )
+    manager = CommandManager(providers=(ModelCommands(selection, set_effort=AsyncMock()),))
+    completion = CompletionManager((manager.completion_adapter,))
+
+    try:
+        choices = list(completion.get_completions(Document("/model target "), Mock()))
+    finally:
+        manager.close()
+
+    selection.reasoning_model.assert_called_once_with("target")
+    assert [choice.text for choice in choices] == (
+        ["default"] if catalog_error else ["default", "deep-v2"]
+    )
+
+
+def test_model_command_delegates_the_combined_selection():
+    """A combined command uses the setting owner and commits the normal model callback."""
+    selection = model_selection_mock()
+    selection.available_async.return_value = [ModelInfo(id="target")]
+    interaction = Mock(spec=Interaction)
+    on_select = Mock()
+    combined = []
+
+    async def set_effort(context, name, effort, select):
+        """Validate and commit the supplied selection through the injected owner."""
+        combined.append((context.name, name, effort))
+        await select()
+
+    manager = CommandManager(
+        providers=(ModelCommands(selection, on_select, set_effort),),
+        interaction=interaction,
+    )
+    try:
+        asyncio.run(manager.call_async("model", "target deep-v2"))
+    finally:
+        manager.close()
+
+    assert combined == [("model", "target", "deep-v2")]
+    selection.select_async.assert_awaited_once_with("target")
+    on_select.assert_called_once_with()
+    interaction.info.assert_called_once_with("Using model: target")
+
+
+@pytest.mark.parametrize(
+    ("name", "diagnostic"),
+    [(None, "Supply a model name"), ("target", "Reasoning settings are unavailable")],
+)
+def test_model_command_requires_a_target_and_configuration_for_effort(name, diagnostic):
+    """Missing targets or settings ownership cannot partially change the model."""
+    interaction = Mock(spec=Interaction)
+    selection = model_selection_mock()
+    selection.available_async.return_value = [ModelInfo(id="target")]
+    provider = ModelCommands(selection)
+
+    with pytest.raises(CommandArgumentError, match=diagnostic):
+        asyncio.run(
+            provider.model_async(
+                CommandContext(name="model", interaction=interaction),
+                name,
+                "low",
+            ),
+        )
+
+    selection.select_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize("replace_while_listing", [True, False])
+def test_model_command_reports_an_interrupted_model_selection(replace_while_listing):
+    """A change of backend during listing or selection asks the user to retry safely."""
+    selection = model_selection_mock()
+    selection.backend = object()
+
+    async def available_async():
+        """Return the catalog while optionally replacing its owner."""
+        if replace_while_listing:
+            selection.backend = object()
+        return [ModelInfo(id="target")]
+
+    selection.available_async.side_effect = available_async
+    selection.select_async.side_effect = ModelSelectionError(
+        "The backend changed while preparing the model selection.",
+    )
+    on_select = Mock()
+    provider = ModelCommands(selection, on_select)
+
+    with pytest.raises(CommandArgumentError, match="The backend changed"):
+        asyncio.run(
+            provider.model_async(CommandContext(name="model", interaction=Mock()), "target"),
+        )
+
+    assert selection.select_async.await_count == (0 if replace_while_listing else 1)
+    on_select.assert_not_called()
 
 
 def test_check_and_models_commands_handle_an_async_backend_paginator():
@@ -105,9 +230,15 @@ def test_check_and_models_commands_handle_an_async_backend_paginator():
     sdk.models.list.assert_called_once_with(timeout=2.0)
     interaction.info.assert_called_once_with("Backend is available. Model 'model-a' is available.")
     interaction.table.assert_called_once_with(
-        [SimpleNamespace(id="model-a", context_window="65,536 tokens")],
+        [
+            SimpleNamespace(
+                id="model-a",
+                context_window="65,536 tokens",
+                reasoning_efforts="Not reported",
+            ),
+        ],
         title="Available models:",
-        columns=("id", "context_window"),
+        columns=("id", "context_window", "reasoning_efforts"),
     )
 
 
@@ -307,16 +438,36 @@ def test_check_command_offers_a_model_when_none_is_configured():
 
 
 def test_model_command_reports_an_explicit_selection():
-    """Model inspection distinguishes an explicit selection from the backend default."""
+    """Model inspection shows an explicit selection and its live reasoning preference."""
     interaction = Mock(spec=Interaction)
     selection = model_selection_mock()
     selection.selected = "selected"
+    selection.effective = "selected"
     manager = CommandManager(interaction=interaction)
-    manager.register_provider(ModelCommands(selection))
+    manager.register_provider(ModelCommands(selection, reasoning_effort=lambda: "high"))
 
     manager.call("model")
 
-    interaction.info.assert_called_once_with("Selected model: selected")
+    interaction.info.assert_called_once_with("Model: selected · Reasoning: high")
+
+
+def test_model_command_reports_when_no_model_is_configured():
+    """Model status remains available while the backend has no default or explicit model."""
+    interaction = Mock(spec=Interaction)
+    selection = model_selection_mock()
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(ModelCommands(selection))
+
+    with patch.object(
+        type(selection),
+        "effective",
+        new_callable=PropertyMock,
+        create=True,
+        side_effect=ModelSelectionError("No current model."),
+    ):
+        manager.call("model")
+
+    interaction.info.assert_called_once_with("Model: Not selected · Reasoning: default")
 
 
 def test_model_commands_report_empty_invalid_and_failed_catalogs():

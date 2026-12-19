@@ -15,6 +15,7 @@ from ..completion import (
     CompletionValue,
     SchemaCompletionProviderRegistration,
 )
+from ..models import ReasoningEffort
 from ..workspace import Workspace
 from .exporter import SessionExportFormat, export_session
 from .models import SessionNameGenerator
@@ -75,11 +76,14 @@ class SessionCommands:
             active session.
         export_workspace (Callable[[], Workspace] | None): Resolve the owning workspace's
             current display metadata for exports.
+        reasoning_effort (Callable[[], ReasoningEffort | None] | None): Read the current
+            generation preference when the session is managed by an active agent.
     """
 
     _session_manager: SessionManager
     _session_name_generator: SessionNameGenerator
     _export_workspace: Callable[[], Workspace] | None
+    _reasoning_effort: Callable[[], ReasoningEffort | None] | None
 
     def __init__(
         self,
@@ -87,10 +91,12 @@ class SessionCommands:
         session_name_generator: SessionNameGenerator,
         *,
         export_workspace: Callable[[], Workspace] | None = None,
+        reasoning_effort: Callable[[], ReasoningEffort | None] | None = None,
     ) -> None:
         self._session_manager = session_manager
         self._session_name_generator = session_name_generator
         self._export_workspace = export_workspace
+        self._reasoning_effort = reasoning_effort
 
     def get_commands(self) -> tuple[CommandRegistration, ...]:
         """Return session command registrations.
@@ -524,11 +530,20 @@ class SessionCommands:
         recovery = (
             "Ready" if recovery_state is None else f"Recovery required: {recovery_state.action}"
         )
+        effort = ()
+        if self._reasoning_effort is not None:
+            effort = (
+                {
+                    "field": "Reasoning",
+                    "value": self._reasoning_effort() or "default",
+                },
+            )
         context.interaction.table(
             (
                 {"field": "ID", "value": session.id},
                 {"field": "Name", "value": session.name or "Untitled"},
                 {"field": "Model", "value": session.model or "Backend default"},
+                *effort,
                 {"field": "Context", "value": context_usage},
                 {"field": "Conversation items", "value": len(session.messages)},
                 {"field": "Compactions", "value": len(session.compactions)},

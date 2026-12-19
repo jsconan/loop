@@ -30,7 +30,7 @@ from .instructions import InstructionsManager, RuntimeEnvironment, SkillCommands
 from .interaction import Interaction, require_async_interaction
 from .mentions import MentionManager, ProjectPathMentionHandler
 from .mentions.parser import parse_mentions
-from .model_selection import ModelCommands, ModelSelection
+from .model_selection import ModelCommands, ModelEffortSetter, ModelSelection
 from .models import (
     AgentRunStopReason,
     CompactionMode,
@@ -140,6 +140,7 @@ class Loop:
         temperature: float | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         on_model_select: Callable[[str], None] | None = None,
+        set_model_effort: ModelEffortSetter | None = None,
         instructions_manager: InstructionsManager | None = None,
         interaction: Interaction | None = None,
         command_marker: str = constants.DEFAULT_COMMAND_MARKER,
@@ -177,6 +178,8 @@ class Loop:
                 requests.
             on_model_select (Callable[[str], None] | None): Durable preference writer invoked
                 before an explicit model selection takes effect. Defaults to no durable writer.
+            set_model_effort (ModelEffortSetter | None): Apply a combined model and session
+                reasoning selection through the configuration owner.
             instructions_manager (InstructionsManager | None): Injected contextual instruction
                 service, or ``None`` to discover one for the workspace.
             interaction (Interaction | None): User interaction service. Confirmation decisions
@@ -356,11 +359,17 @@ class Loop:
             prompt_on_recoverable_error=prompt_on_recoverable_error,
             async_blocking_runner=configured_commands.run_blocking_async,
         )
+
+        def read_reasoning_effort() -> ReasoningEffort | None:
+            """Read the agent's live preference for status commands."""
+            return configured_agent.hyperparameters.reasoning_effort
+
         providers = (
             SessionCommands(
                 configured_sessions,
                 configured_name_generator,
                 export_workspace=export_workspace,
+                reasoning_effort=read_reasoning_effort,
             ),
             PermissionCommands(configured_permissions),
             SkillCommands(
@@ -374,6 +383,8 @@ class Loop:
             ModelCommands(
                 configured_selection,
                 configured_runner.request_context.allow_route_switch,
+                set_effort=set_model_effort,
+                reasoning_effort=read_reasoning_effort,
             ),
             CompactionCommands(configured_compaction),
             SandboxCommands(
@@ -806,6 +817,15 @@ class Loop:
             str | None: The selected model, or ``None`` when the backend default is used.
         """
         return self._model_selection.selected
+
+    @property
+    def model_selection(self) -> ModelSelection:
+        """Return the active model selection service used by interactive commands.
+
+        Returns:
+            ModelSelection: Selection and model discovery for this conversation.
+        """
+        return self._model_selection
 
     def select_model(self, model: str) -> None:
         """Select a model for subsequent requests and refresh its context limit.

@@ -70,7 +70,7 @@ def dependencies(monkeypatch):
     return result
 
 
-def test_create_composes_runtime_from_bound_references(dependencies, assembled):
+def test_create_composes_runtime_from_bound_references(dependencies, assembled, monkeypatch):
     """One settings snapshot and reference graph configures every runtime component."""
     workspace, paths, workspace_paths, settings = assembled
     settings = settings.model_copy(
@@ -103,6 +103,13 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
         WorkspaceCommands,
         VerificationCommands,
     ]
+    configuration_commands = active_loop.register_command_provider.call_args_list[0].args[0]
+    apply_reasoning = AsyncMock()
+    monkeypatch.setattr(configuration_commands, "apply_reasoning_async", apply_reasoning)
+    set_model_effort = dependencies["Loop"].create_default.call_args.kwargs["set_model_effort"]
+    command, select = Mock(), AsyncMock()
+    asyncio.run(set_model_effort(command, "target", "high", select))
+    apply_reasoning.assert_awaited_once_with(command, "high", model_name="target", select=select)
 
     logging_path = dependencies["configure_operational_logging"].call_args.args[0]
     assert logging_path == paths.operational_log

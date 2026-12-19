@@ -5,21 +5,243 @@ import json
 import os
 import traceback
 from threading import Event, get_ident
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, Mock, PropertyMock, call, patch
 
 import pytest
 from prompt_toolkit.document import Document
 
-from loop import Interaction, PermissionManager
+from loop import BackendConnectionError, Interaction, ModelInfo, ModelSelection, PermissionManager
 from loop.commands import CommandArgumentError, CommandContext, CommandManager
 from loop.completion import CommandCompletionAdapter, CompletionManager
 from loop.configuration import ConfigurationCommands, ConfigurationManager
 from loop.configuration import commands as configuration_commands
 from loop.interaction import ConsoleInteraction
+from loop.model_selection import ModelSelectionError
 from loop.models import CommandCapability
 from loop.permissions.managed import ManagedPolicyStore
 from loop.utils import ShutdownRequested
 from tests.scheduling import controlled_async_sleeps, deliver_callbacks
+
+
+def test_reasoning_completion_and_direct_selection_use_session_settings(tmp_path):
+    """Complete current model levels, apply a choice, and override a saved value with default."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    configuration.set("app.reasoning_effort", "high", scope="user")
+    saved = configuration.path.read_bytes()
+    model = ModelInfo(id="active", reasoning_efforts=("low", "deep-v2", "default"))
+    selection = Mock(spec=ModelSelection, effective=model.id)
+    selection.reasoning_model.return_value = model
+    selection.reasoning_model_async = AsyncMock(return_value=model)
+    interaction = Mock(spec=ConsoleInteraction)
+    applied = AsyncMock(return_value="applied now")
+    provider = ConfigurationCommands(
+        configuration,
+        Mock(),
+        apply_async=applied,
+        model_selection=selection,
+    )
+    manager = CommandManager(providers=(provider,), interaction=interaction)
+    completion = CompletionManager((manager.completion_adapter,))
+
+    async def dispatch():
+        """Check status without changing it and apply both choices through aliases."""
+        await manager.call_async("reasoning")
+        await manager.call_async("effort", "deep-v2")
+        assert configuration.effective.app.reasoning_effort == "deep-v2"
+        await manager.call_async("thinking", "default")
+        await manager.call_async("reasoning")
+
+    try:
+        list(completion.get_completions(Document("/reasoning"), Mock()))
+        selection.reasoning_model.assert_not_called()
+        choices = list(completion.get_completions(Document("/reasoning "), Mock()))
+        filtered = list(completion.get_completions(Document("/effort deep-"), Mock()))
+        asyncio.run(dispatch())
+        selection.reasoning_model.return_value = ModelInfo(id="next", reasoning_efforts=("high",))
+        after_switch = list(completion.get_completions(Document("/thinking "), Mock()))
+    finally:
+        manager.close()
+
+    assert [choice.text for choice in choices] == ["default", "low", "deep-v2"]
+    assert choices[0].display_text == "Provider default"
+    assert [choice.text for choice in filtered] == ["deep-v2"]
+    assert [choice.text for choice in after_switch] == ["default", "high"]
+    assert interaction.info.call_args_list == [
+        call("Reasoning: high"),
+        call("Reasoning: deep-v2"),
+        call("Reasoning: Provider default"),
+        call("Reasoning: Provider default"),
+    ]
+    interaction.prompt_async.assert_not_called()
+    selection.reasoning_model_async.assert_awaited_once_with(None)
+    assert configuration.effective.app.reasoning_effort is None
+    assert configuration.source_for("app.reasoning_effort") == "session"
+    assert [entry.args[1].app.reasoning_effort for entry in applied.await_args_list] == [
+        "deep-v2",
+        None,
+    ]
+    assert configuration.path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("outcome", ["different_model", "no_model"])
+def test_reasoning_applies_only_choices_for_the_same_model(tmp_path, outcome):
+    """A model change during discovery prevents application of an old model's effort."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    model = ModelInfo(id="active", reasoning_efforts=("low", "deep-v2"))
+    selection = Mock(spec=ModelSelection, effective=model.id)
+    interaction = Mock(spec=ConsoleInteraction)
+    applied = Mock(return_value="applied now")
+    provider = ConfigurationCommands(configuration, applied, model_selection=selection)
+    context = CommandContext(name="reasoning", interaction=interaction)
+
+    async def discover(_model):
+        """Resolve metadata after a possible active-model change."""
+        if outcome == "different_model":
+            selection.backend = object()
+        return model
+
+    selection.reasoning_model_async = AsyncMock(side_effect=discover)
+    if outcome == "no_model":
+        with (
+            patch.object(
+                type(selection),
+                "effective",
+                new_callable=PropertyMock,
+                create=True,
+                side_effect=ModelSelectionError("No current model."),
+            ),
+            pytest.raises(CommandArgumentError, match="The active model changed"),
+        ):
+            asyncio.run(provider.reasoning_async(context, "low"))
+    else:
+        with pytest.raises(CommandArgumentError, match="The active model changed"):
+            asyncio.run(provider.reasoning_async(context, "low"))
+
+    assert configuration.effective.app.reasoning_effort is None
+    applied.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("level", "outcome"),
+    [("high", "valid"), ("unknown", "invalid"), ("high", "changed_backend")],
+)
+def test_combined_reasoning_validates_before_committing_the_target_model(tmp_path, level, outcome):
+    """Only a currently valid target effort is allowed to switch models and update settings."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    selection = Mock(spec=ModelSelection, effective="current")
+    interaction = Mock(spec=ConsoleInteraction)
+    apply = Mock(return_value="applied now")
+    provider = ConfigurationCommands(configuration, apply, model_selection=selection)
+    context = CommandContext(name="model", interaction=interaction)
+
+    async def select():
+        """Commit the target after a valid effort has been chosen."""
+        selection.effective = "target"
+
+    async def discover(_model):
+        """Return the target's metadata after a possible backend replacement."""
+        if outcome == "changed_backend":
+            selection.backend = object()
+        return ModelInfo(id="target", reasoning_efforts=("high",))
+
+    selection.reasoning_model_async = AsyncMock(side_effect=discover)
+
+    if outcome == "valid":
+        asyncio.run(
+            provider.apply_reasoning_async(context, level, model_name="target", select=select),
+        )
+    else:
+        diagnostic = "The backend changed" if outcome == "changed_backend" else "effort advertised"
+        with pytest.raises(CommandArgumentError, match=diagnostic):
+            asyncio.run(
+                provider.apply_reasoning_async(context, level, model_name="target", select=select),
+            )
+
+    assert selection.effective == ("target" if outcome == "valid" else "current")
+    assert configuration.effective.app.reasoning_effort == ("high" if outcome == "valid" else None)
+
+
+@pytest.mark.parametrize("discovery_error", [None, "backend", "model"])
+def test_reasoning_distinguishes_unadvertised_efforts_from_discovery_errors(
+    tmp_path,
+    caplog,
+    discovery_error,
+):
+    """Unverified values keep the current setting, with a specific discovery diagnostic."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    configuration.set_session("app.reasoning_effort", "medium")
+    selection = Mock(spec=ModelSelection)
+    metadata = ModelInfo(id="unreported")
+    if discovery_error == "backend":
+        error = BackendConnectionError(
+            "Private provider diagnostic",
+            provider="test",
+            operation="list_models",
+        )
+    elif discovery_error == "model":
+        error = ModelSelectionError("The model target changed while looking up reasoning options.")
+    else:
+        error = None
+    selection.reasoning_model = Mock(return_value=metadata, side_effect=error)
+    selection.reasoning_model_async = AsyncMock(return_value=metadata, side_effect=error)
+    interaction = Mock(spec=ConsoleInteraction)
+    apply = Mock()
+    provider = ConfigurationCommands(configuration, apply, model_selection=selection)
+    manager = CommandManager(providers=(provider,), interaction=interaction)
+    completion = CompletionManager((manager.completion_adapter,))
+
+    try:
+        choices = list(completion.get_completions(Document("/reasoning "), Mock()))
+        asyncio.run(manager.call_async("reasoning", "high"))
+    finally:
+        manager.close()
+
+    assert [choice.text for choice in choices] == ["default"]
+    assert configuration.effective.app.reasoning_effort == "medium"
+    apply.assert_not_called()
+    interaction.report.assert_called_once()
+    problem = interaction.report.call_args.args[0]
+    if discovery_error is None:
+        assert problem.code == "command.invalid_arguments"
+        assert "Choose an effort advertised for this model" in problem.detail
+    else:
+        assert problem.code == "reasoning.discovery_failed"
+        assert problem.title == "Could not discover reasoning options"
+        assert problem.retryable is (discovery_error == "backend")
+        expected = (
+            "The backend could not provide model metadata"
+            if discovery_error == "backend"
+            else "The model target changed"
+        )
+        assert expected in problem.detail
+        matching = [
+            record
+            for record in caplog.records
+            if getattr(record, "error.type", None) == problem.code
+        ]
+        assert len(matching) == 1
+        assert getattr(matching[0], "error.instance") == problem.instance
+        assert "Private provider diagnostic" not in problem.detail + caplog.text
+
+
+def test_reasoning_requires_an_attached_model_selection(tmp_path):
+    """Configuration commands used without a model selection cannot change effort."""
+    interaction = Mock(spec=Interaction)
+    provider = ConfigurationCommands(ConfigurationManager(tmp_path / "config.toml"), Mock())
+
+    with pytest.raises(CommandArgumentError, match="Reasoning selection is unavailable"):
+        asyncio.run(
+            provider.reasoning_async(
+                CommandContext(name="reasoning", interaction=interaction),
+                "low",
+            ),
+        )
+
+    assert not interaction.prompt.called
 
 
 def test_yolo_command_defaults_to_session_and_displays_state_in_configuration_table(tmp_path):

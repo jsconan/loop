@@ -1,20 +1,68 @@
 """Expose active model selection through user commands."""
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Annotated
 
-from pydantic import Field
+from pydantic import BaseModel, Field, create_model
 
 from ..backend import BackendError
-from ..commands import CommandContext, CommandRegistration
+from ..commands import CommandArgumentError, CommandContext, CommandRegistration
 from ..completion import CommandCompletion, CompletionProviderRegistration, CompletionValue
 from ..errors import Problem, log_problem
-from ..models import ModelInfo
+from ..models import ModelInfo, ReasoningEffort
 from .selection import ModelSelection, ModelSelectionError
 
 _LOGGER = logging.getLogger(__name__)
+DEFAULT_REASONING_OPTION = "default"
+type ModelEffortSetter = Callable[
+    [CommandContext, str, str, Callable[[], Awaitable[None]]],
+    Awaitable[None],
+]
+
+
+def reasoning_choices(efforts: tuple[ReasoningEffort, ...] | None) -> tuple[CompletionValue, ...]:
+    """Provide display and completion values for one model's effort options.
+
+    Args:
+        efforts (tuple[ReasoningEffort, ...] | None): Advertised levels, or None when unknown.
+
+    Returns:
+        tuple[CompletionValue, ...]: Provider default followed by the advertised levels.
+    """
+    values = (
+        DEFAULT_REASONING_OPTION,
+        *(effort for effort in efforts or () if effort != DEFAULT_REASONING_OPTION),
+    )
+    return tuple(
+        CompletionValue(
+            value,
+            display="Provider default" if value == DEFAULT_REASONING_OPTION else value,
+            sort_order=index,
+        )
+        for index, value in enumerate(values)
+    )
+
+
+def reasoning_completion(
+    selection: ModelSelection,
+    name: str | None = None,
+) -> tuple[CompletionValue, ...]:
+    """Complete known reasoning options for a model.
+
+    Args:
+        selection (ModelSelection): Active conversation model selection.
+        name (str | None): Exact model identifier, or None for the active model.
+
+    Returns:
+        tuple[CompletionValue, ...]: Provider default and any successfully discovered efforts.
+    """
+    try:
+        efforts = selection.reasoning_model(name).reasoning_efforts
+    except BackendError, ModelSelectionError:
+        efforts = None
+    return reasoning_choices(efforts)
 
 
 class ModelCommands:
@@ -23,18 +71,29 @@ class ModelCommands:
     Args:
         model_selection (ModelSelection): Active conversation model selection to inspect or change.
         on_select (Callable[[], None] | None): Notify the request owner of an explicit selection.
+        set_effort (ModelEffortSetter | None): Validate and apply a model and effort together
+            through the runtime session settings.
+        reasoning_effort (Callable[[], ReasoningEffort | None] | None): Read the current
+            reasoning setting, which defaults to the provider default when omitted.
     """
 
     _model_selection: ModelSelection
     _on_select: Callable[[], None] | None
+    _set_effort: ModelEffortSetter | None
+    _reasoning_effort: Callable[[], ReasoningEffort | None] | None
 
     def __init__(
         self,
         model_selection: ModelSelection,
         on_select: Callable[[], None] | None = None,
+        set_effort: ModelEffortSetter | None = None,
+        *,
+        reasoning_effort: Callable[[], ReasoningEffort | None] | None = None,
     ) -> None:
         self._model_selection = model_selection
         self._on_select = on_select
+        self._set_effort = set_effort
+        self._reasoning_effort = reasoning_effort
 
     def get_commands(self) -> tuple[CommandRegistration, ...]:
         """Return model discovery and selection command registrations.
@@ -48,7 +107,14 @@ class ModelCommands:
             CommandRegistration(
                 self.model_async,
                 name="model",
-                completion=CommandCompletion(provider="models"),
+                completion=CommandCompletion(
+                    provider="models",
+                    next=(
+                        CommandCompletion(schema_provider=self._effort_arguments)
+                        if self._set_effort is not None
+                        else None
+                    ),
+                ),
             ),
         )
 
@@ -70,6 +136,18 @@ class ModelCommands:
                 else "Not reported",
             )
             for model in self._available()
+        )
+
+    def _effort_arguments(self, tokens: tuple[str, ...]) -> type[BaseModel]:
+        """Complete the effort field using the model already entered on the command line."""
+        name = tokens[0].removeprefix("name=")
+        completion = CommandCompletion(
+            values=reasoning_completion(self._model_selection, name),
+            limit_results=False,
+        )
+        return create_model(
+            "ModelEffortArguments",
+            effort=(Annotated[str | None, completion], None),
         )
 
     async def check_async(self, context: CommandContext) -> None:
@@ -125,11 +203,16 @@ class ModelCommands:
                         if model.context_window is not None
                         else "Not reported"
                     ),
+                    reasoning_efforts=(
+                        "Not reported"
+                        if model.reasoning_efforts is None
+                        else ", ".join(model.reasoning_efforts) or "Provider default"
+                    ),
                 )
                 for model in models
             ],
             title="Available models:",
-            columns=("id", "context_window"),
+            columns=("id", "context_window", "reasoning_efforts"),
         )
 
     async def model_async(
@@ -139,37 +222,66 @@ class ModelCommands:
             str | None,
             Field(description="Exact backend model ID, or omit it to show the selection."),
         ] = None,
+        effort: Annotated[
+            str | None,
+            Field(description="Advertised reasoning effort or default for the selected model."),
+        ] = None,
     ) -> None:
-        """Show or select the model used for subsequent requests.
+        """Show the current model and reasoning setting or update the selection.
 
         Args:
             context (CommandContext): Interaction used to display model selection status.
             name (str | None): Exact backend model ID, or ``None`` to show the selection.
+            effort (str | None): An advertised effort, default, or None to keep the current setting.
 
-        Returns:
-            None: After displaying or updating the selected model.
+        Raises:
+            CommandArgumentError: If an effort is invalid, or the session cannot set it.
         """
         if name is None:
-            selected = self._model_selection.selected
-            context.interaction.info(
-                f"Selected model: {selected}" if selected else "Using the backend default model.",
-            )
+            if effort is not None:
+                raise CommandArgumentError(
+                    "Supply a model name when setting its effort.",
+                )
+            try:
+                model = self._model_selection.effective
+            except ModelSelectionError:
+                model = "Not selected"
+            else:
+                if self._model_selection.selected is None:
+                    model += " (backend default)"
+            setting = self._reasoning_effort() if self._reasoning_effort is not None else None
+            context.interaction.info(f"Model: {model} · Reasoning: {setting or 'default'}")
             return
+        backend = self._model_selection.backend
         try:
             available = await self._model_selection.available_async()
         except BackendError as error:
             self._report_unavailable(context, error)
             return
+        if self._model_selection.backend is not backend:
+            raise CommandArgumentError("The backend changed. Choose the model again.")
         if name not in {model.id for model in available}:
             context.interaction.warning(f"Model '{name}' is not available.")
             return
-        try:
+
+        async def select_async() -> None:
+            """Select the requested model and allow the next request to use its route."""
             await self._model_selection.select_async(name)
+            if self._on_select is not None:
+                self._on_select()
+
+        try:
+            if effort is None:
+                await select_async()
+            elif self._set_effort is None:
+                raise CommandArgumentError("Reasoning settings are unavailable.")
+            else:
+                await self._set_effort(context, name, effort, select_async)
         except (BackendError, OSError) as error:
             self._report_selection_failure(context, error)
             return
-        if self._on_select is not None:
-            self._on_select()
+        except ModelSelectionError as error:
+            raise CommandArgumentError(str(error)) from error
         context.interaction.info(f"Using model: {name}")
 
     def _available(self) -> list[ModelInfo]:

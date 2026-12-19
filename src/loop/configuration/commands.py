@@ -7,11 +7,13 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
 from threading import Lock
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from ..backend import BackendError
 from ..commands import CommandArgumentError, CommandContext, CommandRegistration
 from ..completion import (
     CommandCompletion,
@@ -19,12 +21,22 @@ from ..completion import (
     CompletionValue,
     SchemaCompletionProviderRegistration,
 )
-from ..errors import Problem, log_problem, safe_error_detail
+from ..errors import Problem, ProblemException, log_problem, safe_error_detail
 from ..interaction import prompt_recovery_async, require_async_interaction
+from ..model_selection import (
+    DEFAULT_REASONING_OPTION,
+    ModelSelectionError,
+    reasoning_choices,
+    reasoning_completion,
+)
 from ..models import CommandCapability
 from .manager import _CONFIGURATION_ERROR_POLICY, ApplicationSettings, ConfigurationManager
 
+if TYPE_CHECKING:
+    from ..model_selection import ModelSelection
+
 _CONFIG_LOCK_POLL_SECONDS = 0.01
+_REASONING_SETTING = "app.reasoning_effort"
 _LOGGER = logging.getLogger(__name__)
 _YOLO_ACTIVATION_WARNING = (
     "Enabling YOLO: eligible requests will proceed without confirmation. "
@@ -151,10 +163,13 @@ class ConfigurationCommands:
         yolo_active (Callable[[], bool] | None): Return the active managed-adjusted mode.
         yolo_gate (Callable[[], AbstractContextManager[Callable[[], None]]] | None): Withhold
             newly granted automatic decisions and provide a policy-aware rollback operation.
+        pending (Callable[[str], str | None] | None): Report a pending configuration effect.
+        model_selection (ModelSelection | None): Resolve reasoning options for the current model.
     """
 
     _pending: Callable[[str], str | None] | None
     _configuration: ConfigurationManager
+    _model_selection: ModelSelection | None
     _mutation_lock: Lock
     _apply: Callable[[str, ApplicationSettings], str]
     _apply_many: Callable[[tuple[str, ...], ApplicationSettings], Mapping[str, str]] | None
@@ -181,8 +196,10 @@ class ConfigurationCommands:
         yolo_active: Callable[[], bool] | None = None,
         yolo_gate: Callable[[], AbstractContextManager[Callable[[], None]]] | None = None,
         pending: Callable[[str], str | None] | None = None,
+        model_selection: ModelSelection | None = None,
     ) -> None:
         self._configuration = configuration
+        self._model_selection = model_selection
         self._mutation_lock = Lock()
         self._apply = apply
         self._apply_many = apply_many
@@ -194,12 +211,12 @@ class ConfigurationCommands:
         self._pending = pending
 
     def get_commands(self) -> tuple[CommandRegistration, ...]:
-        """Return the configuration command registration.
+        """Return configuration and model reasoning command registrations.
 
         Returns:
-            tuple[CommandRegistration, ...]: The ``/config`` command.
+            tuple[CommandRegistration, ...]: Configuration commands available to this runtime.
         """
-        return (
+        commands = (
             CommandRegistration(
                 self.config_async,
                 name="config",
@@ -244,6 +261,130 @@ class ConfigurationCommands:
                 ),
             ),
         )
+        selection = self._model_selection
+        if selection is None:
+            return commands
+        completion = CommandCompletion(
+            provider=partial(reasoning_completion, selection),
+            limit_results=False,
+        )
+        return (
+            *commands,
+            *(
+                CommandRegistration(self.reasoning_async, name=name, completion=completion)
+                for name in ("reasoning", "effort", "thinking")
+            ),
+        )
+
+    async def reasoning_async(
+        self,
+        context: CommandContext,
+        level: Annotated[
+            str | None,
+            Field(description="Supported reasoning effort or default. Omit to show the setting."),
+        ] = None,
+    ) -> None:
+        """Show or change the reasoning effort for subsequent requests.
+
+        Args:
+            context (CommandContext): Interaction and capability snapshot for this invocation.
+            level (str | None): An advertised effort, default, or None to show the current setting.
+
+        Raises:
+            CommandArgumentError: If the effort is unavailable or the active model changed.
+            ProblemException: If effort discovery fails.
+            asyncio.CancelledError: If capability discovery or the settings update is cancelled.
+        """
+        if level is None:
+            configured = self._configuration.effective.app.reasoning_effort
+            context.interaction.info(f"Reasoning: {configured or 'Provider default'}")
+            return
+        await self.apply_reasoning_async(context, level)
+
+    async def apply_reasoning_async(
+        self,
+        context: CommandContext,
+        level: str,
+        *,
+        model_name: str | None = None,
+        select: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Validate and apply a reasoning setting, optionally selecting its model first.
+
+        Args:
+            context (CommandContext): Command invocation and output.
+            level (str): An advertised effort or the provider default option.
+            model_name (str | None): Target model, or None to use the current selection.
+            select (Callable[[], Awaitable[None]] | None): Commit the target model selection
+                after effort validation and before publishing the effort override.
+
+        Raises:
+            CommandArgumentError: If the effort is unavailable or the active model changed.
+            ProblemException: If effort discovery fails.
+            BackendError: If model selection fails while synchronizing metadata.
+            OSError: If model selection fails while persisting its preference.
+            asyncio.CancelledError: If discovery is cancelled or after an admitted change settles.
+        """
+        selection = self._model_selection
+        if selection is None:
+            raise CommandArgumentError("Reasoning selection is unavailable.")
+        model = None
+        backend = selection.backend
+        if level != DEFAULT_REASONING_OPTION:
+            try:
+                model = await selection.reasoning_model_async(model_name)
+            except (BackendError, ModelSelectionError) as error:
+                backend_error = isinstance(error, BackendError)
+                raise ProblemException(
+                    Problem.from_exception(
+                        error,
+                        code="reasoning.discovery_failed",
+                        title="Could not discover reasoning options",
+                        detail=(
+                            "The backend could not provide model metadata. "
+                            "Retry discovery or use Provider default."
+                            if backend_error
+                            else str(error)
+                        ),
+                        retryable=backend_error and error.recoverable,
+                        operation="discover_reasoning",
+                    ),
+                ) from error
+        model_id, efforts = (
+            (model.id, model.reasoning_efforts) if model is not None else (None, None)
+        )
+        choices = {choice.value: choice.display for choice in reasoning_choices(efforts)}
+        if level not in choices:
+            raise CommandArgumentError(
+                "Choose an effort advertised for this model or use default.",
+            )
+
+        async def commit_async() -> None:
+            """Set the model and effort without leaving a cancelled command half-applied."""
+            if select is not None:
+                if selection.backend is not backend:
+                    raise CommandArgumentError(
+                        "The backend changed. Choose the model and effort again.",
+                    )
+                await select()
+            if level != DEFAULT_REASONING_OPTION:
+                try:
+                    same_model = selection.backend is backend and selection.effective == model_id
+                except ModelSelectionError:
+                    same_model = False
+                if not same_model:
+                    raise CommandArgumentError(
+                        "The active model changed. Choose its reasoning effort again.",
+                    )
+            await self._set_session_async(
+                context,
+                _REASONING_SETTING,
+                None if level == DEFAULT_REASONING_OPTION else level,
+            )
+
+        async with self._mutation_async():
+            await self._apply_effect_settled_async(commit_async)
+        context.interaction.info(f"Reasoning: {choices[level]}")
 
     def get_completion_providers(
         self,
@@ -838,10 +979,7 @@ class ConfigurationCommands:
                         lambda: self._activate_yolo_async(context, scope, was_active, rollback),
                     )
             elif scope == "session":
-                settings = self._configuration.set_session(path, value)
-                status = await self._apply_effect_settled_async(
-                    lambda: self._apply_setting_async(context, path, settings),
-                )
+                status = await self._set_session_async(context, path, value)
             else:
                 _, status = await self._run_blocking_with_effect_async(
                     context,
@@ -863,6 +1001,18 @@ class ConfigurationCommands:
                     "An active run may retain authority already admitted to running jobs; "
                     "stop the run to withdraw that authority immediately.",
                 )
+
+    async def _set_session_async(
+        self,
+        context: CommandContext,
+        path: str,
+        value: str | None,
+    ) -> str:
+        """Publish an in-memory override and settle its live effect under the mutation lock."""
+        settings = self._configuration.set_session(path, value)
+        return await self._apply_effect_settled_async(
+            lambda: self._apply_setting_async(context, path, settings),
+        )
 
     async def _activate_yolo_async(
         self,

@@ -294,6 +294,7 @@ def test_loop_exposes_its_configured_state(tmp_path):
     assert loop.session.model == "requested-model"
     assert loop.session.messages == []
     assert loop.model == "requested-model"
+    assert loop.model_selection.effective == "requested-model"
 
 
 def test_sync_loop_run_rejects_an_active_event_loop(tmp_path):
@@ -793,7 +794,7 @@ def test_loop_rejects_an_invalid_compaction_reserve(tmp_path):
 
 
 def test_model_command_selects_models_and_reports_backend_catalog_failures(tmp_path, monkeypatch):
-    """Model commands reuse a fresh catalog and report failures once its cache expires."""
+    """Model selection uses the catalog while status shows live settings even offline."""
     interaction = MagicMock(spec=Interaction)
     backend = model_backend(default_model="default-model", prepare_context=Mock(side_effect=list))
     backend.get_context_window.return_value = 8192
@@ -822,6 +823,17 @@ def test_model_command_selects_models_and_reports_backend_catalog_failures(tmp_p
     interaction.prompt.side_effect = ["/model unavailable", False]
     loop.run()
     interaction.warning.assert_called_with("The backend is not reachable.")
+
+    loop.apply_runtime_settings(
+        "app.reasoning_effort",
+        ApplicationSettings.model_validate({"app": {"reasoning_effort": "deep-v2"}}),
+    )
+    catalog_requests = backend.get_models_async.await_count
+    interaction.prompt.side_effect = ["/model", False]
+    loop.run()
+
+    interaction.info.assert_any_call("Model: selected-model · Reasoning: deep-v2")
+    assert backend.get_models_async.await_count == catalog_requests
 
 
 @pytest.mark.parametrize("main_app", [False, True])

@@ -304,7 +304,8 @@ def test_sessions_export_completes_persisted_ids_after_the_export_action():
     }
 
 
-def test_session_command_and_sessions_show_display_current_operational_state():
+@pytest.mark.parametrize("report_effort", [False, True])
+def test_session_command_and_sessions_show_display_current_operational_state(report_effort):
     """Current-session commands display live state without persisting or restoring history."""
     interaction = Mock(spec=ConsoleInteraction)
     active = Session(
@@ -321,11 +322,15 @@ def test_session_command_and_sessions_show_display_current_operational_state():
     active.add_message(Message(role="user", content="Continue the work."))
     sessions = SessionManager(session=active)
     manager = CommandManager(interaction=interaction)
-    manager.register_provider(SessionCommands(sessions, Mock()))
+    effort = Mock(return_value="deep-v2")
+    manager.register_provider(
+        SessionCommands(sessions, Mock(), reasoning_effort=effort if report_effort else None),
+    )
 
     manager.call("session")
     manager.call("sessions", "show")
     sessions.new_session()
+    effort.return_value = None
     manager.call("session")
 
     shown = interaction.table.call_args_list
@@ -338,6 +343,7 @@ def test_session_command_and_sessions_show_display_current_operational_state():
         "Name": "Active topic",
         "Model": "served-model",
         "Context": "1,234 / 8,192 tokens (15.1%)",
+        **({"Reasoning": "deep-v2"} if report_effort else {}),
         "Conversation items": 1,
         "Compactions": 0,
         "Recovery": "Recovery required: query_model",
@@ -352,6 +358,7 @@ def test_session_command_and_sessions_show_display_current_operational_state():
         "Name": "Untitled",
         "Model": "Backend default",
         "Context": "0 tokens (capacity unknown)",
+        **({"Reasoning": "default"} if report_effort else {}),
         "Conversation items": 0,
         "Compactions": 0,
         "Recovery": "Ready",
