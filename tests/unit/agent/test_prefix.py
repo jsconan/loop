@@ -815,6 +815,132 @@ def test_first_request_after_switch_uses_target_compaction_capacity(tmp_path, as
     assert 0 < generation.call_args.kwargs["hyperparameters"].output_token_ceiling < 13000
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    ["smaller_model", "reopened", "smaller_window", "manual"],
+)
+def test_downsizing_rebuilds_an_unfit_checkpoint_without_new_history(
+    tmp_path,
+    asynchronous,
+    change,
+):
+    """Keep the old checkpoint until execution and rebuild only when whole rounds fit."""
+    backend = _backend(layout="leading")
+    backend.get_context_window.side_effect = lambda model: 8192 if model == "small" else 14_000
+    backend.get_context_window_async.side_effect = backend.get_context_window.side_effect
+    history = [Message(role="user", content="Previous request " * 250)]
+    for label in ("first", "second", "third"):
+        history.extend(
+            [
+                ToolCall(name="read_report", call_id=label, arguments="{}"),
+                ToolResult(call_id=label, output=f"Fact from the {label} report. " + "x" * 13_500),
+            ],
+        )
+    history.extend(
+        [
+            Message(role="assistant", content="Finished checking reports."),
+            Message(role="user", content="Which reports were checked?"),
+        ],
+    )
+    manager = SessionManager(session=Session(messages=history))
+    loop = Loop.create_default(
+        backend,
+        session_manager=manager,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    runner = loop.agent_runner
+    manager.begin_run()
+    original = _portable("Large checkpoint " + "x" * 25_000)
+    backend.compact.return_value = original
+    assert runner.compaction.compact()
+    previous = loop.session.checkpoint()
+    previous_window = loop.session.window
+    assert previous.context == original.items
+    assert previous.boundary == len(history)
+
+    summary = backend.compact_async if asynchronous else backend.compact
+    backend.compact.reset_mock()
+    backend.compact_async.reset_mock()
+    rolling = _portable("Reports checked so far")
+
+    summary.return_value = rolling
+
+    def assert_idle():
+        """Ensure metadata changes alone leave the saved checkpoint and model requests idle."""
+        backend.compact.assert_not_called()
+        backend.compact_async.assert_not_called()
+        backend.get_response.assert_not_called()
+        backend.get_response_async.assert_not_called()
+        assert loop.session.window == previous_window
+        assert loop.session.compactions == [previous]
+        assert manager.store.load(loop.session.id).checkpoint() == previous
+
+    if change == "reopened":
+        backend.get_context_window.side_effect = lambda model: 8192
+        backend.get_context_window_async.side_effect = backend.get_context_window.side_effect
+        manager = SessionManager(session=loop.session.id, session_store=manager.store)
+        loop = Loop.create_default(
+            backend,
+            session_manager=manager,
+            working_directory=tmp_path,
+            tool_registry=ToolRegistry([]),
+            context_settings=ContextSettings(mode="off"),
+        )
+        runner = loop.agent_runner
+        assert manager.context_window == 8192
+        assert_idle()
+
+    async def downsize_and_query():
+        """Apply the smaller capacity, optionally compact explicitly, and request a reply."""
+        if change == "smaller_model":
+            await loop.model_selection.select_async("small")
+        elif change != "reopened":
+            manager.context_window = 8192
+        assert_idle()
+        if change == "manual":
+            assert await runner.compaction.compact_async()
+        await runner.query_async()
+
+    def query():
+        """Exercise the normal model dispatch with the selected capacity."""
+        if asynchronous:
+            asyncio.run(downsize_and_query())
+            return
+        if change == "smaller_model":
+            loop.select_model("small")
+        elif change != "reopened":
+            manager.context_window = 8192
+        assert_idle()
+        if change == "manual":
+            assert runner.compaction.compact()
+        runner.query()
+
+    generation = backend.get_response_async if asynchronous else backend.get_response
+    query()
+    batches = summary.call_args_list
+    assert len(batches) == 3
+    assert [call.kwargs["checkpoint_items"] for call in batches] == [0, 1, 1]
+    assert all(call.kwargs["capacity"] == 8192 and not call.kwargs["native"] for call in batches)
+    source = [item for call in batches for item in call.args[0][call.kwargs["checkpoint_items"] :]]
+    assert source[0] == history[0]
+    assert source[-1] == history[-2]
+    calls = [item.call_id for item in source if isinstance(item, ToolCall)]
+    results = [item.call_id for item in source if isinstance(item, ToolResult)]
+    assert calls == results and len(calls) == 3
+    assert [item.output for item in source if isinstance(item, ToolResult)] == [
+        item.output for item in history if isinstance(item, ToolResult)
+    ]
+    generation.assert_called_once()
+    assert generation.call_args.kwargs["input"][-2:] == [*rolling.items, history[-1]]
+    assert 0 < generation.call_args.kwargs["hyperparameters"].output_token_ceiling < 8192
+    assert loop.session.compactions == [previous, loop.session.checkpoint()]
+    assert loop.session.checkpoint().context == rolling.items
+    assert loop.session.messages == history
+
+
 def test_compaction_charges_only_new_input_when_usage_is_known(tmp_path):
     """A small follow-up does not re-estimate a prefix already measured by the model."""
     (tmp_path / "AGENTS.md").write_text("Keep these instructions.", encoding="utf-8")

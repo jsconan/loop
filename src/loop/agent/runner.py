@@ -1567,7 +1567,7 @@ class AgentRunner:
                 occupied,
                 request.window,
             )
-            if budget is None and (request.check_headroom or occupied is None or refitting):
+            if budget is None and self._should_retry_compaction(request, occupied, refitting):
                 if (
                     retried
                     or not (request.may_compact or refitting)
@@ -1685,7 +1685,7 @@ class AgentRunner:
                 occupied,
                 request.window,
             )
-            if budget is None and (request.check_headroom or occupied is None or refitting):
+            if budget is None and self._should_retry_compaction(request, occupied, refitting):
                 if (
                     retried
                     or not (request.may_compact or refitting)
@@ -1780,6 +1780,23 @@ class AgentRunner:
         """Hydrate and prepare model input without blocking the async runner."""
         hydrated = await self._session_manager.hydrate_context_async(request.input)
         return request.backend.prepare_context(hydrated)
+
+    def _should_retry_compaction(
+        self,
+        request: AgentRequest,
+        occupied: int | None,
+        refitting: bool,
+    ) -> bool:
+        """Allow an unfit replay to rebuild even without new history to compact."""
+        return (
+            request.check_headroom
+            or occupied is None
+            or refitting
+            or (
+                request.window.checkpoint_id is not None
+                and not self._compaction.can_compact(request.window)
+            )
+        )
 
     def _fit_output(self, request: AgentRequest, occupied: int | None) -> GenerationHyperparameters:
         """Recheck live capacity at dispatch and apply the remaining output limit."""

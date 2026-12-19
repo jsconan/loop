@@ -87,6 +87,7 @@ class _Attempt:
     capacity: int
     capacity_known: bool
     native_support: bool | None
+    rebuild_checkpoint: bool = False
 
     @property
     def has_prefix(self) -> bool:
@@ -670,10 +671,13 @@ class ContextCompaction:
         return True
 
     def _attempts(self, window: ModelWindow, *, retry: bool) -> Iterator[_Attempt] | None:
-        """Start a rebuild only after verifying that its captured history can advance."""
+        """Start a rebuild, allowing a retry when existing context exceeds the live budget."""
         session = self._session_manager.session
         current = session.window
-        if (current is None and not session.messages) or (
+        if current is None and not session.messages:
+            self._interaction.warning("There is no new session context to compact.")
+            return None
+        if (
             not retry
             and not self.can_compact()
             and current is not None
@@ -687,8 +691,11 @@ class ContextCompaction:
                 current.tools,
             )
         ):
-            self._interaction.warning("There is no new session context to compact.")
-            return None
+            capacity = self._context.compaction_capacity(window)
+            if capacity is None or session.tokens <= self._generation_input_budget(capacity):
+                self._interaction.warning("There is no new session context to compact.")
+                return None
+            retry = True
         attempts = self._plan(window, retry=retry)
         self._interaction.info("Compacting session context...")
         telemetry_activity("compaction.started", component="compaction", model=window.model)
@@ -773,6 +780,7 @@ class ContextCompaction:
 
         def project() -> Iterator[_Attempt]:
             """Replay each alternative against the same captured history frontier."""
+            attempt = None
             for retained in (*candidates, None):
                 check_retained = retained is None
                 if retained is None:
@@ -822,7 +830,7 @@ class ContextCompaction:
                             has_covered_history = len(remainder) < len(middle)
                             uncovered = remainder
                             replay_covers_source = retained.coverage.cut >= previous_coverage.cut
-                yield _Attempt(
+                attempt = _Attempt(
                     session_id=session.id,
                     previous_window=current.id if current is not None else None,
                     previous_checkpoint=previous.id if previous is not None else None,
@@ -865,6 +873,16 @@ class ContextCompaction:
                     capacity_known=limit is not None,
                     native_support=native_support,
                 )
+                yield attempt
+            if (
+                attempt is not None
+                and attempt.has_covered_history
+                and not attempt.uncovered
+                and attempt.previous_items
+                and not attempt.has_opaque_checkpoint
+            ):
+                # The smallest replay still needs its old summary regenerated from the transcript.
+                yield replace(attempt, check_retained=True, rebuild_checkpoint=True)
 
         return project()
 
@@ -891,6 +909,8 @@ class ContextCompaction:
 
     def _summarize(self, attempt: _Attempt, *, allow_replay: bool) -> CompactionResult | None:
         """Summarize the middle and retain an eligible prior compacted range."""
+        if attempt.rebuild_checkpoint:
+            return self._portable(attempt)
         if not attempt.uncovered:
             return CompactionResult(items=attempt.previous_items)
         measured = self._measured_summary_headroom(attempt)
@@ -939,6 +959,8 @@ class ContextCompaction:
         allow_replay: bool,
     ) -> CompactionResult | None:
         """Summarize the captured middle via async hydration and provider APIs."""
+        if attempt.rebuild_checkpoint:
+            return await self._portable_async(attempt)
         if not attempt.uncovered:
             return CompactionResult(items=attempt.previous_items)
         measured = self._measured_summary_headroom(attempt)
