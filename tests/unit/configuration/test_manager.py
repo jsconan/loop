@@ -11,7 +11,7 @@ from loop import constants
 from loop.configuration import ApplicationSettings, ConfigurationManager
 from loop.configuration import manager as configuration_module
 from loop.configuration.models import BackendSettings, ToolSettings
-from loop.models import CommandCapability
+from loop.models import CommandCapability, ModelPreference
 
 
 @pytest.mark.parametrize(
@@ -877,6 +877,27 @@ def test_maximum_command_wait_cap_is_configurable(tmp_path):
     )
 
     assert settings.tools.command_max_wait_seconds == constants.MAX_COMMAND_WAIT_SECONDS
+
+
+@pytest.mark.parametrize("model", ["environment", "different"])
+def test_model_preference_respects_an_environment_model(tmp_path, model):
+    """Changes to the environment model's effort stay paired and other models stay session-local."""
+    workspace_path = tmp_path / "workspace.toml"
+    manager = ConfigurationManager(tmp_path / "config.toml", workspace_path)
+    manager.load({})
+    manager.set_model_preference(ModelPreference(model="saved", reasoning_effort="low"))
+    original = workspace_path.read_bytes()
+    manager.load({"LOOP_MODEL": "environment"})
+
+    manager.set_model_preference(ModelPreference(model=model, reasoning_effort="high"))
+
+    assert manager.effective.app.model == "environment"
+    reloaded = manager.load({})
+    if model == "environment":
+        assert (reloaded.app.model, reloaded.app.reasoning_effort) == ("environment", "high")
+    else:
+        assert workspace_path.read_bytes() == original
+        assert (reloaded.app.model, reloaded.app.reasoning_effort) == ("saved", "low")
 
 
 def test_set_preserves_existing_comments(tmp_path):

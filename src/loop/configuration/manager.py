@@ -24,7 +24,7 @@ from tomlkit.exceptions import TOMLKitError
 from .. import constants
 from ..errors import Problem, log_problem, safe_error_detail
 from ..interaction import Interaction, prompt_recovery_async
-from ..models import CommandCapability
+from ..models import DEFAULT_REASONING_OPTION, CommandCapability, ModelPreference
 from ..utils import ensure_private_directory, open_selected_file
 from ..utils.path import has_extended_access_acl
 from .models import (
@@ -670,31 +670,49 @@ class ConfigurationManager:
             ValueError: If YOLO is assigned to workspace scope, given an ambiguous value, or
                 enabled from an untrusted destination.
         """
+        return self._set_values({dotted_path: value}, scope, before_save)
+
+    def set_model_preference(self, preference: ModelPreference) -> bool:
+        """Save the model and effort together as the workspace preference.
+
+        Args:
+            preference (ModelPreference): Selected model and its configured reasoning effort.
+
+        Returns:
+            bool: Whether the preference was saved. A different environment model takes precedence.
+
+        Raises:
+            OSError: If the workspace preference cannot be saved.
+            ValueError: If the configuration is invalid.
+        """
+        with self._state_lock:
+            environment_model = self._environment.get("LOOP_MODEL")
+            if environment_model and environment_model != preference.model:
+                return False
+            self._set_values(
+                {
+                    "app.model": preference.model,
+                    "app.reasoning_effort": preference.reasoning_effort or DEFAULT_REASONING_OPTION,
+                },
+                "workspace",
+                None,
+            )
+            return True
+
+    def _set_values(
+        self,
+        values: Mapping[str, Any],
+        scope: Literal["user", "workspace"],
+        before_save: Callable[[], None] | None,
+    ) -> ApplicationSettings:
+        """Validate and publish a single configuration document edit."""
         with self._state_lock, self._lock_for(scope):
-            if dotted_path in {"app.yolo", "app.allow_direct_host_execution"} and scope != "user":
-                raise ValueError(f"{dotted_path} can only be saved for the user or this session.")
-            if dotted_path in {"app.yolo", "app.allow_direct_host_execution"}:
-                value = self._normalize_trusted_boolean(value, dotted_path)
-                if value:
-                    self._require_trusted_execution_destination()
-            sections = self._split_path(dotted_path)
             document = self._document_for_write(scope)
             original = tomlkit.dumps(document)
             recovering = self._defaults_only
-            table = document.get(sections[0])
-            defaults = ApplicationSettings().model_dump(mode="python")
-            if sections[0] not in defaults or sections[1] not in defaults[sections[0]]:
-                raise ValueError(f"Unknown configuration field '{dotted_path}'.")
-            if value is None:
-                _configuration_adapter(*sections).validate_python(value)
-                if isinstance(table, Mapping) and sections[1] in table:
-                    del table[sections[1]]
-            else:
-                if not isinstance(table, Mapping):
-                    table = tomlkit.table()
-                    document[sections[0]] = table
-                table[sections[1]] = value
             try:
+                for dotted_path, value in values.items():
+                    self._set_document_value(document, scope, dotted_path, value)
                 self._validate_candidate()
                 if before_save is not None:
                     before_save()
@@ -710,6 +728,39 @@ class ConfigurationManager:
                     self._resolve()
                 raise
             return self._resolve()
+
+    def _set_document_value(
+        self,
+        document: tomlkit.TOMLDocument,
+        scope: Literal["user", "workspace"],
+        dotted_path: str,
+        value: Any,
+    ) -> None:
+        """Apply one edit while retaining path validation and trusted execution guards."""
+        if dotted_path in {"app.yolo", "app.allow_direct_host_execution"}:
+            if scope != "user":
+                raise ValueError(f"{dotted_path} can only be saved for the user or this session.")
+            value = self._normalize_trusted_boolean(value, dotted_path)
+            if value:
+                self._require_trusted_execution_destination()
+        section, name = self._split_path(dotted_path)
+        defaults = ApplicationSettings.model_fields
+        if section not in defaults or name not in getattr(
+            defaults[section].annotation,
+            "model_fields",
+            {},
+        ):
+            raise ValueError(f"Unknown configuration field '{dotted_path}'.")
+        table = document.get(section)
+        if value is None:
+            _configuration_adapter(section, name).validate_python(value)
+            if isinstance(table, Mapping) and name in table:
+                del table[name]
+        else:
+            if not isinstance(table, Mapping):
+                table = tomlkit.table()
+                document[section] = table
+            table[name] = value
 
     def set_session(self, dotted_path: str, value: Any) -> ApplicationSettings:
         """Set one in-memory override without changing the configuration file.

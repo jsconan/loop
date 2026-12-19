@@ -11,11 +11,10 @@ from ..backend import BackendError
 from ..commands import CommandArgumentError, CommandContext, CommandRegistration
 from ..completion import CommandCompletion, CompletionProviderRegistration, CompletionValue
 from ..errors import Problem, log_problem
-from ..models import ModelInfo, ReasoningEffort
+from ..models import DEFAULT_REASONING_OPTION, ModelInfo, ReasoningEffort
 from .selection import ModelSelection, ModelSelectionError
 
 _LOGGER = logging.getLogger(__name__)
-DEFAULT_REASONING_OPTION = "default"
 type ModelEffortSetter = Callable[
     [CommandContext, str, str, Callable[[], Awaitable[None]]],
     Awaitable[None],

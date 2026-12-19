@@ -23,6 +23,8 @@ type CompactionMode = Literal["append", "prepend"]
 type StructuredOutputMode = Literal["auto", "native", "prompt"]
 type StructuredOutputTransport = Literal["native", "prompt"]
 type InstructionLayout = Literal["leading", "inline", "suffix"]
+DEFAULT_REASONING_OPTION = "default"
+
 type ReasoningEffort = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")]
 type RepetitionDetection = Literal["off", "client", "server", "both", "auto"]
 type Hyperparameter = Literal["temperature", "reasoning"]

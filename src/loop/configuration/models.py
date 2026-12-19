@@ -18,6 +18,7 @@ from pydantic_core import PydanticCustomError
 
 from .. import constants
 from ..models import (
+    DEFAULT_REASONING_OPTION,
     CommandCapability,
     CompactionMode,
     ConversationInputMode,
@@ -105,6 +106,11 @@ class BackendSettings(BaseModel):
             )
 
 
+def _parse_reasoning_effort(value: object) -> object:
+    """Interpret the saved provider default without deleting a TOML override."""
+    return None if value == DEFAULT_REASONING_OPTION else value
+
+
 class AppSettings(BaseModel):
     """Configure application behavior."""
 
@@ -113,7 +119,10 @@ class AppSettings(BaseModel):
     agent_name: str = constants.DEFAULT_AGENT_NAME
     model: str | None = None
     temperature: float | None = Field(default=None, ge=0, le=2)
-    reasoning_effort: ReasoningEffort | None = None
+    reasoning_effort: Annotated[
+        ReasoningEffort | None,
+        BeforeValidator(_parse_reasoning_effort),
+    ] = None
     stream: bool = Field(
         default=True,
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
