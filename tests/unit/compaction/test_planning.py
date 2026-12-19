@@ -222,6 +222,23 @@ def test_summary_batches_offer_an_indivisible_round_despite_a_high_estimate():
     assert [batch.items for batch in batches] == [group, [tail]]
 
 
+def test_summary_batch_cannot_slice_without_portable_evidence():
+    """Keep a rejected history unit failed when the backend exposes no evidence for it."""
+    history = [Message(role="assistant", content="Saved history")]
+    batches = portable_batches(
+        history,
+        100,
+        summary_tokens=lambda: 0,
+        split_full=True,
+        slice_oversized=True,
+    )
+    batch = next(iter(batches))
+
+    assert batch.rejected
+    assert not batch.slice(iter(()), 100)
+    assert list(batches) == []
+
+
 @pytest.mark.parametrize(
     "protected_item",
     [

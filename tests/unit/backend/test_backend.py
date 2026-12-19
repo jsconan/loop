@@ -100,6 +100,17 @@ def test_default_context_preparation_preserves_canonical_items():
     assert prepared[0] is message
 
 
+def test_compaction_evidence_excludes_opaque_provider_state():
+    """Project only portable evidence before any excerpts are taken."""
+    backend = OpenAIBackend()
+    opaque = CompactionContextItem(data={"type": "compaction", "encrypted_content": "opaque"})
+    message = Message(role="user", content="saved text")
+
+    assert list(backend.compaction_evidence([opaque, message])) == [
+        {"type": "Message", "data": {"role": "user", "content": "saved text", "context": []}},
+    ]
+
+
 def test_default_token_count_scope_identifies_the_backend_route():
     """A backend without format overrides scopes counts to its transport route."""
     backend = OpenAIBackend(base_url="https://gateway.test/v1")

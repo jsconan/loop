@@ -14,6 +14,7 @@ from loop.backend import (
     BackendCompactionInputLimitError,
     CompactionHeadroom,
     GenerationHyperparameters,
+    OpenAIBackend,
     estimate_context,
 )
 from loop.compaction import ContextCompaction
@@ -828,10 +829,37 @@ def test_automatic_dispatch_keeps_an_indivisible_measured_overflow(tmp_path):
 
     backend.compaction_headroom.assert_called_once()
     backend.compact.assert_not_called()
+    backend.compaction_evidence.assert_not_called()
     assert not owner.session.compactions
     interaction.warning.assert_called_once_with(
         "A historical tool round or message exceeds the summary limit.",
     )
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_async_compaction_slices_an_unmeasured_request_after_a_summary_preview(tmp_path, cached):
+    """Use the same slicing policy for fresh and cached asynchronous previews."""
+    messages = [
+        Message(role="user", content="First request"),
+        ToolCall(name="read_report", call_id="archive", arguments="{}"),
+        ToolResult(call_id="archive", output="A large report"),
+        *_history(turns=5)[3:],
+    ]
+    feature, owner, backend, *_, context = _feature(tmp_path, session=Session(messages=messages))
+    owner.begin_run()
+    _summary_headroom(backend, -1)
+    backend.compaction_evidence = Mock(wraps=OpenAIBackend().compaction_evidence)
+    backend.compact_async.return_value = _result()
+    request = context.prepare(None)
+    if cached:
+        assert feature.needed(request=request)
+
+    assert asyncio.run(feature.compact_if_needed_async(request=request))
+    assert backend.compaction_headroom_async.await_count == (0 if cached else 1)
+    backend.compaction_evidence.assert_called_once()
+    assert backend.compact_async.await_count == 2
+    assert owner.session.checkpoint().context == _result().items
+    assert owner.session.messages == messages
 
 
 @pytest.mark.parametrize("change", ["renderer", "native"])

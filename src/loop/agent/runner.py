@@ -1571,7 +1571,7 @@ class AgentRunner:
                 if (
                     retried
                     or not (request.may_compact or refitting)
-                    or not self._compaction.compact(retry=True)
+                    or not self._compaction.compact(retry=True, slice_oversized=True)
                 ):
                     self._raise_missing_headroom(occupied)
                 retried = True
@@ -1689,7 +1689,7 @@ class AgentRunner:
                 if (
                     retried
                     or not (request.may_compact or refitting)
-                    or not await self._compaction.compact_async(retry=True)
+                    or not await self._compaction.compact_async(retry=True, slice_oversized=True)
                 ):
                     self._raise_missing_headroom(occupied)
                 retried = True

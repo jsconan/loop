@@ -3,6 +3,7 @@
 import asyncio
 import json
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
@@ -10,7 +11,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from loop import Message, OpenAIBackend, Reasoning, ResponseCompleted, Session, ToolRegistry, tool
-from loop.backend import BackendConnectionError, CompactionHeadroom, estimate_context
+from loop.backend import (
+    BackendCompactionInputLimitError,
+    BackendConnectionError,
+    CompactionHeadroom,
+    estimate_context,
+)
 from loop.configuration import ApplicationSettings, ContextSettings
 from loop.errors import ProblemException
 from loop.instructions import InstructionsManager
@@ -818,7 +824,7 @@ def test_first_request_after_switch_uses_target_compaction_capacity(tmp_path, as
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     "change",
-    ["smaller_model", "reopened", "smaller_window", "manual"],
+    ["smaller_model", "reopened", "smaller_window", "manual", "unfit_round"],
 )
 def test_downsizing_rebuilds_an_unfit_checkpoint_without_new_history(
     tmp_path,
@@ -864,9 +870,23 @@ def test_downsizing_rebuilds_an_unfit_checkpoint_without_new_history(
     summary = backend.compact_async if asynchronous else backend.compact
     backend.compact.reset_mock()
     backend.compact_async.reset_mock()
+    backend.compaction_evidence = OpenAIBackend().compaction_evidence
     rolling = _portable("Reports checked so far")
 
-    summary.return_value = rolling
+    def compact_batch(items, **kwargs):
+        """Reject the final round in the failure case after earlier batches succeeded."""
+        if change == "unfit_round" and any(
+            isinstance(item, ToolResult) and "third report" in item.output for item in items
+        ):
+            raise BackendCompactionInputLimitError("The final report exceeds the summary budget.")
+        if change == "unfit_round" and any(
+            isinstance(item, Message) and item.content.startswith("Historical item excerpt.")
+            for item in items
+        ):
+            raise BackendCompactionInputLimitError("The provider cannot fit an excerpt.")
+        return rolling
+
+    summary.side_effect = compact_batch
 
     def assert_idle():
         """Ensure metadata changes alone leave the saved checkpoint and model requests idle."""
@@ -919,6 +939,17 @@ def test_downsizing_rebuilds_an_unfit_checkpoint_without_new_history(
         runner.query()
 
     generation = backend.get_response_async if asynchronous else backend.get_response
+    if change == "unfit_round":
+        with pytest.raises(ProblemException) as error:
+            query()
+        assert error.value.problem.code == "agent.context_limit"
+        assert summary.call_count > 2
+        assert loop.session.compactions == [previous]
+        assert manager.store.load(loop.session.id).checkpoint() == previous
+        assert loop.session.messages == history
+        generation.assert_not_called()
+        return
+
     query()
     batches = summary.call_args_list
     assert len(batches) == 3
@@ -939,6 +970,247 @@ def test_downsizing_rebuilds_an_unfit_checkpoint_without_new_history(
     assert loop.session.compactions == [previous, loop.session.checkpoint()]
     assert loop.session.checkpoint().context == rolling.items
     assert loop.session.messages == history
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("source", ["message", "round"])
+def test_dispatch_summarizes_all_slices_of_oversized_historical_evidence(
+    tmp_path,
+    asynchronous,
+    source,
+):
+    """Use ordered, redacted excerpts in a rolling summary and preserve canonical history."""
+    secret = "registered-fixture-slice-secret"
+    payload = "α" * 12_000 + " beginning " + secret + " end " + "β" * 12_000
+    archived = (
+        [Message(role="assistant", content=payload)]
+        if source == "message"
+        else [
+            ToolCall(name="first", call_id="a", arguments="{}"),
+            ToolCall(name="second", call_id="b", arguments="{}"),
+            ToolResult(call_id="a", output=payload),
+            ToolResult(call_id="b", output="Second output"),
+        ]
+    )
+    pending = Message(role="user", content="Continue with the archived evidence.")
+    history = [Message(role="user", content="Previous request"), *archived, pending]
+    session = Session(messages=deepcopy(history))
+    backend = _backend(layout="leading")
+    backend.get_context_window.return_value = backend.get_context_window_async.return_value = 8192
+    backend.native_compaction_support = Mock(return_value=False)
+    backend.compaction_evidence = OpenAIBackend(api_key=secret).compaction_evidence
+    manager = SessionManager(session=session)
+    loop = Loop.create_default(
+        backend,
+        session_manager=manager,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    manager.begin_run()
+    fragments = []
+    rejected = []
+    rolling = []
+
+    def compact(items, *, checkpoint_items, hyperparameters, **kwargs):
+        """Reject whole history and subdivide any excerpt that still exceeds the wire limit."""
+        item = items[-1]
+        if not isinstance(item, Message) or not item.content.startswith("Historical item excerpt."):
+            raise BackendCompactionInputLimitError(
+                "The complete history exceeds the summary limit.",
+            )
+        fragment = json.loads(item.content.split("\n", 1)[1])
+        assert secret not in item.content
+        assert checkpoint_items == len(rolling)
+        assert items[:-1] == rolling
+        assert 0 < hyperparameters.output_token_ceiling < 8192
+        if len(fragment["json_fragment"]) > 3000:
+            rejected.append(fragment)
+            raise BackendCompactionInputLimitError("This excerpt exceeds the summary limit.")
+        fragments.append(fragment)
+        rolling[:] = _portable(f"Checkpoint after fragment {len(fragments)}").items
+        return CompactionResult(items=tuple(rolling))
+
+    summary = backend.compact_async if asynchronous else backend.compact
+    summary.side_effect = compact
+    runner = loop.agent_runner
+    if asynchronous:
+        asyncio.run(runner.query_async())
+    else:
+        runner.query()
+
+    assert rejected
+    grouped = {}
+    assert [fragment["position"] for fragment in fragments] == sorted(
+        fragment["position"] for fragment in fragments
+    )
+    for fragment in fragments:
+        grouped.setdefault(fragment["position"], []).append(fragment)
+    projected = []
+    for group in grouped.values():
+        offset = 0
+        text = []
+        for fragment in group:
+            assert fragment["start"] == offset
+            offset += len(fragment["json_fragment"])
+            assert fragment["end"] == offset
+            text.append(fragment["json_fragment"])
+        assert offset == group[-1]["length"]
+        projected.append(json.loads("".join(text)))
+    redacted = payload.replace(secret, "<redacted:secret>")
+    if source == "message":
+        assert len(projected) == 1 and projected[0]["content"] == redacted
+        assert all(fragment["role"] == "assistant" for fragment in fragments)
+    else:
+        first, second, first_result, second_result = projected
+        assert first["call_id"] == first_result["call_id"]
+        assert second["call_id"] == second_result["call_id"]
+        assert first_result["output"] == redacted and second_result["output"] == "Second output"
+        for fragment in fragments:
+            assert fragment["call_id"] == projected[fragment["position"]]["call_id"]
+            assert fragment["tool_name"] == ("first" if fragment["position"] % 2 == 0 else "second")
+
+    generation = backend.get_response_async if asynchronous else backend.get_response
+    generation.assert_called_once()
+    assert generation.call_args.kwargs["input"] == [history[0], *rolling, pending]
+    saved = manager.store.load(session.id)
+    assert saved.messages == history
+    assert len(saved.compactions) == 1
+    assert saved.checkpoint().context == tuple(rolling)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "smaller",
+        "underestimated",
+        "regrows",
+        "oversized_checkpoint",
+        "unchanged",
+        "empty",
+        "unavailable",
+        "opaque_checkpoint",
+        "opaque_reduction",
+    ],
+)
+def test_dispatch_recovers_when_rolling_checkpoint_crowds_out_a_slice(
+    tmp_path,
+    asynchronous,
+    outcome,
+):
+    """Shrink the prior checkpoint and resume every pending slice, or leave history intact."""
+    archived = Message(role="assistant", content="Historical evidence " * 1500)
+    pending = Message(role="user", content="Continue with the recorded evidence.")
+    history = [Message(role="user", content="Previous request"), archived, pending]
+    manager = SessionManager(session=Session(messages=deepcopy(history)))
+    backend = _backend(layout="leading")
+    backend.get_context_window.return_value = backend.get_context_window_async.return_value = 8192
+    backend.native_compaction_support = Mock(return_value=False)
+    backend.compaction_evidence = OpenAIBackend().compaction_evidence
+    loop = Loop.create_default(
+        backend,
+        session_manager=manager,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    manager.begin_run()
+    checkpoint_size = {"oversized_checkpoint": 30_000, "underestimated": 400}.get(outcome, 16_000)
+    opaque = CompactionResult(
+        items=(CompactionContextItem(data={"type": "compaction", "encrypted_content": "opaque"}),),
+    )
+    large = (
+        opaque
+        if outcome == "opaque_checkpoint"
+        else _portable("Earlier evidence " + "x" * checkpoint_size)
+    )
+    small = _portable("Earlier evidence, compressed")
+    final = _portable("Earlier and newer evidence")
+    accepted = []
+    refused = []
+    checkpoint_slices = []
+    reduction_attempts = []
+    crowded_after = {1, 3} if outcome == "regrows" else {1}
+
+    def compact(items, *, checkpoint_items, hyperparameters, **kwargs):
+        """Enforce a limit on the combined prompt and on oversized checkpoints alone."""
+        if tuple(items) == large.items:
+            reduction_attempts.append(hyperparameters.output_token_ceiling)
+            assert checkpoint_items == 0
+            if outcome == "oversized_checkpoint":
+                raise BackendCompactionInputLimitError("The checkpoint itself exceeds the limit.")
+            if outcome == "unavailable":
+                return None
+            if outcome == "empty":
+                return CompactionResult(items=())
+            if outcome == "opaque_reduction":
+                return opaque
+            return large if outcome == "unchanged" else small
+
+        item = items[-1]
+        if not isinstance(item, Message) or not item.content.startswith("Historical item excerpt."):
+            raise BackendCompactionInputLimitError("The complete history exceeds the limit.")
+        fragment = json.loads(item.content.split("\n", 1)[1])
+        previous = tuple(items[:checkpoint_items])
+        if fragment["role"] == "user":
+            assert outcome == "oversized_checkpoint"
+            assert previous == (small.items if checkpoint_slices else ())
+            checkpoint_slices.append(fragment)
+            return small
+        if previous == large.items:
+            refused.append(fragment)
+            raise BackendCompactionInputLimitError("The checkpoint leaves no room for the slice.")
+        if not accepted:
+            assert not previous
+        else:
+            assert previous == (small.items if len(accepted) in crowded_after else final.items)
+        accepted.append(fragment)
+        return large if len(accepted) in crowded_after else final
+
+    summary = backend.compact_async if asynchronous else backend.compact
+    summary.side_effect = compact
+    runner = loop.agent_runner
+    generation = backend.get_response_async if asynchronous else backend.get_response
+
+    def query():
+        """Execute the request through the selected runner transport."""
+        return asyncio.run(runner.query_async()) if asynchronous else runner.query()
+
+    if outcome in ("unchanged", "empty", "unavailable", "opaque_checkpoint", "opaque_reduction"):
+        with pytest.raises(ProblemException) as error:
+            query()
+        assert error.value.problem.code == "agent.context_limit"
+        assert len(accepted) == 1
+        assert not manager.store.load(loop.session.id).compactions
+        generation.assert_not_called()
+    else:
+        query()
+        if outcome == "regrows":
+            assert [accepted[index] for index in sorted(crowded_after)] == refused
+        else:
+            assert accepted[1] == refused[-1]
+        assert [fragment["start"] for fragment in accepted] == [
+            0,
+            *[fragment["end"] for fragment in accepted[:-1]],
+        ]
+        assert (
+            json.loads("".join(fragment["json_fragment"] for fragment in accepted))["content"]
+            == archived.content
+        )
+        assert manager.store.load(loop.session.id).checkpoint().context == final.items
+        generation.assert_called_once()
+        assert generation.call_args.kwargs["input"] == [history[0], *final.items, pending]
+    if outcome == "opaque_checkpoint":
+        assert not reduction_attempts
+    else:
+        assert len(reduction_attempts) == len(crowded_after)
+        assert all(0 < limit < 4096 for limit in reduction_attempts)
+    if outcome == "oversized_checkpoint":
+        assert len(checkpoint_slices) > 1
+        contents = "".join(fragment["json_fragment"] for fragment in checkpoint_slices)
+        assert json.loads(contents)["content"] == large.items[0].content
+    assert manager.store.load(loop.session.id).messages == history
 
 
 def test_compaction_charges_only_new_input_when_usage_is_known(tmp_path):

@@ -1,9 +1,11 @@
 """Select canonical opening, middle, and recent context before compaction."""
 
+import json
 from collections import Counter
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field, replace
 from functools import cache
+from itertools import chain
 from typing import Self
 
 from ..backend import estimate_context
@@ -179,43 +181,152 @@ class RetainedContext:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _EvidenceSlice:
+    """Point to a range of already projected data in one historical item."""
+
+    identity: dict
+    text: str
+    start: int
+    end: int
+
+    def message(self) -> Message:
+        """Label an excerpt as historical evidence without creating a tool call or result."""
+        evidence = json.dumps(
+            {
+                **self.identity,
+                "start": self.start,
+                "end": self.end,
+                "length": len(self.text),
+                "json_fragment": self.text[self.start : self.end],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return Message(
+            role="assistant",
+            content=(
+                "Historical item excerpt. Use the call ID to match tool evidence across excerpts. "
+                "Carry forward applicable facts from earlier excerpts.\n" + evidence
+            ),
+        )
+
+
 @dataclass(slots=True)
 class PortableBatch:
     """Hold history for a summary request that can be split if the prepared input is too large.
 
     Args:
-        items (list[ConversationItem]): Ordered, complete messages and tool rounds.
+        items (list[ConversationItem]): Ordered whole history or one quoted excerpt.
+        rejected (bool): Whether the whole request already failed its budget check.
     """
 
     items: list[ConversationItem]
-    _replacement: tuple[list[ConversationItem], list[ConversationItem]] | None = field(
+    rejected: bool = False
+    _slice: _EvidenceSlice | None = field(default=None, init=False)
+    _replacement: Iterable[Self] | None = field(
         default=None,
         init=False,
     )
 
-    def split(self) -> bool:
-        """Retry this batch at a complete boundary that balances estimated input size.
+    @property
+    def is_slice(self) -> bool:
+        """Check whether this batch contains an excerpt of historical evidence.
 
         Returns:
-            bool: Whether the batch can be divided without splitting a tool round.
+            bool: Whether to budget this request as a rolling slice summary.
         """
+        return self._slice is not None
+
+    def split(self) -> bool:
+        """Divide whole history at a complete boundary or halve a projected excerpt.
+
+        Returns:
+            bool: Whether the batch has a smaller representation to retry.
+        """
+        if (excerpt := self._slice) is not None:
+            middle = (excerpt.start + excerpt.end) // 2
+            if middle == excerpt.start:
+                return False
+            self._replacement = (
+                self._from_slice(replace(excerpt, end=middle)),
+                self._from_slice(replace(excerpt, start=middle)),
+            )
+            return True
         size = len(self.items)
         cuts = sorted(_complete_boundaries(self.items) - {0, size})
         cut = _balanced_boundary(self.items, [*cuts, size])
         if cut is None:
             return False
-        self._replacement = self.items[:cut], self.items[cut:]
+        self._replacement = type(self)(self.items[:cut]), type(self)(self.items[cut:])
+        return True
+
+    def retry(self) -> None:
+        """Submit the same batch again after its rolling checkpoint changes."""
+        self._replacement = (self,)
+
+    def slice(self, evidence: Iterable[dict], budget: int) -> bool:
+        """Replace an oversized history batch with chronological excerpts of projected data.
+
+        Args:
+            evidence (Iterable[dict]): Policy-prepared items in the original order.
+            budget (int): Estimated transcript budget after prompt and output overhead.
+
+        Returns:
+            bool: Whether there is projected evidence to summarize in slices.
+        """
+        # Start conservatively at one character per estimated token to leave room for JSON
+        # escaping and the rolling summary. The rendered request is sized before inference.
+        characters = max(1, budget)
+
+        def excerpts() -> Iterator[Self]:
+            """Keep tool identities available on every slice of matching evidence."""
+            tools = {}
+            for position, item in enumerate(evidence):
+                data = item["data"]
+                identity = {"type": item["type"], "position": position}
+                if "role" in data:
+                    identity["role"] = data["role"]
+                if "call_id" in data:
+                    call_id = data["call_id"]
+                    identity["call_id"] = call_id
+                    if "name" in data:
+                        tools[call_id] = data["name"]
+                    identity["tool_name"] = tools.get(call_id)
+                text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                for start in range(0, len(text), characters):
+                    yield self._from_slice(
+                        _EvidenceSlice(identity, text, start, min(start + characters, len(text))),
+                    )
+
+        remaining = excerpts()
+        first = next(remaining, None)
+        if first is None:
+            return False
+        self._replacement = chain((first,), remaining)
         return True
 
     @classmethod
-    def _attempts(cls, items: list[ConversationItem]) -> Iterable[Self]:
+    def _from_slice(cls, excerpt: _EvidenceSlice) -> Self:
+        """Render policy-projected evidence as a transient summary input."""
+        batch = cls([excerpt.message()])
+        batch._slice = excerpt
+        return batch
+
+    @classmethod
+    def _attempts(cls, items: list[ConversationItem], *, rejected: bool = False) -> Iterable[Self]:
         """Yield the batch and process its requested splits in history order."""
-        pending = [items]
+        pending = [iter((cls(items, rejected=rejected),))]
         while pending:
-            batch = cls(pending.pop())
+            batch = next(pending[-1], None)
+            if batch is None:
+                pending.pop()
+                continue
             yield batch
+            # The consumer can queue a retry or split while this iterator is suspended.
             if batch._replacement is not None:
-                pending.extend(reversed(batch._replacement))
+                pending.append(iter(batch._replacement))
+                batch._replacement = None
 
 
 def portable_batches(
@@ -224,6 +335,7 @@ def portable_batches(
     *,
     summary_tokens: Callable[[], int],
     split_full: bool = False,
+    slice_oversized: bool = False,
 ) -> Iterable[PortableBatch]:
     """Batch semantic history without dividing a completed tool round.
 
@@ -233,6 +345,7 @@ def portable_batches(
         summary_tokens (Callable[[], int]): Estimated cost of the rolling summary before each
             batch, after the caller has processed the previous batch.
         split_full (bool): Separate a request already known to exceed the provider's limit.
+        slice_oversized (bool): Expose a rejected indivisible batch for slicing before inference.
 
     Yields:
         PortableBatch: A candidate batch or requested split for backend validation.
@@ -247,7 +360,12 @@ def portable_batches(
     ends = sorted(boundaries - {0})
     split_at = _balanced_boundary(messages, ends) if split_full else None
     if split_full and split_at is None:
-        raise CompactionLimitError("A historical tool round or message exceeds the summary limit.")
+        if not slice_oversized:
+            raise CompactionLimitError(
+                "A historical tool round or message exceeds the summary limit.",
+            )
+        yield from PortableBatch._attempts(messages, rejected=True)
+        return
     batch = []
     cost = 0
     available = budget - summary_tokens()

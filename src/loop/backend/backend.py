@@ -1483,9 +1483,9 @@ class Backend(ABC):
         if checkpoint_items:
             transcript["previous_checkpoint"] = []
         for index, item in enumerate(items):
-            if (projected := self._project_compaction_item(item)) is not None:
+            if (projected := self._compaction_evidence_item(item)) is not None:
                 section = "previous_checkpoint" if index < checkpoint_items else "items"
-                transcript[section].append({"type": type(item).__name__, "data": projected})
+                transcript[section].append(projected)
         evidence: dict[str, object] = dict(transcript)
         if retained_request is not None:
             evidence["retained_request"] = retained_request
@@ -1512,6 +1512,24 @@ class Backend(ABC):
                 f"{_CHECKPOINT_FORMAT}{update}"
             ),
         )
+
+    def compaction_evidence(self, items: Iterable[ModelContextItem]) -> Iterator[dict]:
+        """Project complete historical items before any excerpts are taken.
+
+        Args:
+            items (Iterable[ModelContextItem]): Hydrated history eligible for portable compaction.
+
+        Yields:
+            dict: Historical item type and data prepared by the backend's disclosure policy.
+        """
+        for item in items:
+            if (evidence := self._compaction_evidence_item(item)) is not None:
+                yield evidence
+
+    def _compaction_evidence_item(self, item: ModelContextItem) -> dict | None:
+        """Label the policy-prepared representation shared by whole items and excerpts."""
+        data = self._project_compaction_item(item)
+        return {"type": type(item).__name__, "data": data} if data is not None else None
 
     def _project_compaction_item(self, item: ModelContextItem) -> dict | None:
         """Prepare one historical item for the standalone summary's transcript."""

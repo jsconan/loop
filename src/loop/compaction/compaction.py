@@ -88,6 +88,7 @@ class _Attempt:
     capacity_known: bool
     native_support: bool | None
     rebuild_checkpoint: bool = False
+    slice_oversized: bool = False
 
     @property
     def has_prefix(self) -> bool:
@@ -119,6 +120,7 @@ class _PortablePlan:
     history: list[ConversationItem]
     checkpoint: tuple[CompactionItem, ...] = ()
     split_full: bool = False
+    output_limit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -418,7 +420,9 @@ class ContextCompaction:
             ModelWindowConflictError: If a preview without a generation request loses its target.
             ValueError: If a required rebuild cannot hydrate a source attachment.
         """
-        return self.needed(occupied, request=request) and self.compact()
+        return self.needed(occupied, request=request) and self.compact(
+            slice_oversized=self._slice_needed(occupied, request),
+        )
 
     async def compact_if_needed_async(
         self,
@@ -441,13 +445,25 @@ class ContextCompaction:
             ValueError: If a required rebuild cannot hydrate a source attachment.
             asyncio.CancelledError: If preview or compaction is cancelled.
         """
+        return await self._needed_async(occupied, request) and await self.compact_async(
+            slice_oversized=self._slice_needed(occupied, request),
+        )
+
+    def _slice_needed(self, occupied: int | None, request: AgentRequest | None) -> bool:
+        """Permit slicing when a pending request cannot be sized or fitted."""
+        return (
+            request is not None and self.generation_output_budget(occupied, request.window) is None
+        )
+
+    async def _needed_async(self, occupied: int | None, request: AgentRequest | None) -> bool:
+        """Check asynchronous generation budgets and summary headroom before rebuilding."""
         decision = self._automatic_candidate(occupied, request)
         if not isinstance(decision, _Attempt):
-            return decision and await self.compact_async()
+            return decision
         source = decision.summary_source
         cached = self._measured_summary_headroom(decision, source)
         if cached is not None:
-            return cached <= 0 and await self.compact_async()
+            return cached <= 0
         try:
             history = await self._session_manager.hydrate_context_async(list(source))
         except ValueError:
@@ -468,7 +484,7 @@ class ContextCompaction:
             )
         validate()
         self._remember_summary_measurement(decision, source, headroom)
-        return headroom.tokens <= 0 and await self.compact_async()
+        return headroom.tokens <= 0
 
     def generation_output_budget(self, occupied: int | None, window: ModelWindow) -> int | None:
         """Leave the required generation reserve and bound output by the remaining capacity.
@@ -489,11 +505,12 @@ class ContextCompaction:
         """Keep the backend's output allowance available for generation."""
         return capacity - self._context.backend.generation_reserve(capacity)
 
-    def compact(self, *, retry: bool = False) -> bool:
+    def compact(self, *, retry: bool = False, slice_oversized: bool = False) -> bool:
         """Capture, build, and atomically commit a fresh model context.
 
         Args:
             retry (bool): Rebuild an existing checkpoint whose replay cannot be sized or fitted.
+            slice_oversized (bool): Permit evidence slicing to fit a pending generation request.
 
         Returns:
             bool: Whether an eligible rebuilt context was committed.
@@ -505,13 +522,13 @@ class ContextCompaction:
             OSError: If working storage cannot be inspected or locked.
         """
         with self._session_manager.execution():
-            return self._compact(retry=retry)
+            return self._compact(retry=retry, slice_oversized=slice_oversized)
 
-    def _compact(self, *, retry: bool) -> bool:
+    def _compact(self, *, retry: bool, slice_oversized: bool) -> bool:
         """Build a checkpoint under the current session's execution lease."""
         window = self._context.capture()
         try:
-            attempts = self._attempts(window, retry=retry)
+            attempts = self._attempts(window, retry=retry, slice_oversized=slice_oversized)
             if attempts is None:
                 return False
             allow_replay = True
@@ -578,11 +595,12 @@ class ContextCompaction:
         self._report_completion(checkpoint)
         return True
 
-    async def compact_async(self, *, retry: bool = False) -> bool:
+    async def compact_async(self, *, retry: bool = False, slice_oversized: bool = False) -> bool:
         """Capture and commit a rebuilt context using asynchronous provider operations.
 
         Args:
             retry (bool): Rebuild an existing checkpoint whose replay cannot be sized or fitted.
+            slice_oversized (bool): Permit evidence slicing to fit a pending generation request.
 
         Returns:
             bool: Whether an eligible rebuilt context was committed.
@@ -595,13 +613,13 @@ class ContextCompaction:
             asyncio.CancelledError: Rebuild or checkpoint persistence was cancelled.
         """
         with self._session_manager.execution():
-            return await self._compact_async(retry=retry)
+            return await self._compact_async(retry=retry, slice_oversized=slice_oversized)
 
-    async def _compact_async(self, *, retry: bool) -> bool:
+    async def _compact_async(self, *, retry: bool, slice_oversized: bool) -> bool:
         """Build a checkpoint asynchronously under the session's execution lease."""
         window = await self._context.capture_async()
         try:
-            attempts = self._attempts(window, retry=retry)
+            attempts = self._attempts(window, retry=retry, slice_oversized=slice_oversized)
             if attempts is None:
                 return False
             allow_replay = True
@@ -670,7 +688,13 @@ class ContextCompaction:
         self._report_completion(checkpoint)
         return True
 
-    def _attempts(self, window: ModelWindow, *, retry: bool) -> Iterator[_Attempt] | None:
+    def _attempts(
+        self,
+        window: ModelWindow,
+        *,
+        retry: bool,
+        slice_oversized: bool,
+    ) -> Iterator[_Attempt] | None:
         """Start a rebuild, allowing a retry when existing context exceeds the live budget."""
         session = self._session_manager.session
         current = session.window
@@ -696,7 +720,7 @@ class ContextCompaction:
                 self._interaction.warning("There is no new session context to compact.")
                 return None
             retry = True
-        attempts = self._plan(window, retry=retry)
+        attempts = self._plan(window, retry=retry, slice_oversized=slice_oversized)
         self._interaction.info("Compacting session context...")
         telemetry_activity("compaction.started", component="compaction", model=window.model)
         return attempts
@@ -707,6 +731,7 @@ class ContextCompaction:
         *,
         retry: bool,
         request: AgentRequest | None = None,
+        slice_oversized: bool = False,
     ) -> Iterator[_Attempt]:
         """Apply the same retention rules to previews and rebuilds at the captured frontier."""
         session = self._session_manager.session
@@ -872,6 +897,7 @@ class ContextCompaction:
                     capacity=capacity,
                     capacity_known=limit is not None,
                     native_support=native_support,
+                    slice_oversized=slice_oversized,
                 )
                 yield attempt
             if (
@@ -1138,27 +1164,95 @@ class ContextCompaction:
         plan = plan or _PortablePlan(attempt.portable_history)
         result = CompactionResult(items=())
         summary = list(plan.checkpoint)
-        for batch in self._portable_batches(attempt, plan, summary):
+        budget = attempt.backend.portable_compaction_budget(attempt.capacity)
+        reduced = False
+        for batch in self._portable_batches(attempt, plan, summary, budget):
             model_input = self._session_manager.hydrate_context([*summary, *batch.items])
             try:
+                if batch.rejected:
+                    raise BackendCompactionInputLimitError(
+                        "A historical tool round or message exceeds the summary limit.",
+                    )
                 result = attempt.backend.compact(
                     model_input,
                     model=attempt.window.model,
                     capacity=attempt.capacity,
                     native=False,
-                    hyperparameters=attempt.hyperparameters,
+                    hyperparameters=self._portable_controls(attempt, plan, batch, budget),
                     validate_target=attempt.validate_target,
                     checkpoint_items=len(summary),
                     retained_request=attempt.retained_request,
                 )
-            except BackendCompactionInputLimitError:
-                if not batch.split():
-                    raise
+            except BackendCompactionInputLimitError as error:
+                reduction = self._portable_retry(
+                    attempt,
+                    batch,
+                    model_input,
+                    summary,
+                    budget,
+                    error,
+                    allow_reduction=plan.output_limit is None and not reduced,
+                )
+                if reduction is not None:
+                    reduced = True
+                    smaller = None
+                    with suppress(BackendCompactionInputLimitError):
+                        smaller = self._portable(attempt, reduction)
+                    if not self._retry_after_reduction(batch, summary, smaller):
+                        raise
                 continue
             if result is None:
                 return None
             summary[:] = result.items
+            reduced = False
         return result
+
+    @staticmethod
+    def _retry_after_reduction(
+        batch: PortableBatch,
+        summary: list[CompactionItem],
+        smaller: CompactionResult | None,
+    ) -> bool:
+        """Retry untouched evidence after a smaller, nonempty checkpoint is produced."""
+        if (
+            smaller is not None
+            and smaller.items
+            and all(isinstance(item, Message) for item in smaller.items)
+            and estimate_context(smaller.items) < estimate_context(summary)
+        ):
+            summary[:] = smaller.items
+            batch.retry()
+            return True
+        return batch.split()
+
+    def _portable_retry(
+        self,
+        attempt: _Attempt,
+        batch: PortableBatch,
+        model_input: list[ModelContextItem],
+        summary: list[CompactionItem],
+        budget: int,
+        error: BackendCompactionInputLimitError,
+        *,
+        allow_reduction: bool,
+    ) -> _PortablePlan | None:
+        """Split the pending evidence or plan one bounded reduction of its checkpoint."""
+        history = (
+            [item for item in summary if isinstance(item, Message)]
+            if allow_reduction and batch.is_slice
+            else []
+        )
+        # An opaque checkpoint must be rebuilt from canonical history, not summarized as text.
+        can_reduce = bool(history) and len(history) == len(summary)
+        # Shorten a large checkpoint before halving the slice. For smaller checkpoints,
+        # try reducing the checkpoint only after the remaining evidence cannot be split.
+        if not (can_reduce and estimate_context(summary) > self._slice_output_limit(budget)):
+            if self._split_batch(attempt, batch, model_input[len(summary) :], budget):
+                return None
+            if not can_reduce:
+                raise error
+        # Leave more room beside a reduced checkpoint than beside a regular rolling summary.
+        return _PortablePlan(history, output_limit=max(1, budget // 4))
 
     async def _portable_async(
         self,
@@ -1169,28 +1263,49 @@ class ContextCompaction:
         plan = plan or _PortablePlan(attempt.portable_history)
         result = CompactionResult(items=())
         summary = list(plan.checkpoint)
-        for batch in self._portable_batches(attempt, plan, summary):
+        budget = attempt.backend.portable_compaction_budget(attempt.capacity)
+        reduced = False
+        for batch in self._portable_batches(attempt, plan, summary, budget):
             model_input = await self._session_manager.hydrate_context_async(
                 [*summary, *batch.items],
             )
             try:
+                if batch.rejected:
+                    raise BackendCompactionInputLimitError(
+                        "A historical tool round or message exceeds the summary limit.",
+                    )
                 result = await attempt.backend.compact_async(
                     model_input,
                     model=attempt.window.model,
                     capacity=attempt.capacity,
                     native=False,
-                    hyperparameters=attempt.hyperparameters,
+                    hyperparameters=self._portable_controls(attempt, plan, batch, budget),
                     validate_target=attempt.validate_target,
                     checkpoint_items=len(summary),
                     retained_request=attempt.retained_request,
                 )
-            except BackendCompactionInputLimitError:
-                if not batch.split():
-                    raise
+            except BackendCompactionInputLimitError as error:
+                reduction = self._portable_retry(
+                    attempt,
+                    batch,
+                    model_input,
+                    summary,
+                    budget,
+                    error,
+                    allow_reduction=plan.output_limit is None and not reduced,
+                )
+                if reduction is not None:
+                    reduced = True
+                    smaller = None
+                    with suppress(BackendCompactionInputLimitError):
+                        smaller = await self._portable_async(attempt, reduction)
+                    if not self._retry_after_reduction(batch, summary, smaller):
+                        raise
                 continue
             if result is None:
                 return None
             summary[:] = result.items
+            reduced = False
         return result
 
     @staticmethod
@@ -1198,13 +1313,50 @@ class ContextCompaction:
         attempt: _Attempt,
         plan: _PortablePlan,
         summary: Sequence[CompactionItem],
+        budget: int,
     ) -> Iterable[PortableBatch]:
         """Fill portable inputs beside the rolling summary and skip a rejected full request."""
         return portable_batches(
             plan.history,
-            attempt.backend.portable_compaction_budget(attempt.capacity),
+            budget,
             summary_tokens=lambda: estimate_context(summary),
             split_full=plan.split_full,
+            slice_oversized=attempt.slice_oversized,
+        )
+
+    @staticmethod
+    def _portable_controls(
+        attempt: _Attempt,
+        plan: _PortablePlan,
+        batch: PortableBatch,
+        budget: int,
+    ) -> GenerationHyperparameters:
+        """Keep a slice summary small enough to leave room for subsequent evidence."""
+        if plan.output_limit is not None:
+            return attempt.hyperparameters.limit_output(plan.output_limit)
+        if batch.is_slice:
+            return attempt.hyperparameters.limit_output(
+                ContextCompaction._slice_output_limit(budget),
+            )
+        return attempt.hyperparameters
+
+    @staticmethod
+    def _slice_output_limit(budget: int) -> int:
+        """Use at most half the transcript budget for the summary, leaving room for the next slice."""
+        return max(1, budget // 2)
+
+    @staticmethod
+    def _split_batch(
+        attempt: _Attempt,
+        batch: PortableBatch,
+        history: list[ModelContextItem],
+        budget: int,
+    ) -> bool:
+        """Retry at a history boundary before slicing policy-projected evidence."""
+        return batch.split() or (
+            attempt.slice_oversized
+            and not batch.is_slice
+            and batch.slice(attempt.backend.compaction_evidence(history), budget)
         )
 
     def _estimate(self, attempt: _Attempt, result: CompactionResult) -> _FitEstimate | None:

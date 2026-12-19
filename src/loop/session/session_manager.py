@@ -917,7 +917,7 @@ class SessionManager:
             context (list[ModelContextItem]): Staged canonical and model-only items.
 
         Returns:
-            list[ModelContextItem]: Context with its immutable payloads materialized.
+            list[ModelContextItem]: Input items in the same order with immutable payloads materialized.
 
         Raises:
             ValueError: A referenced payload is missing or disagrees with its identity.
@@ -934,7 +934,7 @@ class SessionManager:
             context (list[ModelContextItem]): Staged canonical and model-only items.
 
         Returns:
-            list[ModelContextItem]: Detached context with verified payloads.
+            list[ModelContextItem]: Detached input items in the same order with verified payloads.
 
         Raises:
             ValueError: A referenced payload is missing or disagrees with its identity.
