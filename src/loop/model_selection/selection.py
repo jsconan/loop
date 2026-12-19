@@ -45,8 +45,7 @@ class ModelSelection:
     _selected: str | None
     _on_select: Callable[[str], None] | None
     _async_blocking_runner: Callable[..., Awaitable[Any]] | None
-    _available_models: list[ModelInfo] | None
-    _available_models_expires_at: float
+    _catalog: tuple[Backend, float, list[ModelInfo]] | None
     _resolved_assignment: tuple[Backend, ModelAssignment] | None
     preference: str | None
 
@@ -64,8 +63,7 @@ class ModelSelection:
         self._selected = selected
         self._on_select = on_select
         self._async_blocking_runner = async_blocking_runner
-        self._available_models = None
-        self._available_models_expires_at = 0.0
+        self._catalog = None
         self._resolved_assignment = None
         if self._selected is not None or backend.default_model is not None:
             self.synchronize_session()
@@ -96,8 +94,7 @@ class ModelSelection:
             backend (Backend): Fully configured replacement backend.
         """
         self._backend = backend
-        self._available_models = None
-        self._available_models_expires_at = 0.0
+        self._catalog = None
         self._resolved_assignment = None
 
     @property
@@ -202,13 +199,11 @@ class ModelSelection:
             BackendError: If the backend cannot list its models.
             asyncio.CancelledError: If the asynchronous catalog request is cancelled.
         """
-        if self._available_models is not None and monotonic() < self._available_models_expires_at:
-            return self._available_models
-        models = self._backend.get_models()
-        if models:
-            self._available_models = models
-            self._available_models_expires_at = monotonic() + constants.MODEL_CATALOG_CACHE_SECONDS
-        return models
+        backend = self._backend
+        return self._cached_catalog(backend) or self._remember_catalog(
+            backend,
+            backend.get_models(),
+        )
 
     async def available_async(self) -> list[ModelInfo]:
         """Return models using the backend's asynchronous catalog operation.
@@ -219,12 +214,23 @@ class ModelSelection:
         Raises:
             BackendError: If the backend cannot list its models.
         """
-        if self._available_models is not None and monotonic() < self._available_models_expires_at:
-            return self._available_models
-        models = await self._backend.get_models_async()
-        if models:
-            self._available_models = models
-            self._available_models_expires_at = monotonic() + constants.MODEL_CATALOG_CACHE_SECONDS
+        backend = self._backend
+        return self._cached_catalog(backend) or self._remember_catalog(
+            backend,
+            await backend.get_models_async(),
+        )
+
+    def _cached_catalog(self, backend: Backend) -> list[ModelInfo] | None:
+        """Read only catalog data belonging to the caller's backend snapshot."""
+        cached = self._catalog
+        if cached is not None and cached[0] is backend and monotonic() < cached[1]:
+            return cached[2]
+        return None
+
+    def _remember_catalog(self, backend: Backend, models: list[ModelInfo]) -> list[ModelInfo]:
+        """Publish a non-empty catalog under the backend that returned it."""
+        if models and self._backend is backend:
+            self._catalog = backend, monotonic() + constants.MODEL_CATALOG_CACHE_SECONDS, models
         return models
 
     def select(self, model: str) -> None:
@@ -232,12 +238,21 @@ class ModelSelection:
 
         Args:
             model (str): Exact backend model identifier to select.
+
+        Raises:
+            BackendError: If context metadata cannot be retrieved from the backend.
+            ModelSelectionError: If the backend changed before publishing the selection.
+            OSError: If the configured durable preference writer fails.
         """
+        backend = self._backend
+        assignment = self.resolve_assignment(backend, model)
+        self._require_selection_backend(backend)
         if self._on_select is not None:
             self._on_select(model)
+        self._require_selection_backend(backend)
         self._selected = model
         self.preference = model
-        self.synchronize_session()
+        self._refresh_model_context(backend, assignment)
 
     async def select_async(self, model: str) -> None:
         """Select a model and asynchronously refresh its active-session context metadata.
@@ -248,14 +263,26 @@ class ModelSelection:
         Raises:
             BackendError: If context metadata cannot be retrieved from the backend.
             OSError: If the configured durable preference writer fails.
-            asyncio.CancelledError: If the asynchronous context lookup is cancelled.
+            asyncio.CancelledError: If lookup or preference publication is cancelled.
+            ModelSelectionError: If the backend changed before the selection could be applied.
         """
+        backend = self._backend
+        assignment = await self.resolve_assignment_async(backend, model)
+        self._require_selection_backend(backend)
         cancellation = await self._persist_selection_async(model)
+        if cancellation is not None and backend is not self._backend:
+            raise cancellation
+        self._require_selection_backend(backend)
         self._selected = model
         self.preference = model
         if cancellation is not None:
             raise cancellation
-        await self.synchronize_session_async()
+        self._refresh_model_context(backend, assignment)
+
+    def _require_selection_backend(self, backend: Backend) -> None:
+        """Stop a model publication when its backend has been replaced."""
+        if self._backend is not backend:
+            raise ModelSelectionError("The backend changed while preparing the model selection.")
 
     async def _persist_selection_async(self, model: str) -> asyncio.CancelledError | None:
         """Run the synchronous durable preference writer off-loop and settle cancellation."""
@@ -324,9 +351,8 @@ class ModelSelection:
         Raises:
             ModelSelectionError: If neither the selection nor backend defines a model.
         """
-        assignment = self.assignment
-        self._resolved_assignment = (self._backend, assignment)
-        self._session_manager.refresh_model_context(self._backend.route, assignment)
+        backend = self._backend
+        self._refresh_model_context(backend, self.resolve_assignment(backend, self.effective))
 
     async def synchronize_session_async(self) -> None:
         """Synchronize the active session using native asynchronous model metadata.
@@ -341,6 +367,14 @@ class ModelSelection:
         """
         backend = self._backend
         assignment = await self.resolve_assignment_async(backend, self.effective)
+        self._refresh_model_context(backend, assignment)
+
+    def _refresh_model_context(self, backend: Backend, assignment: ModelAssignment) -> None:
+        """Publish resolved context only while its backend and model remain selected."""
+        if backend is not self._backend or assignment.model != (
+            self._selected or backend.default_model
+        ):
+            return
         self._resolved_assignment = (backend, assignment)
         self._session_manager.refresh_model_context(backend.route, assignment)
 
@@ -358,6 +392,7 @@ class ModelSelection:
             OSError: If the configured durable preference writer fails.
             asyncio.CancelledError: If model lookup or user input is cancelled.
         """
+        backend = self._backend
         try:
             models = self.available()
         except BackendError as error:
@@ -400,7 +435,12 @@ class ModelSelection:
                 break
             if confirmed is not False:
                 return False
-        self.select(selection)
+        try:
+            self._require_selection_backend(backend)
+            self.select(selection)
+        except ModelSelectionError as error:
+            interaction.warning(str(error))
+            return False
         interaction.info(f"Using model: {selection}")
         return True
 
@@ -420,6 +460,7 @@ class ModelSelection:
             asyncio.CancelledError: If model lookup or user input is cancelled.
         """
         async_interaction = require_async_interaction(interaction, "model selection")
+        backend = self._backend
         try:
             models = await self.available_async()
         except BackendError as error:
@@ -461,6 +502,11 @@ class ModelSelection:
                 break
             if confirmed is not False:
                 return False
-        await self.select_async(selection)
+        try:
+            self._require_selection_backend(backend)
+            await self.select_async(selection)
+        except ModelSelectionError as error:
+            interaction.warning(str(error))
+            return False
         interaction.info(f"Using model: {selection}")
         return True

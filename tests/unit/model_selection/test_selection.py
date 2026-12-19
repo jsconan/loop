@@ -202,6 +202,37 @@ def test_selection_does_not_cache_empty_or_failed_model_catalogs():
     assert active_backend.get_models.call_count == 3
 
 
+def test_catalog_lookup_cannot_publish_a_replaced_backends_catalog():
+    """A late catalog result cannot be reused by the replacement backend."""
+    entered, finish = asyncio.Event(), asyncio.Event()
+    replacement_model = ModelInfo(id="replacement")
+    replacement = backend(
+        default_model="replacement",
+        get_models_async=AsyncMock(return_value=[replacement_model]),
+    )
+
+    async def get_catalog():
+        """Return the old catalog once replacement is complete."""
+        entered.set()
+        await finish.wait()
+        return [ModelInfo(id="default")]
+
+    service = backend(get_models_async=get_catalog)
+    selection = ModelSelection(service, SessionManager())
+
+    async def run():
+        """Replace the backend while a catalog request is in flight."""
+        pending = asyncio.create_task(selection.available_async())
+        await entered.wait()
+        selection.backend = replacement
+        finish.set()
+        assert await pending == [ModelInfo(id="default")]
+        return await selection.available_async()
+
+    assert asyncio.run(run()) == [replacement_model]
+    replacement.get_models_async.assert_awaited_once()
+
+
 def test_async_selection_reuses_a_recent_catalog_and_updates_context_metadata(monkeypatch):
     """Async catalog and context requests preserve cache and assignment behavior."""
     models = [ModelInfo(id="first"), ModelInfo(id="second")]
@@ -264,6 +295,31 @@ def test_async_selection_restoration_and_resolution_use_async_context_metadata()
     active_backend.get_context_window.assert_not_called()
 
 
+@pytest.mark.parametrize("replace_backend", [False, True])
+def test_async_session_synchronization_preserves_a_newer_assignment(replace_backend):
+    """Context lookup results cannot replace a newer session target."""
+    session = SessionManager()
+    current = backend(get_context_window=Mock(return_value=8192))
+    replacement = backend(get_context_window=Mock(return_value=16384))
+    selection = ModelSelection(current, session, selected="previous")
+
+    async def resolve(model):
+        """Complete old metadata after a new assignment has already taken effect."""
+        if replace_backend:
+            selection.backend = replacement
+        selection.select("current")
+        return 4096
+
+    current.get_context_window_async = AsyncMock(side_effect=resolve)
+
+    asyncio.run(selection.synchronize_session_async())
+
+    current.get_context_window_async.assert_awaited_once_with("previous")
+    assert session.model == "current"
+    assert session.context_window == (16384 if replace_backend else 8192)
+    assert selection.context_window == session.context_window
+
+
 def test_async_session_synchronization_uses_native_context_metadata():
     """Async request preparation refreshes the selected model through its async backend API."""
     active_backend = backend(
@@ -294,7 +350,8 @@ def test_async_selection_restoration_clears_an_unconfigured_assignment():
     active_backend.get_context_window_async.assert_not_awaited()
 
 
-def test_async_selection_settles_durable_write_before_propagating_cancellation():
+@pytest.mark.parametrize("replace_backend", [False, True])
+def test_async_selection_settles_durable_write_before_propagating_cancellation(replace_backend):
     """Cancellation waits for an off-loop preference write and keeps its selected model."""
     started = Event()
     release = Event()
@@ -317,15 +374,17 @@ def test_async_selection_settles_durable_write_before_propagating_cancellation()
         pending.cancel()
         await deliver_callbacks()
         assert not pending.done()
+        if replace_backend:
+            selection.backend = backend(default_model="replacement")
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await pending
 
     asyncio.run(scenario())
 
-    assert selection.selected == "selected"
+    assert selection.selected == (None if replace_backend else "selected")
     assert session_manager.model == "default"
-    active_backend.get_context_window_async.assert_not_awaited()
+    active_backend.get_context_window_async.assert_awaited_once_with("selected")
 
 
 def test_async_selection_keeps_state_when_the_durable_writer_fails():
@@ -342,6 +401,48 @@ def test_async_selection_keeps_state_when_the_durable_writer_fails():
 
     assert selection.selected is None
     assert session_manager.model == "default"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_selection_prepares_context_before_persisting_a_model(asynchronous):
+    """A failed context lookup leaves both the durable preference and active model unchanged."""
+    service = backend()
+    session = SessionManager()
+    persist = Mock()
+    selection = ModelSelection(service, session, on_select=persist)
+    error = BackendConnectionError("offline", provider="test", operation="context")
+    service.get_context_window.side_effect = error
+    service.get_context_window_async.side_effect = error
+
+    with pytest.raises(BackendConnectionError, match="offline"):
+        if asynchronous:
+            asyncio.run(selection.select_async("new"))
+        else:
+            selection.select("new")
+
+    persist.assert_not_called()
+    assert selection.effective == session.model == "default"
+
+
+def test_async_selection_rejects_replaced_backend_before_updating_preferences():
+    """Context metadata from a replaced backend cannot commit a model choice."""
+    original = backend(get_context_window_async=AsyncMock())
+    replacement = backend(default_model="replacement")
+    persist = Mock()
+    selection = ModelSelection(original, SessionManager(), on_select=persist)
+
+    async def resolve(_model):
+        """Replace the backend while resolving its former model."""
+        selection.backend = replacement
+        return 8192
+
+    original.get_context_window_async.side_effect = resolve
+
+    with pytest.raises(ModelSelectionError, match="backend changed"):
+        asyncio.run(selection.select_async("new"))
+
+    persist.assert_not_called()
+    assert selection.effective == "replacement"
 
 
 def test_async_selection_uses_the_injected_bounded_worker():
@@ -476,6 +577,48 @@ def test_async_fallback_prompts_and_selects_a_replacement_model():
     interaction.prompt.assert_not_called()
     interaction.info.assert_called_once_with("Using model: second")
     assert selection.selected == "second"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_fallback_does_not_select_from_a_replaced_backend(asynchronous):
+    """A recovery prompt cannot apply an old catalog choice to a replacement backend."""
+    catalog = [ModelInfo(id="replacement")]
+    active_backend = backend(
+        get_models=Mock(return_value=catalog),
+        get_models_async=AsyncMock(return_value=catalog),
+    )
+    next_backend = backend()
+    persist = Mock()
+    selection = ModelSelection(
+        active_backend,
+        SessionManager(),
+        selected="unavailable",
+        on_select=persist,
+    )
+
+    def choose(*args, **kwargs):
+        """Replace the backend while the recovery prompt is open."""
+        selection.backend = next_backend
+        return "replacement"
+
+    interaction = MagicMock(spec=ConsoleInteraction)
+    interaction.prompt.side_effect = choose
+    interaction.prompt_async = AsyncMock(side_effect=choose)
+
+    result = (
+        asyncio.run(selection.select_fallback_async(interaction))
+        if asynchronous
+        else selection.select_fallback(interaction)
+    )
+
+    assert result is False
+    assert selection.selected == "unavailable"
+    persist.assert_not_called()
+    next_backend.get_context_window.assert_not_called()
+    next_backend.get_context_window_async.assert_not_awaited()
+    interaction.warning.assert_called_once_with(
+        "The backend changed while preparing the model selection.",
+    )
 
 
 def test_async_fallback_retries_the_unavailable_choice_after_confirmation():
