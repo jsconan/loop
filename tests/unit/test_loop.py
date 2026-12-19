@@ -2932,6 +2932,149 @@ def test_recover_pending_async_does_nothing_without_a_recovery_gate(tmp_path):
     loop.agent_runner.recover_session_async.assert_not_awaited()
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("boundary", ["saved_request", "unfinished_round"])
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
+def test_switching_back_resumes_after_a_context_limit_failure(
+    tmp_path,
+    asynchronous,
+    boundary,
+    reopen,
+):
+    """Resume saved requests and tool rounds after switching back, including from disk."""
+    oversized = "Saved evidence " + "x" * 17_000
+    executed = []
+
+    @tool
+    def read_report(section: str) -> str:
+        """Return the requested report section."""
+        executed.append(section)
+        return oversized if section == "first" else "Second section"
+
+    capacities = {"large": 32_768, "small": 4096}
+    answer = Message(role="assistant", content="Done.")
+    completion = ResponseCompleted(items=(answer,), model="large")
+
+    async def responses(**kwargs):
+        """Deliver a final reply through the asynchronous backend interface."""
+        yield completion
+
+    def open_loop(sessions):
+        """Compose a fresh loop and backend around the supplied session owner."""
+        backend = loop_backend(
+            default_model="large",
+            get_context_window=capacities.__getitem__,
+            get_context_window_async=AsyncMock(side_effect=capacities.__getitem__),
+            get_response=Mock(side_effect=lambda **kwargs: iter((completion,))),
+            get_response_async=Mock(side_effect=responses),
+        )
+        return Loop.create_default(
+            backend,
+            interaction=output_interaction(),
+            session_manager=sessions,
+            tool_registry=ToolRegistry([read_report]),
+            working_directory=tmp_path,
+            context_settings=ContextSettings(mode="off"),
+        )
+
+    database = tmp_path / "sessions.db"
+    store = SQLiteSessionStore(database, workspace_id="fixture")
+    owner = SessionManager(
+        session=Session(name="Saved work", name_source="user", workspace_id="fixture"),
+        session_store=store,
+    )
+    loop = open_loop(owner)
+    runner = loop.agent_runner
+    owner.add_user_message("Earlier request.")
+    runner.run()
+    assert loop.session.window.model == "large"
+    loop.backend.get_response.reset_mock()
+
+    saved_request = Message(
+        role="user",
+        content=oversized if boundary == "saved_request" else "Use both report sections.",
+    )
+    owner.add_user_message(saved_request.content)
+    owner.begin_run()
+    if boundary == "unfinished_round":
+        first = ToolCall(name="read_report", call_id="first", arguments='{"section":"first"}')
+        second = ToolCall(name="read_report", call_id="second", arguments='{"section":"second"}')
+        owner.add_response(
+            Response(answer="", reasoning="", items=(first, second), tool_calls=(first, second)),
+        )
+        runner.handle_tool_calls(
+            Response(answer="", reasoning="", items=(first,), tool_calls=(first,)),
+        )
+        assert executed == ["first"]
+        assert [item.status for item in owner.recovery_state.pending_calls] == [
+            "result_available",
+            "not_started",
+        ]
+
+    before = store.load(loop.session.id)
+    generation = loop.backend.get_response_async if asynchronous else loop.backend.get_response
+    loop.select_model("small")
+    with pytest.raises(ProblemException) as error:
+        if asynchronous:
+            asyncio.run(runner.query_async())
+        else:
+            runner.query()
+    assert error.value.problem.code == "agent.context_limit"
+    generation.assert_not_called()
+    blocked = store.load(loop.session.id)
+    assert blocked.messages == before.messages
+    assert blocked.dispatches == before.dispatches
+    assert blocked.window == before.window
+
+    if reopen:
+        store = SQLiteSessionStore(database, workspace_id="fixture")
+        owner = SessionManager(session=blocked.id, session_store=store)
+        loop = open_loop(owner)
+        assert loop.model == "small"
+        assert loop.session.messages == blocked.messages
+        assert loop.session.dispatches == blocked.dispatches
+        assert loop.continuable
+        loop.backend.get_response.assert_not_called()
+        loop.backend.get_response_async.assert_not_called()
+        assert executed == (["first"] if boundary == "unfinished_round" else [])
+
+    loop.select_model("large")
+    generation = loop.backend.get_response_async if asynchronous else loop.backend.get_response
+    generation.assert_not_called()
+    pending = (
+        asyncio.run(loop.recover_pending_async(retry=not reopen))
+        if asynchronous
+        else loop.recover_pending(retry=not reopen)
+    )
+
+    assert not pending and not loop.recovery_pending
+    generation.assert_called_once()
+    submitted = generation.call_args.kwargs
+    assert submitted["model"] == "large"
+    assert submitted["input"].count(saved_request) == 1
+    completed = store.load(loop.session.id)
+    assert completed.messages[: len(before.messages)] == before.messages
+    assert completed.messages.count(saved_request) == 1
+    if boundary == "unfinished_round":
+        assert executed == ["first", "second"]
+        calls = [item for item in submitted["input"] if isinstance(item, ToolCall)]
+        results = [item for item in submitted["input"] if isinstance(item, ToolResult)]
+        assert (
+            [item.call_id for item in calls]
+            == [item.call_id for item in results]
+            == [
+                "first",
+                "second",
+            ]
+        )
+        assert results[0] == before.messages[-1]
+        assert json.loads(results[1].output)["result"] == "Second section"
+        assert completed.messages[len(before.messages) :] == [results[1], answer]
+    else:
+        assert not executed
+        assert completed.messages[len(before.messages) :] == [answer]
+
+
 def test_recover_pending_async_releases_a_live_pause_without_session_recovery(tmp_path):
     """Continuing a live pause changes its state without starting another recovery run."""
     control = RunControl()
