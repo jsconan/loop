@@ -942,6 +942,34 @@ class Backend(ABC):
             BackendError: If the provider cannot list its models.
         """
 
+    def reasoning_efforts(self, model: ModelInfo) -> tuple[ReasoningEffort, ...] | None:
+        """Resolve the effort choices for one model.
+
+        Args:
+            model (ModelInfo): Selected model and the available catalog metadata.
+
+        Returns:
+            tuple[ReasoningEffort, ...] | None: Selectable efforts, or None when unknown.
+
+        Raises:
+            BackendError: If capability discovery fails.
+        """
+        return model.reasoning_efforts
+
+    async def reasoning_efforts_async(self, model: ModelInfo) -> tuple[ReasoningEffort, ...] | None:
+        """Resolve effort choices using asynchronous discovery when supported.
+
+        Args:
+            model (ModelInfo): Selected model and the available catalog metadata.
+
+        Returns:
+            tuple[ReasoningEffort, ...] | None: Selectable efforts, or None when unknown.
+
+        Raises:
+            BackendError: If capability discovery fails.
+        """
+        return model.reasoning_efforts
+
     @abstractmethod
     def get_response(
         self,

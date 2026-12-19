@@ -380,9 +380,11 @@ def test_schema_diagnostics_explain_literal_and_pattern_without_input():
     from loop.permissions.managed import ManagedPolicy
 
     with pytest.raises(ValidationError) as choice_error:
-        ApplicationSettings.model_validate({"app": {"reasoning_effort": "synthetic-secret"}})
+        ApplicationSettings.model_validate(
+            {"backend": {"hyperparameter_policy": "synthetic-secret"}},
+        )
     choice = safe_error_detail(choice_error.value, ApplicationSettings)
-    assert '"none"' in choice and '"high"' in choice and '"max"' in choice
+    assert '"fallback"' in choice and '"strict"' in choice
     assert "synthetic-secret" not in choice
     with pytest.raises(ValidationError) as pattern_error:
         ManagedPolicy.model_validate({"version": 1, "identity": "synthetic-secret", "revision": 1})
@@ -398,7 +400,7 @@ def test_schema_diagnostics_never_trust_forged_context(kind):
     from loop.permissions.managed import ManagedPolicy
 
     model = ApplicationSettings if kind == "literal_error" else ManagedPolicy
-    location = ("app", "reasoning_effort") if kind == "literal_error" else ("identity",)
+    location = ("backend", "hyperparameter_policy") if kind == "literal_error" else ("identity",)
     context = (
         {"expected": "synthetic-secret"}
         if kind == "literal_error"
@@ -410,7 +412,7 @@ def test_schema_diagnostics_never_trust_forged_context(kind):
     )
     detail = safe_error_detail(error, model)
     assert "synthetic-secret" not in detail
-    assert ('"high"' if kind == "literal_error" else "^[0-9a-f]{32}$") in detail
+    assert ('"strict"' if kind == "literal_error" else "^[0-9a-f]{32}$") in detail
 
 
 def test_schema_diagnostics_resolve_mapping_keys_values_and_list_items():
@@ -469,14 +471,16 @@ def test_schema_diagnostics_explain_discriminated_targets(target, expected):
     assert "synthetic-secret" not in detail
 
 
-def test_schema_diagnostics_preserve_nullable_choice_semantics():
-    """Suggestions do not imply nullable alternatives are invalid."""
+def test_schema_diagnostics_preserve_nullable_pattern_semantics():
+    """Effort diagnostics describe the identifier format and accept the provider default."""
     from loop.configuration import ApplicationSettings
 
     assert ApplicationSettings.model_validate({"app": {"reasoning_effort": None}})
     with pytest.raises(ValidationError) as raised:
-        ApplicationSettings.model_validate({"app": {"reasoning_effort": "wrong"}})
-    assert "supported values include" in safe_error_detail(raised.value, ApplicationSettings)
+        ApplicationSettings.model_validate({"app": {"reasoning_effort": "synthetic secret"}})
+    detail = safe_error_detail(raised.value, ApplicationSettings)
+    assert "pattern" in detail
+    assert "synthetic secret" not in detail
 
 
 @pytest.mark.parametrize("kind", ["union_tag_invalid", "union_tag_not_found"])

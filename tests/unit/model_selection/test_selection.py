@@ -51,6 +51,64 @@ def test_selection_initializes_from_its_input_or_backend_default():
     assert default_session.model == "default"
 
 
+@pytest.mark.parametrize("listed", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_reasoning_discovery_uses_only_the_active_model(listed, asynchronous):
+    """Native discovery receives the exact selection and only its matching catalog metadata."""
+    catalog = [ModelInfo(id="other", reasoning_efforts=("high",))]
+    selected = ModelInfo(id="active", reasoning_efforts=("low",) if listed else None)
+    if listed:
+        catalog.append(selected)
+    adapter = backend(
+        get_models=Mock(return_value=catalog),
+        get_models_async=AsyncMock(return_value=catalog),
+        reasoning_efforts=Mock(return_value=("deep-v2",)),
+        reasoning_efforts_async=AsyncMock(return_value=("deep-v2",)),
+    )
+    selection = ModelSelection(adapter, SessionManager(), selected="active")
+
+    active = (
+        asyncio.run(selection.reasoning_model_async())
+        if asynchronous
+        else selection.reasoning_model()
+    )
+
+    assert active == ModelInfo(id="active", reasoning_efforts=("deep-v2",))
+    if asynchronous:
+        adapter.reasoning_efforts_async.assert_awaited_once_with(selected)
+    else:
+        adapter.reasoning_efforts.assert_called_once_with(selected)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_reasoning_discovery_does_not_probe_an_unlisted_command_target(asynchronous):
+    """Names entered for combined completion must belong to the serving catalog."""
+    service = backend(
+        get_models_async=AsyncMock(return_value=[ModelInfo(id="default")]),
+        reasoning_efforts=Mock(),
+        reasoning_efforts_async=AsyncMock(),
+    )
+    selection = ModelSelection(service, SessionManager())
+
+    with pytest.raises(ModelSelectionError, match="The named model is unavailable"):
+        if asynchronous:
+            asyncio.run(selection.reasoning_model_async("unlisted"))
+        else:
+            selection.reasoning_model("unlisted")
+
+    service.reasoning_efforts.assert_not_called()
+    service.reasoning_efforts_async.assert_not_awaited()
+
+
+def test_reasoning_discovery_checks_options_from_the_backend_contract():
+    """Invalid effort names from an adapter are excluded from command completion."""
+    service = backend(reasoning_efforts=Mock(return_value=("bad value",)))
+    selection = ModelSelection(service, SessionManager())
+
+    with pytest.raises(ModelSelectionError, match="The backend returned invalid reasoning options"):
+        selection.reasoning_model()
+
+
 def test_selection_restores_last_used_model_without_a_backend_fallback():
     """A durable last-used assignment remains usable when no backend default is configured."""
     session_manager = SessionManager(session=Session(model="stale", context_window=1024))
@@ -202,10 +260,10 @@ def test_selection_does_not_cache_empty_or_failed_model_catalogs():
     assert active_backend.get_models.call_count == 3
 
 
-def test_catalog_lookup_cannot_publish_a_replaced_backends_catalog():
+def test_reasoning_discovery_cannot_publish_a_replaced_backends_catalog():
     """A late catalog result cannot be reused by the replacement backend."""
     entered, finish = asyncio.Event(), asyncio.Event()
-    replacement_model = ModelInfo(id="replacement")
+    replacement_model = ModelInfo(id="replacement", reasoning_efforts=("high",))
     replacement = backend(
         default_model="replacement",
         get_models_async=AsyncMock(return_value=[replacement_model]),
@@ -217,19 +275,21 @@ def test_catalog_lookup_cannot_publish_a_replaced_backends_catalog():
         await finish.wait()
         return [ModelInfo(id="default")]
 
-    service = backend(get_models_async=get_catalog)
+    service = backend(get_models_async=get_catalog, reasoning_efforts_async=AsyncMock())
     selection = ModelSelection(service, SessionManager())
 
     async def run():
         """Replace the backend while a catalog request is in flight."""
-        pending = asyncio.create_task(selection.available_async())
+        pending = asyncio.create_task(selection.reasoning_model_async())
         await entered.wait()
         selection.backend = replacement
         finish.set()
-        assert await pending == [ModelInfo(id="default")]
+        with pytest.raises(ModelSelectionError, match="target changed"):
+            await pending
         return await selection.available_async()
 
     assert asyncio.run(run()) == [replacement_model]
+    service.reasoning_efforts_async.assert_not_awaited()
     replacement.get_models_async.assert_awaited_once()
 
 

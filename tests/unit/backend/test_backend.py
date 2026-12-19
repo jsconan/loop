@@ -14,6 +14,7 @@ from loop import (
     CompactionContextItem,
     ContextReference,
     Message,
+    ModelInfo,
     OpenAIBackend,
     ResponseCompleted,
     ToolCallCompleted,
@@ -34,6 +35,17 @@ from loop.utils import snippet
 def test_openai_adapter_satisfies_the_complete_backend_contract():
     """The OpenAI adapter exposes every required backend capability."""
     assert isinstance(OpenAIBackend(), Backend)
+
+
+def test_default_effort_discovery_uses_the_backend_catalog():
+    """Backends without a native discovery operation expose their catalog's effort choices."""
+    backend = OpenAIBackend()
+    model = ModelInfo(id="test", reasoning_efforts=("low", "deep-v2"))
+
+    sync = Backend.reasoning_efforts(backend, model)
+    asynchronous = asyncio.run(Backend.reasoning_efforts_async(backend, model))
+
+    assert sync == asynchronous == model.reasoning_efforts
 
 
 @pytest.mark.parametrize("ceiling", [True, 1.5, 0])

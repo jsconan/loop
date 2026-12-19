@@ -23,7 +23,7 @@ type CompactionMode = Literal["append", "prepend"]
 type StructuredOutputMode = Literal["auto", "native", "prompt"]
 type StructuredOutputTransport = Literal["native", "prompt"]
 type InstructionLayout = Literal["leading", "inline", "suffix"]
-type ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+type ReasoningEffort = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")]
 type RepetitionDetection = Literal["off", "client", "server", "both", "auto"]
 type Hyperparameter = Literal["temperature", "reasoning"]
 type HyperparameterPolicy = Literal["fallback", "strict"]
@@ -780,11 +780,14 @@ class ModelInfo(BaseModel):
         supported_hyperparameters (tuple[Hyperparameter, ...] | None):
             Explicitly declared request controls, or ``None`` when the provider does not report
             them.
+        reasoning_efforts (tuple[ReasoningEffort, ...] | None): Selectable effort values.
+            An empty tuple means no selectable efforts and ``None`` means unknown.
     """
 
     id: str
     context_window: int | None = None
     supported_hyperparameters: tuple[Hyperparameter, ...] | None = None
+    reasoning_efforts: tuple[ReasoningEffort, ...] | None = None
 
 
 class ModelAssignment(BaseModel):

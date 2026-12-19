@@ -789,7 +789,8 @@ def test_context_capacity_matches_native_metadata_to_the_model(
         detected,
     ]
     assert seen[0] == ("api/v1/models", {})
-    assert seen.count((operation, {"model": model} if operation == "props" else {})) == 1
+    expected_params = {"model": model, "autoload": "false"} if operation == "props" else {}
+    assert seen.count((operation, expected_params)) == 1
 
 
 @pytest.mark.parametrize(
@@ -4185,6 +4186,7 @@ def test_model_listing_reads_metadata_without_model_extra(asynchronous):
             id="model",
             context_window=65536,
             supported_hyperparameters=("temperature",),
+            reasoning_efforts=(),
         ),
     ]
     if asynchronous:
@@ -4194,18 +4196,29 @@ def test_model_listing_reads_metadata_without_model_extra(asynchronous):
 
 
 @pytest.mark.parametrize(
-    ("metadata", "supported_hyperparameters"),
+    ("metadata", "supported_hyperparameters", "reasoning_efforts"),
     [
-        ({"supported_parameters": ["temperature"]}, ("temperature",)),
-        ({"capabilities": {"reasoning_effort": True}}, ("reasoning",)),
-        ({"capabilities": ["vision", "tools"]}, None),
-        ({"supported_hyperparameters": ["other"]}, ()),
-        ({}, None),
+        ({"supported_parameters": ["temperature"]}, ("temperature",), ()),
+        ({"supported_parameters": ["reasoning.effort"]}, ("reasoning",), None),
+        ({"capabilities": {"reasoning_effort": True}}, None, None),
+        ({"capabilities": {"temperature": True}}, None, None),
+        ({"capabilities": {"reasoning_effort": False}}, None, ()),
+        ({"capabilities": {"reasoning": False}}, None, ()),
+        ({"capabilities": ["vision", "tools"]}, None, None),
+        ({"supported_parameters": {"temperature": False, "reasoning": True}}, ("reasoning",), None),
+        ({"supported_hyperparameters": ["other"]}, (), ()),
+        ({"supported_reasoning_efforts": []}, None, ()),
+        ({"supported_reasoning_efforts": ["deep-v2", "low", "deep-v2"]}, None, ("deep-v2", "low")),
+        ({"supported_reasoning_efforts": ["low", "invalid value"]}, None, None),
+        ({"reasoning": {"supported_efforts": ["none", "low"], "mandatory": True}}, None, ("low",)),
+        ({"reasoning": {"supported_efforts": None}}, None, None),
+        ({}, None, None),
     ],
 )
 def test_model_listing_exposes_explicit_compatible_hyperparameter_metadata(
     metadata,
     supported_hyperparameters,
+    reasoning_efforts,
 ):
     """Compatible model metadata exposes only explicit supported request controls."""
     sdk = Mock()
@@ -4214,7 +4227,335 @@ def test_model_listing_exposes_explicit_compatible_hyperparameter_metadata(
     with patch("loop.backend.openai.OpenAI", return_value=sdk):
         models = OpenAIBackend().get_models()
 
-    assert models == [ModelInfo(id="model", supported_hyperparameters=supported_hyperparameters)]
+    assert models == [
+        ModelInfo(
+            id="model",
+            supported_hyperparameters=supported_hyperparameters,
+            reasoning_efforts=reasoning_efforts,
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("url", "metadata", "expected"),
+    [
+        (None, {}, None),
+        ("https://api.openai.com/v1/", {"supported_reasoning_efforts": ["low"]}, ("low",)),
+        ("https://proxy.test/v1", {}, None),
+        ("https://openrouter.ai/api/v1", {"reasoning": {}}, None),
+        (
+            "https://openrouter.ai/api/v1",
+            {"reasoning": {"supported_efforts": None, "mandatory": True}},
+            None,
+        ),
+    ],
+)
+def test_model_efforts_use_endpoint_specific_catalog_evidence(url, metadata, expected):
+    """Names and endpoint URLs do not imply support without declared model capabilities."""
+    sdk = Mock()
+    sdk.models.list.return_value = iter(
+        [SimpleNamespace(id="gpt-6.3-astra", model_extra=metadata)],
+    )
+
+    with patch("loop.backend.openai.OpenAI", return_value=sdk):
+        models = OpenAIBackend(base_url=url).get_models()
+
+    assert models[0].reasoning_efforts == expected
+
+
+def test_model_effort_catalog_does_not_expose_transport_credentials(compatibility_endpoint):
+    """Only non-secret options can reach model listings and completion."""
+    secret = "fixture-registered-key"
+
+    def handle(request):
+        """Return a model choice list containing a reflected credential."""
+        assert request.method == "GET"
+        return catalog_record("fixture", "local", supported_reasoning_efforts=[secret, "high"])
+
+    backend = compatibility_endpoint(handle, api_key=secret)
+    models, choices = run_wire_operations(
+        backend,
+        False,
+        ("get_models", (), {}),
+        ("reasoning_efforts", (ModelInfo(id="fixture"),), {}),
+    )
+
+    assert models[0].reasoning_efforts == choices == ("high",)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("dialect", "expected"),
+    [
+        ("catalog", ("low", "custom")),
+        ("props", ("low", "custom")),
+        ("instance", ("low", "high")),
+        ("show", ("none", "low", "custom")),
+        ("wrong_model", None),
+        ("invalid_instance", None),
+        ("invalid_document", None),
+        ("invalid_show", None),
+        ("missing", None),
+    ],
+)
+def test_native_effort_discovery_uses_selected_deployment_metadata(
+    compatibility_endpoint,
+    asynchronous,
+    dialect,
+    expected,
+):
+    """Only explicit options for the selected model survive native discovery and its cache."""
+    probes = []
+    seen = []
+
+    def native(operation, request):
+        """Serve the matching native model record or an unavailable endpoint."""
+        if dialect == "invalid_document":
+            return httpx.Response(200, json={} if operation == "api/v1/models" else [])
+        if operation == "api/v1/models" and dialect in ("instance", "invalid_instance"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "key": "other",
+                            "type": "llm",
+                            "loaded_instances": [],
+                            "capabilities": {
+                                "reasoning": {"allowed_options": ["medium"]},
+                            },
+                        },
+                        {
+                            "key": "underlying",
+                            "type": "llm",
+                            "loaded_instances": [{"id": "fixture"}],
+                            "capabilities": {
+                                "reasoning": {
+                                    "allowed_options": ["low", "off", "high", "on"]
+                                    if dialect == "instance"
+                                    else ["bad value"],
+                                },
+                            },
+                        },
+                    ],
+                },
+            )
+        if operation == "props" and dialect in ("props", "wrong_model"):
+            assert request.url.params["model"] == "fixture"
+            return httpx.Response(
+                200,
+                json={
+                    "model_alias": "fixture" if dialect == "props" else "other",
+                    "chat_template_caps": {
+                        "reasoning_effort_levels": ["low", "high", "custom"],
+                        "reasoning_effort_rejected": ["high"],
+                    },
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    def handle(request):
+        """Serve a catalog and a native show lookup without invoking inference."""
+        seen.append((request.method, request.url.path))
+        if request.method == "GET":
+            extra = (
+                {"reasoning_efforts": ["low", "custom"]}
+                if dialect == "catalog"
+                else {"capabilities": {"temperature": True}}
+            )
+            return catalog_record("fixture", "local", **extra)
+        assert request.url.path.endswith("/api/show")
+        assert json.loads(request.content) == {"model": "fixture"}
+        if dialect == "show":
+            return httpx.Response(
+                200,
+                json={"thinking": {"values": [False, True, "low", "custom"]}},
+            )
+        if dialect == "invalid_show":
+            return httpx.Response(200, json={"thinking": {"values": "high"}})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    backend = compatibility_endpoint(handle, probes=probes, native=native)
+    record = ModelInfo(id="fixture")
+    operations = (
+        [("reasoning_efforts", (ModelInfo(id="other"),), {})] if dialect == "missing" else []
+    )
+    models, options, cached, refreshed, *other = run_wire_operations(
+        backend,
+        asynchronous,
+        ("get_models", (), {}),
+        ("reasoning_efforts", (record,), {}),
+        ("reasoning_efforts", (record,), {}),
+        ("get_models", (), {}),
+        *operations,
+    )
+
+    assert models[0].reasoning_efforts == (expected if dialect == "catalog" else None)
+    assert options == cached == refreshed[0].reasoning_efforts == expected
+    expected_probes = {
+        "catalog": [],
+        "instance": ["api/v1/models"],
+    }.get(dialect, ["api/v1/models", "props"])
+    assert probes == expected_probes
+    assert other == ([None] if dialect == "missing" else [])
+    assert sum(method == "POST" for method, _ in seen) == (
+        dialect not in {"catalog", "instance", "props"}
+    )
+
+
+@pytest.mark.parametrize("source", ["catalog", "native"])
+def test_empty_native_effort_lookup_preserves_a_concurrent_discovery(
+    compatibility_endpoint,
+    source,
+):
+    """A missing metadata callback cannot overwrite a newer successful catalog observation."""
+    completed = False
+
+    def native(operation, request):
+        """Publish the deployed template once it becomes available."""
+        if operation == "props":
+            capabilities = {"reasoning_effort_levels": ["low"]} if completed else {}
+            return httpx.Response(
+                200,
+                json={
+                    "model_alias": "fixture",
+                    "chat_template_caps": capabilities,
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    def handle(request):
+        """Discover the current levels on another SDK owner before the old probe finishes."""
+        nonlocal completed
+        if request.method == "GET":
+            return catalog_record("fixture", "local", supported_reasoning_efforts=["low"])
+        assert request.url.path.endswith("/api/show")
+        completed = True
+        if source == "catalog":
+            assert backend.get_models()[0].reasoning_efforts == ("low",)
+        else:
+            assert backend.reasoning_efforts(model) == ("low",)
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    backend = compatibility_endpoint(handle, native=native)
+    model = ModelInfo(id="fixture")
+
+    (result,) = run_wire_operations(backend, True, ("reasoning_efforts", (model,), {}))
+
+    assert result == ("low",)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "expected_error"),
+    [
+        (401, BackendAuthenticationError),
+        (503, BackendServerError),
+        (404, BackendModelNotFoundError),
+        ("timeout", BackendTimeoutError),
+        ("read", BackendConnectionError),
+    ],
+)
+def test_failed_native_effort_probe_is_not_cached_as_empty(
+    compatibility_endpoint,
+    monkeypatch,
+    asynchronous,
+    failure,
+    expected_error,
+):
+    """Failed reads discard expired choices and allow immediate retry."""
+    attempts = 0
+    now = 100.0
+    monkeypatch.setattr("loop.backend.openai.monotonic", lambda: now)
+
+    class FailedRead(httpx.SyncByteStream, httpx.AsyncByteStream):
+        """Fail after headers so HTTPX raises directly during metadata reading."""
+
+        def __iter__(self):
+            """Raise the simulated read failure."""
+            if failure == "timeout":
+                raise httpx.ReadTimeout("metadata timed out")
+            raise httpx.ReadError("metadata disconnected")
+
+        async def __aiter__(self):
+            """Use the same failed body on the asynchronous SDK transport."""
+            for chunk in self:
+                yield chunk
+
+    def native(operation, request):
+        """Recover the same optional endpoint after a failed lookup."""
+        nonlocal attempts
+        if operation != "props":
+            return httpx.Response(404, json={"detail": "Not Found"})
+        attempts += 1
+        if attempts in (1, 3):
+            if isinstance(failure, int):
+                payload = {"message": "Unavailable"}
+                if failure == 404:
+                    payload["code"] = "model_not_found"
+                return httpx.Response(failure, json={"error": payload})
+            return httpx.Response(200, stream=FailedRead())
+        return httpx.Response(
+            200,
+            json={
+                "model_alias": "fixture",
+                "chat_template_caps": {"reasoning_effort_levels": ["low"]},
+            },
+        )
+
+    def handle(request):
+        """Serve the metadata-silent catalog and an absent alternative probe."""
+        if request.method == "GET":
+            return catalog_record("fixture", "local")
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    backend = compatibility_endpoint(handle, native=native)
+    discover = ("reasoning_efforts", (ModelInfo(id="fixture"),), {})
+
+    with pytest.raises(expected_error) as caught:
+        run_wire_operations(backend, asynchronous, ("get_models", (), {}), discover)
+    (result,) = run_wire_operations(backend, asynchronous, discover)
+    now += 120
+    with pytest.raises(expected_error):
+        run_wire_operations(backend, asynchronous, discover)
+    models, refreshed = run_wire_operations(backend, asynchronous, ("get_models", (), {}), discover)
+
+    assert caught.value.operation == "discover_reasoning"
+    assert attempts == 4
+    assert models[0].reasoning_efforts is None
+    assert result == refreshed == ("low",)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_reasoning_discovery_uses_an_alternate_source_after_a_probe_fails(
+    compatibility_endpoint,
+    asynchronous,
+):
+    """An earlier optional endpoint failure cannot suppress verified choices from another."""
+
+    def native(operation, request):
+        """Fail one dialect before returning the current model's template metadata."""
+        if operation == "api/v1/models":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json={
+                "model_alias": "fixture",
+                "chat_template_caps": {"reasoning_effort_levels": ["low"]},
+            },
+        )
+
+    backend = compatibility_endpoint(
+        lambda request: catalog_record("fixture", "local"),
+        native=native,
+    )
+    (result,) = run_wire_operations(
+        backend,
+        asynchronous,
+        ("reasoning_efforts", (ModelInfo(id="fixture"),), {}),
+    )
+
+    assert result == ("low",)
 
 
 def test_declared_model_hyperparameters_avoid_an_unsupported_initial_request():
@@ -4278,7 +4619,7 @@ def test_async_declared_model_hyperparameters_avoid_an_unsupported_initial_reque
     """Asynchronous fallback requests apply explicit model metadata before generation."""
     sdk = Mock()
     sdk.models.list.return_value = AsyncModelPage(
-        [SimpleNamespace(id="model", model_extra={"capabilities": {"temperature": True}})],
+        [SimpleNamespace(id="model", model_extra={"supported_parameters": ["temperature"]})],
     )
     sdk.responses.create = AsyncMock(
         side_effect=[

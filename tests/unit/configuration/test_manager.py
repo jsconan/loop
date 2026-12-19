@@ -715,7 +715,7 @@ def test_environment_overrides_persisted_values(tmp_path):
             "LOOP_COMMAND_DEFAULT_POLL_WAIT_SECONDS": "0.1",
             "LOOP_COMMAND_MAX_WAIT_SECONDS": "45",
             "LOOP_TEMPERATURE": "0.7",
-            "LOOP_REASONING_EFFORT": "low",
+            "LOOP_REASONING_EFFORT": "deep-v2",
             "OPENAI_HYPERPARAMETER_POLICY": "fallback",
         },
     )
@@ -726,7 +726,7 @@ def test_environment_overrides_persisted_values(tmp_path):
     assert settings.tools.command_default_poll_wait_seconds == 0.1
     assert settings.tools.command_max_wait_seconds == 45
     assert settings.app.temperature == 0.7
-    assert settings.app.reasoning_effort == "low"
+    assert settings.app.reasoning_effort == "deep-v2"
     assert settings.backend.hyperparameter_policy == "fallback"
 
 

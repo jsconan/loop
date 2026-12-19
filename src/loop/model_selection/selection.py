@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from pydantic import ValidationError
+
 from .. import constants
 from ..backend import BackendError
 from ..errors import Problem, log_problem
@@ -232,6 +234,79 @@ class ModelSelection:
         if models and self._backend is backend:
             self._catalog = backend, monotonic() + constants.MODEL_CATALOG_CACHE_SECONDS, models
         return models
+
+    def reasoning_model(self, name: str | None = None) -> ModelInfo:
+        """Return a model with its discovered reasoning effort choices.
+
+        Args:
+            name (str | None): Exact identifier, or None for the active model.
+
+        Returns:
+            ModelInfo: The requested model, including its selectable efforts if known.
+
+        Raises:
+            BackendError: If the backend catalog or effort lookup fails.
+            ModelSelectionError: If the target is unknown, changed, or returned invalid efforts.
+        """
+        backend, model = self._backend, name or self.effective
+        info = self._reasoning_target(backend, name, model, self.available())
+        efforts = backend.reasoning_efforts(info)
+        return self._resolved_reasoning_model(backend, name, info, efforts)
+
+    async def reasoning_model_async(self, name: str | None = None) -> ModelInfo:
+        """Resolve a model's effort choices through asynchronous metadata.
+
+        Args:
+            name (str | None): Exact identifier, or None for the active model.
+
+        Returns:
+            ModelInfo: The requested model, including its selectable efforts if known.
+
+        Raises:
+            BackendError: If the backend catalog or effort lookup fails.
+            ModelSelectionError: If the target is unknown, changed, or returned invalid efforts.
+        """
+        backend, model = self._backend, name or self.effective
+        info = self._reasoning_target(backend, name, model, await self.available_async())
+        efforts = await backend.reasoning_efforts_async(info)
+        return self._resolved_reasoning_model(backend, name, info, efforts)
+
+    def _verify_reasoning_target(self, backend: Backend, name: str | None, model: str) -> None:
+        """Detect a stale target without requiring the current model for named lookups."""
+        if self._backend is not backend or (name is None and self.effective != model):
+            raise ModelSelectionError(
+                "The model target changed while looking up reasoning options.",
+            )
+
+    def _reasoning_target(
+        self,
+        backend: Backend,
+        name: str | None,
+        model: str,
+        catalog: list[ModelInfo],
+    ) -> ModelInfo:
+        """Resolve the target and avoid probing a name not offered by the catalog."""
+        self._verify_reasoning_target(backend, name, model)
+        for item in catalog:
+            if item.id == model:
+                return item
+        if name is not None:
+            raise ModelSelectionError("The named model is unavailable.")
+        return ModelInfo(id=model)
+
+    def _resolved_reasoning_model(
+        self,
+        backend: Backend,
+        name: str | None,
+        info: ModelInfo,
+        efforts: tuple[str, ...] | None,
+    ) -> ModelInfo:
+        """Validate backend-discovered choices before they enter the command grammar."""
+        self._verify_reasoning_target(backend, name, info.id)
+        try:
+            return ModelInfo.model_validate({**info.model_dump(), "reasoning_efforts": efforts})
+        except ValidationError:
+            raise ModelSelectionError("The backend returned invalid reasoning options.") from None
 
     def select(self, model: str) -> None:
         """Select a model and synchronize its active-session metadata.

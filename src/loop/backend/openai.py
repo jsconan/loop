@@ -58,7 +58,7 @@ from openai.types.responses.response_input_item_param import (
 )
 from openai.types.responses.response_reasoning_item_param import Content as OpenAIReasoningContent
 from openai.types.responses.response_reasoning_item_param import Summary as OpenAIReasoningSummary
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from .. import constants
 from ..models import (
@@ -81,6 +81,7 @@ from ..models import (
     ReasoningCompleted,
     ReasoningConfiguration,
     ReasoningDelta,
+    ReasoningEffort,
     RepetitionDetection,
     ResponseCompleted,
     ResponseEvent,
@@ -168,6 +169,8 @@ _CHAT_REPLAY_ITEMS = frozenset({"message", "reasoning", "function_call", "functi
 _MODEL_METADATA_OPERATIONS = ("api/v1/models", "props", "api/ps")
 _UNKNOWN_CAPABILITIES = EndpointCapabilities()
 _CAPABILITY_CACHE_SECONDS = 60.0
+_EFFORT_LIST = TypeAdapter(tuple[ReasoningEffort, ...])
+_REASONING_NAMES = ("reasoning", "reasoning_effort", "reasoning.effort")
 
 
 @dataclass(slots=True)
@@ -176,6 +179,15 @@ class _GenerationRoute:
 
     chat: bool
     schema_error: APIStatusError | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeEffortOptions:
+    """Cache model-specific options and the proven template request dialect."""
+
+    expires: float
+    efforts: tuple[ReasoningEffort, ...] | None = None
+    template: bool = False
 
 
 class OpenAIBackend(Backend):
@@ -248,6 +260,8 @@ class OpenAIBackend(Backend):
     _unsupported_extensions: dict[tuple[str, bool], set[str]]
     _unavailable_count_routes: dict[tuple[str, str], float]
     _declared_hyperparameters: dict[str, frozenset[str]]
+    _declared_efforts: dict[str, tuple[ReasoningEffort, ...]]
+    _native_efforts: dict[str, _NativeEffortOptions]
     _hyperparameter_discovery_attempted: set[str]
     _model_metadata_contracts: dict[str, str]
     _unavailable_metadata: dict[str, float]
@@ -325,6 +339,8 @@ class OpenAIBackend(Backend):
         self._unsupported_extensions = {}
         self._unavailable_count_routes = {}
         self._declared_hyperparameters = {}
+        self._declared_efforts = {}
+        self._native_efforts = {}
         self._hyperparameter_discovery_attempted = set()
         self._model_metadata_contracts = {}
         self._unavailable_metadata = {}
@@ -2142,8 +2158,7 @@ class OpenAIBackend(Backend):
         try:
             models = self._get_client().models.list(timeout=2.0)
             model_info = [self._model_info(model) for model in models]
-            self._remember_declared_hyperparameters(model_info)
-            return model_info
+            return self._remember_model_catalog(model_info)
         except OpenAIError as error:
             raise self._translated_error(error, "list_models") from error
         except (ValidationError, *_INVALID_JSON) as error:
@@ -2161,8 +2176,7 @@ class OpenAIBackend(Backend):
         try:
             models = self._get_async_client().models.list(timeout=2.0)
             model_info = [self._model_info(model) async for model in models]
-            self._remember_declared_hyperparameters(model_info)
-            return model_info
+            return self._remember_model_catalog(model_info)
         except OpenAIError as error:
             raise self._translated_error(error, "list_models") from error
         except (ValidationError, *_INVALID_JSON) as error:
@@ -2597,25 +2611,31 @@ class OpenAIBackend(Backend):
             pass
         self._remember_capabilities(document)
 
-    def _read_metadata(self, url: str) -> object:
+    def _read_metadata(self, url: str, *, body: dict | None = None) -> object:
         """Read a bounded optional document through the configured SDK transport."""
-        response = self._get_client().get(
+        client = self._get_client()
+        request = client.get if body is None else client.post
+        response = request(
             url,
             cast_to=httpx.Response,
             stream=True,
             options=_TOKEN_COUNT_OPTIONS,
+            **({"body": body} if body is not None else {}),
         )
         with closing(response):
             payload = next(response.iter_bytes(chunk_size=_METADATA_MAX_BYTES + 1), b"")
         return self._decode_metadata(payload)
 
-    async def _read_metadata_async(self, url: str) -> object:
+    async def _read_metadata_async(self, url: str, *, body: dict | None = None) -> object:
         """Read a bounded optional document on the asynchronous SDK transport."""
-        response = await self._get_async_client().get(
+        client = self._get_async_client()
+        request = client.get if body is None else client.post
+        response = await request(
             url,
             cast_to=httpx.Response,
             stream=True,
             options=_TOKEN_COUNT_OPTIONS,
+            **({"body": body} if body is not None else {}),
         )
         async with aclosing(response):
             payload = await anext(response.aiter_bytes(chunk_size=_METADATA_MAX_BYTES + 1), b"")
@@ -2744,7 +2764,7 @@ class OpenAIBackend(Backend):
                 continue
             url = self._native_url(operation)
             if operation == "props":
-                url = str(httpx.URL(url).copy_merge_params({"model": model}))
+                url = self._props_url(model)
             yield operation, url
 
     def _record_metadata_unavailable(
@@ -2776,6 +2796,7 @@ class OpenAIBackend(Backend):
         if operation == "props":
             if data.get("model_alias") != model:
                 return False, None
+            self._remember_native_efforts(model, operation, data)
             settings = data.get("default_generation_settings")
             if not isinstance(settings, dict):
                 return False, None
@@ -2790,12 +2811,26 @@ class OpenAIBackend(Backend):
                 ):
                     return True, self._positive_limit(row.get("context_length"))
             return False, None
+        self._remember_native_efforts(model, operation, data)
         return self._instance_context(model, models)
 
     def _instance_context(self, model: str, models: list) -> tuple[bool, int | None]:
         """Use a loaded instance's capacity, leaving an unloaded limit unknown."""
         matched = False
         limits = []
+        for _, instances in self._matching_instances(model, models):
+            matched = True
+            limits.extend(
+                limit
+                for entry in instances
+                if isinstance(config := entry.get("config"), dict)
+                and (limit := self._positive_limit(config.get("context_length"))) is not None
+            )
+        return matched, min(limits, default=None)
+
+    @staticmethod
+    def _matching_instances(model: str, models: list) -> Iterator[tuple[dict, list[dict]]]:
+        """Match native list metadata by exact model key or loaded instance ID."""
         for row in models:
             if not isinstance(row, dict) or row.get("type") != "llm":
                 continue
@@ -2807,16 +2842,8 @@ class OpenAIBackend(Backend):
                 for entry in instances
                 if isinstance(entry, dict) and (entry.get("id") == model or row.get("key") == model)
             ]
-            if row.get("key") != model and not matches:
-                continue
-            matched = True
-            limits.extend(
-                limit
-                for entry in matches
-                if isinstance(config := entry.get("config"), dict)
-                and (limit := self._positive_limit(config.get("context_length"))) is not None
-            )
-        return matched, min(limits, default=None)
+            if row.get("key") == model or matches:
+                yield row, matches
 
     def _native_url(self, operation: str) -> str:
         """Resolve a named native operation under the same service mount as the API."""
@@ -2915,17 +2942,236 @@ class OpenAIBackend(Backend):
             return model.context_window
         return None
 
-    def _remember_declared_hyperparameters(self, models: Iterable[ModelInfo]) -> None:
-        """Cache explicit compatible-provider hyperparameter declarations by model."""
+    def _remember_model_catalog(self, models: list[ModelInfo]) -> list[ModelInfo]:
+        """Cache declarations and present available efforts for each known primary wire."""
+        available = []
         for model in models:
             self._hyperparameter_discovery_attempted.add(model.id)
-            if model.supported_hyperparameters is not None:
+            if model.supported_hyperparameters is None:
+                self._declared_hyperparameters.pop(model.id, None)
+            else:
                 self._declared_hyperparameters[model.id] = frozenset(
                     model.supported_hyperparameters,
                 )
+            if (
+                model.supported_hyperparameters is None
+                or "temperature" in model.supported_hyperparameters
+            ):
+                self._unsupported_hyperparameters.pop((model.id, None), None)
+            if model.reasoning_efforts is None:
+                self._declared_efforts.pop(model.id, None)
+            else:
+                self._declared_efforts[model.id] = model.reasoning_efforts
+            available.append(
+                model.model_copy(
+                    update={"reasoning_efforts": self._selectable_efforts(model.id)},
+                ),
+            )
+        return available
 
-    @classmethod
-    def _model_info(cls, model: OpenAIModel) -> ModelInfo:
+    def _reasoning_efforts(self, model: str) -> tuple[ReasoningEffort, ...] | None:
+        """Resolve declared efforts from this model's catalog or native metadata."""
+        native = self._native_efforts.get(model)
+        return self._declared_efforts.get(model, native.efforts if native is not None else None)
+
+    def _selectable_efforts(self, model: str) -> tuple[ReasoningEffort, ...] | None:
+        """Expose metadata choices that pass the model-input policy."""
+        efforts = self._reasoning_efforts(model)
+        if efforts is None:
+            return None
+        return tuple(
+            effort
+            for effort in efforts
+            if self._model_input_policy.apply(effort, report=False) == effort
+        )
+
+    def reasoning_efforts(self, model: ModelInfo) -> tuple[ReasoningEffort, ...] | None:
+        """Resolve effort choices, probing native metadata when the catalog is silent.
+
+        Args:
+            model (ModelInfo): Selected model and the available catalog metadata.
+
+        Returns:
+            tuple[ReasoningEffort, ...] | None: Selectable efforts, or None when unknown.
+
+        Raises:
+            BackendError: If a native lookup fails and no other source supplies effort choices.
+        """
+        previous = self._native_efforts.get(model.id)
+        if not self._needs_native_efforts(model.id, previous):
+            return self._selectable_efforts(model.id)
+        failure = None
+        for operation, url, body in self._native_effort_requests(model.id):
+            try:
+                data = self._read_metadata(url, body=body)
+            except (OpenAIError, httpx.HTTPError) as error:
+                probe_failure = self._effort_probe_failure(operation, error)
+                failure = failure or probe_failure
+            else:
+                if self._remember_native_efforts(model.id, operation, data):
+                    break
+        else:
+            self._finish_native_effort_lookup(model.id, previous, failure)
+        return self._selectable_efforts(model.id)
+
+    async def reasoning_efforts_async(self, model: ModelInfo) -> tuple[ReasoningEffort, ...] | None:
+        """Resolve effort choices using bounded, asynchronous native metadata requests.
+
+        Args:
+            model (ModelInfo): Selected model and the available catalog metadata.
+
+        Returns:
+            tuple[ReasoningEffort, ...] | None: Selectable efforts, or None when unknown.
+
+        Raises:
+            BackendError: If a native lookup fails and no other source supplies effort choices.
+        """
+        previous = self._native_efforts.get(model.id)
+        if not self._needs_native_efforts(model.id, previous):
+            return self._selectable_efforts(model.id)
+        failure = None
+        for operation, url, body in self._native_effort_requests(model.id):
+            try:
+                data = await self._read_metadata_async(url, body=body)
+            except (OpenAIError, httpx.HTTPError) as error:
+                probe_failure = self._effort_probe_failure(operation, error)
+                failure = failure or probe_failure
+            else:
+                if self._remember_native_efforts(model.id, operation, data):
+                    break
+        else:
+            self._finish_native_effort_lookup(model.id, previous, failure)
+        return self._selectable_efforts(model.id)
+
+    def _needs_native_efforts(self, model: str, previous: _NativeEffortOptions | None) -> bool:
+        """Check whether catalog and cached metadata leave native discovery necessary."""
+        return (
+            self.base_url is not None
+            and model not in self._declared_efforts
+            and (previous is None or previous.expires <= monotonic())
+        )
+
+    def _native_effort_requests(self, model: str) -> Iterator[tuple[str, str, dict | None]]:
+        """Probe only the selected model within the configured deployment."""
+        now = monotonic()
+        for operation in ("api/v1/models", "props", "api/show"):
+            if self._unavailable_metadata.get(operation, 0) > now:
+                continue
+            url = self._native_url(operation)
+            if operation == "props":
+                url = self._props_url(model)
+            yield operation, url, {"model": model} if operation == "api/show" else None
+
+    def _effort_probe_failure(
+        self,
+        operation: str,
+        error: OpenAIError | httpx.HTTPError,
+    ) -> BackendError | None:
+        """Allow absent optional operations and normalize failed metadata reads."""
+        if isinstance(error, OpenAIError):
+            failure = self._translated_error(error, "discover_reasoning")
+            if (
+                isinstance(error, APIStatusError)
+                and error.status_code in (404, 405, 501)
+                and not isinstance(failure, BackendModelNotFoundError)
+            ):
+                self._record_metadata_unavailable(operation, error)
+                return None
+            return failure
+        kind = (
+            BackendTimeoutError
+            if isinstance(error, httpx.TimeoutException)
+            else BackendConnectionError
+        )
+        return kind(
+            "Could not read reasoning metadata.",
+            provider="openai",
+            operation="discover_reasoning",
+        )
+
+    def _finish_native_effort_lookup(
+        self,
+        model: str,
+        previous: _NativeEffortOptions | None,
+        failure: BackendError | None,
+    ) -> None:
+        """Cache an empty lookup only after all available metadata sources respond."""
+        if model in self._declared_efforts or self._native_efforts.get(model) is not previous:
+            return
+        if failure is not None:
+            self._native_efforts.pop(model, None)
+            raise failure
+        self._native_efforts[model] = _NativeEffortOptions(
+            monotonic() + constants.MODEL_CATALOG_CACHE_SECONDS,
+        )
+
+    def _props_url(self, model: str) -> str:
+        """Address the model's template metadata without asking a router to load it."""
+        return str(
+            httpx.URL(self._native_url("props")).copy_merge_params(
+                {
+                    "model": model,
+                    "autoload": "false",
+                },
+            ),
+        )
+
+    def _remember_native_efforts(self, model: str, operation: str, data: object) -> bool:
+        """Accept explicit efforts from compatible deployments' native metadata."""
+        if not isinstance(data, dict):
+            return False
+        template = operation == "props"
+        if template:
+            if data.get("model_alias") != model or not isinstance(
+                caps := data.get("chat_template_caps"),
+                dict,
+            ):
+                return False
+            efforts = self._parse_effort_list(caps.get("reasoning_effort_levels"))
+            rejected = self._parse_effort_list(caps.get("reasoning_effort_rejected")) or ()
+        elif operation == "api/show":
+            thinking = data.get("thinking")
+            if not isinstance(thinking, dict) or not isinstance(
+                values := thinking.get("values"),
+                list,
+            ):
+                return False
+            efforts = self._parse_effort_list(
+                ["none" if value is False else value for value in values if value is not True],
+            )
+            rejected = ()
+        else:
+            efforts = self._native_instance_efforts(model, data.get("models"))
+            rejected = ()
+        if efforts is None:
+            return False
+        self._native_efforts[model] = _NativeEffortOptions(
+            monotonic() + constants.MODEL_CATALOG_CACHE_SECONDS,
+            tuple(effort for effort in efforts if effort not in rejected),
+            template=template,
+        )
+        return True
+
+    def _native_instance_efforts(
+        self,
+        model: str,
+        models: object,
+    ) -> tuple[ReasoningEffort, ...] | None:
+        """Read graded settings shared by native model metadata and the compatible wire."""
+        if not isinstance(models, list):
+            return None
+        for row, _ in self._matching_instances(model, models):
+            capabilities = row.get("capabilities")
+            reasoning = capabilities.get("reasoning") if isinstance(capabilities, dict) else None
+            if isinstance(reasoning, dict):
+                options = self._parse_effort_list(reasoning.get("allowed_options"))
+                if options is not None:
+                    return tuple(
+                        effort for effort in options if effort in ("low", "medium", "high")
+                    )
+        return None
+
+    def _model_info(self, model: OpenAIModel) -> ModelInfo:
         """Translate OpenAI model metadata into a model description across Pydantic versions."""
         extra = getattr(model, "model_extra", None)
         if extra is None:
@@ -2934,16 +3180,59 @@ class OpenAIBackend(Backend):
             (
                 limit
                 for field in ("max_model_len", "context_length", "context_window")
-                if (limit := cls._positive_limit(extra.get(field))) is not None
+                if (limit := self._positive_limit(extra.get(field))) is not None
             ),
             default=None,
         )
-        supported_hyperparameters = cls._declared_hyperparameters_from_extra(extra)
+        supported_hyperparameters = self._declared_hyperparameters_from_extra(extra)
+        efforts = self._efforts_from_extra(extra)
+        if efforts is None:
+            capabilities = extra.get("capabilities")
+            if (
+                supported_hyperparameters is not None
+                and "reasoning" not in supported_hyperparameters
+                or isinstance(capabilities, Mapping)
+                and (
+                    capabilities.get("reasoning") is False
+                    or capabilities.get("reasoning_effort") is False
+                )
+            ):
+                efforts = ()
         return ModelInfo(
             id=model.id,
             context_window=context_window,
             supported_hyperparameters=supported_hyperparameters,
+            reasoning_efforts=efforts,
         )
+
+    @classmethod
+    def _efforts_from_extra(
+        cls,
+        extra: Mapping[str, object],
+    ) -> tuple[ReasoningEffort, ...] | None:
+        """Read a per-model effort allowlist without guessing from a capability flag."""
+        efforts = extra.get("supported_reasoning_efforts", extra.get("reasoning_efforts"))
+        reasoning = extra.get("reasoning")
+        if isinstance(reasoning, Mapping) and efforts is None:
+            efforts = reasoning.get("supported_efforts")
+        parsed = cls._parse_effort_list(efforts)
+        if (
+            parsed is not None
+            and isinstance(reasoning, Mapping)
+            and reasoning.get("mandatory") is True
+        ):
+            return tuple(effort for effort in parsed if effort != "none")
+        return parsed
+
+    @staticmethod
+    def _parse_effort_list(efforts: object) -> tuple[ReasoningEffort, ...] | None:
+        """Validate explicit effort names without inferring support from a flag or model ID."""
+        if not isinstance(efforts, (list, tuple)):
+            return None
+        try:
+            return tuple(dict.fromkeys(_EFFORT_LIST.validate_python(efforts)))
+        except ValidationError:
+            return None
 
     @staticmethod
     def _positive_limit(value: object) -> int | None:
@@ -2962,8 +3251,7 @@ class OpenAIBackend(Backend):
         extra: Mapping[str, object],
     ) -> tuple[Hyperparameter, ...] | None:
         """Extract explicit compatible-provider control declarations from model metadata."""
-        explicit = extra.get("supported_hyperparameters", extra.get("supported_parameters"))
-        declared = explicit if explicit is not None else extra.get("capabilities")
+        declared = extra.get("supported_hyperparameters", extra.get("supported_parameters"))
         if isinstance(declared, Mapping):
             names = (name for name, enabled in declared.items() if enabled)
         elif isinstance(declared, (list, tuple, set, frozenset)):
@@ -2974,10 +3262,8 @@ class OpenAIBackend(Backend):
         for name in names:
             if name == "temperature":
                 supported.add("temperature")
-            elif name in ("reasoning", "reasoning_effort"):
+            elif name in _REASONING_NAMES:
                 supported.add("reasoning")
-        if explicit is None and not supported:
-            return None
         return tuple(name for name in ("temperature", "reasoning") if name in supported)
 
     def compact(
