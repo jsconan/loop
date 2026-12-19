@@ -234,6 +234,32 @@ def test_session_groups_model_metadata_as_one_assignment():
     assert session.assignment == ModelAssignment(model="model", context_window=8192)
 
 
+def test_session_recovers_initial_reasoning_from_a_legacy_model_window():
+    """A window's recorded effort is usable when no completed settings were recorded."""
+    window = ModelWindow(
+        id="window",
+        route="route",
+        model="model",
+        layout="inline",
+        settings=WindowSettings(agent_name="Loop"),
+        baseline=InstructionsManager().prepare(Agent("Loop")),
+        tools=(),
+        initial_reasoning_effort="low",
+    )
+    receipt = ModelRequestCompletedEvent(
+        id="receipt",
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        metrics=ModelCallMetrics(model="model", duration_seconds=1),
+    )
+    session = Session(windows=[window], events=[receipt])
+
+    preference = session.saved_reasoning("model")
+
+    assert preference is not None
+    assert preference.model == "model"
+    assert preference.reasoning_effort == "low"
+
+
 def test_session_tool_call_index_identifies_the_latest_occurrence():
     """A provider identifier reused in a later response denotes a distinct history item."""
     first = ToolCall(call_id="reused", name="run_command", arguments="{}")

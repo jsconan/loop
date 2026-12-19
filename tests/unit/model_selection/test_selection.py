@@ -11,7 +11,9 @@ from loop import (
     BackendConnectionError,
     CommandManager,
     ConsoleInteraction,
+    GenerationHyperparameters,
     Interaction,
+    MemorySessionStore,
     ModelInfo,
     ModelSelection,
     ModelSelectionError,
@@ -19,6 +21,14 @@ from loop import (
     Session,
     SessionManager,
 )
+from loop.models import (
+    ModelCallMetrics,
+    ModelPreference,
+    ReasoningConfiguration,
+    RequestedGenerationSettings,
+)
+from loop.session.models import ModelRequestCompletedEvent
+from loop.utils import utc_now
 from tests.scheduling import deliver_callbacks
 
 
@@ -35,8 +45,8 @@ def backend(**attributes):
 
 
 def test_selection_initializes_from_its_input_or_backend_default():
-    """A durable assignment does not provide the caller's model preference."""
-    explicit_session = SessionManager(session=Session(model="restored"))
+    """A new session uses the configured model or the backend default."""
+    explicit_session = SessionManager()
     explicit = ModelSelection(backend(), explicit_session, selected="explicit")
     assert explicit.selected == "explicit"
     assert explicit.effective == "explicit"
@@ -44,11 +54,150 @@ def test_selection_initializes_from_its_input_or_backend_default():
     assert explicit_session.model == "explicit"
     assert explicit_session.context_window == 8192
 
-    default_session = SessionManager(session=Session(model="previous"))
+    default_session = SessionManager()
     default = ModelSelection(backend(), default_session)
     assert default.selected is None
     assert default.effective == "default"
     assert default_session.model == "default"
+
+
+@pytest.mark.parametrize("outcome", ["advertised", "unsupported", "offline"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_restore_matches_saved_reasoning_without_rewriting_the_preference(outcome, asynchronous):
+    """Restore a requested effort and keep the original preference after temporary fallback."""
+    requested = ModelPreference(model="saved", reasoning_effort="high")
+    saved = Session(model_preference=requested)
+    sessions = SessionManager(session=None if asynchronous else saved)
+    info = ModelInfo(id="saved", reasoning_efforts=() if outcome == "unsupported" else ("high",))
+    error = (
+        BackendConnectionError("offline", provider="test", operation="list_models")
+        if outcome == "offline"
+        else None
+    )
+    service = backend(
+        get_models=Mock(return_value=[info], side_effect=error),
+        get_models_async=AsyncMock(return_value=[info], side_effect=error),
+        reasoning_efforts=Mock(return_value=info.reasoning_efforts),
+        reasoning_efforts_async=AsyncMock(return_value=info.reasoning_efforts),
+    )
+    app_controls = GenerationHyperparameters()
+    interaction = Mock(spec=Interaction)
+    save = Mock()
+
+    selection = ModelSelection(
+        service,
+        sessions,
+        on_select=save,
+        hyperparameters=app_controls,
+        interaction=interaction,
+    )
+
+    if asynchronous:
+        sessions.load_session(saved)
+        asyncio.run(selection.restore_session_async())
+
+    assert selection.effective == "saved"
+    assert selection.reasoning_effort == (None if outcome == "unsupported" else "high")
+    assert sessions.session.model_preference == requested
+    save.assert_not_called()
+    if outcome == "unsupported":
+        interaction.warning.assert_called_once_with(
+            "Could not match reasoning 'high' for model 'saved'. Using Provider default.",
+        )
+    else:
+        interaction.warning.assert_not_called()
+
+
+def test_restore_recovers_requested_reasoning_for_older_sessions():
+    """Recover the latest saved request setting even when that request used a fallback."""
+    event = ModelRequestCompletedEvent(
+        id="response",
+        created_at=utc_now(),
+        metrics=ModelCallMetrics(
+            model="saved",
+            duration_seconds=1,
+            requested_settings=RequestedGenerationSettings(reasoning_effort="high"),
+            submitted_reasoning=ReasoningConfiguration(None),
+        ),
+    )
+    session = SessionManager(session=Session(model="saved", events=[event]))
+    info = ModelInfo(id="saved", reasoning_efforts=("high",))
+    service = backend(
+        get_models=Mock(return_value=[info]),
+        reasoning_efforts=Mock(return_value=("high",)),
+    )
+
+    selection = ModelSelection(service, session)
+
+    assert selection.effective == "saved"
+    assert selection.reasoning_effort == "high"
+
+
+def test_reasoning_default_skips_model_discovery_for_the_active_target():
+    """The provider default remains selectable when no model metadata can be fetched."""
+    service = backend()
+    sessions = SessionManager()
+    selection = ModelSelection(service, sessions)
+
+    asyncio.run(selection.select_async(None, ReasoningConfiguration(None)))
+
+    service.get_context_window_async.assert_not_awaited()
+    assert sessions.session.model_preference == ModelPreference(model="default")
+
+
+def test_explicit_reasoning_requires_an_active_model():
+    """Changing an effort cannot persist an incomplete model preference."""
+    selection = ModelSelection(backend(default_model=None), SessionManager())
+
+    with pytest.raises(ModelSelectionError, match="backend has no default model"):
+        asyncio.run(selection.select_async(None, ReasoningConfiguration(None)))
+
+    assert selection.active_preference() is None
+    asyncio.run(selection.restore_session_async())
+
+
+def test_selection_rejects_a_session_changed_during_metadata_lookup():
+    """Metadata for one session cannot publish preferences into its replacement."""
+    sessions = SessionManager()
+    service = backend()
+    save = Mock()
+    selection = ModelSelection(service, sessions, on_select=save)
+
+    async def resolve(_model):
+        """Switch the active session before the preference is published."""
+        sessions.new_session()
+        return 8192
+
+    service.get_context_window_async.side_effect = resolve
+
+    with pytest.raises(ModelSelectionError, match="The active session changed"):
+        asyncio.run(selection.select_async("next"))
+
+    save.assert_not_called()
+    assert sessions.session.model_preference is None
+    assert selection.effective == "default"
+
+
+def test_async_restore_discards_effort_from_a_replaced_backend():
+    """A restore in flight cannot overwrite reasoning after the deployment changes."""
+    sessions = SessionManager()
+    service = backend()
+    replacement = backend(default_model="replacement")
+    selection = ModelSelection(service, sessions)
+
+    async def list_models():
+        """Swap deployments while resolving reasoning metadata."""
+        selection.backend = replacement
+        return [ModelInfo(id="default", reasoning_efforts=("high",))]
+
+    service.get_models_async = AsyncMock(side_effect=list_models)
+    sessions.load_session(
+        Session(model_preference=ModelPreference(model="default", reasoning_effort="high")),
+    )
+
+    asyncio.run(selection.restore_session_async())
+
+    assert selection.reasoning_effort is None
 
 
 @pytest.mark.parametrize("listed", [False, True])
@@ -168,7 +317,7 @@ def test_selection_persists_explicit_intent_and_resolves_model_metadata():
     assert selection.available() == models
     selection.select("second")
     assert selection.selected == "second"
-    persist.assert_called_once_with("second")
+    persist.assert_called_once_with(ModelPreference(model="second"))
     assert session_manager.model == "second"
 
     selection.restore(None)
@@ -208,20 +357,95 @@ def test_selection_replaces_backend_and_invalidates_its_catalog():
     assert selection.available() == replacement.get_models.return_value
 
 
-def test_selection_does_not_change_when_its_durable_writer_fails():
-    """A failed preference write leaves the active model and session assignment unchanged."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_workspace_save_failure_keeps_the_session_choice_and_warns(asynchronous):
+    """Keep the saved session selection and the previous default for new conversations."""
     session_manager = SessionManager()
+    interaction = Mock(spec=Interaction)
     selection = ModelSelection(
         backend(),
         session_manager,
-        on_select=Mock(side_effect=OSError("disk full")),
+        on_select=Mock(side_effect=OSError("private workspace path")),
+        interaction=interaction,
     )
 
-    with pytest.raises(OSError, match="disk full"):
-        selection.select("second")
+    if asynchronous:
+        asyncio.run(selection.select_async("next", ReasoningConfiguration("high")))
+    else:
+        selection.select("next")
 
-    assert selection.selected is None
-    assert session_manager.model == "default"
+    assert selection.effective == session_manager.model == "next"
+    assert session_manager.session.model_preference == selection.active_preference()
+    assert selection.preference is None
+    warning = interaction.report.call_args.args[0]
+    assert warning.code == "model_selection.preference_save_failed"
+    assert warning.severity == "warning"
+    assert "active for this session" in warning.detail
+    assert "private workspace path" not in warning.detail
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_failed_session_save_does_not_change_the_workspace_preference(asynchronous, monkeypatch):
+    """A session refusal prevents publishing the choice to the app or the next request."""
+    store = MemorySessionStore()
+    sessions = SessionManager(session_store=store)
+    sessions.add_user_message("A saved conversation")
+    writer = Mock(return_value=True)
+    selection = ModelSelection(backend(), sessions, on_select=writer)
+    monkeypatch.setattr(store, "save", Mock(side_effect=OSError("private session path")))
+
+    with pytest.raises(ProblemException) as failure:
+        if asynchronous:
+            asyncio.run(selection.select_async("next"))
+        else:
+            selection.select("next")
+
+    assert failure.value.problem.code == "session.model_preference_save_failed"
+    assert sessions.session.model_preference is None
+    assert selection.effective == "default"
+    writer.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("fault", ["session", "metadata"])
+def test_recovery_reports_failure_and_stays_on_the_original_model(
+    asynchronous,
+    fault,
+    monkeypatch,
+):
+    """Replacement metadata and persistence failures leave the conversation usable."""
+    store = MemorySessionStore()
+    sessions = SessionManager(session_store=store)
+    sessions.add_user_message("A saved conversation")
+    models = [ModelInfo(id="replacement")]
+    service = backend(
+        get_models=Mock(return_value=models),
+        get_models_async=AsyncMock(return_value=models),
+    )
+    interaction = MagicMock(spec=ConsoleInteraction)
+    interaction.prompt.return_value = "replacement"
+    interaction.prompt_async.return_value = "replacement"
+    selection = ModelSelection(service, sessions, interaction=interaction)
+    if fault == "session":
+        expected = "session.model_preference_save_failed"
+        monkeypatch.setattr(store, "save", Mock(side_effect=OSError("private session path")))
+    else:
+        expected = "backend.replacement_model_failed"
+        error = BackendConnectionError("private endpoint", provider="test", operation="context")
+        service.get_context_window.side_effect = error
+        service.get_context_window_async.side_effect = error
+
+    recovered = (
+        asyncio.run(selection.select_fallback_async(interaction))
+        if asynchronous
+        else selection.select_fallback(interaction)
+    )
+
+    assert recovered is False
+    assert selection.effective == "default"
+    problem = interaction.report.call_args.args[0]
+    assert problem.code == expected
+    assert "private" not in problem.detail
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -349,7 +573,7 @@ def test_async_selection_reuses_a_recent_catalog_and_updates_context_metadata(mo
     assert selection.selected == "second"
     assert session_manager.model == "second"
     assert session_manager.context_window == 4096
-    persist.assert_called_once_with("second")
+    persist.assert_called_once_with(ModelPreference(model="second"))
     assert persist_threads[0] != owner_thread
 
 
@@ -442,10 +666,16 @@ def test_async_selection_settles_durable_write_before_propagating_cancellation(r
     release = Event()
     active_backend = backend(get_context_window_async=AsyncMock(return_value=4096))
     session_manager = SessionManager()
+
+    def persist(_preference):
+        """Hold the workspace write open until the test cancels the waiter."""
+        started.set()
+        return release.wait(timeout=1)
+
     selection = ModelSelection(
         active_backend,
         session_manager,
-        on_select=lambda model: (started.set(), release.wait(timeout=1)),
+        on_select=persist,
     )
 
     async def scenario():
@@ -468,24 +698,8 @@ def test_async_selection_settles_durable_write_before_propagating_cancellation(r
     asyncio.run(scenario())
 
     assert selection.selected == (None if replace_backend else "selected")
-    assert session_manager.model == "default"
+    assert session_manager.model == ("default" if replace_backend else "selected")
     active_backend.get_context_window_async.assert_awaited_once_with("selected")
-
-
-def test_async_selection_keeps_state_when_the_durable_writer_fails():
-    """A failed off-loop preference write leaves the active selection unchanged."""
-    session_manager = SessionManager()
-    selection = ModelSelection(
-        backend(get_context_window_async=AsyncMock(return_value=4096)),
-        session_manager,
-        on_select=Mock(side_effect=OSError("disk full")),
-    )
-
-    with pytest.raises(OSError, match="disk full"):
-        asyncio.run(selection.select_async("selected"))
-
-    assert selection.selected is None
-    assert session_manager.model == "default"
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -534,10 +748,16 @@ def test_async_selection_uses_the_injected_bounded_worker():
     """Application model persistence uses the command manager's bounded worker."""
     manager = CommandManager()
     writer_threads = []
+
+    def persist(_preference):
+        """Record where the synchronous workspace write ran."""
+        writer_threads.append(get_ident())
+        return True
+
     selection = ModelSelection(
         backend(get_context_window_async=AsyncMock(return_value=4096)),
         SessionManager(),
-        on_select=lambda _model: writer_threads.append(get_ident()),
+        on_select=persist,
         async_blocking_runner=manager.run_blocking_async,
     )
 
@@ -556,19 +776,23 @@ def test_async_selection_uses_the_injected_bounded_worker():
     assert writer_threads[0] != owner_thread
 
 
-def test_async_selection_keeps_cancellation_when_writer_fails_while_settling():
+def test_async_selection_keeps_cancellation_when_session_save_fails_while_settling(monkeypatch):
     """Cancellation remains primary when the settled preference writer also fails."""
     started = Event()
     release = Event()
 
-    def persist(model: str) -> None:
+    def persist(*args, **kwargs):
         """Block until cancellation is requested, then fail the durable write."""
         started.set()
         release.wait(timeout=1)
         raise OSError("disk full")
 
-    session_manager = SessionManager()
-    selection = ModelSelection(backend(), session_manager, on_select=persist)
+    store = MemorySessionStore()
+    session_manager = SessionManager(session_store=store)
+    session_manager.add_user_message("A saved conversation")
+    writer = Mock(return_value=True)
+    selection = ModelSelection(backend(), session_manager, on_select=writer)
+    monkeypatch.setattr(store, "save", persist)
 
     async def scenario():
         """Cancel during persistence and release the worker with a storage failure."""
@@ -581,12 +805,13 @@ def test_async_selection_keeps_cancellation_when_writer_fails_while_settling():
         release.set()
         with pytest.raises(asyncio.CancelledError) as captured:
             await pending
-        assert any("OSError" in note for note in captured.value.__notes__)
+        assert any("ProblemException" in note for note in captured.value.__notes__)
 
     asyncio.run(scenario())
 
     assert selection.selected is None
     assert session_manager.model == "default"
+    writer.assert_not_called()
 
 
 def test_async_selection_preserves_cancellation_of_the_writer_task(monkeypatch):

@@ -24,6 +24,7 @@ from loop import (
     SessionManager,
 )
 from loop.interaction import ConsoleInteraction
+from loop.models import ModelPreference
 from loop.session import SessionCommands
 from loop.session import commands as session_commands_module
 from loop.session.store import SQLiteSessionStore
@@ -322,15 +323,15 @@ def test_session_command_and_sessions_show_display_current_operational_state(rep
     active.add_message(Message(role="user", content="Continue the work."))
     sessions = SessionManager(session=active)
     manager = CommandManager(interaction=interaction)
-    effort = Mock(return_value="deep-v2")
+    preference = Mock(return_value=ModelPreference(model="next-model", reasoning_effort="deep-v2"))
     manager.register_provider(
-        SessionCommands(sessions, Mock(), reasoning_effort=effort if report_effort else None),
+        SessionCommands(sessions, Mock(), model_preference=preference if report_effort else None),
     )
 
     manager.call("session")
     manager.call("sessions", "show")
     sessions.new_session()
-    effort.return_value = None
+    preference.return_value = None
     manager.call("session")
 
     shown = interaction.table.call_args_list
@@ -341,7 +342,7 @@ def test_session_command_and_sessions_show_display_current_operational_state(rep
     assert {row["field"]: row["value"] for row in shown[0].args[0]} == {
         "ID": active.id,
         "Name": "Active topic",
-        "Model": "served-model",
+        "Model": "next-model" if report_effort else "served-model",
         "Context": "1,234 / 8,192 tokens (15.1%)",
         **({"Reasoning": "deep-v2"} if report_effort else {}),
         "Conversation items": 1,

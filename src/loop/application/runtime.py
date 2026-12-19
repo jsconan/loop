@@ -6,13 +6,12 @@ import asyncio
 import inspect
 import logging
 import sqlite3
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import Self, cast
 
 from ..backend import OpenAIBackend
-from ..commands import CommandContext
 from ..configuration import ApplicationSettings, ConfigurationCommands, ConfigurationManager
 from ..conversation import ConversationCommands, ConversationRecoveryCommands, SessionController
 from ..conversation.interaction import ApprovalInteraction
@@ -365,22 +364,6 @@ class ApplicationRuntime:
                     return registered
                 return workspace
 
-            # The loop registers this callback before the configuration command owner exists.
-            # Dispatch starts after create() has bound that owner and returned the runtime.
-            async def set_model_effort_async(
-                context: CommandContext,
-                model: str,
-                level: str,
-                select: Callable[[], Awaitable[None]],
-            ) -> None:
-                """Apply the combined command through the same configuration owner."""
-                await configuration_commands.apply_reasoning_async(
-                    context,
-                    level,
-                    model_name=model,
-                    select=select,
-                )
-
             loop = Loop.create_default(
                 backend,
                 interaction=active_interaction,
@@ -398,12 +381,7 @@ class ApplicationRuntime:
                 model=settings.app.model,
                 temperature=settings.app.temperature,
                 reasoning_effort=settings.app.reasoning_effort,
-                on_model_select=(
-                    None
-                    if configuration.source_for("app.model") == "environment"
-                    else lambda model: configuration.set("app.model", model)
-                ),
-                set_model_effort=set_model_effort_async,
+                on_model_select=configuration.set_model_preference,
                 stream=settings.app.stream,
                 debug=settings.app.debug,
                 compaction_mode=settings.app.compaction_mode,

@@ -45,7 +45,13 @@ def model_backend(backend=None, **properties):
         "get_context_window_async": AsyncMock(return_value=None),
     }
     if backend is None:
-        backend = Mock(spec=Backend, **(defaults | properties))
+        metadata = {
+            "get_models": Mock(return_value=[]),
+            "get_models_async": AsyncMock(return_value=[]),
+            "reasoning_efforts": Mock(side_effect=lambda model: model.reasoning_efforts),
+            "reasoning_efforts_async": AsyncMock(side_effect=lambda model: model.reasoning_efforts),
+        }
+        backend = Mock(spec=Backend, **(defaults | metadata | properties))
     else:
         for name, default in defaults.items():
             current = getattr(backend, name, None)

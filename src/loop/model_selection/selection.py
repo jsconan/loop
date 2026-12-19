@@ -11,11 +11,17 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from .. import constants
-from ..backend import BackendError
-from ..errors import Problem, log_problem
+from ..backend import BackendError, GenerationHyperparameters
+from ..errors import Problem, ProblemException, log_problem
 from ..interaction import Interaction, require_async_interaction
-from ..models import ModelAssignment, ModelInfo
-from ..utils import run_in_worker_async
+from ..models import (
+    ModelAssignment,
+    ModelInfo,
+    ModelPreference,
+    ReasoningConfiguration,
+    ReasoningEffort,
+)
+from ..utils import run_in_worker_async, settle_future_async
 
 if TYPE_CHECKING:
     from ..backend import Backend
@@ -35,8 +41,10 @@ class ModelSelection:
         backend (Backend): Backend supplying the default model, catalog, and context metadata.
         session_manager (SessionManager): Active session whose context capacity can be refreshed.
         selected (str | None): Explicit model selection, or ``None`` to use the backend default.
-        on_select (Callable[[str], None] | None): Durable preference writer invoked before an
-            explicit selection takes effect. Defaults to no durable writer.
+        on_select (Callable[[ModelPreference], bool] | None): Save the workspace preference and
+            return whether it was written. Defaults to an in-process preference only.
+        hyperparameters (GenerationHyperparameters | None): Shared live request settings.
+        interaction (Interaction | None): Output for reasoning fallback notices.
         async_blocking_runner (Callable[..., Awaitable[Any]] | None): Optional application-owned
             worker for the synchronous preference writer. Defaults to a shared bounded process
             worker.
@@ -45,30 +53,38 @@ class ModelSelection:
     _backend: Backend
     _session_manager: SessionManager
     _selected: str | None
-    _on_select: Callable[[str], None] | None
+    _on_select: Callable[[ModelPreference], bool] | None
     _async_blocking_runner: Callable[..., Awaitable[Any]] | None
     _catalog: tuple[Backend, float, list[ModelInfo]] | None
     _resolved_assignment: tuple[Backend, ModelAssignment] | None
     preference: str | None
+    preferred_reasoning_effort: ReasoningEffort | None
+    _hyperparameters: GenerationHyperparameters
+    _interaction: Interaction | None
 
     def __init__(
         self,
         backend: Backend,
         session_manager: SessionManager,
         selected: str | None = None,
-        on_select: Callable[[str], None] | None = None,
+        on_select: Callable[[ModelPreference], bool] | None = None,
         async_blocking_runner: Callable[..., Awaitable[Any]] | None = None,
+        *,
+        hyperparameters: GenerationHyperparameters | None = None,
+        interaction: Interaction | None = None,
     ) -> None:
         self._backend = backend
         self._session_manager = session_manager
+        self._hyperparameters = hyperparameters or GenerationHyperparameters()
+        self._interaction = interaction
         self.preference = selected
+        self.preferred_reasoning_effort = self._hyperparameters.reasoning_effort
         self._selected = selected
         self._on_select = on_select
         self._async_blocking_runner = async_blocking_runner
         self._catalog = None
         self._resolved_assignment = None
-        if self._selected is not None or backend.default_model is not None:
-            self.synchronize_session()
+        self.restore_session()
 
     @property
     def selected(self) -> str | None:
@@ -78,6 +94,26 @@ class ModelSelection:
             str | None: Explicit model identifier, or ``None`` when using the backend default.
         """
         return self._selected
+
+    @property
+    def reasoning_effort(self) -> ReasoningEffort | None:
+        """Return the effort configured for the next request.
+
+        Returns:
+            ReasoningEffort | None: Selected effort, or None for Provider default.
+        """
+        return self._hyperparameters.reasoning_effort
+
+    def active_preference(self) -> ModelPreference | None:
+        """Return the active model and its configured request effort.
+
+        Returns:
+            ModelPreference | None: Next request settings, if a model is selected.
+        """
+        model = self._selected or self._backend.default_model
+        if model is None:
+            return None
+        return ModelPreference(model=model, reasoning_effort=self.reasoning_effort)
 
     @property
     def backend(self) -> Backend:
@@ -309,7 +345,7 @@ class ModelSelection:
             raise ModelSelectionError("The backend returned invalid reasoning options.") from None
 
     def select(self, model: str) -> None:
-        """Select a model and synchronize its active-session metadata.
+        """Select a model and carry over its compatible reasoning effort.
 
         Args:
             model (str): Exact backend model identifier to select.
@@ -317,108 +353,316 @@ class ModelSelection:
         Raises:
             BackendError: If context metadata cannot be retrieved from the backend.
             ModelSelectionError: If the backend changed before publishing the selection.
-            OSError: If the configured durable preference writer fails.
+            ProblemException: If the active session preference cannot be saved.
         """
         backend = self._backend
+        session_id = self._session_manager.session.id
         assignment = self.resolve_assignment(backend, model)
+        requested = self.reasoning_effort
+        effort = requested
+        if model != (self._selected or backend.default_model):
+            effort = self._match_effort(model, effort, same_model=False)
         self._require_selection_backend(backend)
-        if self._on_select is not None:
-            self._on_select(model)
-        self._require_selection_backend(backend)
-        self._selected = model
-        self.preference = model
+        preference = ModelPreference(model=model, reasoning_effort=effort)
+        remembered, warning = self._persist_selection(session_id, preference)
+        self._publish_selection(model, preference, backend, remembered, warning)
         self._refresh_model_context(backend, assignment)
+        self._warn_effort_fallback(model, requested, effort)
 
-    async def select_async(self, model: str) -> None:
-        """Select a model and asynchronously refresh its active-session context metadata.
+    async def select_async(
+        self,
+        model: str | None,
+        reasoning: ReasoningConfiguration | None = None,
+    ) -> None:
+        """Select a model and apply its validated explicit or compatible reasoning effort.
 
         Args:
-            model (str): Exact backend model identifier to select.
+            model (str | None): Selected model or None to keep using the backend default.
+            reasoning (ReasoningConfiguration | None): Explicit validated setting, if supplied.
 
         Raises:
             BackendError: If context metadata cannot be retrieved from the backend.
-            OSError: If the configured durable preference writer fails.
+            ProblemException: If the active session preference cannot be saved.
             asyncio.CancelledError: If lookup or preference publication is cancelled.
             ModelSelectionError: If the backend changed before the selection could be applied.
         """
         backend = self._backend
-        assignment = await self.resolve_assignment_async(backend, model)
+        session_id = self._session_manager.session.id
+        current = self._selected or backend.default_model
+        target = model or backend.default_model
+        if not target:
+            raise ModelSelectionError("No model was selected and the backend has no default model.")
+        assignment = (
+            None
+            if reasoning is not None and target == current
+            else await self.resolve_assignment_async(backend, target)
+        )
+        requested = self.reasoning_effort if reasoning is None else reasoning.effort
+        effort = requested
+        if reasoning is None and target != current:
+            effort = await self._match_effort_async(target, requested, same_model=False)
         self._require_selection_backend(backend)
-        cancellation = await self._persist_selection_async(model)
+        preference = ModelPreference(model=target, reasoning_effort=effort)
+        remembered, warning, cancellation = await self._persist_selection_async(
+            session_id,
+            preference,
+        )
         if cancellation is not None and backend is not self._backend:
             raise cancellation
-        self._require_selection_backend(backend)
-        self._selected = model
-        self.preference = model
+        self._publish_selection(model, preference, backend, remembered, warning)
+        if assignment is not None:
+            self._refresh_model_context(backend, assignment)
+        self._warn_effort_fallback(target, requested, effort)
         if cancellation is not None:
             raise cancellation
-        self._refresh_model_context(backend, assignment)
+
+    def _publish_selection(
+        self,
+        selected: str | None,
+        preference: ModelPreference,
+        backend: Backend,
+        remembered: bool,
+        warning: Problem | None,
+    ) -> None:
+        """Publish the session choice and keep workspace defaults aligned with the file."""
+        self._require_selection_backend(backend)
+        self._selected = selected
+        self._hyperparameters.reasoning_effort = preference.reasoning_effort
+        if remembered:
+            self.preference = preference.model
+            self.preferred_reasoning_effort = preference.reasoning_effort
+        if warning is not None and self._interaction is not None:
+            self._interaction.report(warning)
+
+    def _match_effort(
+        self,
+        name: str | None,
+        effort: ReasoningEffort | None,
+        *,
+        same_model: bool,
+    ) -> ReasoningEffort | None:
+        """Keep known compatible settings and preserve saved intent on unknown metadata."""
+        if effort is None:
+            return None
+        try:
+            choices = self.reasoning_model(name).reasoning_efforts
+        except (BackendError, ModelSelectionError) as error:
+            self._log_effort_lookup(error)
+            choices = None
+        return self._compatible_effort(effort, choices, same_model)
+
+    async def _match_effort_async(
+        self,
+        name: str | None,
+        effort: ReasoningEffort | None,
+        *,
+        same_model: bool,
+    ) -> ReasoningEffort | None:
+        """Match reasoning with the backend's native asynchronous model discovery."""
+        if effort is None:
+            return None
+        try:
+            info = await self.reasoning_model_async(name)
+            choices = info.reasoning_efforts
+        except (BackendError, ModelSelectionError) as error:
+            self._log_effort_lookup(error)
+            choices = None
+        return self._compatible_effort(effort, choices, same_model)
+
+    @staticmethod
+    def _log_effort_lookup(error: BackendError | ModelSelectionError) -> None:
+        """Keep discovery failures diagnosable without treating them as rejections."""
+        problem = Problem.from_exception(
+            error,
+            code="reasoning.discovery_failed",
+            title="Could not discover reasoning options",
+            operation="discover_reasoning",
+        )
+        log_problem(_LOGGER, problem, error)
+
+    @staticmethod
+    def _compatible_effort(
+        effort: ReasoningEffort,
+        choices: tuple[ReasoningEffort, ...] | None,
+        same_model: bool,
+    ) -> ReasoningEffort | None:
+        """Keep verified matches or an existing model's choice when metadata is unknown."""
+        if (choices is None and same_model) or (choices is not None and effort in choices):
+            return effort
+        return None
+
+    def _warn_effort_fallback(
+        self,
+        target: str,
+        requested: ReasoningEffort | None,
+        effort: ReasoningEffort | None,
+    ) -> None:
+        """Report a reasoning change made while applying model preferences."""
+        if requested != effort and self._interaction is not None:
+            self._interaction.warning(
+                f"Could not match reasoning '{requested}' for model '{target}'. "
+                "Using Provider default.",
+            )
 
     def _require_selection_backend(self, backend: Backend) -> None:
         """Stop a model publication when its backend has been replaced."""
         if self._backend is not backend:
             raise ModelSelectionError("The backend changed while preparing the model selection.")
 
-    async def _persist_selection_async(self, model: str) -> asyncio.CancelledError | None:
-        """Run the synchronous durable preference writer off-loop and settle cancellation."""
+    def _persist_selection(
+        self,
+        session_id: str,
+        preference: ModelPreference,
+    ) -> tuple[bool, Problem | None]:
+        """Save the session first, then try to remember the choice for subsequent sessions."""
+        if self._session_manager.session.id != session_id:
+            raise ModelSelectionError("The active session changed while preparing the selection.")
+        self._session_manager.save_model_preference(session_id, preference)
         if self._on_select is None:
-            return None
-        pending = asyncio.ensure_future(
-            self._async_blocking_runner(self._on_select, model)
-            if self._async_blocking_runner is not None
-            else run_in_worker_async(self._on_select, model),
-        )
+            return True, None
         try:
-            await asyncio.shield(pending)
-        except asyncio.CancelledError as cancellation:
-            failure = None
-            while not pending.done():
-                try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    continue
-                except BaseException as error:  # noqa: BLE001  # settle the owned worker
-                    failure = error
-                    break
-            if pending.cancelled():
-                failure = asyncio.CancelledError()
-            elif failure is None:
-                failure = pending.exception()
-            if failure is not None:
-                cancellation.add_note(
-                    f"Model preference writer also stopped with {type(failure).__name__}.",
-                )
-                raise
-            return cancellation
-        return None
+            return self._on_select(preference), None
+        except (OSError, ValueError) as error:
+            warning = Problem.from_exception(
+                error,
+                code="model_selection.preference_save_failed",
+                title="Could not save workspace model settings",
+                detail=(
+                    "The change is active for this session. "
+                    "The workspace preference could not be saved."
+                ),
+                severity="warning",
+                operation="save_model_preference",
+            )
+            log_problem(_LOGGER, warning, error)
+            return False, warning
 
-    def restore(self, model: str | None) -> None:
+    async def _persist_selection_async(
+        self,
+        session_id: str,
+        preference: ModelPreference,
+    ) -> tuple[bool, Problem | None, asyncio.CancelledError | None]:
+        """Run the durable preference writers off-loop and settle caller cancellation."""
+        run_blocking = self._async_blocking_runner or run_in_worker_async
+        pending = asyncio.ensure_future(
+            run_blocking(self._persist_selection, session_id, preference),
+        )
+        cancellation = None
+        try:
+            result = await asyncio.shield(pending)
+        except asyncio.CancelledError as cancelled:
+            cancellation = cancelled
+            await settle_future_async(pending)
+            try:
+                result = pending.result()
+            except BaseException as error:
+                cancelled.add_note(
+                    f"Model preference writer also stopped with {type(error).__name__}.",
+                )
+                raise cancelled from error
+        return (*result, cancellation)
+
+    def _session_selection(self) -> tuple[str | None, ModelPreference | None]:
+        """Resolve the saved session selection, using app settings for a new session."""
+        session = self._session_manager.session
+        saved = session.model_preference
+        if saved is not None:
+            return saved.model, saved
+        default = self._backend.default_model
+        window = session.window
+        if window is None:
+            historical_model = session.model
+            selected = historical_model or self.preference
+        else:
+            historical_model = window.model
+            selected = None if window.follows_default and default else window.model
+        if historical_model:
+            saved = session.saved_reasoning(historical_model)
+        app_model = self.preference or default
+        if saved is None and app_model:
+            saved = ModelPreference(
+                model=app_model,
+                reasoning_effort=self.preferred_reasoning_effort,
+            )
+        return selected, saved
+
+    def restore_session(self) -> None:
+        """Restore the active session's model and effort or use the app preference."""
+        selected, saved = self._session_selection()
+        if saved is None:
+            self._hyperparameters.reasoning_effort = None
+        self.restore(selected, saved)
+
+    async def restore_session_async(self) -> None:
+        """Restore active session preferences using native async backend metadata."""
+        selected, saved = self._session_selection()
+        if saved is None:
+            self._hyperparameters.reasoning_effort = None
+        await self.restore_async(selected, saved)
+
+    def restore(self, model: str | None, reasoning: ModelPreference | None = None) -> None:
         """Restore a session model and synchronize its available metadata.
 
         Args:
             model (str | None): Session model to restore, or ``None`` to use the backend default.
+            reasoning (ModelPreference | None): Source model and settings to restore or match.
         """
         self._selected = model
-        if model is not None or self._backend.default_model is not None:
-            self.synchronize_session()
-        else:
+        target = model or self._backend.default_model
+        if target is None:
+            self._hyperparameters.reasoning_effort = None
             self._session_manager.refresh_model_context(self._backend.route, None)
+            return
+        self.synchronize_session()
+        if reasoning is not None:
+            effort = self._match_effort(
+                None,
+                reasoning.reasoning_effort,
+                same_model=target == reasoning.model,
+            )
+            self._apply_restored_effort(target, reasoning, effort)
 
-    async def restore_async(self, model: str | None) -> None:
+    async def restore_async(
+        self,
+        model: str | None,
+        reasoning: ModelPreference | None = None,
+    ) -> None:
         """Restore a session model and resolve its metadata through async backend calls.
 
         Args:
             model (str | None): Session model to restore, or ``None`` to use the backend default.
+            reasoning (ModelPreference | None): Source model and settings to restore or match.
 
         Raises:
             BackendError: If the backend cannot retrieve model context metadata.
             asyncio.CancelledError: If the backend metadata request is cancelled.
         """
+        backend = self._backend
         self._selected = model
-        if model is not None or self._backend.default_model is not None:
-            await self.synchronize_session_async()
-        else:
-            self._session_manager.refresh_model_context(self._backend.route, None)
+        target = model or backend.default_model
+        if target is None:
+            self._hyperparameters.reasoning_effort = None
+            self._session_manager.refresh_model_context(backend.route, None)
+            return
+        await self.synchronize_session_async()
+        if reasoning is not None:
+            effort = await self._match_effort_async(
+                None,
+                reasoning.reasoning_effort,
+                same_model=target == reasoning.model,
+            )
+            if self._backend is backend and (self._selected or backend.default_model) == target:
+                self._apply_restored_effort(target, reasoning, effort)
+
+    def _apply_restored_effort(
+        self,
+        target: str,
+        reasoning: ModelPreference,
+        effort: ReasoningEffort | None,
+    ) -> None:
+        """Apply the compatible effort while keeping the stored preference available."""
+        self._hyperparameters.reasoning_effort = effort
+        self._warn_effort_fallback(target, reasoning.reasoning_effort, effort)
 
     def synchronize_session(self) -> None:
         """Refresh the selected model's normalized context capacity for the active session.
@@ -453,6 +697,27 @@ class ModelSelection:
         self._resolved_assignment = (backend, assignment)
         self._session_manager.refresh_model_context(backend.route, assignment)
 
+    @staticmethod
+    def _report_replacement_failure(
+        interaction: Interaction,
+        error: BackendError | ProblemException,
+    ) -> None:
+        """Report a failed replacement without aborting the owning conversation."""
+        problem = (
+            error.problem
+            if isinstance(error, ProblemException)
+            else Problem.from_exception(
+                error,
+                code="backend.replacement_model_failed",
+                title="Could not select the replacement model",
+                detail="The backend could not provide metadata for the replacement model.",
+                retryable=error.recoverable,
+                operation="select_model",
+            )
+        )
+        log_problem(_LOGGER, problem, error)
+        interaction.report(problem)
+
     def select_fallback(self, interaction: Interaction) -> bool:
         """Let the user replace a model rejected by the backend.
 
@@ -463,8 +728,6 @@ class ModelSelection:
             bool: ``True`` when a replacement model was selected, otherwise ``False``.
 
         Raises:
-            BackendError: If selecting the replacement cannot retrieve its context metadata.
-            OSError: If the configured durable preference writer fails.
             asyncio.CancelledError: If model lookup or user input is cancelled.
         """
         backend = self._backend
@@ -516,6 +779,9 @@ class ModelSelection:
         except ModelSelectionError as error:
             interaction.warning(str(error))
             return False
+        except (BackendError, ProblemException) as error:
+            self._report_replacement_failure(interaction, error)
+            return False
         interaction.info(f"Using model: {selection}")
         return True
 
@@ -530,8 +796,6 @@ class ModelSelection:
 
         Raises:
             ProblemException: If the interaction does not provide asynchronous input.
-            BackendError: If the backend cannot retrieve the replacement model's context metadata.
-            OSError: If persisting the replacement model preference fails.
             asyncio.CancelledError: If model lookup or user input is cancelled.
         """
         async_interaction = require_async_interaction(interaction, "model selection")
@@ -582,6 +846,9 @@ class ModelSelection:
             await self.select_async(selection)
         except ModelSelectionError as error:
             interaction.warning(str(error))
+            return False
+        except (BackendError, ProblemException) as error:
+            self._report_replacement_failure(interaction, error)
             return False
         interaction.info(f"Using model: {selection}")
         return True

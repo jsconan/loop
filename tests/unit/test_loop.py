@@ -86,7 +86,7 @@ from loop.conversation.models import (
     AdmittedConversationInput,
     PendingInputPriorityOutcome,
 )
-from loop.models import SteeringMessage
+from loop.models import ModelPreference, SteeringMessage
 from loop.permissions import PermissionLoadFailure
 from loop.session import GeneratedSessionName, LocalSessionNameGenerator
 from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
@@ -531,6 +531,98 @@ def test_loop_consumes_workspace_owned_path_reference(tmp_path):
     assert loop.stream is False
     assert loop.debug is False
     assert directory.get() == tmp_path
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_model_and_reasoning_survive_restart_and_session_resume(tmp_path, asynchronous):
+    """Persist explicit choices, match across models, and warn on a default fallback."""
+    user_file = tmp_path / "user.toml"
+    workspace_file = tmp_path / "workspace.toml"
+    configuration = ConfigurationManager(user_file, workspace_file)
+    configuration.load({})
+    configuration.set("app.reasoning_effort", "low", scope="user")
+    store = MemorySessionStore()
+    models = [
+        ModelInfo(id="default-model", reasoning_efforts=("low", "deep-v2")),
+        ModelInfo(id="matching", reasoning_efforts=("deep-v2",)),
+        ModelInfo(id="different", reasoning_efforts=("low",)),
+    ]
+    backend = loop_backend(
+        get_models=Mock(return_value=models),
+        get_models_async=AsyncMock(return_value=models),
+        reasoning_efforts=Mock(side_effect=lambda model: model.reasoning_efforts),
+        reasoning_efforts_async=AsyncMock(side_effect=lambda model: model.reasoning_efforts),
+    )
+
+    def start(config, interaction):
+        """Assemble a new conversation from the actual workspace settings."""
+        interaction.confirm_async = AsyncMock(return_value=False)
+        interaction.prompt_async = AsyncMock(return_value=False)
+        interaction.worker_calls_routed = True
+        settings = config.load({})
+        sessions = SessionManager(session_store=store, interaction=interaction)
+        loop = Loop.create_default(
+            backend,
+            interaction=interaction,
+            working_directory=tmp_path,
+            session_manager=sessions,
+            model=settings.app.model,
+            reasoning_effort=settings.app.reasoning_effort,
+            on_model_select=config.set_model_preference,
+        )
+        loop.register_command_provider(
+            ConfigurationCommands(
+                config,
+                loop.apply_runtime_settings,
+                model_selection=loop.model_selection,
+            ),
+        )
+        return loop, sessions
+
+    def run(loop, *inputs):
+        """Exercise ordinary command dispatch and the session-switch boundary."""
+        pending = iter((*inputs, False))
+        if asynchronous:
+            asyncio.run(loop.run_async(input_source=AsyncMock(side_effect=pending)))
+        else:
+            loop.run(input_source=lambda _completer: next(pending))
+
+    first, sessions = start(configuration, output_interaction())
+    sessions.add_messages(
+        (
+            Message(role="user", content="Saved conversation"),
+            Message(role="assistant", content="Saved response"),
+        ),
+    )
+    session_id = first.session.id
+    run(first, "/reasoning deep-v2", "/model matching")
+    saved = ModelPreference(model="matching", reasoning_effort="deep-v2")
+    assert sessions.load_persisted_session(session_id).model_preference == saved
+
+    interaction = output_interaction()
+    second, _ = start(ConfigurationManager(user_file, workspace_file), interaction)
+    assert second.model_selection.effective == "matching"
+    assert second.agent.hyperparameters.reasoning_effort == "deep-v2"
+    run(second, "/model different")
+    interaction.warning.assert_called_once_with(
+        "Could not match reasoning 'deep-v2' for model 'different'. Using Provider default.",
+    )
+
+    interaction = output_interaction()
+    third, _ = start(ConfigurationManager(user_file, workspace_file), interaction)
+    assert third.model_selection.effective == "different"
+    assert third.agent.hyperparameters.reasoning_effort is None
+    run(third, f"/resume {session_id}", "/model", "/reasoning")
+    assert third.session.id == session_id
+    assert third.model_selection.effective == "matching"
+    assert third.agent.hyperparameters.reasoning_effort == "deep-v2"
+    interaction.info.assert_any_call("Model: matching · Reasoning: deep-v2")
+    interaction.info.assert_any_call("Reasoning: deep-v2")
+    run(third, "/new")
+    assert third.model_selection.effective == "different"
+    assert third.agent.hyperparameters.reasoning_effort is None
+    for loop in (first, second, third):
+        loop.command_manager.close()
 
 
 def test_loop_exposes_stream_and_debug_setters(tmp_path):

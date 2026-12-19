@@ -30,11 +30,12 @@ from .instructions import InstructionsManager, RuntimeEnvironment, SkillCommands
 from .interaction import Interaction, require_async_interaction
 from .mentions import MentionManager, ProjectPathMentionHandler
 from .mentions.parser import parse_mentions
-from .model_selection import ModelCommands, ModelEffortSetter, ModelSelection
+from .model_selection import ModelCommands, ModelSelection
 from .models import (
     AgentRunStopReason,
     CompactionMode,
     ConversationItem,
+    ModelPreference,
     ReasoningEffort,
     SteeringMessage,
     SyncRecoveryRequested,
@@ -139,8 +140,7 @@ class Loop:
         model: str | None = None,
         temperature: float | None = None,
         reasoning_effort: ReasoningEffort | None = None,
-        on_model_select: Callable[[str], None] | None = None,
-        set_model_effort: ModelEffortSetter | None = None,
+        on_model_select: Callable[[ModelPreference], bool] | None = None,
         instructions_manager: InstructionsManager | None = None,
         interaction: Interaction | None = None,
         command_marker: str = constants.DEFAULT_COMMAND_MARKER,
@@ -176,10 +176,8 @@ class Loop:
             temperature (float | None): Sampling temperature for this agent's model requests.
             reasoning_effort (ReasoningEffort | None): Reasoning effort for this agent's model
                 requests.
-            on_model_select (Callable[[str], None] | None): Durable preference writer invoked
-                before an explicit model selection takes effect. Defaults to no durable writer.
-            set_model_effort (ModelEffortSetter | None): Apply a combined model and session
-                reasoning selection through the configuration owner.
+            on_model_select (Callable[[ModelPreference], bool] | None): Remember an explicit model
+                or reasoning selection as a workspace preference and report whether it was saved.
             instructions_manager (InstructionsManager | None): Injected contextual instruction
                 service, or ``None`` to discover one for the workspace.
             interaction (Interaction | None): User interaction service. Confirmation decisions
@@ -315,11 +313,12 @@ class Loop:
         configured_selection = ModelSelection(
             backend,
             configured_sessions,
-            selected=cls._restored_model(configured_sessions.session, model, backend.default_model),
+            selected=model,
             on_select=on_model_select,
             async_blocking_runner=configured_commands.run_blocking_async,
+            hyperparameters=configured_agent.hyperparameters,
+            interaction=configured_interaction,
         )
-        configured_selection.preference = model
         if client_timezone is not None:
             configured_tools.settings = replace(
                 configured_tools.settings,
@@ -360,16 +359,12 @@ class Loop:
             async_blocking_runner=configured_commands.run_blocking_async,
         )
 
-        def read_reasoning_effort() -> ReasoningEffort | None:
-            """Read the agent's live preference for status commands."""
-            return configured_agent.hyperparameters.reasoning_effort
-
         providers = (
             SessionCommands(
                 configured_sessions,
                 configured_name_generator,
                 export_workspace=export_workspace,
-                reasoning_effort=read_reasoning_effort,
+                model_preference=configured_selection.active_preference,
             ),
             PermissionCommands(configured_permissions),
             SkillCommands(
@@ -383,8 +378,6 @@ class Loop:
             ModelCommands(
                 configured_selection,
                 configured_runner.request_context.allow_route_switch,
-                set_effort=set_model_effort,
-                reasoning_effort=read_reasoning_effort,
             ),
             CompactionCommands(configured_compaction),
             SandboxCommands(
@@ -535,6 +528,7 @@ class Loop:
             self._agent_runner.agent.hyperparameters.temperature = settings.app.temperature
 
         elif path == "app.reasoning_effort":
+            self._model_selection.preferred_reasoning_effort = settings.app.reasoning_effort
             self._agent_runner.agent.hyperparameters.reasoning_effort = (
                 settings.app.reasoning_effort
             )
@@ -556,8 +550,9 @@ class Loop:
             asyncio.CancelledError: If asynchronous model metadata lookup is cancelled.
         """
         if path == "app.model":
+            previous = self._model_selection.active_preference()
             self._model_selection.preference = settings.app.model
-            await self._model_selection.restore_async(settings.app.model)
+            await self._model_selection.restore_async(settings.app.model, previous)
             self._agent_runner.request_context.allow_route_switch()
             return "applied now"
         return self.apply_runtime_settings(path, settings)
@@ -587,8 +582,9 @@ class Loop:
         Args:
             backend (Backend): Fully configured replacement backend.
         """
+        previous = self._model_selection.active_preference()
         self._set_backend(backend)
-        self._model_selection.restore(self._model_selection.selected)
+        self._model_selection.restore(self._model_selection.selected, previous)
 
     async def replace_backend_async(self, backend: Backend) -> None:
         """Replace the backend and refresh model metadata through its async API.
@@ -599,8 +595,9 @@ class Loop:
         Raises:
             asyncio.CancelledError: If asynchronous model metadata lookup is cancelled.
         """
+        previous = self._model_selection.active_preference()
         self._set_backend(backend)
-        await self._model_selection.restore_async(self._model_selection.selected)
+        await self._model_selection.restore_async(self._model_selection.selected, previous)
 
     def _set_backend(self, backend: Backend) -> None:
         """Publish one backend to every runtime component that owns it."""
@@ -842,8 +839,9 @@ class Loop:
         Args:
             model (str | None): Explicit model or ``None`` to use the backend default.
         """
+        previous = self._model_selection.active_preference()
         self._model_selection.preference = model
-        self._model_selection.restore(model)
+        self._model_selection.restore(model, previous)
         self._agent_runner.request_context.allow_route_switch()
 
     def run(self, *, input_source: Callable[[CompletionManager], object] | None = None) -> None:
@@ -922,7 +920,8 @@ class Loop:
                 if handled_command:
                     if self.session is not session:
                         with self._session_manager.execution():
-                            self._model_selection.restore(self._restore_context())
+                            self._restore_context()
+                            self._model_selection.restore_session()
                             self._recover_session()
                     continue
                 if self._skill_marker is not None:
@@ -1062,7 +1061,8 @@ class Loop:
                 if handled_command:
                     if self.session is not session:
                         with self._session_manager.execution():
-                            await self._model_selection.restore_async(self._restore_context())
+                            self._restore_context()
+                            await self._model_selection.restore_session_async()
                             await self._recover_session_async()
                     continue
                 if self._skill_marker is not None:
@@ -1211,30 +1211,13 @@ class Loop:
             is_user_command=self._command_manager.is_user_command,
         )
 
-    def _restore_context(self) -> str | None:
-        """Restore the selected session's effective tools, skills, and model selection."""
+    def _restore_context(self) -> None:
+        """Restore the selected session's effective tools and skills."""
         session = self.session
         window = session.window
         self._agent_runner.request_context.apply_window(window)
         self._instructions_manager.deactivate_all_skills()
         self._instructions_manager.reactivate_skills(session.active_skills)
-        return self._restored_model(
-            session,
-            self._model_selection.preference,
-            self.backend.default_model,
-        )
-
-    @staticmethod
-    def _restored_model(
-        session: Session,
-        preference: str | None,
-        backend_default: str | None,
-    ) -> str | None:
-        """Restore the selection mode of a saved window or the legacy model preference."""
-        window = session.window
-        if window is None:
-            return session.model or preference
-        return None if window.follows_default and backend_default else window.model
 
     def _mentioned_skills(self, user_input: str, marker: str) -> tuple[str, ...]:
         """Return unique skill names mentioned with the configured hint marker."""

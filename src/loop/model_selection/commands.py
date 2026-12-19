@@ -1,7 +1,7 @@
 """Expose active model selection through user commands."""
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Annotated
 
@@ -10,15 +10,11 @@ from pydantic import BaseModel, Field, create_model
 from ..backend import BackendError
 from ..commands import CommandArgumentError, CommandContext, CommandRegistration
 from ..completion import CommandCompletion, CompletionProviderRegistration, CompletionValue
-from ..errors import Problem, log_problem
-from ..models import DEFAULT_REASONING_OPTION, ModelInfo, ReasoningEffort
+from ..errors import Problem, ProblemException, log_problem
+from ..models import DEFAULT_REASONING_OPTION, ModelInfo, ReasoningConfiguration, ReasoningEffort
 from .selection import ModelSelection, ModelSelectionError
 
 _LOGGER = logging.getLogger(__name__)
-type ModelEffortSetter = Callable[
-    [CommandContext, str, str, Callable[[], Awaitable[None]]],
-    Awaitable[None],
-]
 
 
 def reasoning_choices(efforts: tuple[ReasoningEffort, ...] | None) -> tuple[CompletionValue, ...]:
@@ -64,35 +60,71 @@ def reasoning_completion(
     return reasoning_choices(efforts)
 
 
+async def validate_reasoning_async(
+    selection: ModelSelection,
+    level: str,
+    name: str | None = None,
+) -> ReasoningConfiguration:
+    """Resolve an explicit command argument without mutating model settings.
+
+    Args:
+        selection (ModelSelection): Active conversation model selection.
+        level (str): Requested effort or the provider default option.
+        name (str | None): Exact model identifier, or None for the active model.
+
+    Returns:
+        ReasoningConfiguration: Validated choice for the selected target.
+
+    Raises:
+        ProblemException: If effort discovery fails.
+        CommandArgumentError: If the provider does not advertise the requested effort.
+    """
+    if level == DEFAULT_REASONING_OPTION:
+        return ReasoningConfiguration(None)
+    try:
+        model = await selection.reasoning_model_async(name)
+    except (BackendError, ModelSelectionError) as error:
+        backend_error = isinstance(error, BackendError)
+        raise ProblemException(
+            Problem.from_exception(
+                error,
+                code="reasoning.discovery_failed",
+                title="Could not discover reasoning options",
+                detail=(
+                    "The backend could not provide model metadata. "
+                    "Retry discovery or use Provider default."
+                    if backend_error
+                    else str(error)
+                ),
+                retryable=backend_error and error.recoverable,
+                operation="discover_reasoning",
+            ),
+        ) from error
+    if level not in (model.reasoning_efforts or ()):
+        raise CommandArgumentError(
+            "Choose an effort advertised for this model or use default.",
+        )
+    return ReasoningConfiguration(level)
+
+
 class ModelCommands:
     """Expose one model selection through interactive commands.
 
     Args:
         model_selection (ModelSelection): Active conversation model selection to inspect or change.
         on_select (Callable[[], None] | None): Notify the request owner of an explicit selection.
-        set_effort (ModelEffortSetter | None): Validate and apply a model and effort together
-            through the runtime session settings.
-        reasoning_effort (Callable[[], ReasoningEffort | None] | None): Read the current
-            reasoning setting, which defaults to the provider default when omitted.
     """
 
     _model_selection: ModelSelection
     _on_select: Callable[[], None] | None
-    _set_effort: ModelEffortSetter | None
-    _reasoning_effort: Callable[[], ReasoningEffort | None] | None
 
     def __init__(
         self,
         model_selection: ModelSelection,
         on_select: Callable[[], None] | None = None,
-        set_effort: ModelEffortSetter | None = None,
-        *,
-        reasoning_effort: Callable[[], ReasoningEffort | None] | None = None,
     ) -> None:
         self._model_selection = model_selection
         self._on_select = on_select
-        self._set_effort = set_effort
-        self._reasoning_effort = reasoning_effort
 
     def get_commands(self) -> tuple[CommandRegistration, ...]:
         """Return model discovery and selection command registrations.
@@ -108,11 +140,7 @@ class ModelCommands:
                 name="model",
                 completion=CommandCompletion(
                     provider="models",
-                    next=(
-                        CommandCompletion(schema_provider=self._effort_arguments)
-                        if self._set_effort is not None
-                        else None
-                    ),
+                    next=CommandCompletion(schema_provider=self._effort_arguments),
                 ),
             ),
         )
@@ -248,7 +276,7 @@ class ModelCommands:
             else:
                 if self._model_selection.selected is None:
                     model += " (backend default)"
-            setting = self._reasoning_effort() if self._reasoning_effort is not None else None
+            setting = self._model_selection.reasoning_effort
             context.interaction.info(f"Model: {model} · Reasoning: {setting or 'default'}")
             return
         backend = self._model_selection.backend
@@ -263,21 +291,18 @@ class ModelCommands:
             context.interaction.warning(f"Model '{name}' is not available.")
             return
 
-        async def select_async() -> None:
-            """Select the requested model and allow the next request to use its route."""
-            await self._model_selection.select_async(name)
-            if self._on_select is not None:
-                self._on_select()
-
         try:
             if effort is None:
-                await select_async()
-            elif self._set_effort is None:
-                raise CommandArgumentError("Reasoning settings are unavailable.")
+                await self._model_selection.select_async(name)
             else:
-                await self._set_effort(context, name, effort, select_async)
-        except (BackendError, OSError) as error:
-            self._report_selection_failure(context, error)
+                reasoning = await validate_reasoning_async(self._model_selection, effort, name)
+                if self._model_selection.backend is not backend:
+                    raise CommandArgumentError("The backend changed. Choose the model again.")
+                await self._model_selection.select_async(name, reasoning)
+            if self._on_select is not None:
+                self._on_select()
+        except BackendError as error:
+            self._report_unavailable(context, error)
             return
         except ModelSelectionError as error:
             raise CommandArgumentError(str(error)) from error
@@ -288,36 +313,10 @@ class ModelCommands:
         return self._model_selection.available()
 
     async def _select_fallback_async(self, context: CommandContext) -> None:
-        """Select a replacement model and report expected persistence failures."""
-        try:
-            selected = await self._model_selection.select_fallback_async(context.interaction)
-        except (BackendError, OSError) as error:
-            self._report_selection_failure(context, error)
-        else:
-            if selected and self._on_select is not None:
-                self._on_select()
-
-    @classmethod
-    def _report_selection_failure(
-        cls,
-        context: CommandContext,
-        error: BackendError | OSError,
-    ) -> None:
-        """Present model lookup or preference persistence failures without stopping the app."""
-        if isinstance(error, BackendError):
-            cls._report_unavailable(context, error)
-            return
-        problem = Problem.from_exception(
-            error,
-            code="model_selection.preference_save_failed",
-            title="Model preference could not be saved",
-            detail=(
-                "The model preference could not be saved. Check configuration access and try again."
-            ),
-            operation="select_model",
-        )
-        log_problem(_LOGGER, problem, error)
-        context.interaction.report(problem)
+        """Select a replacement model before authorizing its route."""
+        selected = await self._model_selection.select_fallback_async(context.interaction)
+        if selected and self._on_select is not None:
+            self._on_select()
 
     @staticmethod
     def _report_unavailable(context: CommandContext, error: BackendError) -> None:

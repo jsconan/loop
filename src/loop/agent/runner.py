@@ -1975,8 +1975,6 @@ class AgentRunner:
         Raises:
             KeyboardInterrupt: If the configured control requests shutdown.
             RunInterrupted: If the configured control interrupts the active run.
-            BackendError: If model fallback cannot retrieve updated model metadata.
-            OSError: If persisting a fallback model preference fails.
             asyncio.CancelledError: If an async query or user interaction is cancelled.
         """
         self._response_target = None

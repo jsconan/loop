@@ -3,18 +3,18 @@
 __all__ = [
     "DEFAULT_REASONING_OPTION",
     "ModelCommands",
-    "ModelEffortSetter",
     "ModelSelection",
     "ModelSelectionError",
     "reasoning_choices",
     "reasoning_completion",
+    "validate_reasoning_async",
 ]
 
 from .commands import (
     DEFAULT_REASONING_OPTION,
     ModelCommands,
-    ModelEffortSetter,
     reasoning_choices,
     reasoning_completion,
+    validate_reasoning_async,
 )
 from .selection import ModelSelection, ModelSelectionError

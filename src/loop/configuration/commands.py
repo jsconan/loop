@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
-from ..backend import BackendError
 from ..commands import CommandArgumentError, CommandContext, CommandRegistration
 from ..completion import (
     CommandCompletion,
@@ -21,13 +20,12 @@ from ..completion import (
     CompletionValue,
     SchemaCompletionProviderRegistration,
 )
-from ..errors import Problem, ProblemException, log_problem, safe_error_detail
+from ..errors import Problem, log_problem, safe_error_detail
 from ..interaction import prompt_recovery_async, require_async_interaction
 from ..model_selection import (
-    DEFAULT_REASONING_OPTION,
     ModelSelectionError,
-    reasoning_choices,
     reasoning_completion,
+    validate_reasoning_async,
 )
 from ..models import CommandCapability
 from .manager import _CONFIGURATION_ERROR_POLICY, ApplicationSettings, ConfigurationManager
@@ -36,7 +34,6 @@ if TYPE_CHECKING:
     from ..model_selection import ModelSelection
 
 _CONFIG_LOCK_POLL_SECONDS = 0.01
-_REASONING_SETTING = "app.reasoning_effort"
 _LOGGER = logging.getLogger(__name__)
 _YOLO_ACTIVATION_WARNING = (
     "Enabling YOLO: eligible requests will proceed without confirmation. "
@@ -292,99 +289,33 @@ class ConfigurationCommands:
 
         Raises:
             CommandArgumentError: If the effort is unavailable or the active model changed.
-            ProblemException: If effort discovery fails.
+            ProblemException: If effort discovery or saving the session fails.
             asyncio.CancelledError: If capability discovery or the settings update is cancelled.
         """
+        selection = self._model_selection
         if level is None:
-            configured = self._configuration.effective.app.reasoning_effort
+            configured = (
+                selection.reasoning_effort
+                if selection is not None
+                else self._configuration.effective.app.reasoning_effort
+            )
             context.interaction.info(f"Reasoning: {configured or 'Provider default'}")
             return
-        await self.apply_reasoning_async(context, level)
-
-    async def apply_reasoning_async(
-        self,
-        context: CommandContext,
-        level: str,
-        *,
-        model_name: str | None = None,
-        select: Callable[[], Awaitable[None]] | None = None,
-    ) -> None:
-        """Validate and apply a reasoning setting, optionally selecting its model first.
-
-        Args:
-            context (CommandContext): Command invocation and output.
-            level (str): An advertised effort or the provider default option.
-            model_name (str | None): Target model, or None to use the current selection.
-            select (Callable[[], Awaitable[None]] | None): Commit the target model selection
-                after effort validation and before publishing the effort override.
-
-        Raises:
-            CommandArgumentError: If the effort is unavailable or the active model changed.
-            ProblemException: If effort discovery fails.
-            BackendError: If model selection fails while synchronizing metadata.
-            OSError: If model selection fails while persisting its preference.
-            asyncio.CancelledError: If discovery is cancelled or after an admitted change settles.
-        """
-        selection = self._model_selection
         if selection is None:
             raise CommandArgumentError("Reasoning selection is unavailable.")
-        model = None
-        backend = selection.backend
-        if level != DEFAULT_REASONING_OPTION:
+        async with self._mutation_async():
             try:
-                model = await selection.reasoning_model_async(model_name)
-            except (BackendError, ModelSelectionError) as error:
-                backend_error = isinstance(error, BackendError)
-                raise ProblemException(
-                    Problem.from_exception(
-                        error,
-                        code="reasoning.discovery_failed",
-                        title="Could not discover reasoning options",
-                        detail=(
-                            "The backend could not provide model metadata. "
-                            "Retry discovery or use Provider default."
-                            if backend_error
-                            else str(error)
-                        ),
-                        retryable=backend_error and error.recoverable,
-                        operation="discover_reasoning",
-                    ),
-                ) from error
-        model_id, efforts = (
-            (model.id, model.reasoning_efforts) if model is not None else (None, None)
-        )
-        choices = {choice.value: choice.display for choice in reasoning_choices(efforts)}
-        if level not in choices:
-            raise CommandArgumentError(
-                "Choose an effort advertised for this model or use default.",
-            )
-
-        async def commit_async() -> None:
-            """Set the model and effort without leaving a cancelled command half-applied."""
-            if select is not None:
-                if selection.backend is not backend:
-                    raise CommandArgumentError(
-                        "The backend changed. Choose the model and effort again.",
-                    )
-                await select()
-            if level != DEFAULT_REASONING_OPTION:
-                try:
-                    same_model = selection.backend is backend and selection.effective == model_id
-                except ModelSelectionError:
-                    same_model = False
-                if not same_model:
+                backend = selection.backend
+                selected = selection.selected
+                reasoning = await validate_reasoning_async(selection, level)
+                if selection.backend is not backend or selection.selected != selected:
                     raise CommandArgumentError(
                         "The active model changed. Choose its reasoning effort again.",
                     )
-            await self._set_session_async(
-                context,
-                _REASONING_SETTING,
-                None if level == DEFAULT_REASONING_OPTION else level,
-            )
-
-        async with self._mutation_async():
-            await self._apply_effect_settled_async(commit_async)
-        context.interaction.info(f"Reasoning: {choices[level]}")
+                await selection.select_async(selected, reasoning)
+            except ModelSelectionError as error:
+                raise CommandArgumentError(str(error)) from error
+        context.interaction.info(f"Reasoning: {reasoning.effort or 'Provider default'}")
 
     def get_completion_providers(
         self,

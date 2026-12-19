@@ -20,6 +20,7 @@ from loop.models import (
     CompactionResult,
     ContextReference,
     DeveloperInput,
+    ModelPreference,
     ReasoningConfiguration,
     ToolCall,
     ToolResult,
@@ -597,12 +598,17 @@ def test_unavailable_pinned_route_requires_explicit_switch_and_projects_semantic
     owner.add_message(ToolCall(call_id="foreign", name="test", arguments="{}", id="foreign-id"))
     owner.add_message(ToolResult(call_id="foreign", output="completed work"))
     owner.add_message(ToolResult(call_id="no matched call", output="orphan"))
+    owner.save_model_preference(
+        owner.session.id,
+        ModelPreference(model="model", reasoning_effort="high"),
+    )
     new_backend = _backend(route="another-route")
     other = Loop.create_default(
         new_backend,
         working_directory=tmp_path,
         session=Session.deserialize(loop.session.serialize()),
     )
+    assert other.model_selection.reasoning_effort == "high"
     with pytest.raises(ProblemException, match="saved model route is unavailable"):
         other.agent_runner.query()
     new_backend.get_response.assert_not_called()

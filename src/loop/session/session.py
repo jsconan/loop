@@ -144,6 +144,29 @@ class Session:
         """
         return bool(self.messages or self.events or self.compactions or self.windows)
 
+    def saved_reasoning(self, model: str) -> ModelPreference | None:
+        """Recover requested reasoning associated with a model in an older session.
+
+        Args:
+            model (str): Saved model whose reasoning settings to recover.
+
+        Returns:
+            ModelPreference | None: Last recorded requested effort, if available.
+        """
+        for event in reversed(self.events):
+            if isinstance(event, ModelRequestCompletedEvent) and event.metrics.model == model:
+                settings = event.metrics.requested_settings
+                if settings is not None:
+                    return ModelPreference(model=model, reasoning_effort=settings.reasoning_effort)
+        window = self.window
+        if (
+            window is not None
+            and window.model == model
+            and window.initial_reasoning_effort is not None
+        ):
+            return ModelPreference(model=model, reasoning_effort=window.initial_reasoning_effort)
+        return None
+
     @property
     def user_message_texts(self) -> tuple[str, ...]:
         """Return the text of nonblank submitted user messages.

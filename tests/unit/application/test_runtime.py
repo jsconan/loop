@@ -19,6 +19,7 @@ from loop.application.runtime import ApplicationRuntime
 from loop.application.verification import VerificationCommands
 from loop.configuration import ApplicationSettings, ConfigurationCommands
 from loop.conversation import ConversationCommands, ConversationRecoveryCommands
+from loop.models import ModelPreference
 from loop.permissions import PermissionNamespaceError
 from loop.telemetry import SQLiteTelemetryAdapter, Telemetry
 from loop.workspace import Workspace, WorkspaceCommands
@@ -70,7 +71,7 @@ def dependencies(monkeypatch):
     return result
 
 
-def test_create_composes_runtime_from_bound_references(dependencies, assembled, monkeypatch):
+def test_create_composes_runtime_from_bound_references(dependencies, assembled):
     """One settings snapshot and reference graph configures every runtime component."""
     workspace, paths, workspace_paths, settings = assembled
     settings = settings.model_copy(
@@ -103,14 +104,6 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled, 
         WorkspaceCommands,
         VerificationCommands,
     ]
-    configuration_commands = active_loop.register_command_provider.call_args_list[0].args[0]
-    apply_reasoning = AsyncMock()
-    monkeypatch.setattr(configuration_commands, "apply_reasoning_async", apply_reasoning)
-    set_model_effort = dependencies["Loop"].create_default.call_args.kwargs["set_model_effort"]
-    command, select = Mock(), AsyncMock()
-    asyncio.run(set_model_effort(command, "target", "high", select))
-    apply_reasoning.assert_awaited_once_with(command, "high", model_name="target", select=select)
-
     logging_path = dependencies["configure_operational_logging"].call_args.args[0]
     assert logging_path == paths.operational_log
     telemetry_path = dependencies["SQLiteTelemetryAdapter"].call_args.args[0]
@@ -171,8 +164,9 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled, 
     assert loop_kwargs["reasoning_effort"] == "medium"
     assert loop_kwargs["compaction_mode"] == settings.app.compaction_mode
     assert loop_kwargs["compaction_reserve_tokens"] == settings.app.compaction_reserve_tokens
-    loop_kwargs["on_model_select"]("selected")
-    configuration.set.assert_called_once_with("app.model", "selected")
+    choice = ModelPreference(model="selected", reasoning_effort="high")
+    loop_kwargs["on_model_select"](choice)
+    configuration.set_model_preference.assert_called_once_with(choice)
     dependencies["set_telemetry"].assert_called_once_with(dependencies["Telemetry"].return_value)
 
     runtime.run()
@@ -365,23 +359,11 @@ def test_runtime_returns_only_after_the_conversation_owner_exits():
     runtime.close()
 
 
-def test_create_requires_identity_and_skips_environment_model_callback(dependencies, assembled):
-    """Runtime assembly requires identity and does not persist environment-owned models."""
+def test_create_requires_workspace_identity(dependencies, assembled):
+    """Runtime assembly requires a resolved workspace identity."""
     workspace, paths, workspace_paths, settings = assembled
     configuration = Mock()
     repository = Mock()
-    configuration.source_for.return_value = "environment"
-
-    ApplicationRuntime.create(
-        workspace,
-        paths,
-        workspace_paths,
-        settings,
-        configuration,
-        repository,
-        Mock(),
-    )
-    assert dependencies["Loop"].create_default.call_args.kwargs["on_model_select"] is None
 
     with pytest.raises(ValueError, match="initialized"):
         ApplicationRuntime.create(

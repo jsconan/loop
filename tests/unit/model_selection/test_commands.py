@@ -23,11 +23,12 @@ from loop import (
 from loop.commands import CommandArgumentError, CommandContext
 from loop.completion import CompletionManager
 from loop.model_selection.commands import ModelCommands
+from loop.models import ModelPreference, ReasoningConfiguration
 
 
 def model_selection_mock():
     """Build a selection double with native async operations and sync completion lookup."""
-    selection = Mock(spec=ModelSelection)
+    selection = Mock(spec=ModelSelection, reasoning_effort=None)
     selection.available = Mock(return_value=[])
     selection.available_async = AsyncMock(return_value=[])
     selection.select_async = AsyncMock()
@@ -105,7 +106,7 @@ def test_model_effort_completion_uses_the_named_model(catalog_error):
         return_value=ModelInfo(id="target", reasoning_efforts=("deep-v2",)),
         side_effect=error,
     )
-    manager = CommandManager(providers=(ModelCommands(selection, set_effort=AsyncMock()),))
+    manager = CommandManager(providers=(ModelCommands(selection),))
     completion = CompletionManager((manager.completion_adapter,))
 
     try:
@@ -119,50 +120,49 @@ def test_model_effort_completion_uses_the_named_model(catalog_error):
     )
 
 
-def test_model_command_delegates_the_combined_selection():
-    """A combined command uses the setting owner and commits the normal model callback."""
+@pytest.mark.parametrize(
+    ("level", "diagnostic"),
+    [("deep-v2", None), ("low", "effort advertised"), ("changed", "The backend changed")],
+)
+def test_model_command_applies_the_combined_selection(level, diagnostic):
+    """Validate the target's effort before applying either setting or authorizing its route."""
     selection = model_selection_mock()
     selection.available_async.return_value = [ModelInfo(id="target")]
     interaction = Mock(spec=Interaction)
     on_select = Mock()
-    combined = []
+    provider = ModelCommands(selection, on_select)
+    context = CommandContext(name="model", interaction=interaction)
 
-    async def set_effort(context, name, effort, select):
-        """Validate and commit the supplied selection through the injected owner."""
-        combined.append((context.name, name, effort))
-        await select()
+    async def discover(_name):
+        """Return the matching model metadata after a possible backend change."""
+        if level == "changed":
+            selection.backend = object()
+        return ModelInfo(id="target", reasoning_efforts=("deep-v2", "changed"))
 
-    manager = CommandManager(
-        providers=(ModelCommands(selection, on_select, set_effort),),
-        interaction=interaction,
-    )
-    try:
-        asyncio.run(manager.call_async("model", "target deep-v2"))
-    finally:
-        manager.close()
+    selection.reasoning_model_async.side_effect = discover
 
-    assert combined == [("model", "target", "deep-v2")]
-    selection.select_async.assert_awaited_once_with("target")
-    on_select.assert_called_once_with()
-    interaction.info.assert_called_once_with("Using model: target")
+    if diagnostic is None:
+        asyncio.run(provider.model_async(context, "target", level))
+        selection.select_async.assert_awaited_once_with("target", ReasoningConfiguration(level))
+        on_select.assert_called_once_with()
+        interaction.info.assert_called_once_with("Using model: target")
+    else:
+        with pytest.raises(CommandArgumentError, match=diagnostic):
+            asyncio.run(provider.model_async(context, "target", level))
+        selection.select_async.assert_not_awaited()
+        on_select.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("name", "diagnostic"),
-    [(None, "Supply a model name"), ("target", "Reasoning settings are unavailable")],
-)
-def test_model_command_requires_a_target_and_configuration_for_effort(name, diagnostic):
-    """Missing targets or settings ownership cannot partially change the model."""
-    interaction = Mock(spec=Interaction)
+def test_model_command_requires_a_target_for_effort():
+    """An effort cannot be passed to model inspection without a model name."""
     selection = model_selection_mock()
-    selection.available_async.return_value = [ModelInfo(id="target")]
     provider = ModelCommands(selection)
 
-    with pytest.raises(CommandArgumentError, match=diagnostic):
+    with pytest.raises(CommandArgumentError, match="Supply a model name"):
         asyncio.run(
             provider.model_async(
-                CommandContext(name="model", interaction=interaction),
-                name,
+                CommandContext(name="model", interaction=Mock(spec=Interaction)),
+                None,
                 "low",
             ),
         )
@@ -286,7 +286,7 @@ def test_async_dispatch_runs_native_model_commands_on_the_owner():
 
 
 def test_async_dispatch_reports_model_preference_write_failure():
-    """A failed durable selection is reported without escaping to the app error handler."""
+    """A workspace save failure is reported while the session model remains usable."""
     interaction = Mock(spec=Interaction)
     interaction.worker_calls_routed = True
     session_manager = SessionManager()
@@ -301,6 +301,7 @@ def test_async_dispatch_reports_model_preference_write_failure():
         ),
         session_manager,
         on_select=Mock(side_effect=OSError("disk full")),
+        interaction=interaction,
     )
     manager = CommandManager(interaction=interaction)
     manager.register_provider(ModelCommands(selection))
@@ -313,8 +314,33 @@ def test_async_dispatch_reports_model_preference_write_failure():
     problem = interaction.report.call_args.args[0]
     assert problem.code == "model_selection.preference_save_failed"
     assert "could not be saved" in problem.detail
-    assert selection.selected is None
+    assert problem.severity == "warning"
+    assert selection.selected == "model-a"
+    assert session_manager.session.model_preference == ModelPreference(model="model-a")
     assert session_manager.model == "model-a"
+
+
+def test_model_command_reports_context_discovery_failure():
+    """Report a failed context lookup after listing the target, without authorizing the route."""
+    interaction = Mock(spec=Interaction)
+    selection = model_selection_mock()
+    selection.available_async.return_value = [ModelInfo(id="target")]
+    selection.select_async.side_effect = BackendAuthenticationError(
+        "private endpoint details",
+        provider="test",
+        operation="context",
+    )
+    on_select = Mock()
+    command = ModelCommands(selection, on_select)
+
+    asyncio.run(
+        command.model_async(CommandContext(name="model", interaction=interaction), "target"),
+    )
+
+    problem = interaction.report.call_args.args[0]
+    assert problem.code == "backend.unavailable"
+    assert "private endpoint details" not in problem.detail
+    on_select.assert_not_called()
 
 
 def test_check_command_reports_a_healthy_effective_model():
@@ -374,43 +400,6 @@ def test_check_command_offers_existing_fallback_for_a_missing_model(has_callback
         on_select.assert_called_once_with()
 
 
-def test_check_command_reports_fallback_preference_write_failure():
-    """A failed fallback preference write is reported without stopping the app."""
-    interaction = Mock(spec=Interaction)
-    selection = model_selection_mock()
-    selection.available_async.return_value = [ModelInfo(id="replacement")]
-    selection.effective = "missing"
-    selection.select_fallback_async.side_effect = OSError("disk full")
-    manager = CommandManager(interaction=interaction)
-    manager.register_provider(ModelCommands(selection))
-
-    manager.call("check")
-
-    problem = interaction.report.call_args.args[0]
-    assert problem.code == "model_selection.preference_save_failed"
-
-
-def test_check_command_reports_fallback_backend_failure():
-    """Fallback backend failures use the established sanitized backend reporting."""
-    interaction = Mock(spec=Interaction)
-    selection = model_selection_mock()
-    selection.available_async.return_value = [ModelInfo(id="replacement")]
-    selection.effective = "missing"
-    selection.select_fallback_async.side_effect = BackendAuthenticationError(
-        "invalid credentials",
-        provider="test",
-        operation="context_window",
-    )
-    manager = CommandManager(interaction=interaction)
-    manager.register_provider(ModelCommands(selection))
-
-    manager.call("check")
-
-    problem = interaction.report.call_args.args[0]
-    assert problem.code == "backend.unavailable"
-    assert problem.detail == "The backend is not reachable."
-
-
 def test_check_command_offers_a_model_when_none_is_configured():
     """The check command delegates a singleton model catalog to the shared choice prompt."""
     interaction = Mock(spec=Interaction)
@@ -418,6 +407,7 @@ def test_check_command_offers_a_model_when_none_is_configured():
     selection = ModelSelection(
         SimpleNamespace(
             default_model=None,
+            route="test",
             get_context_window=Mock(),
             get_models=Mock(return_value=[ModelInfo(id="replacement")]),
             get_context_window_async=AsyncMock(return_value=2048),
@@ -444,7 +434,8 @@ def test_model_command_reports_an_explicit_selection():
     selection.selected = "selected"
     selection.effective = "selected"
     manager = CommandManager(interaction=interaction)
-    manager.register_provider(ModelCommands(selection, reasoning_effort=lambda: "high"))
+    selection.reasoning_effort = "high"
+    manager.register_provider(ModelCommands(selection))
 
     manager.call("model")
 
