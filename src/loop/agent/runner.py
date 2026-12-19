@@ -178,7 +178,7 @@ class AgentRunner:
     _run_control: RunControl | None
     _interrupted_tools: list[ToolExecutionMetrics] | None
     _async_blocking_runner: Callable[..., Awaitable[Any]] | None
-    _response_target: tuple[Backend, str] | None
+    _response_target: tuple[Backend, str, int | None] | None
 
     def __init__(
         self,
@@ -1107,24 +1107,28 @@ class AgentRunner:
         """Save the reply with model metadata from the backend that produced it."""
         target, self._response_target = self._response_target, None
         if target is not None:
-            backend, requested_model = target
+            backend, requested_model, admitted_capacity = target
             model = response.model or requested_model
             try:
-                response.assignment = ModelSelection.resolve_assignment(backend, model)
+                assignment = ModelSelection.resolve_assignment(backend, model)
             except BackendError as error:
-                response.assignment = self._assignment_without_capacity(model, error)
+                assignment = self._assignment_without_capacity(model, error)
+            assignment.context_window = assignment.context_window or admitted_capacity
+            response.assignment = assignment
         self._session_manager.add_response(self._stored_response(response))
 
     async def _persist_response_async(self, response: Response) -> None:
         """Save the reply with asynchronous metadata from its owning backend."""
         target, self._response_target = self._response_target, None
         if target is not None:
-            backend, requested_model = target
+            backend, requested_model, admitted_capacity = target
             model = response.model or requested_model
             try:
-                response.assignment = await ModelSelection.resolve_assignment_async(backend, model)
+                assignment = await ModelSelection.resolve_assignment_async(backend, model)
             except BackendError as error:
-                response.assignment = self._assignment_without_capacity(model, error)
+                assignment = self._assignment_without_capacity(model, error)
+            assignment.context_window = assignment.context_window or admitted_capacity
+            response.assignment = assignment
         await self._session_manager.add_response_async(self._stored_response(response))
 
     @staticmethod
@@ -1551,7 +1555,8 @@ class AgentRunner:
             request = context.prepare(recovery)
             self._checkpoint(steer=True)
             model_context = self._model_input(request)
-            known_capacity = context.compaction_capacity(request.window) is not None
+            capacity = context.compaction_capacity(request.window)
+            known_capacity = capacity is not None
             sized = known_capacity or request.check_headroom
             if not sized:
                 format_scope = request.backend.token_count_scope(request.window.model)
@@ -1643,7 +1648,7 @@ class AgentRunner:
             submitted_scope,
             input_tokens=response.usage.input_tokens,
         )
-        self._response_target = (request.backend, request.window.model)
+        self._response_target = (request.backend, request.window.model, capacity)
         return response
 
     async def _query_async(self, recovery: str | None = None) -> Response:
@@ -1668,7 +1673,8 @@ class AgentRunner:
             request = await context.prepare_async(recovery)
             await self._checkpoint_async(steer=True)
             model_context = await self._model_input_async(request)
-            known_capacity = context.compaction_capacity(request.window) is not None
+            capacity = context.compaction_capacity(request.window)
+            known_capacity = capacity is not None
             sized = known_capacity or request.check_headroom
             if not sized:
                 format_scope = request.backend.token_count_scope(request.window.model)
@@ -1763,7 +1769,7 @@ class AgentRunner:
             submitted_scope,
             input_tokens=response.usage.input_tokens,
         )
-        self._response_target = (request.backend, request.window.model)
+        self._response_target = (request.backend, request.window.model, capacity)
         return response
 
     def _model_input(self, request: AgentRequest) -> list[ModelContextItem]:

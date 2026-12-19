@@ -3898,6 +3898,51 @@ def test_manager_exposes_context_metadata_and_validates_window_selection():
         manager.context_window = 0
 
 
+def test_manager_refreshes_the_original_capacity_after_an_unanswered_switch():
+    """Use live capacity when returning to the last model that completed a request."""
+    window, checkpoint = _model_window_candidate()
+    original = window.model_copy(
+        update={"id": "original-window", "route": "original", "checkpoint_id": None},
+    )
+    manager = SessionManager(
+        session=Session(
+            messages=[Message(role="user", content="question")],
+            windows=[original],
+            model=original.model,
+            context_window=32768,
+        ),
+    )
+    manager.commit_model_window(
+        manager.session.id,
+        original.id,
+        None,
+        window,
+        checkpoint=checkpoint,
+    )
+
+    assert manager.model_context_window(window, selected_capacity=16384) == 16384
+    assert manager.context_window == 32768
+    manager.refresh_model_context(
+        original.route,
+        ModelAssignment(model=original.model, context_window=8192),
+    )
+    assert manager.model_context_window(original, selected_capacity=8192) == 8192
+
+
+def test_manager_attributes_an_explicit_capacity_to_the_active_window():
+    """Apply an explicit limit to the new window even before its first response."""
+    window, _ = _model_window_candidate()
+    original = window.model_copy(update={"checkpoint_id": None})
+    current = original.model_copy(update={"id": "replacement", "route": "replacement"})
+    manager = SessionManager(session=Session(windows=[original], context_window=32768))
+    manager.commit_model_window(manager.session.id, original.id, None, current)
+
+    manager.context_window = 8192
+
+    assert manager.model_context_window(current, selected_capacity=16384) == 8192
+    assert manager.model_context_window(original, selected_capacity=32768) == 32768
+
+
 def test_manager_persists_checkpoint_and_window_together():
     """Replacement context, exact instructions, provenance and usage share one write."""
     store = Mock(spec=SessionStore)

@@ -4803,7 +4803,7 @@ def test_query_delegates_instruction_state_to_the_session_manager(tmp_path):
     session_manager.model_context = []
     session_manager.tokens = 0
     session_manager.hydrate_context.side_effect = list
-    session_manager.context_window = None
+    session_manager.model_context_window.return_value = None
     loop = Loop.create_default(
         backend=backend,
         session_manager=session_manager,

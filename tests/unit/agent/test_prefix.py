@@ -431,8 +431,9 @@ def test_backend_switch_keeps_the_in_flight_response_assignment(tmp_path, report
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_completed_response_is_saved_when_capacity_lookup_fails(tmp_path, caplog, asynchronous):
-    """Lost optional metadata leaves the completed response available in the session."""
+    """Lost response metadata preserves the reply and the selected model's dispatch limit."""
     backend = _backend()
+    backend.get_context_window.return_value = backend.get_context_window_async.return_value = 8192
     loop = Loop.create_default(backend, working_directory=tmp_path)
     metadata = backend.get_context_window_async if asynchronous else backend.get_context_window
     metadata.side_effect = BackendConnectionError(
@@ -452,8 +453,25 @@ def test_completed_response_is_saved_when_capacity_lookup_fails(tmp_path, caplog
 
     assert loop.session.messages[-1] == Message(role="assistant", content="Recorded.")
     assert loop.session.model == "model"
-    assert loop.session.context_window is None
+    assert loop.session.context_window == 8192
     assert "Model context capacity is unavailable" in caplog.text
+
+    request = "An oversized active request " * 1_500
+    runner.session_manager.add_user_message(request)
+    runner.session_manager.begin_run()
+    with pytest.raises(ProblemException) as error:
+        if asynchronous:
+            asyncio.run(runner.query_async())
+        else:
+            runner.query()
+
+    assert error.value.problem.code == "agent.context_limit"
+    generation = backend.get_response_async if asynchronous else backend.get_response
+    generation.assert_called_once()
+    summary = backend.compact_async if asynchronous else backend.compact
+    summary.assert_not_called()
+    saved = runner.session_manager.store.load(loop.session.id)
+    assert saved.messages[-1] == Message(role="user", content=request)
 
 
 def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
@@ -759,12 +777,13 @@ def test_withdrawn_tool_rebuilds_native_checkpoint_without_a_count(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_first_request_after_switch_uses_target_compaction_capacity(tmp_path, asynchronous):
-    """The first target request can compact with the new route's smaller capacity."""
+    """A provider switch defers compaction to the first request on its smaller route."""
     previous = _backend(layout="leading")
     previous.get_context_window.return_value = 32768
     loop = Loop.create_default(previous, working_directory=tmp_path, tool_registry=ToolRegistry([]))
     for index in range(8):
         _turn(loop, f"Turn {index} about " + "sample " * 600)
+    previous_window = loop.session.window
 
     target = _backend(layout="leading", route="smaller-route")
     target.get_context_window.return_value = 13000
@@ -775,6 +794,8 @@ def test_first_request_after_switch_uses_target_compaction_capacity(tmp_path, as
     async def switch_and_run():
         """Replace the backend and admit the next request through the async path."""
         await loop.replace_backend_async(target)
+        target.compact_async.assert_not_called()
+        assert loop.session.window == previous_window
         await _turn_async(loop, "Next request")
 
     if asynchronous:
@@ -782,12 +803,16 @@ def test_first_request_after_switch_uses_target_compaction_capacity(tmp_path, as
         target.compact_async.assert_awaited_once()
     else:
         loop.replace_backend(target)
+        target.compact.assert_not_called()
+        assert loop.session.window == previous_window
         _turn(loop, "Next request")
         target.compact.assert_called_once()
 
     assert loop.session.window.route == target.route
     assert len(loop.session.compactions) == 1
     assert loop.session.checkpoint().context == _portable("Previous decisions").items
+    generation = target.get_response_async if asynchronous else target.get_response
+    assert 0 < generation.call_args.kwargs["hyperparameters"].output_token_ceiling < 13000
 
 
 def test_compaction_charges_only_new_input_when_usage_is_known(tmp_path):

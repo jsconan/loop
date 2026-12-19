@@ -161,6 +161,7 @@ class SessionManager:
     _persistence_lock: Lock
     _commit_lock: Lock
     _async_commit_lock: asyncio.Lock
+    _context_window_target: tuple[str, str] | None
 
     def __init__(
         self,
@@ -435,6 +436,10 @@ class SessionManager:
                     directory = resources.enter_context(self._session_directory(session.id))
                 self._temporary_directory.set(directory)
             self._session = session
+            window = session.window
+            self._context_window_target = (
+                (window.route, window.model) if window is not None else None
+            )
 
     def _check_session_selection(self) -> None:
         """Refuse a selection that would retarget a running conversation's services."""
@@ -838,11 +843,44 @@ class SessionManager:
             route (str): Deployment serving the selected model.
             target (ModelAssignment | None): Selected model and known capacity, when available.
         """
-        window = self._session.window
-        if window is None:
-            self.assignment = target
-        elif target is not None and (route, target.model) == (window.route, window.model):
-            self._session.context_window = target.context_window
+        resolved = (route, target.model) if target is not None else None
+        with self._state_lock:
+            window = self._session.window
+            if window is None:
+                self.assignment = target
+            elif target is not None and resolved in (
+                self._context_window_target,
+                (window.route, window.model),
+            ):
+                self._session.context_window = target.context_window
+            else:
+                return
+            self._context_window_target = resolved
+
+    def model_context_window(
+        self,
+        window: ModelWindow | None,
+        *,
+        selected_capacity: int | None,
+    ) -> int | None:
+        """Size a model request using the capacity associated with its route and model.
+
+        Args:
+            window (ModelWindow | None): Model window to size, or None for the active window.
+            selected_capacity (int | None): Capacity resolved for the newly selected target.
+
+        Returns:
+            int | None: Applicable session or selected capacity, if known.
+        """
+        with self._state_lock:
+            window = self._session.window if window is None else window
+            # Sessions without a recorded target use their unscoped capacity.
+            if window is not None and self._context_window_target not in (
+                None,
+                (window.route, window.model),
+            ):
+                return selected_capacity
+            return self._session.context_window
 
     @property
     def model_context(self) -> list[ModelContextItem]:
@@ -1470,7 +1508,7 @@ class SessionManager:
 
     @context_window.setter
     def context_window(self, value: int | None) -> None:
-        """Set the context-window size associated with the selected model.
+        """Set the context capacity for the active model window.
 
         Args:
             value (int | None): Positive context-window size, or ``None`` when unknown.
@@ -1480,7 +1518,10 @@ class SessionManager:
         """
         if value is not None and value <= 0:
             raise ValueError("Context window must be positive.")
-        self._session.context_window = value
+        with self._state_lock:
+            self._session.context_window = value
+            if (window := self._session.window) is not None:
+                self._context_window_target = (window.route, window.model)
 
     def allow_model_route(self, route: str) -> None:
         """Authorize an explicitly selected route for the active session.
@@ -2105,6 +2146,12 @@ class SessionManager:
 
     def _publish_response_persisted(self, response: Response, *, session_id: str) -> None:
         """Notify active observers after the response is durably committed."""
+        with self._state_lock:
+            window = self._session.window
+            if response.assignment is not None and self._session.id == session_id and window:
+                # The run retains the admitted window through persistence. Provider-reported
+                # model names can differ from the requested alias on that window.
+                self._context_window_target = (window.route, window.model)
         with self._response_persisted_observers_lock:
             observers = tuple(
                 observer for _subscription, observer in self._response_persisted_observers

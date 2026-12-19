@@ -174,6 +174,7 @@ def agent_runner(
     session_manager.model = None
     session_manager.tokens = 0
     session_manager.context_window = None
+    session_manager.model_context_window.return_value = None
     session_manager.recovery_state = None
     session_manager.execution.side_effect = nullcontext
     interaction = MagicMock(spec=Interaction)

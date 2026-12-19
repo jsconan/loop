@@ -677,18 +677,10 @@ class AgentContext:
         Returns:
             int | None: Capacity of the model that will receive the rebuilt request.
         """
-        current = self._sessions.session.window
-        if (
-            window is not None
-            and current is not None
-            and (window.route, window.model)
-            != (
-                current.route,
-                current.model,
-            )
-        ):
-            return self._selection.context_window
-        return self._sessions.context_window
+        return self._sessions.model_context_window(
+            window,
+            selected_capacity=self._selection.context_window,
+        )
 
     def compaction_prompt(
         self,
