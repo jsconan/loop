@@ -69,6 +69,7 @@ __all__ = [
     "is_async_callable",
     "is_binary_file",
     "is_path_ignored",
+    "is_sqlite_storage_path",
     "iter_visible_paths",
     "json_encode",
     "kill_process_group",
@@ -159,7 +160,7 @@ from .dates import (
     validate_timezone,
     validate_timezone_selector,
 )
-from .files import create_binary_file, is_binary_file, write_text_atomically
+from .files import create_binary_file, is_binary_file, is_sqlite_storage_path, write_text_atomically
 from .generation import GenerationStop, GenerationWatchdog
 from .hashing import matches_digest, payload_digest, sha256_digest
 from .identifiers import new_uuid

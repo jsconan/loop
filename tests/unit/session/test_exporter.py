@@ -1217,6 +1217,26 @@ def test_export_rejects_invalid_format_and_session_database_destination(tmp_path
     assert database.read_text(encoding="utf-8") == "database"
 
 
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_export_protects_session_database_aliases_and_sidecars(tmp_path, monkeypatch, sidecar):
+    """Reject managed SQLite storage even when the user allows export replacement."""
+    store = Mock(spec=SessionStore)
+    database = tmp_path / "sessions.sqlite"
+    database.write_text("database", encoding="utf-8")
+    store.path = database
+    target = tmp_path / ("sessions.sqlite-wal" if sidecar else "database-alias.md")
+    if not sidecar:
+        target.hardlink_to(database)
+    publish = Mock()
+    monkeypatch.setattr(exporter_module.os, "replace", publish)
+
+    with pytest.raises(ValueError, match="must not be the session database"):
+        export_session(Session(), store, target, overwrite=True)
+
+    publish.assert_not_called()
+    assert database.read_text(encoding="utf-8") == "database"
+
+
 def test_export_allows_a_destination_separate_from_the_session_database(tmp_path):
     """Export protects the backing database while allowing another path beside it."""
     store = Mock(spec=SessionStore)

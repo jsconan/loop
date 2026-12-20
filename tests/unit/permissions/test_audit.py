@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,6 +23,7 @@ def test_audit_appends_private_records_and_exports_filtered_jsonl(tmp_path):
     assert record["workspace_id"] == "first"
     assert record["payload"] == {"decision": "allow"}
     assert audit.path.stat().st_mode & 0o777 == 0o600
+    assert destination.stat().st_mode & 0o777 == 0o600
     with closing(sqlite3.connect(audit.path)) as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
@@ -37,8 +39,28 @@ def test_audit_validates_inputs_and_refuses_export_overwrite(tmp_path):
         audit.import_legacy_jsonl(tmp_path / "missing.jsonl", workspace_id="")
     assert audit.import_legacy_jsonl(tmp_path / "missing.jsonl", workspace_id="workspace") == 0
     destination = audit.export_jsonl(tmp_path / "audit.jsonl")
+    assert destination.read_text() == ""
     with pytest.raises(FileExistsError, match="already exists"):
         audit.export_jsonl(destination)
+    with pytest.raises(ValueError, match="part of the audit database"):
+        audit.export_jsonl(audit.path, force=True)
+    with pytest.raises(ValueError, match="part of the audit database"):
+        audit.export_jsonl(audit.path.with_suffix(".db-wal"), force=True)
+
+
+def test_audit_export_rejects_an_alternate_name_for_its_database(tmp_path, monkeypatch):
+    """Keep the database out of the publication path regardless of its spelling."""
+    audit = SQLitePermissionAudit(tmp_path / "audit.db")
+    alias = audit.path.with_name("AUDIT.DB")
+    if not alias.exists():
+        alias.hardlink_to(audit.path)
+    publish = Mock()
+    monkeypatch.setattr(audit_module.os, "replace", publish)
+
+    with pytest.raises(ValueError, match="part of the audit database"):
+        audit.export_jsonl(alias, force=True)
+
+    publish.assert_not_called()
 
 
 def test_audit_imports_legacy_jsonl_idempotently_and_rolls_back_errors(tmp_path):

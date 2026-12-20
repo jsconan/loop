@@ -19,7 +19,7 @@ from markdown_it import MarkdownIt
 
 from ..interaction import format_model_call_metrics, format_run_metrics
 from ..models import Message, ModelCallMetrics, Reasoning, ResponseMetadata, ToolCall, ToolResult
-from ..utils import as_utc, content_digest, utc_now
+from ..utils import as_utc, content_digest, is_sqlite_storage_path, utc_now
 from ..workspace import Workspace
 from .models import (
     CompactionEvent,
@@ -75,7 +75,8 @@ def export_session(
         OSError: If the destination cannot be written.
         SessionWorkspaceMismatchError: If a supplied workspace does not own the session.
         UnsupportedConversationItemError: If the session contains an unsupported item type.
-        ValueError: If the format, session artifacts, or destination is invalid.
+        ValueError: If the format, session artifacts, or destination is invalid, or the destination
+            refers to the session database or its sidecars.
     """
     if format not in {"markdown", "archive"}:
         raise ValueError(f"Unsupported session export format: {format!r}.")
@@ -86,8 +87,8 @@ def export_session(
 
     target = Path(destination).expanduser().resolve()
     store_path = getattr(store, "path", None)
-    if store_path is not None and target == Path(store_path).expanduser().resolve():
-        raise ValueError("Export destination must not be the session database.")
+    if store_path is not None and is_sqlite_storage_path(target, Path(store_path).expanduser()):
+        raise ValueError("Export destination must not be the session database or its sidecars.")
     if target.is_dir():
         raise ValueError("Export destination must be a file.")
     if target.exists() and not overwrite:

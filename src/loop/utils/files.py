@@ -27,6 +27,36 @@ def is_binary_file(path: Path, probe_bytes: int = constants.DEFAULT_STREAM_CHUNK
         return b"\0" in stream.read(probe_bytes)
 
 
+def is_sqlite_storage_path(path: Path, database: Path) -> bool:
+    """Recognize a SQLite database, its sidecars, and existing aliases of those files.
+
+    Args:
+        path (Path): Candidate destination.
+        database (Path): Managed database path.
+
+    Returns:
+        bool: Whether the destination matches a reserved path, a case variant in the same
+            directory, or the identity of an existing storage file.
+    """
+    target = path.resolve()
+    database = database.resolve()
+    reserved = tuple(
+        database.with_name(f"{database.name}{suffix}")
+        for suffix in ("", "-wal", "-shm", "-journal")
+    )
+    if target in reserved:
+        return True
+    if target.name.casefold() in {file.name.casefold() for file in reserved}:
+        with suppress(FileNotFoundError):
+            if target.parent.samefile(database.parent):
+                return True
+    for file in reserved:
+        with suppress(FileNotFoundError):
+            if target.samefile(file):
+                return True
+    return False
+
+
 @contextmanager
 def _stage_file(parent: int) -> Generator[tuple[str, BinaryIO]]:
     """Keep a provisional entry under a pinned directory and clean it on every exit."""

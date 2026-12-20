@@ -5,7 +5,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from loop.utils.files import create_binary_file, is_binary_file, write_text_atomically
+from loop.utils.files import (
+    create_binary_file,
+    is_binary_file,
+    is_sqlite_storage_path,
+    write_text_atomically,
+)
 from loop.utils.hashing import sha256_digest
 
 
@@ -32,6 +37,20 @@ def test_is_binary_file_detects_nul_bytes_within_its_bounded_probe(tmp_path):
 
     assert is_binary_file(binary) is True
     assert is_binary_file(text, probe_bytes=4) is False
+
+
+def test_sqlite_storage_paths_reserve_sidecar_names_before_sqlite_opens_them(tmp_path):
+    """Protect alternate spellings of sidecars within the managed database directory."""
+    state = tmp_path / "state"
+    state.mkdir()
+    database = state / "app.db"
+    database.touch()
+    sidecar = state / "APP.DB-WAL"
+
+    assert not sidecar.exists()
+    assert is_sqlite_storage_path(sidecar, database)
+    assert not is_sqlite_storage_path(tmp_path / sidecar.name, database)
+    assert not is_sqlite_storage_path(tmp_path / "missing" / sidecar.name, database)
 
 
 def test_create_binary_file_never_replaces_an_existing_destination(tmp_path):

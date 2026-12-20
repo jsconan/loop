@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
 from .. import constants
-from ..utils import sha256_digest
+from ..utils import is_sqlite_storage_path, sha256_digest
 
 
 class SQLitePermissionAudit:
@@ -155,8 +156,11 @@ class SQLitePermissionAudit:
 
         Raises:
             FileExistsError: If the destination already exists.
+            ValueError: If the destination is part of the audit database.
         """
         target = Path(destination).resolve()
+        if is_sqlite_storage_path(target, self.path):
+            raise ValueError("Audit export destination must not be part of the audit database.")
         if target.exists() and not force:
             raise FileExistsError(f"Audit export already exists: {target}")
         query = (
@@ -178,26 +182,35 @@ class SQLitePermissionAudit:
             query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY timestamp_ns, record_id"
         target.parent.mkdir(parents=True, exist_ok=True)
-        with (
-            closing(self._connect()) as connection,
-            target.open("w" if force else "x", encoding="utf-8") as output,
-        ):
-            for row in connection.execute(query, parameters):
-                payload = json.loads(row[5])
-                if session_id is not None and payload.get("session_id") != session_id:
-                    continue
-                if decision is not None and payload.get("decision") != decision:
-                    continue
-                record = {
-                    "record_id": row[0],
-                    "timestamp_ns": row[1],
-                    "workspace_id": row[2],
-                    "process_id": row[3],
-                    "event_name": row[4],
-                    "payload": payload,
-                    "schema_version": row[6],
-                }
-                output.write(json.dumps(record, sort_keys=True) + "\n")
+        with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+            staged = Path(directory) / "audit.jsonl"
+            staged.touch(mode=constants.PRIVATE_FILE_MODE, exist_ok=False)
+            with (
+                closing(self._connect()) as connection,
+                staged.open("w", encoding="utf-8") as output,
+            ):
+                for row in connection.execute(query, parameters):
+                    payload = json.loads(row[5])
+                    if session_id is not None and payload.get("session_id") != session_id:
+                        continue
+                    if decision is not None and payload.get("decision") != decision:
+                        continue
+                    record = {
+                        "record_id": row[0],
+                        "timestamp_ns": row[1],
+                        "workspace_id": row[2],
+                        "process_id": row[3],
+                        "event_name": row[4],
+                        "payload": payload,
+                        "schema_version": row[6],
+                    }
+                    output.write(json.dumps(record, sort_keys=True) + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+            if force:
+                os.replace(staged, target)
+            else:
+                os.link(staged, target)
         return target
 
     def _connect(self) -> sqlite3.Connection:
