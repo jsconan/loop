@@ -536,6 +536,10 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
     export_session(session, store, archive, format="archive")
     with ZipFile(archive) as content:
         exported = Session.deserialize(content.read("session.json").decode())
+        totals = json.loads(content.read("manifest.json"))["usage"]
+    assert totals["runs"] == int(finished)
+    assert totals["turns"] == 2
+    assert totals["usage"]["input_tokens"] == 2200
     assert (
         tuple(
             event.metrics
@@ -549,6 +553,8 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
 
     transcript = markdown.read_text()
     assert transcript.count("### Model request\n") == 2
+    assert "## Session usage" in transcript
+    assert "- Reported tokens (partial): 2,200 input · 20 output · 400 cached" in transcript
     assert (
         "- Tokens: 1,000 input · 20 output · 400 cached · 5 reasoning · 1,020 total" in transcript
     )

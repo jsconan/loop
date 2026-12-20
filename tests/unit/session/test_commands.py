@@ -3,6 +3,8 @@
 import asyncio
 import json
 import shlex
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from threading import Event, get_ident
 from unittest.mock import Mock, call
@@ -12,25 +14,393 @@ import pytest
 from prompt_toolkit.document import Document
 
 from loop import (
+    Agent,
     CommandArgumentError,
     CommandCapability,
     CommandCompletionAdapter,
     CommandContext,
     CommandManager,
     CompletionManager,
+    InstructionsManager,
     MemorySessionStore,
     Message,
     Session,
     SessionManager,
 )
 from loop.interaction import ConsoleInteraction
-from loop.models import ModelPreference
+from loop.models import (
+    AgentRunStopReason,
+    ModelAssignment,
+    ModelPreference,
+    RequestedGenerationSettings,
+    Response,
+    ResponseMetadata,
+    ResponseMetrics,
+    RunMetrics,
+    RunTiming,
+    TokenTiming,
+    Usage,
+)
 from loop.session import SessionCommands
 from loop.session import commands as session_commands_module
 from loop.session.store import SQLiteSessionStore
 from loop.session.store import memory as memory_store_module
 from loop.session.store import sqlite as sqlite_store_module
+from loop.session.window import ModelWindow, WindowSettings
 from loop.workspace import Workspace
+
+
+@pytest.mark.parametrize(
+    ("command", "headings"),
+    [
+        ("/usage", ("Session usage",)),
+        ("/usage scope=session", ("Session usage",)),
+        ("/usage overall", ("Workspace usage",)),
+        ("/usage last", ("Last completed run", "Last model request")),
+        (
+            "/usage all",
+            ("Session usage", "Workspace usage", "Last completed run"),
+        ),
+    ],
+)
+def test_usage_command_selects_read_only_report_scopes(command, headings):
+    """Workspace usage includes saved sessions once and last usage shows the exact last request."""
+    interaction = Mock(spec=ConsoleInteraction)
+    store = MemorySessionStore()
+    manager = SessionManager(interaction=interaction, session_store=store)
+    manager.add_response(
+        Response(
+            answer="old",
+            reasoning="",
+            metrics=ResponseMetrics(duration_seconds=3),
+            usage=Usage(output_tokens=30),
+        ),
+    )
+    manager.new_session()
+    run = manager.begin_run()
+    manager.add_response(
+        Response(
+            answer="new",
+            reasoning="",
+            metrics=ResponseMetrics(
+                duration_seconds=2,
+                time_to_first_chunk_seconds=0.25,
+                stream_timing=TokenTiming(tokens=30, seconds=0.5),
+            ),
+            usage=Usage(input_tokens=400, cached_tokens=300, output_tokens=40),
+            assignment=ModelAssignment(model="current", context_window=32768),
+        ),
+    )
+    manager.record_run(
+        AgentRunStopReason.COMPLETED,
+        run.started_at,
+        RunMetrics(
+            active_duration_seconds=2.1,
+            model_duration_seconds=2,
+            tool_duration_seconds=0,
+            message_count=0,
+            item_count=0,
+            turn_count=1,
+            usage=Usage(input_tokens=400, cached_tokens=300, output_tokens=40),
+            model="current",
+            context_tokens=440,
+            context_window=32768,
+            model_calls=manager.session.active_run_model_metrics(),
+            timing=RunTiming(
+                model=2,
+                tools=0,
+                compaction=0,
+                sizing=0,
+                retry_wait=0,
+                overhead=0.1,
+                user_wait=10,
+            ),
+        ),
+    )
+    before = manager.session.serialize(), manager.session.revision
+    command_manager = CommandManager(interaction=interaction)
+    command_manager.register_provider(SessionCommands(manager, Mock()))
+
+    assert command_manager.handle_user_command(command)
+
+    sections = interaction.info.call_args.args[0].split("\n\n")
+    assert tuple(section.splitlines()[0] for section in sections) == headings
+    for heading, section in zip(headings, sections, strict=True):
+        if heading == "Workspace usage":
+            assert "Totals: 2 sessions · 1 completed run · 2 model turns" in section
+            assert "Reported tokens (partial): 400 input · 70 output · 300 cached" in section
+            assert "Context:" not in section
+        elif heading == "Session usage":
+            assert "Totals: 1 session · 1 completed run · 1 model turn" in section
+            assert "Reported tokens: 400 input · 40 output · 300 cached" in section
+            assert "Model: current · Context: 440 / 32,768 tokens" in section
+            assert (
+                "Stages: 2.00s model · 0.10s Loop overhead · 10.00s user wait (excluded)" in section
+            )
+        elif heading == "Last completed run":
+            assert ("Context: 440 / 32,768 tokens" in section) == (command != "/usage all")
+            assert "Request 2.000s · First token 0.250s" in section
+        elif heading == "Last model request":
+            assert "Time: Request 2.000s · First token 0.250s" in section
+            assert "Decode: ~60.0 tok/s" in section
+    assert (manager.session.serialize(), manager.session.revision) == before
+
+
+def test_usage_last_reuses_the_saved_calibration_in_both_reports():
+    """Show the same automatic Prefill in the latest run and its request."""
+    interaction = Mock(spec=ConsoleInteraction)
+    window = ModelWindow(
+        id="primary",
+        route="provider:primary",
+        model="fixture",
+        layout="inline",
+        settings=WindowSettings(agent_name="Loop"),
+        baseline=InstructionsManager().prepare(Agent("Loop")),
+        tools=(),
+    )
+    manager = SessionManager(interaction=interaction, session=Session(windows=[window]))
+    for uncached, ttft in ((5, 0.038), (5, 0.042), (105, 0.138)):
+        if uncached == 105:
+            run = manager.begin_run()
+        manager.add_response(
+            Response(
+                answer="OK",
+                reasoning="",
+                model="fixture",
+                requested_settings=RequestedGenerationSettings(),
+                metrics=ResponseMetrics(
+                    duration_seconds=0.5,
+                    time_to_first_chunk_seconds=ttft,
+                    stream_timing=TokenTiming(tokens=30, seconds=0.1),
+                ),
+                usage=Usage(input_tokens=1200 + uncached, cached_tokens=1200, output_tokens=31),
+            ),
+        )
+    calls = manager.session.active_run_model_metrics()
+    manager.record_run(
+        AgentRunStopReason.COMPLETED,
+        run.started_at,
+        RunMetrics(
+            active_duration_seconds=0.5,
+            model_duration_seconds=0.5,
+            tool_duration_seconds=0,
+            message_count=0,
+            item_count=0,
+            model_calls=calls,
+        ),
+    )
+    before = manager.session.serialize(), manager.session.revision
+    commands = CommandManager(interaction=interaction)
+    commands.register_provider(SessionCommands(manager, Mock()))
+
+    assert commands.handle_user_command("/usage last")
+
+    report = interaction.info.call_args.args[0]
+    assert "Time: Request 0.500s · First token 0.138s" in report
+    assert report.count("Speed: Prefill: ~1,000.0 tok/s · Decode: ~300.0 tok/s") == 2
+    assert (manager.session.serialize(), manager.session.revision) == before
+
+
+def test_usage_all_reports_legacy_throughput_from_aggregate_counts():
+    """Use legacy output counts that follow from a run's saved input and total counts."""
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = SessionManager(interaction=interaction)
+    manager.record_run(
+        AgentRunStopReason.COMPLETED,
+        datetime(2026, 1, 1, tzinfo=UTC),
+        RunMetrics(
+            active_duration_seconds=3,
+            model_duration_seconds=2,
+            tool_duration_seconds=0,
+            message_count=0,
+            item_count=0,
+            usage=Usage(input_tokens=400, total_tokens=480),
+        ),
+    )
+    commands = CommandManager(interaction=interaction)
+    commands.register_provider(SessionCommands(manager, Mock()))
+
+    assert commands.handle_user_command("/usage all")
+
+    report = interaction.info.call_args.args[0]
+    assert report.count("400 input · 80 output · 480 total") == 2
+    assert report.count("E2E output 40.0 tok/s") == 2
+
+
+@pytest.mark.parametrize("scope", ["overall", "all"])
+def test_usage_workspace_filters_unreadable_snapshots_without_rewriting_them(tmp_path, scope):
+    """Include version 19 usage and skip legacy content the decoder cannot validate."""
+    database = tmp_path / "sessions.db"
+    store = SQLiteSessionStore(database, workspace_id="workspace")
+    snapshots = {}
+    for session_id, version, output in (
+        ("compatible-v19", 19, 10),
+        ("compatible-v16", 16, 20),
+        ("unsupported-version", 99, 900),
+        ("unknown-item-type", 21, 1000),
+        ("invalid-legacy", 6, 2000),
+        ("invalid-legacy-prompt", 6, 2000),
+        ("invalid-legacy-duration", 5, 2000),
+        ("invalid-json", 21, 3000),
+        ("invalid-name-source", 21, 4000),
+        ("foreign-workspace", 21, 5000),
+    ):
+        session = Session(id=session_id, workspace_id="workspace")
+        session.add_message(Message(role="user", content="Example."))
+        if version == 16:
+            session.add_message(
+                Message(
+                    role="assistant",
+                    content="Example answer.",
+                    metadata=ResponseMetadata(
+                        response_id="legacy",
+                        usage=Usage(input_tokens=200, output_tokens=output),
+                    ),
+                ),
+            )
+        else:
+            session.add_message(
+                Response(
+                    answer="example",
+                    reasoning="",
+                    usage=Usage(output_tokens=output, total_tokens=100 + output),
+                    metrics=ResponseMetrics(duration_seconds=1),
+                ),
+            )
+        store.save(session)
+        payload = json.loads(session.serialize())
+        payload["version"] = version
+        if session_id == "unknown-item-type":
+            payload["messages"][0]["type"] = "future_item"
+        if session_id == "invalid-legacy":
+            payload["events"][0]["type"] = "permission"
+        if session_id == "invalid-legacy-prompt":
+            payload["messages"][0]["data"]["content"] = 42
+        if session_id == "invalid-legacy-duration":
+            payload["events"].append(
+                {
+                    "type": "run_completed",
+                    "model_duration_seconds": 10**400,
+                    "tool_duration_seconds": 0.5,
+                },
+            )
+        if session_id == "invalid-name-source":
+            payload["name_source"] = "unknown"
+        if session_id == "foreign-workspace":
+            payload["workspace_id"] = "other"
+        snapshots[session_id] = "{" if session_id == "invalid-json" else json.dumps(payload)
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.executemany(
+            "UPDATE sessions SET session = ? WHERE id = ?",
+            [(payload, session_id) for session_id, payload in snapshots.items()],
+        )
+    manager = SessionManager(session_store=store, workspace_id="workspace")
+    interaction = Mock(spec=ConsoleInteraction)
+    commands = SessionCommands(manager, Mock())
+
+    commands.usage(CommandContext("usage", interaction), scope)
+
+    report = interaction.info.call_args.args[0]
+    assert "Reported tokens: 300 input · 30 output · 330 total\n" in report
+    assert "2 sessions · 0 completed runs · 2 model turns" in report
+    assert "Skipped 8 unreadable saved sessions." in report
+    with closing(sqlite3.connect(database)) as connection:
+        assert dict(connection.execute("SELECT id, session FROM sessions")) == snapshots
+
+
+def test_usage_all_reports_identical_workspace_and_session_totals_once():
+    """A workspace with only the active conversation shows its totals once."""
+    interaction = Mock(spec=ConsoleInteraction)
+    sessions = SessionManager()
+    sessions.add_user_message("Show my usage.")
+    commands = SessionCommands(sessions, Mock())
+
+    commands.usage(CommandContext("usage", interaction), "all")
+
+    report = interaction.info.call_args.args[0]
+    assert "Workspace usage\nSame totals as the current session." in report
+    assert report.count("Totals:") == 1
+    assert "No completed run recorded." in report
+
+
+def test_usage_session_completes_saved_ids_and_reads_without_resuming():
+    """Select a saved session by its completion and leave the active session selected."""
+    interaction = Mock(spec=ConsoleInteraction)
+    store = MemorySessionStore()
+    session = Session(
+        name="Prior topic",
+        model="saved-model",
+        tokens=110,
+        context_window=512,
+        messages=[Message(role="user", content="Earlier question")],
+    )
+    saved_id = store.save(session)
+    sessions = SessionManager(session_store=store)
+    active = sessions.session.id
+    provider = SessionCommands(sessions, Mock())
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(provider)
+    completer = CompletionManager(
+        (CommandCompletionAdapter(lambda: manager.commands, providers=(provider,)),),
+    )
+
+    completions = list(completer.get_completions(Document("/usage session "), Mock()))
+    manager.call("usage", f"session {saved_id}")
+
+    assert [item.text for item in completions] == [saved_id]
+    assert "Prior topic" in completions[0].display_text
+    assert "Session usage · Prior topic" in interaction.info.call_args.args[0]
+    assert "Model: saved-model · Context: 110 / 512 tokens" in interaction.info.call_args.args[0]
+    assert sessions.session.id == active
+
+    manager.call("usage", f"session {active}")
+    assert "Session usage · " in interaction.info.call_args.args[0]
+    manager.call("usage", f"overall {saved_id}")
+    assert "requires the session scope" in interaction.report.call_args.args[0].detail
+    manager.call("usage", "session missing")
+    assert "not found" in interaction.report.call_args.args[0].detail
+
+
+def test_usage_command_shows_an_empty_turn_and_offers_scope_completion():
+    """An empty session has no last turn and completion offers the supported scopes."""
+    interaction = Mock(spec=ConsoleInteraction)
+    provider = SessionCommands(SessionManager(), Mock())
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(provider)
+    completer = CompletionManager(
+        (CommandCompletionAdapter(lambda: manager.commands, providers=(provider,)),),
+    )
+
+    manager.call("usage", "last")
+
+    assert "No completed run recorded." in interaction.info.call_args.args[0]
+    assert "No model request recorded." in interaction.info.call_args.args[0]
+    assert {item.text for item in completer.get_completions(Document("/usage "), Mock())} >= {
+        "session",
+        "overall",
+        "last",
+        "all",
+    }
+
+
+def test_usage_command_respects_workspace_ownership():
+    """Exclude foreign snapshots from totals and deny explicit access to them."""
+    store = MemorySessionStore()
+    foreign_id = store.save(
+        Session(workspace_id="other", messages=[Message(role="user", content="secret")]),
+    )
+    manager = SessionManager(session_store=store, workspace_id="owner")
+    interaction = Mock(spec=ConsoleInteraction)
+    commands = SessionCommands(manager, Mock())
+
+    with pytest.raises(CommandArgumentError, match="belongs to workspace"):
+        commands.usage(CommandContext("usage", interaction), "session", session_id=foreign_id)
+    commands.usage(CommandContext("usage", interaction), "overall")
+
+    report = interaction.info.call_args.args[0]
+    assert "0 sessions" in report
+    assert "Skipped 1 unreadable saved session." in report
+    assert "other" not in report
 
 
 def test_session_commands_list_resume_rename_and_reset_sessions():

@@ -14,6 +14,7 @@ from ..models import (
     RunMetrics,
     RunTiming,
     TokenTiming,
+    UsageSummary,
 )
 from .interaction import InteractionOutput
 
@@ -96,6 +97,72 @@ def format_run_metrics(metrics: RunMetrics, *, model_label: str) -> list[str]:
     ]
 
 
+def format_usage_summary(
+    metrics: UsageSummary,
+    *,
+    model_label: str | None = None,
+    context_tokens: int | None = None,
+    context_window: int | None = None,
+) -> list[str]:
+    """Render the aggregate of the selected session histories.
+
+    Args:
+        metrics (UsageSummary): Counts and timing samples within the selected scope.
+        model_label (str | None): Display-ready model identifier for a single session. Omit
+            to report workspace-wide totals without assigning them a model or context.
+        context_tokens (int | None): Last recorded context occupancy for the session.
+        context_window (int | None): Context capacity for the session's current model.
+
+    Returns:
+        list[str]: Summary lines shared by the usage command and Markdown exports.
+    """
+    counts = _format_counts(
+        (
+            (metrics.sessions, "session"),
+            (metrics.runs, "completed run"),
+            (metrics.turns, "model turn"),
+            (metrics.tool_calls, "tool call"),
+            (metrics.compactions, "compaction"),
+        ),
+    )
+    calls = metrics.model_calls
+    lines = []
+    if model_label is not None:
+        lines.append(_format_model_context(model_label, context_tokens, context_window, calls))
+    lines.append(f"Totals: {counts}")
+    if metrics.sessions_with_usage < metrics.sessions:
+        lines.append(
+            f"Token records: {metrics.sessions_with_usage:,} of {metrics.sessions:,} sessions",
+        )
+    elapsed = (
+        f"Recorded active {metrics.active_seconds:.2f}s"
+        if metrics.active_seconds is not None
+        else ""
+    )
+    throughput = _request_throughput(
+        calls,
+        legacy_tokens=metrics.legacy_output_tokens,
+        legacy_seconds=metrics.legacy_model_seconds,
+    )
+    usage = metrics.usage
+    counts_match = (
+        usage.input_tokens is not None
+        and usage.output_tokens is not None
+        and usage.total_tokens == usage.input_tokens + usage.output_tokens
+    )
+    return [
+        *lines,
+        *_format_totals(
+            usage.model_dump(),
+            calls,
+            elapsed=elapsed,
+            stages=_format_stages(metrics.timing),
+            throughput=throughput,
+            token_label="Reported tokens" if counts_match else "Reported tokens (partial)",
+        ),
+    ]
+
+
 def format_model_call_metrics(metrics: ModelCallMetrics, *, model_label: str) -> list[str]:
     """Format usage and elapsed time for an individual model request.
 
@@ -161,7 +228,8 @@ def _format_totals(
     lines = []
     if tokens := _format_tokens(counts):
         lines.append(f"{token_label}: {tokens}")
-    lines.append(_format_run_time(elapsed, calls))
+    if timing := _format_run_time(elapsed, calls):
+        lines.append(timing)
     if stages:
         lines.append(stages)
     return [*lines, _speed_line(calls, throughput)]

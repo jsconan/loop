@@ -777,6 +777,38 @@ class RunMetrics(BaseModel):
     context_window: int | None = Field(default=None, gt=0)
 
 
+class UsageSummary(BaseModel):
+    """Describe recorded usage across one or more session timelines.
+
+    Args:
+        sessions (int): Sessions in the selected scope.
+        sessions_with_usage (int): Sessions with at least one reported token count.
+        runs (int): Settled agent runs.
+        turns (int): Recorded model turns, including completed requests of unfinished runs.
+        tool_calls (int): Recorded tool calls or settlements.
+        compactions (int): Committed context compactions.
+        usage (Usage): Totals of available provider counts.
+        model_calls (tuple[ModelCallMetrics, ...]): Distinct measured model requests.
+        legacy_output_tokens (int): Counted outputs in runs with aggregate-only receipts.
+        legacy_model_seconds (float): Request duration paired with those counts.
+        active_seconds (float | None): Recorded active time, when available.
+        timing (RunTiming | None): Available stage timings for settled execution.
+    """
+
+    sessions: int
+    sessions_with_usage: int
+    runs: int
+    turns: int
+    tool_calls: int
+    compactions: int
+    usage: Usage
+    model_calls: tuple[ModelCallMetrics, ...]
+    legacy_output_tokens: int = 0
+    legacy_model_seconds: float = 0
+    active_seconds: float | None
+    timing: RunTiming | None
+
+
 class ResponseMetadata(BaseModel):
     """Describe the provider response that produced a conversation item.
 

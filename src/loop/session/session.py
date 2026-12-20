@@ -2003,6 +2003,8 @@ class Session:
             ),
             "",
         )
+        if not isinstance(first_user, str):
+            raise TypeError("Invalid serialized user message content.")
         value.update(
             version=_SCHEMA_VERSION,
             id=value.get("id", str(new_uuid())),

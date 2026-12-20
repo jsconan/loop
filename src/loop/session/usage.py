@@ -1,18 +1,34 @@
-"""Calibrate prefill estimates from saved model requests."""
+"""Calibrate prefill estimates and summarize saved session usage."""
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from heapq import nsmallest
+from math import isfinite
+
+from pydantic import ValidationError
 
 from ..models import (
+    Message,
+    ModelCallMetrics,
     PrefillBaseline,
+    Reasoning,
     ReasoningConfiguration,
     RequestedGenerationSettings,
+    RunMetrics,
+    RunTiming,
+    ToolCall,
+    Usage,
+    UsageSummary,
 )
 from .models import (
+    ConversationItemEvent,
     ModelRequestCompletedEvent,
+    RunCompletedEvent,
+    RunSegmentCompletedEvent,
+    RunStartedEvent,
+    ToolExecutionCompletedEvent,
 )
 from .session import Session
 
@@ -118,3 +134,222 @@ class PrefillCalibration:
             observations (Iterable[_PrefillObservation]): Samples from a successful session write.
         """
         self._recent.extend(observations)
+
+
+def unrecorded_model_calls(
+    recorded: list[ModelCallMetrics],
+    summarized: tuple[ModelCallMetrics, ...],
+) -> list[ModelCallMetrics]:
+    """Find older run measurements that lack their own receipt.
+
+    Args:
+        recorded (list[ModelCallMetrics]): Requests already recorded in this run.
+        summarized (tuple[ModelCallMetrics, ...]): Measurements embedded in the run summary.
+
+    Returns:
+        list[ModelCallMetrics]: Unmatched measurements in summary order, preserving multiplicity.
+    """
+    if not summarized or tuple(recorded) == summarized:
+        return []
+    counts = Counter(call.model_dump_json() for call in recorded)
+    remaining = []
+    for call in summarized:
+        key = call.model_dump_json()
+        if counts[key]:
+            counts[key] -= 1
+        else:
+            remaining.append(call)
+    return remaining
+
+
+def _historical_responses(session: Session) -> deque[tuple[int, Usage]]:
+    """Find provider usage once per identifiable response in canonical history."""
+    responses: deque[tuple[int, Usage]] = deque()
+    seen = set()
+    for index, item in enumerate(session.messages):
+        if not (
+            isinstance(item, (Reasoning, ToolCall))
+            or (isinstance(item, Message) and item.role == "assistant")
+        ):
+            continue
+        if (
+            (metadata := item.metadata) is not None
+            and (response_id := metadata.response_id)
+            and response_id not in seen
+            and metadata.usage is not None
+            and metadata.usage.model_dump()
+        ):
+            responses.append((index, metadata.usage))
+            seen.add(response_id)
+    return responses
+
+
+def _usage_before(history: deque[tuple[int, Usage]], boundary: int) -> list[Usage]:
+    """Take historical responses before the next run or settled item boundary."""
+    selected = []
+    while history and history[0][0] < boundary:
+        selected.append(history.popleft()[1])
+    return selected
+
+
+def _scope_usage(
+    calls: list[ModelCallMetrics],
+    prior: list[Usage],
+    run: RunMetrics | None = None,
+) -> tuple[Usage, int]:
+    """Reconcile historical and timed responses within one run or the gap before it."""
+    observed = [call.usage.available_counts() for call in calls]
+    saved = [usage.available_counts() for usage in prior]
+    if len(observed) == len(saved) and all(
+        all(left[field] == right[field] for field in left.keys() & right.keys())
+        for left, right in zip(observed, saved, strict=True)
+    ):
+        # The ordered response boundaries can also fill fields absent from a receipt.
+        observed = [
+            Usage(**(right | left)).available_counts()
+            for left, right in zip(observed, saved, strict=True)
+        ]
+    elif saved:
+        # Exact usage matches are common across representations of the same request.
+        # Count occurrences so distinct responses with identical usage remain distinct.
+        covered = Counter(frozenset(tokens.items()) for tokens in observed)
+        additional = []
+        for tokens in saved:
+            fingerprint = frozenset(tokens.items())
+            if covered[fingerprint]:
+                covered[fingerprint] -= 1
+            else:
+                additional.append(tokens)
+        # An unmatched receipt may describe one of the remaining responses.
+        # In that case the timed records or the run aggregate supply the counts.
+        if not any(covered.values()):
+            observed.extend(additional)
+    samples = [Usage(**tokens) for tokens in observed]
+    reported = Usage.sum_reported(samples, require_all=False)
+    if run is not None:
+        counts = reported.model_dump()
+        aggregate = run.usage.available_counts()
+        if run.turn_count is not None and run.turn_count <= len(observed):
+            counts |= aggregate | Usage.sum_reported(samples, require_all=True).model_dump()
+        else:
+            # Either record can cover more work. They describe the same run, so do not sum them.
+            counts.update(
+                {name: max(value, counts.get(name, 0)) for name, value in aggregate.items()},
+            )
+        reported = Usage(**counts)
+    return reported, len(observed)
+
+
+def summarize_usage(sessions: Iterable[Session]) -> UsageSummary:
+    """Combine settled and pending work from distinct session snapshots.
+
+    Args:
+        sessions (Iterable[Session]): Validated session snapshots in the requested scope.
+
+    Returns:
+        UsageSummary: Available usage, request samples, and recorded active time.
+    """
+    session_count = sessions_with_usage = run_count = extra_turns = tool_count = compactions = 0
+    legacy_output_tokens = 0
+    legacy_model_seconds = 0.0
+    historical_model_stage = historical_tool_stage = 0.0
+    requests = []
+    session_usage = []
+    active_times = []
+    timings = []
+    for session in sessions:
+        session_count += 1
+        compactions += len(session.compactions)
+        history = _historical_responses(session)
+        item_boundary = 0
+        scopes = []
+        recorded = []
+        recorded_tools = 0
+        segments = []
+        for event in session.events:
+            if isinstance(event, ConversationItemEvent):
+                item_boundary = max(item_boundary, event.item_index + 1)
+            elif isinstance(event, RunStartedEvent):
+                usage, turns = _scope_usage(recorded, _usage_before(history, item_boundary))
+                scopes.append(usage)
+                extra_turns += turns - len(recorded)
+                recorded.clear()
+                recorded_tools = 0
+            elif isinstance(event, ModelRequestCompletedEvent):
+                requests.append(event.metrics)
+                recorded.append(event.metrics)
+            elif isinstance(event, ToolExecutionCompletedEvent):
+                tool_count += 1
+                recorded_tools += 1
+            elif isinstance(event, RunSegmentCompletedEvent):
+                segments.append(event.timing)
+            elif isinstance(event, RunCompletedEvent):
+                run_count += 1
+                run = event.metrics
+                missing = unrecorded_model_calls(recorded, run.model_calls)
+                requests.extend(missing)
+                calls = [*recorded, *missing]
+                # Legacy summaries can omit the item count while retaining visible item events.
+                boundary = run.item_count or item_boundary
+                item_boundary = max(item_boundary, boundary)
+                usage, turns = _scope_usage(calls, _usage_before(history, boundary), run)
+                scopes.append(usage)
+                extra_turns += max(turns, run.turn_count or 0) - len(calls)
+                tool_count += max(0, len(run.tools) - recorded_tools)
+                if not calls:
+                    output = run.usage.available_counts().get("output_tokens")
+                    if output is not None and run.model_duration_seconds > 0:
+                        legacy_output_tokens += output
+                        legacy_model_seconds += run.model_duration_seconds
+                active_times.append(run.active_duration_seconds)
+                if run.timing is not None:
+                    timings.append(run.timing)
+                else:
+                    historical_model_stage += run.model_duration_seconds
+                    historical_tool_stage += run.tool_duration_seconds
+                recorded.clear()
+                recorded_tools = 0
+                segments.clear()
+        timings.extend(segments)
+        active_times.extend(segment.active_seconds for segment in segments)
+        usage, turns = _scope_usage(recorded, [sample for _, sample in history])
+        extra_turns += turns - len(recorded)
+        total = Usage.sum_reported([*scopes, usage], require_all=False)
+        session_usage.append(total)
+        sessions_with_usage += bool(total.model_dump())
+
+    elapsed = sum(active_times)
+    if not isfinite(legacy_model_seconds):
+        legacy_model_seconds = 0.0
+        legacy_output_tokens = 0
+    try:
+        if historical_model_stage or historical_tool_stage:
+            timings.append(
+                RunTiming(
+                    model=historical_model_stage,
+                    tools=historical_tool_stage,
+                    compaction=0,
+                    sizing=0,
+                    retry_wait=0,
+                    user_wait=0,
+                    overhead=0,
+                ),
+            )
+        timing = RunTiming.total(timings) if timings else None
+    except ValidationError:
+        # A sum can exceed the finite range even if each stored duration was valid.
+        timing = None
+    return UsageSummary(
+        sessions=session_count,
+        sessions_with_usage=sessions_with_usage,
+        runs=run_count,
+        turns=len(requests) + extra_turns,
+        tool_calls=tool_count,
+        compactions=compactions,
+        usage=Usage.sum_reported(session_usage, require_all=False),
+        model_calls=tuple(requests),
+        legacy_output_tokens=legacy_output_tokens,
+        legacy_model_seconds=legacy_model_seconds,
+        active_seconds=elapsed if active_times and isfinite(elapsed) else None,
+        timing=timing,
+    )

@@ -1,26 +1,36 @@
 """Expose session lifecycle operations as user commands."""
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from .. import constants
-from ..commands import CommandArgumentError, CommandContext, CommandRegistration
+from ..commands import CommandArgumentError, CommandCapability, CommandContext, CommandRegistration
 from ..completion import (
     CommandCompletion,
     CompletionProviderRegistration,
     CompletionValue,
     SchemaCompletionProviderRegistration,
 )
-from ..models import ModelPreference
+from ..interaction import format_model_call_metrics, format_run_metrics, format_usage_summary
+from ..models import ModelPreference, UsageSummary
+from ..utils import render_terminal_text
 from ..workspace import Workspace
 from .exporter import SessionExportFormat, export_session
-from .models import SessionNameGenerator
+from .models import (
+    InvalidSessionSnapshotError,
+    ModelRequestCompletedEvent,
+    RunCompletedEvent,
+    SessionNameGenerator,
+    SessionNotFoundError,
+    SessionWorkspaceMismatchError,
+)
 from .session import Session
 from .session_manager import SessionManager
+from .usage import summarize_usage
 
 
 class SessionExportArguments(BaseModel):
@@ -109,6 +119,25 @@ class SessionCommands:
             CommandRegistration(self.new, name="new"),
             CommandRegistration(self.rename, name="rename"),
             CommandRegistration(self.export, name="export"),
+            CommandRegistration(
+                self.usage,
+                name="usage",
+                capabilities=frozenset({CommandCapability.CONTEXT_READ}),
+                completion=CommandCompletion(
+                    values=(
+                        CompletionValue(
+                            "session",
+                            "Show usage for the current or a saved session.",
+                        ),
+                        CompletionValue("overall", "Show usage across the workspace."),
+                        CompletionValue("last", "Show the last run and model request."),
+                        CompletionValue("all", "Show all usage scopes."),
+                    ),
+                    children={
+                        "session": CommandCompletion(provider="sessions", limit_results=False),
+                    },
+                ),
+            ),
             CommandRegistration(
                 self.session,
                 name="session",
@@ -510,6 +539,135 @@ class SessionCommands:
         except ValueError as error:
             raise CommandArgumentError(str(error)) from error
         context.interaction.info(f"Renamed session '{session_id}'.")
+
+    def usage(
+        self,
+        context: CommandContext,
+        scope: Annotated[
+            Literal["session", "overall", "last", "all"],
+            Field(description="Current session, workspace totals, last turn, or all views."),
+        ] = "session",
+        session_id: Annotated[
+            str | None,
+            Field(description="Exact saved session ID, supported with the session scope."),
+        ] = None,
+    ) -> None:
+        """Show recorded token usage, timings, and throughput for the selected scope.
+
+        Args:
+            context (CommandContext): Interaction used to display the report.
+            scope (Literal["session", "overall", "last", "all"]): Active session, all sessions in
+                this workspace, the latest completed run and model request, or a combined report
+                of the current session, workspace, and latest completed run.
+            session_id (str | None): Select a saved session without resuming it.
+
+        Raises:
+            CommandArgumentError: If the session ID is inapplicable or the selected session
+                cannot be loaded.
+        """
+        if session_id is not None and scope != "session":
+            raise CommandArgumentError("A session ID requires the session scope.")
+        active = self._session_manager.snapshot_active_session()
+        sections = []
+        session_header = None
+        if scope in {"session", "all"}:
+            selected = active
+            if session_id is not None and session_id != active.id:
+                try:
+                    selected = self._session_manager.load_persisted_session(
+                        session_id,
+                        migrate=False,
+                    )
+                except ValueError as error:
+                    raise CommandArgumentError(str(error)) from error
+            session_lines = format_usage_summary(
+                summarize_usage((selected,)),
+                model_label=selected.model or "?",
+                context_tokens=selected.context_tokens,
+                context_window=selected.context_window,
+            )
+            heading = "Session usage" if session_id is None else f"Session usage · {selected.name}"
+            sections.append([heading, *session_lines])
+            session_header = session_lines[0]
+        if scope in {"overall", "all"}:
+            overall, skipped = self._workspace_usage(active)
+            workspace_lines = (
+                ["Same totals as the current session."]
+                if scope == "all" and active.has_history and overall.sessions == 1
+                else format_usage_summary(overall)
+            )
+            if skipped:
+                workspace_lines.append(
+                    f"Skipped {skipped:,} unreadable saved session{'s' if skipped != 1 else ''}.",
+                )
+            sections.append(["Workspace usage", *workspace_lines])
+        if scope in {"last", "all"}:
+            sections.extend(self._last_usage(active, session_header=session_header))
+        context.interaction.info(
+            render_terminal_text("\n\n".join("\n".join(section) for section in sections)),
+        )
+
+    def _workspace_usage(self, active: Session) -> tuple[UsageSummary, int]:
+        """Read compatible workspace sessions and count those that were skipped."""
+        skipped = 0
+
+        def compatible() -> Iterator[Session]:
+            """Load snapshots through the workspace boundary and retain the skip count."""
+            nonlocal skipped
+            if active.has_history:
+                yield active
+            for info in self._session_manager.store.list():
+                if info.id == active.id:
+                    continue
+                try:
+                    yield self._session_manager.load_persisted_session(info.id, migrate=False)
+                except (
+                    InvalidSessionSnapshotError,
+                    SessionNotFoundError,
+                    SessionWorkspaceMismatchError,
+                ):
+                    skipped += 1
+
+        return summarize_usage(compatible()), skipped
+
+    @staticmethod
+    def _last_usage(session: Session, *, session_header: str | None) -> list[list[str]]:
+        """Show the last run, with request detail reserved for the dedicated view."""
+        run = next(
+            (
+                event.metrics
+                for event in reversed(session.events)
+                if isinstance(event, RunCompletedEvent)
+            ),
+            None,
+        )
+        run_lines = (
+            format_run_metrics(run, model_label=run.model or "?")
+            if run is not None
+            else ["No completed run recorded."]
+        )
+        if session_header is not None:
+            if run_lines[0] == session_header:
+                run_lines = run_lines[1:]
+            return [["Last completed run", *run_lines]]
+
+        request = next(
+            (
+                event.metrics
+                if isinstance(event, ModelRequestCompletedEvent)
+                else event.metrics.model_calls[-1]
+                for event in reversed(session.events)
+                if isinstance(event, ModelRequestCompletedEvent)
+                or (isinstance(event, RunCompletedEvent) and event.metrics.model_calls)
+            ),
+            None,
+        )
+        request_lines = (
+            format_model_call_metrics(request, model_label=request.model or "?")
+            if request is not None
+            else ["No model request recorded."]
+        )
+        return [["Last completed run", *run_lines], ["Last model request", *request_lines]]
 
     def _list_sessions(self, context: CommandContext) -> None:
         """Display persisted session IDs and summaries from oldest to newest."""

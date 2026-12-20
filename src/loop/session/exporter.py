@@ -17,7 +17,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from markdown_it import MarkdownIt
 
-from ..interaction import format_model_call_metrics, format_run_metrics
+from ..interaction import format_model_call_metrics, format_run_metrics, format_usage_summary
 from ..models import Message, ModelCallMetrics, Reasoning, ResponseMetadata, ToolCall, ToolResult
 from ..utils import as_utc, content_digest, is_sqlite_storage_path, utc_now
 from ..workspace import Workspace
@@ -38,6 +38,7 @@ from .models import (
 )
 from .session import Session
 from .store import SessionStore
+from .usage import summarize_usage, unrecorded_model_calls
 
 SessionExportFormat = Literal["markdown", "archive"]
 _MARKDOWN = MarkdownIt("commonmark")
@@ -166,6 +167,17 @@ def _render_markdown(session: Session, metadata: dict[str, str]) -> str:
             ("exported_at", "Exported at"),
         )
         if key in metadata
+    )
+    lines.append("")
+    lines.extend(("## Session usage", ""))
+    lines.extend(
+        f"- {line}"
+        for line in format_usage_summary(
+            summarize_usage((session,)),
+            model_label=_inline_code(session.model) if session.model else "?",
+            context_tokens=session.context_tokens,
+            context_window=session.context_window,
+        )
     )
     lines.append("")
     item_events = {
@@ -309,21 +321,15 @@ def _legacy_requests(
     unplaced = defaultdict(list)
     boundaries = None
     run_start = 0
-    recorded = Counter()
+    recorded = []
     for index, event in enumerate(session.events):
         if isinstance(event, RunStartedEvent):
             run_start = index + 1
             recorded.clear()
         elif isinstance(event, ModelRequestCompletedEvent):
-            recorded[event.metrics.model_dump_json()] += 1
+            recorded.append(event.metrics)
         elif isinstance(event, RunCompletedEvent):
-            legacy = []
-            for metrics in event.metrics.model_calls:
-                identity = metrics.model_dump_json()
-                if recorded[identity]:
-                    recorded[identity] -= 1
-                else:
-                    legacy.append(metrics)
+            legacy = unrecorded_model_calls(recorded, event.metrics.model_calls)
             if legacy:
                 if boundaries is None:
                     boundaries = _response_boundaries(session, item_events, item_slots)
@@ -573,6 +579,7 @@ def _write_archive(
         "format_version": 1,
         **metadata,
         "session_file": "session.json",
+        "usage": summarize_usage((session,)).model_dump(mode="json", exclude={"model_calls"}),
         "artifacts": artifact_entries,
     }
     with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
