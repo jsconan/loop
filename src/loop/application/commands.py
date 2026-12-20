@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 from rich.text import Text
 
+from .. import constants
 from ..commands import CommandArgumentError, CommandContext, CommandRegistration
 from ..completion import (
     CommandCompletion,
@@ -17,6 +18,8 @@ from ..completion import (
     SchemaCompletionProviderRegistration,
 )
 from ..permissions import SQLitePermissionAudit
+from ..telemetry import get_telemetry
+from ..utils import is_sqlite_storage_path
 from .paths import ApplicationPaths, WorkspacePaths
 
 
@@ -43,7 +46,7 @@ class LogExportArguments(BaseModel):
 
 
 class AuditExportArguments(BaseModel):
-    """Describe arguments accepted by permission-audit exports.
+    """Describe arguments accepted by audit exports.
 
     Args:
         destination (str | None): New JSONL export path.
@@ -67,7 +70,7 @@ class AuditExportArguments(BaseModel):
 
 
 class ApplicationCommands:
-    """Expose application directories, logs, and permission audit exports.
+    """Expose application directories, logs, and audit exports.
 
     Args:
         paths (ApplicationPaths): Immutable global application paths.
@@ -200,7 +203,7 @@ class ApplicationCommands:
             else:
                 if severity is not None:
                     raise CommandArgumentError("Audit exports do not accept severity filters.")
-                self._export_audit(
+                audit_flushed = self._export_audit(
                     target,
                     workspace_id=workspace_id,
                     start_ns=start_ns,
@@ -210,6 +213,10 @@ class ApplicationCommands:
                     decision=decision,
                     force=force,
                 )
+                if not audit_flushed:
+                    context.interaction.warning(
+                        "Exported saved audit records. Some queued usage records could not be flushed.",
+                    )
         except (FileExistsError, ValueError) as error:
             raise CommandArgumentError(str(error)) from error
         context.interaction.info(f"Exported {action} to {target}.")
@@ -235,14 +242,21 @@ class ApplicationCommands:
             if not isinstance(path, Path) or path.exists()
         )
 
-    def _export_audit(self, destination: Path, **filters: object) -> None:
-        """Export the current permissions audit without overwriting a destination."""
+    def _export_audit(self, destination: Path, **filters: object) -> bool:
+        """Export decisions and usage after accepted telemetry records settle."""
+        if is_sqlite_storage_path(destination, self._paths.telemetry):
+            raise CommandArgumentError(
+                "Audit export destination must not be the telemetry database.",
+            )
+        telemetry = get_telemetry()
+        flushed = telemetry is None or telemetry.flush(constants.DEFAULT_TELEMETRY_SHUTDOWN_TIMEOUT)
         destination.parent.mkdir(parents=True, exist_ok=True)
         SQLitePermissionAudit(self._paths.permissions_audit).export_jsonl(
             destination,
             workspace_id=filters.pop("workspace_id") or self._workspace_id,
             **filters,
         )
+        return flushed
 
     # pylint: disable-next=too-many-branches
     def _export_logs(

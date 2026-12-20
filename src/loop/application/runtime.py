@@ -25,11 +25,13 @@ from ..permissions import (
     PermissionManager,
     PermissionNamespaceError,
     PermissionPresetError,
+    SQLitePermissionAudit,
 )
 from ..session import SessionManager, SQLiteSessionStore
 from ..telemetry import (
     SQLiteTelemetryAdapter,
     Telemetry,
+    TelemetryRecord,
     configure_operational_logging,
     get_telemetry,
     set_telemetry,
@@ -232,10 +234,37 @@ class ApplicationRuntime:
                 )
             backend = cls._create_backend(settings)
             cls._track_close(backend, cleanup_callbacks)
+            audit = SQLitePermissionAudit(paths.permissions_audit)
+
+            def write_usage_audit(records: tuple[TelemetryRecord, ...]) -> None:
+                """Put minimized usage events alongside the existing permission audit."""
+                try:
+                    audit.append_batch(
+                        workspace.id,
+                        (
+                            (record.timestamp_ns, record.event_name, dict(record.attributes))
+                            for record in records
+                            if record.event_name.startswith("usage.")
+                        ),
+                    )
+                except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+                    log_problem(
+                        _LOGGER,
+                        Problem(
+                            code="usage.audit_copy_failed",
+                            title="Could not copy usage receipts to the audit log",
+                            detail="The original receipts remain in the telemetry database.",
+                            severity="warning",
+                            operation="copy_usage_audit",
+                        ),
+                        error,
+                    )
+
             telemetry_adapter = SQLiteTelemetryAdapter(
                 paths.telemetry,
                 workspace_id=workspace.id,
                 busy_timeout_ms=settings.telemetry.sqlite_busy_timeout_ms,
+                audit_writer=write_usage_audit,
             )
             adapter_tracked = cls._track_close(telemetry_adapter, cleanup_callbacks)
             telemetry = Telemetry(

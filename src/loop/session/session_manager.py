@@ -103,7 +103,7 @@ from .models import (
 from .naming import BackendSessionNameGenerator, initial_session_name
 from .session import Session
 from .store import MemorySessionStore, SessionStore, WorkingDirectoryBinding
-from .usage import PrefillCalibration
+from .usage import PrefillCalibration, audit_usage
 from .window import ModelDispatch, ModelWindow
 
 type ExecutionKey = tuple[tuple[str, str | int], str]
@@ -2809,6 +2809,7 @@ class SessionManager:
             if self._session is not current:
                 raise RuntimeError("The active session changed while its snapshot was being saved.")
             self._prefill_calibration.retain(observations)
+            audit_usage(current, len(previous.events))
 
     async def _commit_async(
         self,
@@ -2920,6 +2921,7 @@ class SessionManager:
                         )
                 telemetry_activity("session.persistence.completed", component="session_manager")
                 self._prefill_calibration.retain(observations)
+                audit_usage(candidate, first_new_event)
                 committed_session_id = current.id
             finally:
                 self._commit_lock.release()

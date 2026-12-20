@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 
@@ -20,12 +20,15 @@ class SQLiteTelemetryAdapter:
         path (Path | str): SQLite telemetry database path.
         workspace_id (str): Workspace identity linked from every stored record.
         busy_timeout_ms (int): Maximum milliseconds to wait for a database lock.
+        audit_writer (Callable[[tuple[TelemetryRecord, ...]], None] | None): Optional destination
+            for committed audit batches, called on the telemetry writer thread.
     """
 
     _path: Path
     _busy_timeout_ms: int
     _connection: sqlite3.Connection | None
     _workspace_id: str
+    _audit_writer: Callable[[tuple[TelemetryRecord, ...]], None] | None
 
     def __init__(
         self,
@@ -33,6 +36,7 @@ class SQLiteTelemetryAdapter:
         *,
         workspace_id: str,
         busy_timeout_ms: int = constants.DEFAULT_TELEMETRY_SQLITE_BUSY_TIMEOUT_MS,
+        audit_writer: Callable[[tuple[TelemetryRecord, ...]], None] | None = None,
     ) -> None:
         self._path = Path(path)
         if not workspace_id:
@@ -41,6 +45,7 @@ class SQLiteTelemetryAdapter:
             raise ValueError("SQLite busy timeout must be positive.")
         self._workspace_id = workspace_id
         self._busy_timeout_ms = busy_timeout_ms
+        self._audit_writer = audit_writer
         self._connection: sqlite3.Connection | None = None
         self._initialize()
 
@@ -115,6 +120,10 @@ class SQLiteTelemetryAdapter:
                         record.schema_version,
                     ),
                 )
+        if self._audit_writer is not None:
+            audit = tuple(record for record in records if record.signal == "audit")
+            if audit:
+                self._audit_writer(audit)
 
     def import_legacy(self, source: Path | str) -> int:
         """Import legacy telemetry records into this adapter's database.

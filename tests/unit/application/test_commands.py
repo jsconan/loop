@@ -13,6 +13,7 @@ from loop.application import ApplicationPaths
 from loop.application.commands import ApplicationCommands
 from loop.commands import CommandArgumentError, CommandContext
 from loop.permissions import SQLitePermissionAudit
+from loop.telemetry import get_telemetry, set_telemetry
 
 
 @pytest.fixture
@@ -106,6 +107,65 @@ def test_audit_export_creates_empty_file_when_no_records(application, tmp_path):
     commands.app(context, "audit", str(target))
 
     assert target.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize("flushed", [True, False])
+def test_audit_export_drains_queued_usage_and_preserves_saved_records(
+    application,
+    tmp_path,
+    flushed,
+):
+    """Audit export attempts to drain queued usage, and warns if only persisted rows are available."""
+    commands, paths = application
+    store = SQLitePermissionAudit(paths.permissions_audit)
+    store.append("workspace-id", "usage.run_completed", {"session_id": "s", "turns": 2})
+    target = tmp_path / "audit.jsonl"
+    interaction = Mock()
+    telemetry = Mock()
+    telemetry.flush.return_value = flushed
+    previous = get_telemetry()
+    set_telemetry(telemetry)
+    try:
+        commands.app(CommandContext("app", interaction), "audit", str(target), session_id="s")
+    finally:
+        set_telemetry(previous)
+
+    telemetry.flush.assert_called_once()
+    assert json.loads(target.read_text())["payload"]["turns"] == 2
+    assert interaction.warning.called is not flushed
+
+
+def test_audit_export_cannot_replace_the_live_telemetry_database(application):
+    """Force applies to export destinations and preserves the active telemetry database."""
+    commands, paths = application
+    paths.telemetry.parent.mkdir(parents=True)
+    paths.telemetry.write_bytes(b"telemetry")
+
+    with pytest.raises(CommandArgumentError, match="must not be the telemetry database"):
+        commands.app(CommandContext("app", Mock()), "audit", str(paths.telemetry), force=True)
+
+    assert paths.telemetry.read_bytes() == b"telemetry"
+
+
+def test_audit_export_rejects_an_existing_alias_of_the_telemetry_database(
+    application,
+    tmp_path,
+    monkeypatch,
+):
+    """Protect the managed telemetry file before passing an export to storage."""
+    commands, paths = application
+    paths.telemetry.parent.mkdir(parents=True)
+    paths.telemetry.write_bytes(b"telemetry")
+    alias = tmp_path / "telemetry-alias.jsonl"
+    alias.hardlink_to(paths.telemetry)
+    export = Mock()
+    monkeypatch.setattr(SQLitePermissionAudit, "export_jsonl", export)
+
+    with pytest.raises(CommandArgumentError, match="must not be the telemetry database"):
+        commands.app(CommandContext("app", Mock()), "audit", str(alias), force=True)
+
+    export.assert_not_called()
+    assert paths.telemetry.read_bytes() == b"telemetry"
 
 
 def test_application_commands_validate_arguments_and_empty_log(application, tmp_path):

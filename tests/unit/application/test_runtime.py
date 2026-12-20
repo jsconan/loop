@@ -2,10 +2,12 @@
 
 import asyncio
 import gc
+import json
 import logging
 import warnings
+from contextlib import closing
 from dataclasses import replace
-from sqlite3 import OperationalError
+from sqlite3 import OperationalError, connect
 from threading import Event, get_ident
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 
@@ -20,8 +22,8 @@ from loop.application.verification import VerificationCommands
 from loop.configuration import ApplicationSettings, ConfigurationCommands
 from loop.conversation import ConversationCommands, ConversationRecoveryCommands
 from loop.models import ModelPreference
-from loop.permissions import PermissionNamespaceError
-from loop.telemetry import SQLiteTelemetryAdapter, Telemetry
+from loop.permissions import PermissionNamespaceError, SQLitePermissionAudit
+from loop.telemetry import SQLiteTelemetryAdapter, Telemetry, TelemetryRecord
 from loop.workspace import Workspace, WorkspaceCommands
 from tests.scheduling import deliver_callbacks
 
@@ -109,6 +111,27 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
     telemetry_path = dependencies["SQLiteTelemetryAdapter"].call_args.args[0]
     session_path = dependencies["SQLiteSessionStore"].call_args.args[0]
     assert telemetry_path == paths.telemetry
+    relay = dependencies["SQLiteTelemetryAdapter"].call_args.kwargs["audit_writer"]
+    record = TelemetryRecord(
+        record_id="one",
+        timestamp_ns=10,
+        observed_timestamp_ns=20,
+        event_sequence=1,
+        signal="audit",
+        event_name="usage.run_completed",
+        workspace_id=workspace.id,
+    )
+    relay((replace(record, event_name="permission.decided"),))
+    relay((record,))
+    audit_export = SQLitePermissionAudit(paths.permissions_audit).export_jsonl(
+        paths.state_root / "audit.jsonl",
+        workspace_id=workspace.id,
+        start_ns=record.timestamp_ns,
+        end_ns=record.timestamp_ns,
+    )
+    exported_record = json.loads(audit_export.read_text())
+    assert exported_record["event_name"] == "usage.run_completed"
+    assert exported_record["timestamp_ns"] == record.timestamp_ns
     assert session_path == workspace_paths.sessions
     assert dependencies["SQLiteSessionStore"].call_args.kwargs["scratch_roots"] == (
         workspace_paths.scratch_roots
@@ -181,6 +204,56 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
         ],
     )
     dependencies["set_telemetry"].assert_called_with(None)
+
+
+def test_usage_audit_failure_preserves_telemetry_and_later_audit_copies(
+    dependencies,
+    assembled,
+    monkeypatch,
+    caplog,
+):
+    """Keep committed receipts and report copy failures independently of telemetry health."""
+    workspace, paths, workspace_paths, settings = assembled
+    monkeypatch.setattr(runtime_module, "SQLiteTelemetryAdapter", SQLiteTelemetryAdapter)
+    monkeypatch.setattr(runtime_module, "Telemetry", Telemetry)
+    with ApplicationRuntime.create(
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
+    ):
+        telemetry = dependencies["set_telemetry"].call_args.args[0]
+        with monkeypatch.context() as failing:
+            failing.setattr(
+                SQLitePermissionAudit,
+                "append_batch",
+                Mock(side_effect=OperationalError("private database path")),
+            )
+            telemetry.audit("usage.run_completed")
+            flushed = telemetry.flush(2)
+        telemetry.audit("usage.model_request_completed")
+        resumed = telemetry.flush(2)
+
+    assert flushed and resumed
+    with closing(connect(paths.telemetry)) as database:
+        receipts = database.execute(
+            "SELECT event_name FROM telemetry_records WHERE signal = 'audit' ORDER BY event_sequence",
+        ).fetchall()
+    assert receipts == [("usage.run_completed",), ("usage.model_request_completed",)]
+    mirrored = SQLitePermissionAudit(paths.permissions_audit).export_jsonl(
+        paths.state_root / "audit.jsonl",
+        workspace_id=workspace.id,
+    )
+    assert json.loads(mirrored.read_text())["event_name"] == "usage.model_request_completed"
+    assert [
+        record.__dict__["error.type"]
+        for record in caplog.records
+        if "error.type" in record.__dict__
+    ] == ["usage.audit_copy_failed"]
+    assert "private database path" not in caplog.text
 
 
 def test_trusted_persistent_yolo_is_announced_before_runtime_use(dependencies, assembled):

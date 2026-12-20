@@ -7,6 +7,7 @@ import os
 import sqlite3
 import tempfile
 import time
+from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
@@ -55,23 +56,49 @@ class SQLitePermissionAudit:
         Raises:
             ValueError: If the workspace identifier or event name is empty.
         """
-        if not workspace_id or not event_name:
+        self.append_batch(workspace_id, ((time.time_ns(), event_name, payload),))
+
+    def append_batch(
+        self,
+        workspace_id: str,
+        records: Iterable[tuple[int, str, dict[str, object]]],
+    ) -> None:
+        """Append minimized audit records in one transaction.
+
+        Args:
+            workspace_id (str): Stable workspace identifier.
+            records (Iterable[tuple[int, str, dict[str, object]]]): Event timestamps in Unix
+                nanoseconds, names, and sanitized attributes.
+
+        Raises:
+            ValueError: If the workspace identifier or any event name is empty.
+        """
+        if not workspace_id:
             raise ValueError("Audit workspace and event name must be non-empty.")
-        with closing(self._connect()) as connection, connection:  # pylint: disable=confusing-with-statement
-            connection.execute(
-                "INSERT INTO permission_audit_records("
-                "record_id, timestamp_ns, workspace_id, process_id, event_name, payload_json, "
-                "schema_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        pid = os.getpid()
+        rows = []
+        for timestamp_ns, event_name, payload in records:
+            if not event_name:
+                raise ValueError("Audit workspace and event name must be non-empty.")
+            rows.append(
                 (
                     str(uuid4()),
-                    time.time_ns(),
+                    timestamp_ns,
                     workspace_id,
-                    os.getpid(),
+                    pid,
                     event_name,
                     json.dumps(payload, sort_keys=True, separators=(",", ":")),
                     1,
                 ),
             )
+        if rows:
+            with closing(self._connect()) as connection, connection:  # pylint: disable=confusing-with-statement
+                connection.executemany(
+                    "INSERT INTO permission_audit_records("
+                    "record_id, timestamp_ns, workspace_id, process_id, event_name, payload_json, "
+                    "schema_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
 
     def import_legacy_jsonl(self, source: Path | str, *, workspace_id: str) -> int:
         """Import a legacy JSONL audit stream into centralized storage.

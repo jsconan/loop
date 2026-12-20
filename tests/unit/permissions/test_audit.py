@@ -35,6 +35,8 @@ def test_audit_validates_inputs_and_refuses_export_overwrite(tmp_path):
     audit = SQLitePermissionAudit(tmp_path / "audit.db")
     with pytest.raises(ValueError, match="non-empty"):
         audit.append("", "event", {})
+    with pytest.raises(ValueError, match="non-empty"):
+        audit.append_batch("workspace", ((10, "event", {}), (20, "", {})))
     with pytest.raises(ValueError, match="workspace"):
         audit.import_legacy_jsonl(tmp_path / "missing.jsonl", workspace_id="")
     assert audit.import_legacy_jsonl(tmp_path / "missing.jsonl", workspace_id="workspace") == 0

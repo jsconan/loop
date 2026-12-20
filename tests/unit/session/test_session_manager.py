@@ -1655,7 +1655,7 @@ def test_failed_response_persistence_does_not_notify_observers():
 
 
 def test_async_session_transitions_persist_tool_boundaries_and_run_completion():
-    """Async responses, tool events, and timing retain durable execution order."""
+    """Async responses and tool events retain durable execution order and audit measurements."""
     store = MemorySessionStore()
     manager = SessionManager(session_store=store)
     call = ToolCall(call_id="call-1", name="inspect", arguments='{"content":"private arguments"}')
@@ -1711,19 +1711,44 @@ def test_async_session_transitions_persist_tool_boundaries_and_run_completion():
         )
         await manager.record_run_async("completed", started_at, metrics)
 
-    asyncio.run(persist_run())
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
+    set_telemetry(telemetry)
+    try:
+        asyncio.run(persist_run())
+    finally:
+        set_telemetry(None)
+        assert telemetry.close(1)
 
     stored = store.load(manager.session.id)
     assert stored.messages == manager.messages
     assert any(isinstance(event, ToolExecutionStartedEvent) for event in stored.events)
     assert any(isinstance(event, ToolExecutionCompletedEvent) for event in stored.events)
     assert isinstance(stored.events[-1], RunCompletedEvent)
-    assert stored.active_run_timings() == ()
+    audited = [record for record in adapter.records if record.signal == "audit"]
+    assert [record.event_name for record in audited] == [
+        "usage.model_request_completed",
+        "usage.tool_execution_completed",
+        "usage.run_segment_completed",
+        "usage.model_request_completed",
+        "usage.run_completed",
+    ]
+    assert all(record.attributes["session_id"] == stored.id for record in audited)
+    assert {record.attributes["run_id"] for record in audited} == {stored.events[-1].run_id}
+    request, tool, segment, _, run = (record.attributes for record in audited)
+    assert request["stream_tokens"] == 5
+    assert request["stream_seconds"] == 0.5
+    assert request["time_to_first_chunk_seconds"] == 0.25
+    assert request["cached_tokens"] == 15
+    assert tool["duration_seconds"] == 0.25
+    assert segment["user_wait_seconds"] == run["user_wait_seconds"] == 30
+    assert all(record.payload is None for record in audited)
+    assert "private" not in repr(audited)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_prefill_only_reuses_successfully_committed_measurements(asynchronous):
-    """Keep failed writes out of subsequent prefill calibration."""
+    """Keep failed writes out of later reports and audit the reference that was actually used."""
     window = ModelWindow(
         id="primary",
         route="provider:primary",
@@ -1735,6 +1760,8 @@ def test_prefill_only_reuses_successfully_committed_measurements(asynchronous):
     )
     store = MemorySessionStore()
     manager = SessionManager(session=Session(windows=[window]), session_store=store)
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
 
     def persist(fresh, ttft):
         """Record one response through the selected public writer."""
@@ -1751,14 +1778,19 @@ def test_prefill_only_reuses_successfully_committed_measurements(asynchronous):
         else:
             manager.add_response(response)
 
-    persist(5, 0.038)
-    with (
-        patch.object(store, "save", side_effect=OSError("disk full")),
-        pytest.raises(OSError, match="disk full"),
-    ):
-        persist(4, 0.002)
-    persist(5, 0.042)
-    persist(105, 0.138)
+    set_telemetry(telemetry)
+    try:
+        persist(5, 0.038)
+        with (
+            patch.object(store, "save", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            persist(4, 0.002)
+        persist(5, 0.042)
+        persist(105, 0.138)
+    finally:
+        set_telemetry(None)
+        assert telemetry.close(1)
 
     stored = store.load(manager.session.id)
     requests = [
@@ -1767,6 +1799,12 @@ def test_prefill_only_reuses_successfully_committed_measurements(asynchronous):
     assert len(requests) == 3
     assert all(call.prefill_baseline is None for call in requests[:2])
     assert requests[2].prefill_timing.rate == pytest.approx(1000)
+    audit = [record for record in adapter.records if record.signal == "audit"]
+    assert len(audit) == 3
+    assert audit[-1].attributes["prefill_baseline_seconds"] == 0.038
+    assert audit[-1].attributes["prefill_baseline_tokens"] == 5
+    assert audit[-1].attributes["prefill_baseline_spread_seconds"] == pytest.approx(0.004)
+    assert "private answer" not in repr(audit)
 
 
 def test_accepted_input_survives_restart_and_consumes_with_canonical_history():
@@ -4043,7 +4081,14 @@ def test_manager_persists_checkpoint_and_window_together():
         skills=(("review", "/skills/review/SKILL.md"),),
     )
 
-    manager.commit_model_window(session.id, None, None, window, checkpoint=checkpoint)
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
+    set_telemetry(telemetry)
+    try:
+        manager.commit_model_window(session.id, None, None, window, checkpoint=checkpoint)
+    finally:
+        set_telemetry(None)
+        assert telemetry.close(1)
 
     assert manager.model_context == list(checkpoint.context)
     assert session.window == window
@@ -4053,6 +4098,9 @@ def test_manager_persists_checkpoint_and_window_together():
     assert restored.compactions[0].instructions.references == (reference,)
     assert restored.active_skills == [("review", "/skills/review/SKILL.md")]
     store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
+    (event,) = (record for record in adapter.records if record.signal == "audit")
+    assert event.event_name == "usage.compaction"
+    assert event.attributes["input_tokens_after"] == 20
 
 
 def test_manager_rolls_back_compaction_when_persistence_fails():
@@ -4158,7 +4206,27 @@ def test_manager_records_persistence_failure_without_changing_atomicity():
         manager.add_message(Message(role="assistant", content="complete"))
         store.save.side_effect = OSError("disk full")
         with pytest.raises(OSError, match="disk full"):
-            manager.add_message(Message(role="assistant", content="not persisted"))
+            item = Message(role="assistant", content="not persisted")
+            manager.add_response(
+                Response(
+                    answer=item.content,
+                    reasoning="",
+                    items=(item,),
+                    metrics=ResponseMetrics(),
+                ),
+            )
+        store.save.side_effect = None
+        manager.record_run(
+            "completed",
+            utc_now(),
+            RunMetrics(
+                active_duration_seconds=1,
+                model_duration_seconds=1,
+                tool_duration_seconds=0,
+                message_count=1,
+                item_count=1,
+            ),
+        )
         assert telemetry.close(1)
     finally:
         set_telemetry(None)
@@ -4168,6 +4236,9 @@ def test_manager_records_persistence_failure_without_changing_atomicity():
         "session.persistence.completed",
         "session.persistence.started",
         "session.persistence.failed",
+        "session.persistence.started",
+        "session.persistence.completed",
+        "usage.run_completed",
     ]
     assert manager.messages == [Message(role="assistant", content="complete")]
 

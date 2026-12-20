@@ -54,6 +54,37 @@ def test_sqlite_adapter_rejects_non_positive_busy_timeouts(tmp_path):
         )
 
 
+def test_sqlite_adapter_forwards_committed_audit_records(tmp_path, telemetry_record):
+    """An audit destination receives committed audit records and no trace data."""
+    path = tmp_path / "telemetry.db"
+    forwarded = []
+
+    def audit_writer(records):
+        """Check that the audit receipt is durable before forwarding it."""
+        (record,) = records
+        with closing(sqlite3.connect(path)) as connection:
+            row = connection.execute(
+                "SELECT signal FROM telemetry_records WHERE record_id = ?",
+                (record.record_id,),
+            ).fetchone()
+        forwarded.append((record, row))
+
+    adapter = SQLiteTelemetryAdapter(
+        path,
+        workspace_id=telemetry_record.workspace_id,
+        audit_writer=audit_writer,
+    )
+    audit = replace(telemetry_record, record_id="audit", signal="audit", payload=None)
+
+    try:
+        adapter.write_batch((telemetry_record,))
+        adapter.write_batch((audit,))
+    finally:
+        adapter.close()
+
+    assert forwarded == [(audit, ("audit",))]
+
+
 def test_sqlite_adapter_rejects_an_empty_workspace_identifier(tmp_path):
     """Telemetry storage requires an explicit workspace link."""
     with pytest.raises(ValueError, match="Workspace identifier"):

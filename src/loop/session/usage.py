@@ -1,4 +1,4 @@
-"""Calibrate prefill estimates and summarize saved session usage."""
+"""Aggregate usage from session receipts and publish minimized audit measurements."""
 
 from collections import Counter, deque
 from collections.abc import Iterable
@@ -22,7 +22,9 @@ from ..models import (
     Usage,
     UsageSummary,
 )
+from ..telemetry import get_telemetry, telemetry_audit
 from .models import (
+    CompactionEvent,
     ConversationItemEvent,
     ModelRequestCompletedEvent,
     RunCompletedEvent,
@@ -353,3 +355,89 @@ def summarize_usage(sessions: Iterable[Session]) -> UsageSummary:
         active_seconds=elapsed if active_times and isfinite(elapsed) else None,
         timing=timing,
     )
+
+
+def audit_usage(session: Session, start: int) -> None:
+    """Emit numeric audit evidence for newly committed usage events.
+
+    Args:
+        session (Session): Snapshot whose event suffix just committed.
+        start (int): First potentially new event position.
+    """
+    if get_telemetry() is None:
+        return
+    for event in session.events[start:]:
+        fields: dict[str, object] = {
+            "session_id": session.id,
+            "session_event_id": event.id,
+            "completed_at": event.created_at.isoformat(),
+        }
+        if isinstance(event, ModelRequestCompletedEvent):
+            call = event.metrics
+            fields.update(
+                run_id=event.run_id,
+                duration_seconds=call.duration_seconds,
+                time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
+                estimated_output_tokens=call.estimated_output_tokens,
+                **call.usage.model_dump(),
+            )
+            if call.stream_timing is not None:
+                fields.update(
+                    {
+                        f"stream_{key}": value
+                        for key, value in call.stream_timing.model_dump().items()
+                    },
+                )
+            if call.prefill_baseline is not None:
+                fields.update(
+                    {
+                        f"prefill_baseline_{key}": value
+                        for key, value in call.prefill_baseline.model_dump().items()
+                    },
+                )
+        elif isinstance(event, RunCompletedEvent):
+            run = event.metrics
+            fields.update(
+                run_id=event.run_id,
+                stop_reason=event.stop_reason.value,
+                model_requests=len(run.model_calls),
+                tool_calls=len(run.tools),
+                turns=run.turn_count,
+                compactions=run.compaction_count,
+                active_seconds=run.active_duration_seconds,
+                elapsed_seconds=run.elapsed_duration_seconds,
+                model_request_seconds=run.model_duration_seconds,
+                tool_execution_seconds=run.tool_duration_seconds,
+                context_tokens=run.context_tokens,
+                context_window=run.context_window,
+                message_count=run.message_count,
+                item_count=run.item_count,
+                **run.usage.model_dump(),
+            )
+            if run.timing is not None:
+                fields.update({f"{name}_seconds": value for name, value in run.timing})
+        elif isinstance(event, RunSegmentCompletedEvent):
+            fields.update(
+                run_id=event.run_id,
+                active_seconds=event.timing.active_seconds,
+                **{f"{name}_seconds": value for name, value in event.timing},
+            )
+        elif isinstance(event, ToolExecutionCompletedEvent):
+            fields.update(
+                run_id=session.active_run_id,
+                duration_seconds=event.duration_seconds,
+                succeeded=event.succeeded,
+            )
+        elif isinstance(event, CompactionEvent):
+            compaction = session.compactions[event.compaction_index]
+            fields.update(
+                run_id=session.active_run_id,
+                input_tokens_before=compaction.input_tokens_before,
+                input_tokens_after=compaction.input_tokens_after,
+            )
+        else:
+            continue
+        telemetry_audit(
+            f"usage.{event.type}",
+            **{name: value for name, value in fields.items() if value is not None},
+        )
