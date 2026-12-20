@@ -26,6 +26,8 @@ __all__ = [
     "GenerationHyperparameters",
     "OpenAIBackend",
     "estimate_context",
+    "estimate_response_tokens",
+    "estimate_text_tokens",
     "project_context",
     "project_portable_context",
 ]
@@ -53,4 +55,10 @@ from .errors import (
     BackendTimeoutError,
 )
 from .openai import OpenAIBackend
-from .utils import estimate_context, project_context, project_portable_context
+from .utils import (
+    estimate_context,
+    estimate_response_tokens,
+    estimate_text_tokens,
+    project_context,
+    project_portable_context,
+)

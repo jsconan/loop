@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from loop import (
     Message,
+    ModelCallMetrics,
     Reasoning,
     Response,
     ResponseMetadata,
@@ -17,6 +18,7 @@ from loop import (
     ToolResult,
     Usage,
 )
+from loop.models import PrefillBaseline
 
 
 class Person(BaseModel):
@@ -91,6 +93,40 @@ def test_unmeasured_responses_omit_timing_metadata() -> None:
     response = Response(answer="done", reasoning="")
     assert response.metrics is None
     assert "metrics" not in response.model_dump()
+
+
+@pytest.mark.parametrize(
+    ("tokens", "first_token", "spread", "expected"),
+    [
+        (105, 0.14, 0.004, (100, 0.1)),
+        (5, 0.06, 0.004, None),
+        (7, 0.043, 0.004, None),
+        (7, 0.0401, 0, None),
+        (105, 1.5, 0.004, None),
+    ],
+)
+def test_prefill_timing_only_reports_resolvable_overhead_adjusted_measurements(
+    tokens,
+    first_token,
+    spread,
+    expected,
+):
+    """Use paired token and latency differences that clear the timing resolution."""
+    call = ModelCallMetrics(
+        usage=Usage(input_tokens=1200 + tokens, cached_tokens=1200),
+        duration_seconds=1,
+        time_to_first_chunk_seconds=first_token,
+        prefill_baseline=PrefillBaseline(tokens=5, seconds=0.04, spread_seconds=spread),
+    )
+
+    timing = call.prefill_timing
+
+    if expected is None:
+        assert timing is None
+    else:
+        assert timing is not None
+        assert (timing.tokens, timing.seconds) == pytest.approx(expected)
+    assert call.time_to_first_chunk_seconds == first_token
 
 
 def test_tool_argument_redaction_is_transient() -> None:

@@ -7,6 +7,8 @@ from enum import StrEnum
 from threading import Event, Lock
 from typing import Any
 
+from .telemetry import RunStage, measure_stage
+
 
 class RunInterrupted(KeyboardInterrupt):
     """Return control from the active run without shutting down its conversation."""
@@ -349,7 +351,8 @@ class RunControl:
                     raise RunStopRequested
                 if self._state != RunControlState.PAUSED:
                     return
-            self._resume.wait()
+            with measure_stage(RunStage.USER_WAIT):
+                self._resume.wait()
 
     async def checkpoint_async(self) -> None:
         """Wait asynchronously through a pause and observe other run control states.
@@ -374,7 +377,8 @@ class RunControl:
                     return
                 self._checkpoint_waiters[wake] = loop
             try:
-                await wake.wait()
+                with measure_stage(RunStage.USER_WAIT):
+                    await wake.wait()
             finally:
                 with self._lock:
                     self._checkpoint_waiters.pop(wake, None)

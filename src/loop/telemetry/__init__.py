@@ -7,6 +7,7 @@ __all__ = [
     "ModelInputPolicy",
     "NoOpTelemetryAdapter",
     "OperationalDisclosurePolicy",
+    "RunStage",
     "SQLiteTelemetryAdapter",
     "Telemetry",
     "TelemetryAdapter",
@@ -16,8 +17,11 @@ __all__ = [
     "TelemetrySignal",
     "TelemetryValue",
     "configure_operational_logging",
+    "current_run_timing",
     "get_telemetry",
     "import_legacy_operational_log",
+    "measure_run",
+    "measure_stage",
     "set_telemetry",
     "telemetry_activity",
     "telemetry_audit",
@@ -53,3 +57,4 @@ from .telemetry import (
     telemetry_span,
     telemetry_trace_event,
 )
+from .timing import RunStage, current_run_timing, measure_run, measure_stage

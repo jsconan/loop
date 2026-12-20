@@ -1860,14 +1860,19 @@ def test_tool_result_table_without_columns_falls_back_to_json(capsys):
     assert '"name": "loop"' in capsys.readouterr().out
 
 
-def test_run_metrics_have_a_complete_console_presentation(capsys):
-    """Run statistics present context, counts, usage, duration, and throughput."""
+@pytest.mark.parametrize("recorded_calls", [False, True])
+def test_run_metrics_have_a_complete_console_presentation(capsys, recorded_calls):
+    """Run statistics show a derivable total and throughput from matching counts and durations."""
     usage = Usage(input_tokens=100, output_tokens=20, cached_tokens=40, reasoning_tokens=5)
     metrics = RunMetrics(
         active_duration_seconds=2.5,
         model_duration_seconds=2,
         tool_duration_seconds=0.5,
-        model_calls=(ModelCallMetrics(model="served-model", duration_seconds=2, usage=usage),),
+        model_calls=(
+            (ModelCallMetrics(model="served-model", duration_seconds=2, usage=usage),)
+            if recorded_calls
+            else ()
+        ),
         message_count=2,
         item_count=4,
         usage=usage,
@@ -1878,31 +1883,42 @@ def test_run_metrics_have_a_complete_console_presentation(capsys):
 
     ConsoleInteraction().run_metrics(metrics)
 
+    request = " · Request 2.000s" if recorded_calls else ""
     assert capsys.readouterr().out == (
         "Model: served-model · Context: 18,432 / 262,144 tokens\n"
-        "Run: 1 model calls · 2 messages · 4 items · 2.50s active\n"
-        "Tokens: 100 input · 20 output · 40 cached · 5 reasoning\n"
-        "Performance: 2.00s model · 0.50s tools · 10.0 output tokens/s end to end\n"
+        f"Run: {'1 model call' if recorded_calls else '0 model calls'}\n"
+        "Tokens: 100 input · 20 output · 40 cached · 5 reasoning · 120 total\n"
+        f"Time: Measured 2.50s{request}\n"
+        "Stages: 2.00s model · 0.50s tools\n"
+        "Speed: Prefill: unavailable · Decode: unavailable · E2E output 10.0 tok/s\n"
     )
 
 
-def test_run_metrics_omit_unknown_usage_and_throughput(capsys):
-    """Unknown token counts do not produce fabricated usage or throughput values."""
+@pytest.mark.parametrize(
+    ("turn_count", "rate"),
+    [
+        (None, "n/a"),
+        (0, "0.0 tok/s"),
+    ],
+)
+def test_run_metrics_reports_missing_history_or_no_completed_output(capsys, turn_count, rate):
+    """A cancelled run with no completed calls has zero throughput; missing history stays unknown."""
     metrics = RunMetrics(
         active_duration_seconds=0,
         model_duration_seconds=0,
         tool_duration_seconds=0,
         message_count=0,
         item_count=0,
+        turn_count=turn_count,
         context_window=100,
     )
 
     ConsoleInteraction().run_metrics(metrics)
 
+    run = "0 model calls" if turn_count is None else "0 turns · 0 tool calls"
     assert capsys.readouterr().out == (
-        "Model: ? · Context: ? / 100 tokens\n"
-        "Run: 0 model calls · 0 messages · 0 items · 0.00s active\n"
-        "Performance: 0.00s model · 0.00s tools\n"
+        f"Model: ? · Context: ? / 100 tokens\nRun: {run}\n"
+        f"Time: Measured 0.00s\nSpeed: Prefill: unavailable · Decode: unavailable · E2E output {rate}\n"
     )
 
 

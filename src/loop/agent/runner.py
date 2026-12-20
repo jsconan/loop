@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import ExitStack, aclosing, nullcontext
+from contextlib import ExitStack, aclosing, closing, nullcontext
 from datetime import datetime
 from functools import partial
 from time import perf_counter, sleep
@@ -21,6 +21,7 @@ from ..backend import (
     BackendRepetitionError,
     BackendRequestFormatChangedError,
     GenerationHyperparameters,
+    estimate_text_tokens,
 )
 from ..compaction import ContextCompaction
 from ..control import RunControl, RunInterrupted, RunStopRequested
@@ -30,22 +31,35 @@ from ..interaction import Interaction, require_async_interaction
 from ..model_selection import ModelSelection, ModelSelectionError
 from ..models import (
     AgentRunStopReason,
+    AnswerDelta,
     Message,
     ModelAssignment,
     ModelContextItem,
+    Reasoning,
+    ReasoningDelta,
     Response,
     ResponseCompleted,
     ResponseEvent,
     ResponseMetrics,
     RunMetrics,
+    RunTiming,
+    TokenTiming,
     ToolCall,
-    ToolCallCompleted,
+    ToolCallArgumentsDelta,
     ToolExecutionMetrics,
     Usage,
 )
 from ..permissions import PermissionManager
 from ..session import SessionManager, SessionRecoveryState
-from ..telemetry import telemetry_activity, telemetry_span, telemetry_trace_event
+from ..telemetry import (
+    RunStage,
+    current_run_timing,
+    measure_run,
+    measure_stage,
+    telemetry_activity,
+    telemetry_span,
+    telemetry_trace_event,
+)
 from ..tooling import (
     FileObservations,
     ToolExecutionAdmissionRejected,
@@ -92,39 +106,46 @@ class _ResponseTiming:
     _started_at: float
     _streaming: bool
     _first_output_at: float | None
+    _last_output_at: float
+    _first_chunk: dict[tuple[type, str], list[str]]
+    _stream_text: dict[tuple[type, str], list[str]]
     _completed_at: float | None
 
     def __init__(self, streaming: bool) -> None:
         self._started_at = perf_counter()
         self._streaming = streaming
         self._first_output_at = None
+        self._last_output_at = 0.0
+        self._first_chunk = {}
+        self._stream_text = {}
         self._completed_at = None
 
     def observe(self, event: ResponseEvent) -> None:
-        """Record the terminal event and first event carrying output."""
+        """Time token-bearing events while keeping each streamed output channel separate."""
         if isinstance(event, ResponseCompleted):
             self._completed_at = perf_counter()
-            if (
-                self._streaming
-                and self._first_output_at is None
-                and (
-                    event.answer
-                    or event.reasoning
-                    or any(isinstance(item, ToolCall) for item in event.items)
-                )
-            ):
-                self._first_output_at = self._completed_at
         elif (
             self._streaming
-            and self._first_output_at is None
-            and (isinstance(event, ToolCallCompleted) or event.text)
+            and isinstance(event, (AnswerDelta, ReasoningDelta, ToolCallArgumentsDelta))
+            and event.text
         ):
-            self._first_output_at = perf_counter()
+            received_at = perf_counter()
+            if self._first_output_at is None:
+                self._first_output_at = received_at
+            self._last_output_at = received_at
+            item_id = event.item_id if isinstance(event, ToolCallArgumentsDelta) else ""
+            chunks = self._stream_text if received_at > self._first_output_at else self._first_chunk
+            chunks.setdefault((type(event), item_id), []).append(event.text)
 
-    def finish(self) -> ResponseMetrics | None:
+    def finish(self, response: Response) -> ResponseMetrics | None:
         """Return timing for a complete response."""
         if self._completed_at is None:
             return None
+        stream_timing = None
+        if self._first_output_at is not None:
+            seconds = self._last_output_at - self._first_output_at
+            if seconds >= 0.001 and (tokens := self._stream_tokens(response)):
+                stream_timing = TokenTiming(tokens=tokens, seconds=seconds)
         return ResponseMetrics(
             duration_seconds=self._completed_at - self._started_at,
             time_to_first_chunk_seconds=(
@@ -132,7 +153,49 @@ class _ResponseTiming:
                 if self._first_output_at is not None
                 else None
             ),
+            stream_timing=stream_timing,
         )
+
+    def _stream_tokens(self, response: Response) -> int:
+        """Use reported counts for matching output and estimate the remaining visible tokens."""
+        total = response.usage.available_counts().get("output_tokens")
+        reasoning = response.usage.reasoning_tokens
+        answer_channel = (AnswerDelta, "")
+        reasoning_channel = (ReasoningDelta, "")
+        channels = self._first_chunk.keys() | self._stream_text.keys()
+        reported = {}
+        if total is not None and reasoning is not None and 0 <= reasoning <= total:
+            if not response.tool_calls and channels <= {answer_channel, reasoning_channel}:
+                reported[answer_channel] = (response.answer, total - reasoning)
+            if reasoning_channel in channels:
+                # Reasoning usage describes raw reasoning, which can differ from a visible summary.
+                content = "".join(
+                    item.content for item in response.items if isinstance(item, Reasoning)
+                )
+                reported[reasoning_channel] = (content, reasoning)
+            else:
+                total -= reasoning
+
+        first_tokens = 0
+        later_tokens = 0
+        for channel in channels:
+            first = "".join(self._first_chunk.get(channel, ()))
+            later = "".join(self._stream_text.get(channel, ()))
+            initial = estimate_text_tokens(first)
+            if (reported_channel := reported.get(channel)) is None:
+                later_tokens += estimate_text_tokens(later)
+            else:
+                complete, count = reported_channel
+                initial = min(initial, count)
+                if first + later == complete:
+                    initial = initial if later else count
+                    later_tokens += count - initial
+                else:
+                    later_tokens += min(estimate_text_tokens(later), count - initial)
+            first_tokens += initial
+        if total is not None:
+            return min(later_tokens, max(0, total - first_tokens))
+        return later_tokens
 
 
 class AgentRunner:
@@ -392,8 +455,12 @@ class AgentRunner:
         """
         self._prompt_on_recoverable_error = enabled
 
-    def run(self) -> AgentRunResult:
+    def run(self, *, admitted_at: float | None = None) -> AgentRunResult:
         """Run model and tool turns until completion, cancellation, or the safety limit.
+
+        Args:
+            admitted_at (float | None): Monotonic time when the caller began preparing accepted
+                conversation input. Omit to start timing at agent execution.
 
         Returns:
             AgentRunResult: Final response, turn count, metrics, and termination reason. Pause,
@@ -407,7 +474,11 @@ class AgentRunner:
         """
         self._require_sync_context("run", "run_async")
         session_id = self._session_manager.session.id
-        with self._session_manager.execution(), telemetry_span():
+        with (
+            measure_run(admitted_at=admitted_at),
+            self._session_manager.execution(),
+            telemetry_span(),
+        ):
             run = self._session_manager.begin_run()
             with interaction_run(session_id, run.run_id):
                 telemetry_activity("agent.run.started", component="agent_runner")
@@ -420,8 +491,12 @@ class AgentRunner:
                 )
                 return result
 
-    async def run_async(self) -> AgentRunResult:
+    async def run_async(self, *, admitted_at: float | None = None) -> AgentRunResult:
         """Run model and tool turns through native asynchronous operations.
+
+        Args:
+            admitted_at (float | None): Monotonic time when the caller began preparing accepted
+                conversation input. Omit to start timing at agent execution.
 
         Returns:
             AgentRunResult: Final response, turn count, metrics, and termination reason. A pause
@@ -435,7 +510,11 @@ class AgentRunner:
             asyncio.CancelledError: If the owning async task is cancelled.
         """
         session_id = self._session_manager.session.id
-        with self._session_manager.execution(), telemetry_span():
+        with (
+            measure_run(admitted_at=admitted_at),
+            self._session_manager.execution(),
+            telemetry_span(),
+        ):
             run = await self._session_manager.begin_run_async()
             with interaction_run(session_id, run.run_id):
                 telemetry_activity("agent.run.started", component="agent_runner")
@@ -448,13 +527,20 @@ class AgentRunner:
                 )
                 return result
 
-    def recover_session(self, *, confirmed: bool = False) -> AgentRecoveryStatus:
+    def recover_session(
+        self,
+        *,
+        confirmed: bool = False,
+        admitted_at: float | None = None,
+    ) -> AgentRecoveryStatus:
         """Execute an approved recovery plan for the active session.
 
         Args:
             confirmed (bool): Skip the run-level prompt after a recovery command or new message.
                 Unknown tool outcomes require confirmation outside YOLO. In YOLO, a newer user
                 message can continue without replaying them. Defaults to ``False``.
+            admitted_at (float | None): Earlier monotonic admission instant when a new message
+                already began preparation. Omit to measure from recovery entry.
 
         Returns:
             AgentRecoveryStatus: Recovered run result and whether unresolved recovery remains.
@@ -466,9 +552,12 @@ class AgentRunner:
             SessionExecutionConflictError: If another owner is executing this logical session.
         """
         self._require_sync_context("recover_session", "recover_session_async")
-        with interaction_run(
-            self._session_manager.session.id,
-            self._session_manager.session.active_run_id,
+        with (
+            measure_run(admitted_at=admitted_at),
+            interaction_run(
+                self._session_manager.session.id,
+                self._session_manager.session.active_run_id,
+            ),
         ):
             self._checkpoint()
             state = self._session_manager.recovery_state
@@ -487,14 +576,14 @@ class AgentRunner:
                 return AgentRecoveryStatus(pending=True)
             if (
                 not confirmed
-                and self._interaction.confirm(
+                and self._confirm(
                     "This session stopped during an agent run. Recover and continue it?",
                     default=False,
                 )
                 is not True
             ):
                 return AgentRecoveryStatus(pending=True)
-            with self._session_manager.execution():
+            with self._session_manager.execution(), telemetry_span():
                 if self._session_manager.retry_pending:
                     self._session_manager.begin_run_retry()
                 if self._session_manager.session.active_run_id is None:
@@ -505,7 +594,12 @@ class AgentRunner:
                     result=result,
                 )
 
-    async def recover_session_async(self, *, confirmed: bool = False) -> AgentRecoveryStatus:
+    async def recover_session_async(
+        self,
+        *,
+        confirmed: bool = False,
+        admitted_at: float | None = None,
+    ) -> AgentRecoveryStatus:
         """Execute an approved recovery plan using asynchronous interaction and tools.
 
         Args:
@@ -513,6 +607,8 @@ class AgentRunner:
                 run-level recovery prompt. Unknown tool outcomes still require their own
                 confirmation outside YOLO. In YOLO, a newer user message can continue without
                 replaying them. Defaults to ``False``.
+            admitted_at (float | None): Earlier monotonic admission instant when a new message
+                already began preparation. Omit to measure from recovery entry.
 
         Returns:
             AgentRecoveryStatus: Recovered run result and whether unresolved recovery remains.
@@ -523,9 +619,12 @@ class AgentRunner:
             SessionExecutionConflictError: If another owner is executing this logical session.
             asyncio.CancelledError: If the recovery task is cancelled.
         """
-        with interaction_run(
-            self._session_manager.session.id,
-            self._session_manager.session.active_run_id,
+        with (
+            measure_run(admitted_at=admitted_at),
+            interaction_run(
+                self._session_manager.session.id,
+                self._session_manager.session.active_run_id,
+            ),
         ):
             await self._checkpoint_async()
             state = self._session_manager.recovery_state
@@ -551,7 +650,7 @@ class AgentRunner:
                 is not True
             ):
                 return AgentRecoveryStatus(pending=True)
-            with self._session_manager.execution():
+            with self._session_manager.execution(), telemetry_span():
                 if self._session_manager.retry_pending:
                     await self._session_manager.begin_run_retry_async()
                 if self._session_manager.session.active_run_id is None:
@@ -626,7 +725,7 @@ class AgentRunner:
                     retry = False
                 else:
                     with interaction_operation(pending.call.call_id):
-                        retry = self._interaction.confirm(
+                        retry = self._confirm(
                             f"Tool '{pending.call.name}' may already have run. Retry it?",
                             default=False,
                         )
@@ -766,7 +865,7 @@ class AgentRunner:
                             f"Agent has reached the {self._max_turns}-turn safety limit. "
                             "Do you want to continue?"
                         )
-                        if self._interaction.confirm(prompt, default=False) is not True:
+                        if self._confirm(prompt, default=False) is not True:
                             break
                         turns_since_confirmation = 0
 
@@ -1024,6 +1123,7 @@ class AgentRunner:
                     interaction_run(self._session_manager.session.id),
                     interaction_operation(tool_call.call_id),
                     telemetry_span(),
+                    measure_stage(RunStage.TOOLS),
                 ):
                     executions.append(
                         self._execute_tool_call(
@@ -1062,6 +1162,7 @@ class AgentRunner:
                     interaction_run(self._session_manager.session.id),
                     interaction_operation(tool_call.call_id),
                     telemetry_span(),
+                    measure_stage(RunStage.TOOLS),
                 ):
                     executions.append(
                         await self._execute_tool_call_async(
@@ -1578,12 +1679,10 @@ class AgentRunner:
             if not sized:
                 format_scope = request.backend.token_count_scope(request.window.model)
                 break
-            occupied = context.occupied_tokens(request, model_context)
-            format_scope = request.backend.token_count_scope(request.window.model)
-            budget = self._compaction.generation_output_budget(
-                occupied,
-                request.window,
-            )
+            with measure_stage(RunStage.SIZING):
+                occupied = context.occupied_tokens(request, model_context)
+                format_scope = request.backend.token_count_scope(request.window.model)
+                budget = self._compaction.generation_output_budget(occupied, request.window)
             if budget is None and self._should_retry_compaction(request, occupied, refitting):
                 if (
                     retried
@@ -1634,10 +1733,12 @@ class AgentRunner:
             """Measure each event before checking cancellation and presenting it."""
             for event in events:
                 timing.observe(event)
-                self._checkpoint()
-                yield event
+                with measure_stage(RunStage.PRESENTATION):
+                    self._checkpoint()
+                    yield event
 
         with (
+            measure_stage(RunStage.MODEL),
             request.backend.file_projection(request.window.settings.file_input_mode),
             request.backend.request_validation(verify_submission),
             request.backend.generation_warnings(self._interaction.warning),
@@ -1655,11 +1756,11 @@ class AgentRunner:
             if callable(close_stream):
                 resources.callback(close_stream)
             response = self._session_manager.response(
-                measured_events(),
+                resources.enter_context(closing(measured_events())),
                 debug=self._debug,
                 interaction=self._interaction,
             )
-        response.metrics = timing.finish()
+        response.metrics = timing.finish(response)
         response.requested_settings = request.requested_settings
         context.remember_rendering(
             request,
@@ -1717,12 +1818,10 @@ class AgentRunner:
             if not sized:
                 format_scope = request.backend.token_count_scope(request.window.model)
                 break
-            occupied = await context.occupied_tokens_async(request, model_context)
-            format_scope = request.backend.token_count_scope(request.window.model)
-            budget = self._compaction.generation_output_budget(
-                occupied,
-                request.window,
-            )
+            with measure_stage(RunStage.SIZING):
+                occupied = await context.occupied_tokens_async(request, model_context)
+                format_scope = request.backend.token_count_scope(request.window.model)
+                budget = self._compaction.generation_output_budget(occupied, request.window)
             if budget is None and self._should_retry_compaction(request, occupied, refitting):
                 if (
                     retried
@@ -1774,10 +1873,12 @@ class AgentRunner:
             """Measure each event before checking cancellation and presenting it."""
             async for event in events:
                 timing.observe(event)
-                await self._checkpoint_async()
-                yield event
+                with measure_stage(RunStage.PRESENTATION):
+                    await self._checkpoint_async()
+                    yield event
 
         with (
+            measure_stage(RunStage.MODEL),
             request.backend.file_projection(request.window.settings.file_input_mode),
             request.backend.request_validation(verify_submission),
             request.backend.generation_warnings(self._interaction.warning),
@@ -1790,18 +1891,18 @@ class AgentRunner:
                 hyperparameters=controls,
                 tools=request.window.tools,
             )
-            async with aclosing(measured_events_async()) as stream:
-                try:
+            try:
+                async with aclosing(measured_events_async()) as stream:
                     response = await self._session_manager.response_async(
                         stream,
                         debug=self._debug,
                         interaction=self._interaction,
                     )
-                finally:
-                    closer = getattr(events, "aclose", None)
-                    if callable(closer):
-                        await closer()
-        response.metrics = timing.finish()
+            finally:
+                closer = getattr(events, "aclose", None)
+                if callable(closer):
+                    await closer()
+        response.metrics = timing.finish(response)
         response.requested_settings = request.requested_settings
         context.remember_rendering(
             request,
@@ -1907,12 +2008,15 @@ class AgentRunner:
         tools: list[ToolExecutionMetrics],
     ) -> AgentRunResult:
         """Persist and return one completed run's aggregate operation statistics."""
-        metrics = self._build_run_metrics(tools)
-        if stop_reason not in {
+        segment = current_run_timing()
+        metrics = self._build_run_metrics(turns, tools, segment)
+        if stop_reason in {
             AgentRunStopReason.PAUSED,
             AgentRunStopReason.STOPPED,
             AgentRunStopReason.RECOVERY_REQUIRED,
         }:
+            self._session_manager.record_run_segment(segment)
+        else:
             self._session_manager.record_run(stop_reason, started_at, metrics)
         return AgentRunResult(
             final_response=final_response,
@@ -1930,12 +2034,15 @@ class AgentRunner:
         tools: list[ToolExecutionMetrics],
     ) -> AgentRunResult:
         """Persist and return one completed run through async session storage."""
-        metrics = self._build_run_metrics(tools)
-        if stop_reason not in {
+        segment = current_run_timing()
+        metrics = self._build_run_metrics(turns, tools, segment)
+        if stop_reason in {
             AgentRunStopReason.PAUSED,
             AgentRunStopReason.STOPPED,
             AgentRunStopReason.RECOVERY_REQUIRED,
         }:
+            await self._session_manager.record_run_segment_async(segment)
+        else:
             await self._session_manager.record_run_async(stop_reason, started_at, metrics)
         return AgentRunResult(
             final_response=final_response,
@@ -1956,32 +2063,41 @@ class AgentRunner:
             else AgentRunStopReason.CANCELLED
         )
 
-    def _build_run_metrics(self, tools: list[ToolExecutionMetrics]) -> RunMetrics:
-        """Build aggregate run metrics from completed model and tool operations."""
-        calls = self._session_manager.session.active_run_model_metrics()
-        usage_values = {}
-        for field in Usage.model_fields:
-            values = [getattr(call.usage, field) for call in calls]
-            usage_values[field] = (
-                sum(value for value in values if value is not None)
-                if values and all(value is not None for value in values)
-                else None
-            )
+    def _build_run_metrics(
+        self,
+        turns: int,
+        tools: list[ToolExecutionMetrics],
+        segment: RunTiming,
+    ) -> RunMetrics:
+        """Combine measured execution segments with durable operation statistics."""
+        session = self._session_manager.session
+        timing = RunTiming.total((*session.active_run_timings(), segment))
+        calls = session.active_run_model_metrics()
         messages = self._session_manager.messages
         calls_duration = sum(call.duration_seconds for call in calls)
         tools_duration = sum(tool.duration_seconds for tool in tools)
         metrics = RunMetrics(
-            active_duration_seconds=calls_duration + tools_duration,
+            active_duration_seconds=timing.active_seconds,
             model_duration_seconds=calls_duration,
             tool_duration_seconds=tools_duration,
             model_calls=calls,
             tools=tuple(tools),
+            timing=timing,
+            turn_count=max(turns, len(calls)),
+            compaction_count=session.active_run_compaction_count(),
             message_count=sum(isinstance(item, Message) for item in messages),
             item_count=len(messages),
-            usage=Usage(**usage_values),
+            usage=Usage.sum_reported((call.usage for call in calls), require_all=True),
             model=self._session_manager.model,
-            context_tokens=calls[-1].usage.context_tokens if calls else None,
+            context_tokens=session.context_tokens,
             context_window=self._session_manager.context_window,
+        )
+        telemetry_trace_event(
+            "agent.run.timing",
+            active_seconds=metrics.active_duration_seconds,
+            turns=metrics.turn_count,
+            compactions=metrics.compaction_count,
+            **{f"{stage}_seconds": seconds for stage, seconds in timing.model_dump().items()},
         )
         return metrics
 
@@ -2040,7 +2156,7 @@ class AgentRunner:
                     self._permission_manager.confirmation_decision(certain=False)
                     self._session_manager.record_run_failure()
                     raise AgentRunRecoveryRequired from error
-                if self._interaction.confirm(prompt, default=False) is not True:
+                if self._confirm(prompt, default=False) is not True:
                     self._session_manager.record_run_failure()
                     raise AgentRunRecoveryRequired from error
                 if self._permission_manager.yolo is True:
@@ -2048,10 +2164,11 @@ class AgentRunner:
                 if error.retry_after is not None and error.retry_after > 0:
                     delay = min(error.retry_after, 60.0)
                     self._interaction.info(f"Retrying in {delay:g} seconds...")
-                    if self._run_control is None:
-                        sleep(delay)
-                    else:
-                        self._run_control.wait(delay)
+                    with measure_stage(RunStage.RETRY_WAIT):
+                        if self._run_control is None:
+                            sleep(delay)
+                        else:
+                            self._run_control.wait(delay)
 
     async def _query_with_recovery_async(self) -> Response | None:
         """Request an asynchronous response while preserving existing recovery decisions.
@@ -2126,15 +2243,22 @@ class AgentRunner:
                 if error.retry_after is not None and error.retry_after > 0:
                     delay = min(error.retry_after, 60.0)
                     self._interaction.info(f"Retrying in {delay:g} seconds...")
-                    if self._run_control is None:
-                        await asyncio.sleep(delay)
-                    else:
-                        await self._run_control.wait_async(delay)
+                    with measure_stage(RunStage.RETRY_WAIT):
+                        if self._run_control is None:
+                            await asyncio.sleep(delay)
+                        else:
+                            await self._run_control.wait_async(delay)
+
+    def _confirm(self, prompt: str, *, default: bool) -> bool:
+        """Request confirmation and exclude the wait from active elapsed time."""
+        with measure_stage(RunStage.USER_WAIT):
+            return self._interaction.confirm(prompt, default=default)
 
     async def _confirm_async(self, prompt: str, *, default: bool) -> bool:
         """Require native asynchronous confirmation without blocking the owner loop."""
         interaction = require_async_interaction(self._interaction, "agent confirmation")
-        return await interaction.confirm_async(prompt, default=default)
+        with measure_stage(RunStage.USER_WAIT):
+            return await interaction.confirm_async(prompt, default=default)
 
     def _checkpoint(self, *, steer: bool = False) -> None:
         """Honor optional cooperative stop requests before a new execution boundary."""

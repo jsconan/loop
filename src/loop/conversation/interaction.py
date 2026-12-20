@@ -16,6 +16,7 @@ from .. import constants
 from ..errors import Problem
 from ..interaction import AsyncInteractionInput, Interaction, ListMarker, require_async_interaction
 from ..models import RAW_TOOL_RESULT_PRESENTATION, RunMetrics, ToolResultPresentationSpec
+from ..telemetry import RunStage, measure_stage
 from ..utils import ChoiceItem, choice_items, current_interaction_correlation
 from .models import (
     EVENT_CONFIRM,
@@ -168,9 +169,14 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         **kwargs: Any,
     ) -> Any:
         """Execute locally during setup or wait for an acknowledged UI operation."""
-        if self._dispatch is None:
-            return function(*args, **kwargs)
-        return self._dispatch(self._interaction_call(function, args, kwargs, kind))
+        with (
+            measure_stage(RunStage.USER_WAIT)
+            if kind in (EVENT_PROMPT, EVENT_CONFIRM)
+            else nullcontext()
+        ):
+            if self._dispatch is None:
+                return function(*args, **kwargs)
+            return self._dispatch(self._interaction_call(function, args, kwargs, kind))
 
     async def _call_async(
         self,
@@ -180,11 +186,16 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         **kwargs: Any,
     ) -> Any:
         """Request input through the controller's correlated async interaction channel."""
-        if self._dispatch_async is None:
-            if self._dispatch is not None:
-                return self._dispatch(self._interaction_call(function, args, kwargs, kind))
-            return await function(*args, **kwargs)
-        return await self._dispatch_async(self._interaction_call(function, args, kwargs, kind))
+        with (
+            measure_stage(RunStage.USER_WAIT)
+            if kind in (EVENT_PROMPT, EVENT_CONFIRM)
+            else nullcontext()
+        ):
+            if self._dispatch_async is None:
+                if self._dispatch is not None:
+                    return self._dispatch(self._interaction_call(function, args, kwargs, kind))
+                return await function(*args, **kwargs)
+            return await self._dispatch_async(self._interaction_call(function, args, kwargs, kind))
 
     @staticmethod
     def _interaction_call(

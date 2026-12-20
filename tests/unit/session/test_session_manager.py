@@ -65,7 +65,13 @@ from loop.constants import MAX_TOOL_RESULT_BYTES
 from loop.errors import ProblemException
 from loop.instructions import CapturedInstruction, PreparedInstructions
 from loop.interaction import Interaction, InteractionOutput
-from loop.models import ModelPreference
+from loop.models import (
+    ModelPreference,
+    RequestedGenerationSettings,
+    ResponseMetrics,
+    RunTiming,
+    TokenTiming,
+)
 from loop.session import (
     BackendSessionNameGenerator,
     ModelDispatch,
@@ -1649,22 +1655,45 @@ def test_failed_response_persistence_does_not_notify_observers():
 
 
 def test_async_session_transitions_persist_tool_boundaries_and_run_completion():
-    """Async responses and tool events retain their durable execution order."""
+    """Async responses, tool events, and timing retain durable execution order."""
     store = MemorySessionStore()
     manager = SessionManager(session_store=store)
-    call = ToolCall(call_id="call-1", name="inspect", arguments="{}")
-    response = Response(answer="", reasoning="", tool_calls=(call,), items=(call,))
+    call = ToolCall(call_id="call-1", name="inspect", arguments='{"content":"private arguments"}')
+    response = Response(
+        answer="private answer",
+        reasoning="private reasoning",
+        tool_calls=(call,),
+        items=(call,),
+        usage=Usage(input_tokens=20, output_tokens=10, cached_tokens=15),
+        metrics=ResponseMetrics(
+            duration_seconds=2,
+            time_to_first_chunk_seconds=0.25,
+            stream_timing=TokenTiming(tokens=5, seconds=0.5),
+        ),
+    )
     started_at = datetime(2025, 1, 1, tzinfo=UTC)
+    timing = RunTiming(
+        model=2,
+        tools=0.25,
+        compaction=0,
+        sizing=0,
+        retry_wait=0,
+        overhead=0.1,
+        user_wait=30,
+    )
     metrics = RunMetrics(
-        active_duration_seconds=0,
-        model_duration_seconds=0,
-        tool_duration_seconds=0,
+        active_duration_seconds=timing.active_seconds,
+        model_duration_seconds=2,
+        tool_duration_seconds=0.25,
         message_count=0,
         item_count=1,
+        timing=timing,
     )
 
     async def persist_run():
         """Persist each async execution boundary before recording run completion."""
+        await manager.record_run_segment_async(timing)
+        await manager.begin_run_async()
         await manager.add_response_async(response)
         await manager.add_tool_call_event_async(call.call_id)
         await manager.record_tool_execution_started_async(call.call_id)
@@ -1676,6 +1705,10 @@ def test_async_session_transitions_persist_tool_boundaries_and_run_completion():
             succeeded=True,
             duration_seconds=0.25,
         )
+        await manager.record_run_segment_async(timing)
+        await manager.add_response_async(
+            Response(answer="", reasoning="", metrics=ResponseMetrics()),
+        )
         await manager.record_run_async("completed", started_at, metrics)
 
     asyncio.run(persist_run())
@@ -1685,6 +1718,55 @@ def test_async_session_transitions_persist_tool_boundaries_and_run_completion():
     assert any(isinstance(event, ToolExecutionStartedEvent) for event in stored.events)
     assert any(isinstance(event, ToolExecutionCompletedEvent) for event in stored.events)
     assert isinstance(stored.events[-1], RunCompletedEvent)
+    assert stored.active_run_timings() == ()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_prefill_only_reuses_successfully_committed_measurements(asynchronous):
+    """Keep failed writes out of subsequent prefill calibration."""
+    window = ModelWindow(
+        id="primary",
+        route="provider:primary",
+        model="fixture",
+        layout="inline",
+        settings=WindowSettings(agent_name="Loop"),
+        baseline=InstructionsManager().prepare(Agent("Loop")),
+        tools=(),
+    )
+    store = MemorySessionStore()
+    manager = SessionManager(session=Session(windows=[window]), session_store=store)
+
+    def persist(fresh, ttft):
+        """Record one response through the selected public writer."""
+        response = Response(
+            answer="private answer",
+            reasoning="",
+            model="fixture",
+            usage=Usage(input_tokens=1200 + fresh, cached_tokens=1200, output_tokens=1),
+            requested_settings=RequestedGenerationSettings(),
+            metrics=ResponseMetrics(duration_seconds=0.5, time_to_first_chunk_seconds=ttft),
+        )
+        if asynchronous:
+            asyncio.run(manager.add_response_async(response))
+        else:
+            manager.add_response(response)
+
+    persist(5, 0.038)
+    with (
+        patch.object(store, "save", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        persist(4, 0.002)
+    persist(5, 0.042)
+    persist(105, 0.138)
+
+    stored = store.load(manager.session.id)
+    requests = [
+        event.metrics for event in stored.events if isinstance(event, ModelRequestCompletedEvent)
+    ]
+    assert len(requests) == 3
+    assert all(call.prefill_baseline is None for call in requests[:2])
+    assert requests[2].prefill_timing.rate == pytest.approx(1000)
 
 
 def test_accepted_input_survives_restart_and_consumes_with_canonical_history():

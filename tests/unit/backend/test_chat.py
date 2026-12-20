@@ -85,6 +85,26 @@ def serve_chat(monkeypatch):
     return configure
 
 
+@pytest.mark.parametrize("with_usage_chunk", [False, True])
+def test_chat_stream_keeps_usage_with_provider_timing_extensions(serve_chat, with_usage_chunk):
+    """Keep usage from terminal chunks that also carry provider timing extensions."""
+    timing = {"predicted_n": 20, "predicted_ms": 400}
+    early = chat_chunk(chat_choice(reason=None, delta={"content": "Ready."}))
+    finish = chat_chunk(
+        chat_choice(),
+        **({} if with_usage_chunk else {"timings": timing, "usage": {"completion_tokens": 20}}),
+    )
+    chunks = [early, finish]
+    if with_usage_chunk:
+        chunks.append(chat_chunk(timings=timing, usage={"completion_tokens": 20}))
+    backend = serve_chat(chat_sse(*chunks))
+
+    completion = list(backend.get_response("Hi", stream=True))[-1]
+
+    assert completion.usage == Usage(output_tokens=20)
+    assert "generation_timing" not in completion.model_dump()
+
+
 @pytest.mark.parametrize(("asynchronous", "answer"), [(False, "Ready."), (True, "")])
 def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
     serve_chat,

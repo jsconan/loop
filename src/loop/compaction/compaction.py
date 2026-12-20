@@ -42,7 +42,7 @@ from ..session import (
     ModelWindowConflictError,
     SessionManager,
 )
-from ..telemetry import telemetry_activity, telemetry_error
+from ..telemetry import RunStage, measure_stage, telemetry_activity, telemetry_error
 from ..utils import PathHolder, PathReference, new_uuid, utc_now
 from .planning import (
     CompactionLimitError,
@@ -420,9 +420,9 @@ class ContextCompaction:
             ModelWindowConflictError: If a preview without a generation request loses its target.
             ValueError: If a required rebuild cannot hydrate a source attachment.
         """
-        return self.needed(occupied, request=request) and self.compact(
-            slice_oversized=self._slice_needed(occupied, request),
-        )
+        with measure_stage(RunStage.SIZING):
+            needed = self.needed(occupied, request=request)
+        return needed and self.compact(slice_oversized=self._slice_needed(occupied, request))
 
     async def compact_if_needed_async(
         self,
@@ -445,7 +445,9 @@ class ContextCompaction:
             ValueError: If a required rebuild cannot hydrate a source attachment.
             asyncio.CancelledError: If preview or compaction is cancelled.
         """
-        return await self._needed_async(occupied, request) and await self.compact_async(
+        with measure_stage(RunStage.SIZING):
+            needed = await self._needed_async(occupied, request)
+        return needed and await self.compact_async(
             slice_oversized=self._slice_needed(occupied, request),
         )
 
@@ -521,7 +523,7 @@ class ContextCompaction:
             ValueError: If working storage or the captured context is invalid.
             OSError: If working storage cannot be inspected or locked.
         """
-        with self._session_manager.execution():
+        with measure_stage(RunStage.COMPACTION), self._session_manager.execution():
             return self._compact(retry=retry, slice_oversized=slice_oversized)
 
     def _compact(self, *, retry: bool, slice_oversized: bool) -> bool:
@@ -626,7 +628,7 @@ class ContextCompaction:
             OSError: If working storage cannot be inspected or locked.
             asyncio.CancelledError: Rebuild or checkpoint persistence was cancelled.
         """
-        with self._session_manager.execution():
+        with measure_stage(RunStage.COMPACTION), self._session_manager.execution():
             return await self._compact_async(retry=retry, slice_oversized=slice_oversized)
 
     async def _compact_async(self, *, retry: bool, slice_oversized: bool) -> bool:

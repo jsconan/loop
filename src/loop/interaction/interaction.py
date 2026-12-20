@@ -15,6 +15,7 @@ from rich.text import Text
 from .. import constants
 from ..errors import Problem, ProblemException
 from ..models import RAW_TOOL_RESULT_PRESENTATION, RunMetrics, ToolResultPresentationSpec
+from ..telemetry import RunStage, measure_stage
 from ..utils import ChoiceItem, ShutdownRequested, render_terminal_text
 from .models import ListMarker
 
@@ -541,20 +542,21 @@ def prompt_with_context(
     Returns:
         object: Choice returned by the input owner, or False on exit or retirement.
     """
-    if callable(getattr_static(interaction, "prompt_while", None)):
-        return interaction.prompt_while(
-            question,
-            choices=choices,
-            index=index,
-            expired=expired,
-            intro=intro,
-            recorded_question=recorded_question,
-        )
-    if expired is not None and expired():
-        return False
-    with _direct_prompt_context(interaction, intro):
-        answer = interaction.prompt(question, exit_commands=None, choices=choices, index=index)
-    return False if expired is not None and expired() else answer
+    with measure_stage(RunStage.USER_WAIT):
+        if callable(getattr_static(interaction, "prompt_while", None)):
+            return interaction.prompt_while(
+                question,
+                choices=choices,
+                index=index,
+                expired=expired,
+                intro=intro,
+                recorded_question=recorded_question,
+            )
+        if expired is not None and expired():
+            return False
+        with _direct_prompt_context(interaction, intro):
+            answer = interaction.prompt(question, exit_commands=None, choices=choices, index=index)
+        return False if expired is not None and expired() else answer
 
 
 async def prompt_with_context_async(
@@ -584,20 +586,21 @@ async def prompt_with_context_async(
         asyncio.CancelledError: If the input task is cancelled.
     """
     async_interaction = require_async_interaction(interaction, operation)
-    if callable(getattr_static(async_interaction, "prompt_while_async", None)):
-        return await async_interaction.prompt_while_async(
-            question,
-            choices=choices,
-            index=index,
-            intro=intro,
-        )
-    with _direct_prompt_context(interaction, intro):
-        return await async_interaction.prompt_async(
-            question,
-            exit_commands=None,
-            choices=choices,
-            index=index,
-        )
+    with measure_stage(RunStage.USER_WAIT):
+        if callable(getattr_static(async_interaction, "prompt_while_async", None)):
+            return await async_interaction.prompt_while_async(
+                question,
+                choices=choices,
+                index=index,
+                intro=intro,
+            )
+        with _direct_prompt_context(interaction, intro):
+            return await async_interaction.prompt_async(
+                question,
+                exit_commands=None,
+                choices=choices,
+                index=index,
+            )
 
 
 def _recovery_choice(choice: object, choices: dict[str, str]) -> str:

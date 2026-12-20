@@ -10,6 +10,7 @@ from .models import (
     ResponseCompleted,
     ResponseEvent,
     ToolCall,
+    ToolCallArgumentsDelta,
     ToolCallCompleted,
 )
 
@@ -54,7 +55,14 @@ class ResponseCollector:
             )
         if isinstance(
             event,
-            (ReasoningDelta, AnswerDelta, ReasoningCompleted, AnswerCompleted, ToolCallCompleted),
+            (
+                ReasoningDelta,
+                AnswerDelta,
+                ToolCallArgumentsDelta,
+                ReasoningCompleted,
+                AnswerCompleted,
+                ToolCallCompleted,
+            ),
         ):
             self._response_observed = True
         if isinstance(event, ToolCallCompleted):

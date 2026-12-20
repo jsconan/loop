@@ -1381,7 +1381,7 @@ def test_sync_run_keeps_loop_available_after_recoverable_failure(tmp_path):
         working_directory=tmp_path,
     )
 
-    def fail_run():
+    def fail_run(**_kwargs):
         """Persist a recoverable failure and return its metrics to the loop."""
         loop._session_manager.begin_run()
         loop._session_manager.record_run_failure()
@@ -1986,7 +1986,7 @@ def test_run_async_uses_async_input_and_agent_orchestration(tmp_path):
         prompt.kwargs["completer"] is loop._completion_manager
         for prompt in interaction.prompt_async.await_args_list
     )
-    loop.agent_runner.run_async.assert_awaited_once_with()
+    loop.agent_runner.run_async.assert_awaited_once_with(admitted_at=ANY)
     interaction.conversation_ended.assert_called_once_with()
 
 
@@ -2020,7 +2020,7 @@ def test_async_run_completion_uses_async_session_naming(tmp_path):
         return_value=SimpleNamespace(pending=False, result=None),
     )
 
-    async def run_agent():
+    async def run_agent(**_kwargs):
         """Persist a completed response before returning its run metrics."""
         loop.session.add_message(Message(role="assistant", content="Answer"))
         return result
@@ -2180,7 +2180,7 @@ def test_async_loop_cancels_title_task_and_preserves_conversation_error(tmp_path
         return_value=SimpleNamespace(pending=False, result=None),
     )
 
-    async def run_agent():
+    async def run_agent(**_kwargs):
         """Persist an answer, start title generation, then raise the original failure."""
         await loop._session_manager.add_response_async(
             Response(
@@ -2217,7 +2217,7 @@ def test_async_cold_stop_keeps_recovery_pending_in_session_history(tmp_path):
         return_value=SimpleNamespace(pending=False, result=None),
     )
 
-    async def stop_run():
+    async def stop_run(**_kwargs):
         """Persist the run start and return a cold-stop result without completion."""
         await loop._session_manager.begin_run_async()
         return AgentRunResult(
@@ -2363,10 +2363,22 @@ def test_message_resumes_controlled_run_before_old_tools_execute(tmp_path, synch
 @pytest.mark.parametrize("retry_uncertain", [False, True])
 def test_new_message_cancels_unstarted_recovery_tools_and_confirms_uncertain_retry(
     tmp_path,
+    monkeypatch,
     synchronous,
     retry_uncertain,
 ):
     """Recovery applies new input first, preserves results, and never silently repeats effects."""
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr("loop.loop.perf_counter", lambda: clock.now)
+    monkeypatch.setattr("loop.telemetry.timing.perf_counter", lambda: clock.now)
+
+    def resolve_mentions(*_args):
+        """Model accepted-input preparation before recovery starts."""
+        clock.now += 2.0
+        return ()
+
+    monkeypatch.setattr(MentionManager, "resolve", resolve_mentions)
+    monkeypatch.setattr(MentionManager, "resolve_async", AsyncMock(side_effect=resolve_mentions))
     source = MagicMock(spec=ConsoleInteraction)
     source.response_context.side_effect = nullcontext
     # Decline startup recovery; Send supplies run-level continuation intent.
@@ -2474,6 +2486,8 @@ def test_new_message_cancels_unstarted_recovery_tools_and_confirms_uncertain_ret
         assert "outcome is unknown" in outputs["uncertain"]
     assert len(queried) == 1
     assert loop.recovery_pending is False
+    metrics = source.run_metrics.call_args.args[0]
+    assert metrics.active_duration_seconds == metrics.timing.overhead == 2.0
     source.warning.assert_not_called()
 
 
@@ -2619,7 +2633,7 @@ def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
     original_run = loop.agent_runner.run
     original_run_async = loop.agent_runner.run_async
 
-    def stop_run():
+    def stop_run(**_kwargs):
         """Hold one synchronous run while input is admitted, then preserve its boundary."""
         loop.agent_runner.run = original_run
         run = sessions.begin_run()
@@ -2628,7 +2642,7 @@ def test_recovery_keeps_full_mailbox_inputs_until_the_owner_can_consume_them(
             assert release.wait(timeout=5), "test synchronization was not released"
         return boundary_result(run)
 
-    async def stop_run_async():
+    async def stop_run_async(**_kwargs):
         """Hold one async run while input is admitted, then preserve its boundary."""
         loop.agent_runner.run_async = original_run_async
         run = await sessions.begin_run_async()
@@ -2719,7 +2733,7 @@ def test_async_continue_recovers_a_cold_stopped_run_from_its_durable_boundary(tm
     )
     loop.register_command_provider(ConversationRecoveryCommands(loop))
 
-    async def recover_session(*, confirmed=False):
+    async def recover_session(*, confirmed=False, **_kwargs):
         """Complete the persisted run only after the explicit continue command."""
         if confirmed:
             run = loop._session_manager.session.active_run
@@ -2738,7 +2752,7 @@ def test_async_continue_recovers_a_cold_stopped_run_from_its_durable_boundary(tm
 
     loop.agent_runner.recover_session_async = AsyncMock(side_effect=recover_session)
 
-    async def stop_run():
+    async def stop_run(**_kwargs):
         """Persist the run start and leave it unresolved for the continue command."""
         await loop._session_manager.begin_run_async()
         return AgentRunResult(
@@ -2764,8 +2778,8 @@ def test_async_continue_recovers_a_cold_stopped_run_from_its_durable_boundary(tm
     asyncio.run(loop.run_async(input_source=read_input))
 
     assert loop.agent_runner.recover_session_async.await_args_list == [
-        call(),
-        call(confirmed=True),
+        call(confirmed=False, admitted_at=None),
+        call(confirmed=True, admitted_at=None),
     ]
     assert loop._session_manager.recovery_pending is False
     interaction.info.assert_any_call("Run continued.")
@@ -2782,7 +2796,7 @@ def test_async_recoverable_run_failure_keeps_the_input_owner_for_retry(tmp_path)
     )
     loop.register_command_provider(ConversationRecoveryCommands(loop))
 
-    async def recover_session(*, confirmed=False):
+    async def recover_session(*, confirmed=False, **_kwargs):
         """Complete the failed run after explicit retry authorization."""
         if confirmed:
             run = loop._session_manager.session.active_run
@@ -2801,7 +2815,7 @@ def test_async_recoverable_run_failure_keeps_the_input_owner_for_retry(tmp_path)
 
     loop.agent_runner.recover_session_async = AsyncMock(side_effect=recover_session)
 
-    async def fail_run():
+    async def fail_run(**_kwargs):
         """Persist failure state and return the recoverable run result."""
         await loop._session_manager.begin_run_async()
         await loop._session_manager.record_run_failure_async()
@@ -2828,8 +2842,8 @@ def test_async_recoverable_run_failure_keeps_the_input_owner_for_retry(tmp_path)
     asyncio.run(loop.run_async(input_source=read_input))
 
     assert loop.agent_runner.recover_session_async.await_args_list == [
-        call(),
-        call(confirmed=True),
+        call(confirmed=False, admitted_at=None),
+        call(confirmed=True, admitted_at=None),
     ]
     assert loop._session_manager.recovery_pending is False
     assert loop.recovery_pending is False
@@ -3114,7 +3128,7 @@ def test_commands_resume_startup_recovery_after_the_prompt_was_declined(tmp_path
         loop._session_manager.begin_run()
         loop._session_manager.record_run_failure()
 
-    async def recover_session(*, confirmed=False):
+    async def recover_session(*, confirmed=False, **_kwargs):
         """Leave startup recovery pending, then durably finish explicit continuation."""
         if not confirmed:
             return SimpleNamespace(pending=True, result=None)
@@ -3146,8 +3160,8 @@ def test_commands_resume_startup_recovery_after_the_prompt_was_declined(tmp_path
     asyncio.run(loop.run_async(input_source=read_input))
 
     assert loop.agent_runner.recover_session_async.await_args_list == [
-        call(),
-        call(confirmed=True),
+        call(confirmed=False, admitted_at=None),
+        call(confirmed=True, admitted_at=None),
     ]
     assert loop.recovery_pending is False
 
@@ -3188,10 +3202,10 @@ def test_async_recovery_retains_pending_state_after_recoverable_failure(tmp_path
     assert loop._session_manager.recovery_pending is True
     assert loop._session_manager.retry_pending is True
     interaction.run_metrics.assert_called_once()
-    if explicit:
-        loop.agent_runner.recover_session_async.assert_awaited_once_with(confirmed=True)
-    else:
-        loop.agent_runner.recover_session_async.assert_awaited_once_with()
+    loop.agent_runner.recover_session_async.assert_awaited_once_with(
+        confirmed=explicit,
+        admitted_at=None,
+    )
 
 
 def test_async_run_completion_preserves_user_named_sessions(tmp_path):
@@ -3290,7 +3304,7 @@ def test_run_async_accepts_an_awaitable_input_source_and_preserves_steering(tmp_
     asyncio.run(loop.run_async(input_source=read_input))
 
     assert loop.messages == [Message(role="user", content="/exit")]
-    loop.agent_runner.run_async.assert_awaited_once_with()
+    loop.agent_runner.run_async.assert_awaited_once_with(admitted_at=ANY)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -3377,7 +3391,7 @@ def test_loop_consumes_current_session_envelopes_as_user_messages(tmp_path, asyn
             return next(values)
 
         asyncio.run(loop.run_async(input_source=read_input))
-        loop.agent_runner.run_async.assert_awaited_once_with()
+        loop.agent_runner.run_async.assert_awaited_once_with(admitted_at=ANY)
     else:
         loop.agent_runner.recover_session = Mock(
             return_value=SimpleNamespace(pending=False, result=None),
@@ -3385,7 +3399,7 @@ def test_loop_consumes_current_session_envelopes_as_user_messages(tmp_path, asyn
         loop.agent_runner.run = Mock(return_value=result)
         values = iter((admitted, False))
         loop.run(input_source=lambda _completer: next(values))
-        loop.agent_runner.run.assert_called_once_with()
+        loop.agent_runner.run.assert_called_once_with(admitted_at=ANY)
 
     assert loop.messages == [Message(role="user", content="/exit")]
     assert loop._session_manager.session.pending_inputs == ()
@@ -3437,7 +3451,10 @@ def test_run_async_keeps_handled_commands_in_the_current_session(tmp_path):
 
     asyncio.run(loop.run_async(input_source=read_input))
 
-    loop.agent_runner.recover_session_async.assert_awaited_once_with()
+    loop.agent_runner.recover_session_async.assert_awaited_once_with(
+        confirmed=False,
+        admitted_at=None,
+    )
 
 
 def test_run_async_skips_input_after_exit_was_requested(tmp_path):
@@ -3492,7 +3509,7 @@ def test_run_async_recovers_session_changes_and_resumes_on_new_input(
             await loop._session_manager.begin_run_async()
             return SimpleNamespace(pending=True, result=None)
         if recovery_calls == 3:
-            assert kwargs == {"confirmed": True}
+            assert kwargs == {"confirmed": True, "admitted_at": ANY}
             assert loop.messages[-1].content == "hello"
         return SimpleNamespace(pending=False, result=recovered)
 
@@ -3620,7 +3637,7 @@ def test_run_async_warns_when_skill_metadata_does_not_fit(tmp_path):
         "Referenced skill metadata could not fit in the instruction budget; "
         "use activate_skill to load a skill.",
     )
-    loop.agent_runner.run_async.assert_awaited_once_with()
+    loop.agent_runner.run_async.assert_awaited_once_with(admitted_at=ANY)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -3727,7 +3744,7 @@ def test_run_async_reports_skill_hint_cleanup_failure_after_completion(tmp_path)
     asyncio.run(loop.run_async(input_source=read_input))
 
     assert interaction.report.call_args.args[0].code == "skill_hint.cleanup_failed"
-    loop.agent_runner.run_async.assert_awaited_once_with()
+    loop.agent_runner.run_async.assert_awaited_once_with(admitted_at=ANY)
 
 
 @pytest.mark.parametrize(

@@ -5,7 +5,14 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
-from ..models import AnswerDelta, ReasoningDelta, ResponseEvent, ToolCall, Usage
+from ..models import (
+    AnswerDelta,
+    ReasoningDelta,
+    ResponseEvent,
+    ToolCall,
+    ToolCallArgumentsDelta,
+    Usage,
+)
 from .errors import BackendOutputLimitError, BackendResponseError
 
 
@@ -84,7 +91,7 @@ class ChatDecoder:
             value (object): Provider payload before normalization.
 
         Returns:
-            tuple[ResponseEvent, ...]: Incremental answer and reasoning events.
+            tuple[ResponseEvent, ...]: Incremental text and tool argument events.
 
         Raises:
             BackendResponseError: If the provider payload or stream sequence is invalid.
@@ -108,8 +115,6 @@ class ChatDecoder:
         calls = message.get("tool_calls")
         if calls is not None and not isinstance(calls, list):
             raise _invalid("received an invalid function tool call list")
-        for index, part in enumerate(calls or ()):
-            self._add_call(_mapping(part), index)
         reason = _text(message.get("reasoning_content") or message.get("reasoning"))
         answer = _text(message.get("content"))
         self._reasoning.append(reason)
@@ -121,9 +126,12 @@ class ChatDecoder:
             events.append(ReasoningDelta(text=reason))
         if self._stream and answer:
             events.append(AnswerDelta(text=answer))
+        for index, part in enumerate(calls or ()):
+            if delta := self._add_call(_mapping(part), index):
+                events.append(delta)
         return tuple(events)
 
-    def _add_call(self, part: Mapping, index: int) -> None:
+    def _add_call(self, part: Mapping, index: int) -> ToolCallArgumentsDelta | None:
         """Append argument fragments without accepting a change of identity."""
         index = part.get("index") if self._stream else index
         if _nonnegative_int(index) is None or part.get("type") not in (None, "function"):
@@ -135,7 +143,11 @@ class ChatDecoder:
         call.identity = identity or call.identity
         function = _mapping(part["function"]) if part.get("function") is not None else {}
         call.name += _text(function.get("name"))
-        call.arguments += _text(function.get("arguments"))
+        arguments = _text(function.get("arguments"))
+        call.arguments += arguments
+        if self._stream and arguments:
+            return ToolCallArgumentsDelta(item_id=str(index), text=arguments)
+        return None
 
     def finish(self, *, output_limit: int | None = None) -> tuple[ToolCall, ...]:
         """Check the terminal and return fully assembled typed calls.

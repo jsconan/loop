@@ -35,6 +35,7 @@ from loop import (
     RunStartedEvent,
     Session,
     SessionInfo,
+    TokenTiming,
     ToolCall,
     ToolExecutionCompletedEvent,
     ToolExecutionStartedEvent,
@@ -44,11 +45,13 @@ from loop import (
     Usage,
 )
 from loop.instructions import InstructionsManager
+from loop.models import RunTiming
 from loop.session import CompactionCoverage, ModelDispatch, ModelWindow, WindowSettings
 from loop.session.models import (
     SESSION_NAME_SOURCE_INITIAL,
     SESSION_NAME_SOURCE_USER,
     RunCompletedEvent,
+    RunSegmentCompletedEvent,
     UnsupportedSessionVersionError,
 )
 from loop.utils import content_identity
@@ -223,6 +226,41 @@ def test_measured_response_keeps_stats_even_without_a_conversation_item_or_activ
         usage=Usage(input_tokens=0, output_tokens=0, total_tokens=0),
     )
     assert restored.active_run_model_metrics() == ()
+
+
+def test_saved_request_retains_legacy_decode_timing():
+    """Preserve historical decode measurements when reopening and saving their session."""
+    session = Session()
+    answer = Message(role="assistant", content="Done.")
+    response = Response(
+        answer=answer.content,
+        reasoning="",
+        items=(answer,),
+        metrics=ResponseMetrics(
+            duration_seconds=1,
+            stream_timing=TokenTiming(tokens=10, seconds=0.5),
+        ),
+    )
+
+    session.add_message(response)
+    snapshot = json.loads(session.serialize())
+    stored = next(
+        event["metrics"]
+        for event in snapshot["events"]
+        if event["type"] == "model_request_completed"
+    )
+    stored.pop("estimated_output_tokens")
+    stored["generation_timing"] = {"decode": {"tokens": 30, "seconds": 0.25}}
+    restored = Session.deserialize(json.dumps(snapshot))
+
+    receipt = next(
+        event for event in restored.events if isinstance(event, ModelRequestCompletedEvent)
+    )
+    assert receipt.metrics.reported_output_tokens == 30
+    assert receipt.metrics.stream_timing == TokenTiming(tokens=10, seconds=0.5)
+    assert receipt.metrics.estimated_output_tokens is None
+    assert receipt.metrics.usage.output_tokens is None
+    assert receipt.metrics.generation_timing.decode == TokenTiming(tokens=30, seconds=0.25)
 
 
 def test_session_groups_model_metadata_as_one_assignment():
@@ -717,6 +755,7 @@ def test_session_uses_complete_usage_to_update_occupancy(usage, occupancy):
 
     assert restored.messages == [user, answer]
     assert restored.tokens == (10 if occupancy is None else occupancy)
+    assert restored.context_tokens == restored.tokens
     assert restored.usage_boundary == (1 if occupancy is None else 2)
     assert restored.model == "model-a"
     (receipt,) = (
@@ -811,7 +850,7 @@ def test_session_externalizes_shipped_v11_inline_references():
     assert reference.next_cursor is not None
     assert reference.media_type == "text/plain"
     assert restored.persistence_snapshot().reference_artifacts[0].content == b"preview"
-    assert json.loads(restored.serialize())["version"] == 20
+    assert json.loads(restored.serialize())["version"] == 21
 
 
 def test_session_migrates_v13_snapshots_without_changing_existing_history():
@@ -834,7 +873,7 @@ def test_session_migrates_v13_snapshots_without_changing_existing_history():
     assert restored.messages == original.messages
     assert restored.messages[-1].output == recorded
     assert "decoding_loss" not in json.loads(restored.messages[-1].output)["result"]["stdout"]
-    assert json.loads(restored.serialize())["version"] == 20
+    assert json.loads(restored.serialize())["version"] == 21
 
 
 def test_session_persistence_snapshot_deduplicates_transient_reference_content():
@@ -969,7 +1008,7 @@ def test_session_migrates_v12_snapshots_without_changing_existing_history():
     restored = Session.deserialize(json.dumps(payload))
 
     assert restored.messages == original.messages
-    assert json.loads(restored.serialize())["version"] == 20
+    assert json.loads(restored.serialize())["version"] == 21
 
 
 @pytest.mark.parametrize("version", [14, 18, 19, 20])
@@ -982,7 +1021,7 @@ def test_session_migrates_recent_snapshots_without_changing_existing_history(ver
     restored = Session.deserialize(json.dumps(payload))
 
     assert restored.messages == original.messages
-    assert json.loads(restored.serialize())["version"] == 20
+    assert json.loads(restored.serialize())["version"] == 21
 
 
 @pytest.mark.parametrize("value", ["not-json", "[]", '{"version":99}'])
@@ -1737,6 +1776,14 @@ def test_session_deserialization_rejects_invalid_lifecycle_event_timelines():
         ],
         "model_request_wrong_run": [run, receipt.model_copy(update={"run_id": "different-run"})],
         "model_request_failed_run": [run, failed, receipt],
+        "segment_without_run": [
+            RunSegmentCompletedEvent(
+                id="segment",
+                created_at=created_at,
+                run_id=run.run_id,
+                timing=RunTiming.total(()),
+            ),
+        ],
         "failure_without_run": [failed],
         "duplicate_failure": [run, failed, failed.model_copy(update={"id": "failed-again"})],
         "retry_without_failure": [run, retry_started],

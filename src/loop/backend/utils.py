@@ -11,6 +11,7 @@ from ..models import (
     ModelContextItem,
     Reasoning,
     ReasoningConfiguration,
+    Response,
     ToolCall,
     ToolDefinition,
     ToolResult,
@@ -146,7 +147,11 @@ def estimate_context(
                     ):
                         tokens += max(1024, reference["included_bytes"] // 32)
                     else:
-                        tokens += _estimate_text(content, reference["included_bytes"])
+                        tokens += (
+                            estimate_text_tokens(content)
+                            if content
+                            else (reference["included_bytes"] + 2) // 3
+                        )
                 projected.setdefault("references", []).append(reference)
         tokens += _estimate_json(projected) + 8
     return (
@@ -156,11 +161,55 @@ def estimate_context(
     )
 
 
-def _estimate_text(content: str, include_bytes: int) -> int:
-    """Estimate tokens for text content, falling back to included bytes if empty."""
+def estimate_response_tokens(response: Response) -> int:
+    """Estimate the captured model output without conversation framing or provider metadata.
+
+    Args:
+        response (Response): Completed output with normalized answer, reasoning, and tool calls.
+
+    Returns:
+        int: Estimated tokens for the available output, excluding opaque provider state.
+    """
+    answer = (
+        "".join(
+            item.content
+            for item in response.items
+            if isinstance(item, Message) and item.role == "assistant"
+        )
+        or response.answer
+    )
+    reasoning = (
+        "".join(
+            item.content or item.summary or ""
+            for item in response.items
+            if isinstance(item, Reasoning)
+        )
+        or response.reasoning
+    )
+    calls = response.tool_calls or tuple(
+        item for item in response.items if isinstance(item, ToolCall)
+    )
+    return (
+        estimate_text_tokens(answer)
+        + estimate_text_tokens(reasoning)
+        + sum(
+            estimate_text_tokens(call.name) + estimate_text_tokens(call.arguments) for call in calls
+        )
+    )
+
+
+def estimate_text_tokens(content: str) -> int:
+    """Estimate the token count of captured text without wire framing.
+
+    Args:
+        content (str): Text to estimate.
+
+    Returns:
+        int: Estimated text tokens.
+    """
     if not content:
-        return (include_bytes + 2) // 3
-    payload = content.encode()
+        return 0
+    payload = content.encode(errors="replace")
     numeric = len(payload.translate(None, _NON_DIGIT_BYTES))
     # A separator between numeric fields can consume its own token just like a digit.
     if numeric:
@@ -170,4 +219,4 @@ def _estimate_text(content: str, include_bytes: int) -> int:
 
 def _estimate_json(value: object) -> int:
     """Estimate text tokens with extra room for punctuation, markup, and Unicode."""
-    return _estimate_text(json.dumps(value, ensure_ascii=False), include_bytes=0)
+    return estimate_text_tokens(json.dumps(value, ensure_ascii=False))

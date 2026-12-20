@@ -2,7 +2,7 @@
 
 import pytest
 
-from loop.backend import estimate_context
+from loop.backend import estimate_context, estimate_response_tokens
 from loop.backend.utils import project_context, project_portable_context
 from loop.models import (
     CompactionContextItem,
@@ -12,6 +12,7 @@ from loop.models import (
     Message,
     Reasoning,
     ReasoningConfiguration,
+    Response,
     ToolCall,
     ToolResult,
 )
@@ -150,6 +151,29 @@ def test_context_estimate_accounts_for_digit_dense_text(digits):
     prose = estimate_context([Message(role="user", content=letters)])
 
     assert prose < len(digits) <= numeric
+
+
+@pytest.mark.parametrize("with_items", [False, True])
+def test_response_estimate_counts_each_captured_output_once(with_items):
+    """Only captured answer, reasoning and generated tool call content contribute to the estimate."""
+    call = ToolCall(call_id="call-metadata", name="read", arguments="123")
+    items = (
+        Message(role="user", content="Original prompt."),
+        Message(role="assistant", content="Answer"),
+        Reasoning(content="", summary="Why", encrypted_content="private payload"),
+        call,
+        ToolResult(call_id=call.call_id, output="Local tool result."),
+    )
+    response = Response(
+        answer="Answer",
+        reasoning="Why",
+        tool_calls=() if with_items else (call,),
+        items=items if with_items else (),
+    )
+
+    estimate = estimate_response_tokens(response)
+
+    assert estimate == 8
 
 
 @pytest.mark.parametrize(

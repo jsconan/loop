@@ -36,6 +36,7 @@ from loop import (
     RunMetrics,
     RunStartedEvent,
     Session,
+    TokenTiming,
     ToolCall,
     ToolExecutionCompletedEvent,
     ToolExecutionStartedEvent,
@@ -239,8 +240,9 @@ def test_markdown_export_renders_timeline_and_omits_private_payloads(tmp_path):
     assert "Context compacted" in transcript
     assert "Stop reason: completed" in transcript
     assert "- Model: `legacy-model`" in transcript
-    assert "- Time: 1.000s total" in transcript
-    assert "- Run: 1 model calls · 2 messages · 5 items · 1.00s active" in transcript
+    assert "- Time: Request 1.000s" in transcript
+    assert "- Run: 1 model call" in transcript
+    assert "- Time: Measured 1.00s" in transcript
     assert "- Tool execution `call-1`: 0.100s · succeeded" in transcript
     assert '````json\n{"q":"```"}\n````' in transcript
     assert "````text\nresult ``` with details\n````" in transcript
@@ -370,7 +372,9 @@ def test_export_keeps_consecutive_legacy_run_statistics_with_their_runs(tmp_path
     for number in (1, 2):
         assert (
             f"Answer {number}.\n\n### Model request\n\n- Model: ?\n- Tokens: unavailable\n"
-            f"- Time: {number}.000s total\n\n### Run completed\n"
+            f"- Time: Request {number}.000s\n"
+            "- Speed: Prefill: unavailable · Decode: unavailable · E2E output n/a\n"
+            "\n### Run completed\n"
         ) in transcript
 
 
@@ -474,7 +478,11 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
             items=(Reasoning(content="", summary="Looking it up."), call),
             model="first-model",
             usage=first_usage,
-            metrics=ResponseMetrics(duration_seconds=2, time_to_first_chunk_seconds=0.25),
+            metrics=ResponseMetrics(
+                duration_seconds=2,
+                time_to_first_chunk_seconds=0.25,
+                stream_timing=TokenTiming(tokens=19, seconds=0.5),
+            ),
             requested_settings=RequestedGenerationSettings(reasoning_effort="high", temperature=0),
             submitted_reasoning=ReasoningConfiguration(None),
         ),
@@ -544,11 +552,16 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
     assert (
         "- Tokens: 1,000 input · 20 output · 400 cached · 5 reasoning · 1,020 total" in transcript
     )
+    assert "- Time: Request 2.000s · First token 0.250s · Output stream 0.500s\n" in transcript
     assert (
-        "- Time: 2.000s total · 0.250s to first output · 10.0 output tokens/s end to end"
+        "- Speed: Prefill: ~2,400.0 tok/s (TTFT) · Decode: ~38.0 tok/s · E2E output 10.0 tok/s\n"
         in transcript
     )
-    assert "- Tokens: 1,200 input · 0 cached\n- Time: 1.000s total\n" in transcript
+    assert (
+        "- Tokens: 1,200 input · 0 cached\n- Time: Request 1.000s\n"
+        "- Speed: Prefill: unavailable · Decode: unavailable · E2E output ~2.0 tok/s\n"
+        in transcript
+    )
     first = transcript.index("### Model request")
     second = transcript.index("### Model request", first + 1)
     assert transcript.index("Looking it up.") < first < transcript.index("### Tool call")
@@ -563,7 +576,12 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
         summary = transcript.split("### Run completed", 1)[1]
         assert "Context: ? / 8,192 tokens" in summary
         assert "- Tokens: 2,200 input · 400 cached\n" in summary
-        assert "- Performance: 3.00s model · 0.50s tools\n" in summary
+        assert "- Time: Measured 3.50s · Average request 1.500s · First token 0.250s\n" in summary
+        assert "- Stages: 3.00s model · 0.50s tools\n" in summary
+        assert (
+            "- Speed: Prefill: ~2,400.0 tok/s (TTFT) · Decode: ~38.0 tok/s · E2E output ~7.3 tok/s\n"
+            in summary
+        )
 
 
 def test_export_compacts_blank_lines_in_prose_and_preserves_literal_content(tmp_path):

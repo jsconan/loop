@@ -45,6 +45,9 @@ from openai.types.responses import FunctionToolParam as OpenAIFunctionToolParam
 from openai.types.responses import Response as OpenAIResponse
 from openai.types.responses import ResponseCompletedEvent as OpenAIResponseCompletedEvent
 from openai.types.responses import ResponseFailedEvent as OpenAIResponseFailedEvent
+from openai.types.responses import (
+    ResponseFunctionCallArgumentsDeltaEvent as OpenAIFunctionArgumentsDeltaEvent,
+)
 from openai.types.responses import ResponseFunctionToolCall as OpenAIFunctionToolCall
 from openai.types.responses import ResponseFunctionToolCallParam as OpenAIFunctionToolCallParam
 from openai.types.responses import ResponseIncompleteEvent as OpenAIResponseIncompleteEvent
@@ -52,6 +55,7 @@ from openai.types.responses import ResponseInputFileParam as OpenAIInputFilePara
 from openai.types.responses import ResponseInputItemParam as OpenAIInputItemParam
 from openai.types.responses import ResponseInputTextParam as OpenAIInputTextParam
 from openai.types.responses import ResponseOutputItem as OpenAIResponseOutputItem
+from openai.types.responses import ResponseOutputItemAddedEvent as OpenAIOutputItemAddedEvent
 from openai.types.responses import ResponseOutputItemDoneEvent as OpenAIOutputItemDoneEvent
 from openai.types.responses import ResponseOutputMessage as OpenAIOutputMessage
 from openai.types.responses import ResponseReasoningItem as OpenAIReasoningItem
@@ -101,6 +105,7 @@ from ..models import (
     StructuredOutputTransport,
     StructuredOutputValidationError,
     ToolCall,
+    ToolCallArgumentsDelta,
     ToolCallCompleted,
     ToolDefinition,
     ToolResult,
@@ -2817,8 +2822,12 @@ class OpenAIBackend(Backend):
 
     def _finish_structured_events(self, events: list[ResponseEvent], previous_usage: Usage) -> None:
         """Publish the usage of both corrective and successful attempts."""
-        completed = events[-1]
-        self._apply_aggregate_usage(events, self._merge_usage(previous_usage, completed.usage))
+        completion = events[-1]
+        usage = self._merge_usage(previous_usage, completion.usage)
+        completion.usage = usage
+        for item in completion.items:
+            if item.metadata is not None:
+                item.metadata.usage = usage if usage.model_dump() else None
 
     def _needs_capabilities(
         self,
@@ -4497,15 +4506,6 @@ class OpenAIBackend(Backend):
         error.mode = mode
         error.usage = usage
 
-    @staticmethod
-    def _apply_aggregate_usage(events: list[ResponseEvent], usage: Usage) -> None:
-        """Replace terminal and item metadata usage with retry-aggregate counts."""
-        completion = events[-1]
-        completion.usage = usage
-        for item in completion.items:
-            if item.metadata is not None:
-                item.metadata.usage = usage if usage.model_dump() else None
-
     def _response_events(
         self,
         response: OpenAIResponse,
@@ -4580,6 +4580,17 @@ class OpenAIBackend(Backend):
             return [ReasoningDelta(text=event.delta)]
         if isinstance(event, OpenAITextDeltaEvent):
             return [AnswerDelta(text=event.delta)]
+        if isinstance(event, OpenAIFunctionArgumentsDeltaEvent):
+            return [ToolCallArgumentsDelta(item_id=event.item_id, text=event.delta)]
+        if isinstance(event, OpenAIOutputItemAddedEvent):
+            item = event.item
+            if isinstance(item, OpenAIFunctionToolCall) and item.arguments:
+                return [
+                    ToolCallArgumentsDelta(
+                        item_id=item.id or str(event.output_index),
+                        text=item.arguments,
+                    ),
+                ]
         if isinstance(event, OpenAIOutputItemDoneEvent):
             index = event.output_index
             if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index in items:

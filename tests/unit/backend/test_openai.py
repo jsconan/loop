@@ -26,8 +26,10 @@ from openai import (
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseFailedEvent,
+    ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionToolCall,
     ResponseIncompleteEvent,
+    ResponseOutputItemAddedEvent,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
     ResponseReasoningItem,
@@ -74,6 +76,7 @@ from loop import (
     StructuredOutputFormat,
     StructuredOutputValidationError,
     ToolCall,
+    ToolCallArgumentsDelta,
     ToolCallCompleted,
     ToolDefinition,
     ToolResult,
@@ -7424,6 +7427,31 @@ def test_response_rejects_non_local_history_items():
         )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_ignore_timing_extensions_and_keep_standard_usage(stream):
+    """Report standard usage even when a provider extends the response with timings."""
+    terminal = sdk_completion_event()
+    terminal.timings = {"read_ms": 1, "read_per_second": 100}
+    terminal.response.timings = {"predicted_n": 2, "predicted_ms": 20}
+    terminal.response.metrics = {"generation_time_ms": 10}
+    sdk = Mock()
+    sdk.responses.create.return_value = iter((terminal,)) if stream else terminal.response
+
+    with patch("loop.backend.openai.OpenAI", return_value=sdk):
+        completion = list(OpenAIBackend(default_model="fixture").get_response("Hi", stream=stream))[
+            -1
+        ]
+
+    assert completion.usage == Usage(
+        input_tokens=10,
+        cached_tokens=0,
+        output_tokens=2,
+        reasoning_tokens=0,
+        total_tokens=12,
+    )
+    assert "generation_timing" not in completion.model_dump()
+
+
 def test_streaming_response_normalizes_provider_events():
     """Streaming provider events become the same event types as completed responses."""
     call = ResponseFunctionToolCall(
@@ -7460,21 +7488,40 @@ def test_streaming_response_normalizes_provider_events():
             sequence_number=1,
             type="response.reasoning_text.delta",
         ),
+        ResponseOutputItemAddedEvent(
+            item=message.model_copy(update={"content": [], "status": "in_progress"}),
+            output_index=1,
+            sequence_number=2,
+            type="response.output_item.added",
+        ),
         ResponseTextDeltaEvent(
             delta="answer",
             item_id="m",
             output_index=1,
             content_index=0,
-            sequence_number=2,
+            sequence_number=3,
             type="response.output_text.delta",
             logprobs=[],
+        ),
+        ResponseOutputItemAddedEvent(
+            item=call.model_copy(update={"arguments": "{"}),
+            output_index=2,
+            sequence_number=4,
+            type="response.output_item.added",
+        ),
+        ResponseFunctionCallArgumentsDeltaEvent(
+            delta="}",
+            item_id="fc_1",
+            output_index=2,
+            sequence_number=5,
+            type="response.function_call_arguments.delta",
         ),
         ResponseReasoningTextDoneEvent(
             text="final thought",
             item_id="r",
             output_index=0,
             content_index=0,
-            sequence_number=3,
+            sequence_number=6,
             type="response.reasoning_text.done",
         ),
         ResponseTextDoneEvent(
@@ -7482,32 +7529,32 @@ def test_streaming_response_normalizes_provider_events():
             item_id="m",
             output_index=1,
             content_index=0,
-            sequence_number=4,
+            sequence_number=7,
             type="response.output_text.done",
             logprobs=[],
         ),
         ResponseOutputItemDoneEvent(
             item=reasoning,
             output_index=0,
-            sequence_number=5,
+            sequence_number=8,
             type="response.output_item.done",
         ),
         ResponseOutputItemDoneEvent(
             item=message,
             output_index=1,
-            sequence_number=6,
+            sequence_number=9,
             type="response.output_item.done",
         ),
         ResponseOutputItemDoneEvent(
             item=call,
             output_index=2,
-            sequence_number=7,
+            sequence_number=10,
             type="response.output_item.done",
         ),
         ResponseOutputItemDoneEvent.model_construct(
             item=SimpleNamespace(type="unknown"),
             output_index=3,
-            sequence_number=8,
+            sequence_number=11,
             type="response.output_item.done",
         ),
         sdk_completion_event(output=[reasoning, message, call]),
@@ -7534,6 +7581,8 @@ def test_streaming_response_normalizes_provider_events():
     assert events == [
         ReasoningDelta(text="think"),
         AnswerDelta(text="answer"),
+        ToolCallArgumentsDelta(item_id="fc_1", text="{"),
+        ToolCallArgumentsDelta(item_id="fc_1", text="}"),
         ToolCallCompleted(call=completed_call),
         ResponseCompleted(
             items=(
@@ -7547,7 +7596,7 @@ def test_streaming_response_normalizes_provider_events():
             reasoning="final thought",
         ),
     ]
-    assert events[2].call is events[3].items[2]
+    assert events[-2].call is events[-1].items[2]
 
 
 def test_stream_iteration_translates_deferred_provider_errors():
@@ -7971,13 +8020,20 @@ def test_responses_stream_releases_calls_only_after_a_valid_terminal(asynchronou
     if terminal == "completed":
         provider_events = [completion]
     else:
+        delta = ResponseFunctionCallArgumentsDeltaEvent(
+            delta="{",
+            item_id="fc_1",
+            output_index=0,
+            sequence_number=1,
+            type="response.function_call_arguments.delta",
+        )
         item = ResponseOutputItemDoneEvent(
             item=call,
             output_index=0,
-            sequence_number=1,
+            sequence_number=2,
             type="response.output_item.done",
         )
-        provider_events = [item, completion]
+        provider_events = [delta, item, completion]
         if terminal == "duplicate":
             provider_events.append(completion)
     sdk = Mock()
@@ -8018,7 +8074,7 @@ def test_responses_stream_releases_calls_only_after_a_valid_terminal(asynchronou
             }[terminal]
             with pytest.raises(error_type, match=message):
                 consume()
-            assert seen == []
+            assert seen == [ToolCallArgumentsDelta(item_id="fc_1", text="{")]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

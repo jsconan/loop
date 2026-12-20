@@ -38,6 +38,8 @@ from loop import (
     PermissionManager,
     Problem,
     ProblemException,
+    Reasoning,
+    ReasoningDelta,
     Response,
     ResponseCompleted,
     ResponseMetrics,
@@ -50,7 +52,9 @@ from loop import (
     SessionManager,
     SessionRecoveryState,
     SQLiteSessionStore,
+    TokenTiming,
     ToolCall,
+    ToolCallArgumentsDelta,
     ToolCallCompleted,
     ToolExecutionMetrics,
     ToolRegistration,
@@ -128,6 +132,7 @@ def agent_runner(
         ("add_tool_call_event_async", "add_tool_call_event"),
         ("record_tool_execution_started_async", "record_tool_execution_started"),
         ("record_run_async", "record_run"),
+        ("record_run_segment_async", "record_run_segment"),
     ):
         setattr(
             session_manager,
@@ -292,12 +297,21 @@ def test_runner_confirm_async_uses_native_async_interaction():
     interaction.confirm.assert_not_called()
 
 
-def file_runner(tmp_path, backend, *, registry=None, sessions=None, run_control=None):
+def file_runner(
+    tmp_path,
+    backend,
+    *,
+    registry=None,
+    sessions=None,
+    run_control=None,
+    answer_delta=None,
+):
     """Build a real file-tool runtime with deterministic model and interaction boundaries."""
     if isinstance(backend, Mock):
         backend.prepare_context.side_effect = list
     interaction = MagicMock(spec=Interaction)
     interaction.response_context.side_effect = nullcontext
+    interaction.answer_delta.side_effect = answer_delta
     interaction.prompt.side_effect = lambda *args, **kwargs: next(
         key for key, index in kwargs["index"].items() if index == "Y"
     )
@@ -2307,10 +2321,15 @@ def test_runner_records_run_and_tool_execution_traces():
         "agent.run.started",
         "tool.request",
         "tool.response",
+        "agent.run.timing",
         "agent.run.completed",
     ]
-    started, request, response_record, completed = adapter.records
+    started, request, response_record, timing, completed = adapter.records
     assert started.span_id == completed.span_id
+    assert timing.span_id == started.span_id
+    assert timing.attributes["turns"] == 2
+    assert timing.attributes["compactions"] == 0
+    assert timing.payload is None
     assert request.span_id == response_record.span_id
     assert request.parent_span_id == started.span_id
     assert request.span_id != started.span_id
@@ -3556,7 +3575,7 @@ def test_runner_stops_repeated_tool_calls_at_the_safety_limit():
 
 @pytest.mark.parametrize("final_output_tokens", [None, 3])
 def test_runner_preserves_raw_totals_when_deriving_context_usage(final_output_tokens):
-    """Use complete usage for occupancy and preserve missing fields in run aggregates."""
+    """Keep the last usable occupancy while preserving missing fields in run aggregates."""
     call = ToolCall(call_id="call", name="echo", arguments="{}")
     first = Response(
         answer="",
@@ -3581,10 +3600,11 @@ def test_runner_preserves_raw_totals_when_deriving_context_usage(final_output_to
     assert metrics.usage.input_tokens == 22
     assert metrics.usage.output_tokens == (None if final_output_tokens is None else 7)
     assert metrics.usage.total_tokens is None
-    assert metrics.context_tokens == (None if final_output_tokens is None else 15)
+    assert metrics.context_tokens == (14 if final_output_tokens is None else 15)
     assert metrics.model_duration_seconds == 3
     assert metrics.tool_duration_seconds == 0.5
-    assert metrics.active_duration_seconds == 3.5
+    assert metrics.turn_count == 2
+    assert metrics.compaction_count == 0
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -3593,7 +3613,7 @@ def test_run_totals_include_operations_saved_before_a_cold_stop(
     monkeypatch,
     asynchronous,
 ):
-    """Reopening a stopped run includes each saved request and tool exactly once in final totals."""
+    """Reopening retains saved operations and excludes confirmation wait from active time."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
     sessions = SessionManager(session_store=store, workspace_id="workspace")
     sessions.add_user_message("Read the file.")
@@ -3601,6 +3621,7 @@ def test_run_totals_include_operations_saved_before_a_cold_stop(
     backend = Mock()
     clock = SimpleNamespace(now=10.0)
     monkeypatch.setattr(agent_runner_module, "perf_counter", lambda: clock.now)
+    monkeypatch.setattr("loop.telemetry.timing.perf_counter", lambda: clock.now)
     monkeypatch.setattr("loop.tooling.tool_registry.perf_counter", Mock(side_effect=[4.0, 4.25]))
     call = ToolCall(call_id="read", name="read_text_file", arguments='{"path":"file.txt"}')
     answer = Message(role="assistant", content="Done.")
@@ -3615,7 +3636,7 @@ def test_run_totals_include_operations_saved_before_a_cold_stop(
 
     def final_events():
         """Complete the next request after an idle gap with the saved tool result."""
-        clock.now = 52.5
+        clock.now += 2.5
         yield ResponseCompleted(items=(answer,), answer=answer.content, usage=second_usage)
 
     async def async_events(events):
@@ -3644,13 +3665,20 @@ def test_run_totals_include_operations_saved_before_a_cold_stop(
         workspace_id="workspace",
     )
     assert not any(isinstance(event, RunCompletedEvent) for event in reopened.session.events)
+    assert reopened.session.active_run_timings() == (stopped.metrics.timing,)
     runner = file_runner(tmp_path, backend, sessions=reopened)
     clock.now = 50.0
 
+    def confirm(*_args, **_kwargs):
+        """Advance only the user wait before granting recovery."""
+        clock.now += 30.0
+        return True
+
+    runner.interaction.confirm = Mock(side_effect=confirm)
+    runner.interaction.confirm_async = AsyncMock(side_effect=confirm)
+    runner.interaction.prompt_async = AsyncMock()
     resumed = (
-        asyncio.run(runner.recover_session_async(confirmed=True))
-        if asynchronous
-        else runner.recover_session(confirmed=True)
+        asyncio.run(runner.recover_session_async()) if asynchronous else runner.recover_session()
     )
 
     assert resumed.pending is False
@@ -3667,7 +3695,10 @@ def test_run_totals_include_operations_saved_before_a_cold_stop(
     assert metrics.tools == stopped.metrics.tools
     assert metrics.model_duration_seconds == 3.75
     assert metrics.tool_duration_seconds == 0.25
-    assert metrics.active_duration_seconds == 4.0
+    assert metrics.active_duration_seconds == 3.75
+    assert metrics.timing.model == 3.75
+    assert metrics.timing.user_wait == 30.0
+    assert metrics.turn_count == 2
     completed = reopened.session.events[-1]
     assert isinstance(completed, RunCompletedEvent)
     assert completed.started_at == started.started_at
@@ -4242,8 +4273,27 @@ def test_generation_rechecks_disclosure_before_adapter_submission(tmp_path, asyn
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    ("output", "stream", "first_output_seconds"),
-    [("text", True, 1.5), ("text", False, None), ("empty", True, None), ("tool", True, 4.0)],
+    ("output", "stream", "first_output_seconds", "stream_tokens", "stream_seconds"),
+    [
+        ("text", True, 1.5, None, None),
+        ("chunks", True, 1.5, 1, 4.0),
+        ("usage", True, 1.5, 77, 4.0),
+        ("inferred_usage", True, 1.5, 77, 4.0),
+        ("partial_usage", True, 1.5, 1, 4.0),
+        ("reasoning", True, 1.0, 8, 4.5),
+        ("raw_reasoning", True, 1.0, 9, 4.5),
+        ("raw_first_batch", True, 1.0, 4, 4.5),
+        ("summary_stream", True, 1.0, 6, 4.5),
+        ("summary_first_batch", True, 1.0, 4, 4.5),
+        ("one_token", True, 1.5, None, None),
+        ("tools_after_text", True, 1.5, 1, 4.0),
+        ("text", False, None, None, None),
+        ("empty", True, None, None, None),
+        ("tool", True, None, None, None),
+        ("tool_buffered", True, 1.5, None, None),
+        ("tool_stream", True, 1.5, 2, 1.0),
+        ("tool_usage", True, 1.5, 1, 1.0),
+    ],
 )
 def test_model_request_timing_uses_first_output_and_terminal_receipt(
     tmp_path,
@@ -4252,24 +4302,104 @@ def test_model_request_timing_uses_first_output_and_terminal_receipt(
     output,
     stream,
     first_output_seconds,
+    stream_tokens,
+    stream_seconds,
 ):
-    """Empty stream events and work after terminal receipt do not inflate request timing."""
+    """Use client wall time for visible output and reported counts for matching content."""
     backend = Mock()
-    runner = file_runner(tmp_path, backend)
-    runner.stream = stream
     clock = SimpleNamespace(now=10.0)
     monkeypatch.setattr(agent_runner_module, "perf_counter", lambda: clock.now)
+
+    def present(text):
+        """Simulate expensive terminal rendering for nonempty output."""
+        if text:
+            clock.now += 3.0
+
+    runner = file_runner(tmp_path, backend, answer_delta=present)
+    runner.stream = stream
 
     def events():
         """Advance an isolated clock through empty, meaningful, terminal and cleanup phases."""
         clock.now = 10.25
         yield AnswerDelta(text="")
-        if output == "text":
+        answer = ""
+        reasoning_outputs = {
+            "reasoning",
+            "raw_reasoning",
+            "raw_first_batch",
+            "summary_stream",
+            "summary_first_batch",
+        }
+        reasoning_prefix = "            " if output == "raw_first_batch" else "think"
+        if output == "summary_first_batch":
+            reasoning_prefix = "A lengthier summary of a very short underlying reasoning step."
+        reasoning_suffix = " again" if output in {"raw_reasoning", "summary_stream"} else ""
+        if output in reasoning_outputs:
+            clock.now = 11.0
+            yield ReasoningDelta(text=reasoning_prefix)
+            if reasoning_suffix:
+                clock.now += 0.25
+                yield ReasoningDelta(text=reasoning_suffix)
+        if output in {"tool_buffered", "tool_stream", "tool_usage"}:
             clock.now = 11.5
-            yield AnswerDelta(text="partial")
-        clock.now = 14.0
+            yield ToolCallArgumentsDelta(item_id="one", text="{")
+            yield ToolCallArgumentsDelta(item_id="two", text="{")
+            if output != "tool_buffered":
+                clock.now += 1.0
+                yield ToolCallArgumentsDelta(item_id="one", text="ab")
+                yield ToolCallArgumentsDelta(item_id="two", text="cd")
+            clock.now = 14.0
+        elif first_output_seconds is not None or not stream:
+            clock.now = 11.5
+            answer = "partial"
+            yield AnswerDelta(text=answer)
+            if output in reasoning_outputs or output in {
+                "chunks",
+                "usage",
+                "inferred_usage",
+                "partial_usage",
+                "one_token",
+                "tools_after_text",
+            }:
+                clock.now += 1.0
+                yield AnswerDelta(text="end")
+                answer += "end"
+                clock.now += 1.5
+            else:
+                clock.now += 2.5
+        else:
+            clock.now = 14.0
         call = ToolCall(call_id="c", name="echo", arguments="{}")
-        yield ResponseCompleted(items=(call,) if output == "tool" else ())
+        items = ()
+        if output in {"tool", "tool_buffered", "tool_stream", "tool_usage", "tools_after_text"}:
+            items = (call,)
+            yield ToolCallCompleted(call=call)
+        if output in {"raw_reasoning", "raw_first_batch"}:
+            items = (Reasoning(content=reasoning_prefix + reasoning_suffix),)
+        elif output in {"reasoning", "summary_stream", "summary_first_batch"}:
+            items = (Reasoning(content="", summary=reasoning_prefix + reasoning_suffix),)
+        if output == "chunks":
+            usage = Usage()
+        elif output == "inferred_usage":
+            usage = Usage(input_tokens=1024, total_tokens=1124, reasoning_tokens=20)
+        elif output == "tool_usage":
+            usage = Usage(output_tokens=23, reasoning_tokens=20)
+        elif output == "one_token":
+            usage = Usage(output_tokens=1, reasoning_tokens=0)
+        elif output == "reasoning":
+            usage = Usage(output_tokens=13, reasoning_tokens=5)
+        elif output == "raw_reasoning":
+            usage = Usage(output_tokens=11, reasoning_tokens=7)
+        elif output in {"raw_first_batch", "summary_first_batch"}:
+            usage = Usage(output_tokens=5, reasoning_tokens=1)
+        elif output == "summary_stream":
+            usage = Usage(output_tokens=24, reasoning_tokens=20)
+        else:
+            usage = Usage(
+                output_tokens=100,
+                reasoning_tokens=None if output == "partial_usage" else 20,
+            )
+        yield ResponseCompleted(answer=answer, items=items, usage=usage)
         clock.now = 90.0
 
     async def async_events():
@@ -4279,13 +4409,25 @@ def test_model_request_timing_uses_first_output_and_terminal_receipt(
 
     backend.get_response.return_value = events()
     backend.get_response_async.return_value = async_events()
-
     response = asyncio.run(runner.query_async()) if asynchronous else runner.query()
 
     assert clock.now == 90.0
+    rendered_outputs = {
+        "text": 1,
+        "empty": 0,
+        "tool": 0,
+        "tool_buffered": 0,
+        "tool_stream": 0,
+        "tool_usage": 0,
+    }.get(output, 2)
     assert response.metrics == ResponseMetrics(
-        duration_seconds=4.0,
+        duration_seconds=4.0 + rendered_outputs * 3.0,
         time_to_first_chunk_seconds=first_output_seconds,
+        stream_timing=(
+            TokenTiming(tokens=stream_tokens, seconds=stream_seconds)
+            if stream_seconds is not None
+            else None
+        ),
     )
 
 
@@ -5018,14 +5160,15 @@ def test_withdrawal_after_steering_checkpoint_keeps_its_stop_reason(async_mode):
 
 def test_runner_run_async_resolves_recovery_before_querying():
     """A supplied recovery boundary settles its pending tool plan before the next query."""
-    runner, _sessions, _interaction = agent_runner()
+    runner, sessions, _interaction = agent_runner()
     recovery = SessionRecoveryState(action="query_model")
+    sessions.recovery_state = recovery
     response = Response(answer="done", reasoning="")
     runner._recover_tools_async = AsyncMock()
     runner.query_async = AsyncMock(return_value=response)
     runner.handle_tool_calls_async = AsyncMock(return_value=())
 
-    result = asyncio.run(runner._run_from_boundary_async(recovery=recovery))
+    result = asyncio.run(runner.recover_session_async(confirmed=True)).result
 
     assert result.final_response is response
     runner._recover_tools_async.assert_awaited_once_with(recovery, ANY)
@@ -5468,16 +5611,18 @@ def test_recover_async_finalizes_or_reenters_query_boundary():
     """Async recovery either finalizes a completed run or reenters model orchestration."""
     runner, sessions, _interaction = agent_runner()
     completed = SessionRecoveryState(action="finalize_run")
+    sessions.recovery_state = completed
 
-    finalized = asyncio.run(runner._recover_async(completed))
+    finalized = asyncio.run(runner.recover_session_async(confirmed=True)).result
 
     assert finalized.stop_reason == "completed"
     sessions.record_run.assert_called_once()
 
     recovery = SessionRecoveryState(action="query_model")
-    result = object()
+    sessions.recovery_state = recovery
+    result = AgentRunResult(final_response=None, turns=0, stop_reason="completed")
     runner._run_from_boundary_async = AsyncMock(return_value=result)
-    assert asyncio.run(runner._recover_async(recovery)) is result
+    assert asyncio.run(runner.recover_session_async(confirmed=True)).result is result
     runner._run_from_boundary_async.assert_awaited_once_with(recovery=recovery)
 
 

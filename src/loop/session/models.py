@@ -14,6 +14,7 @@ from ..models import (
     ModelCallMetrics,
     Response,
     RunMetrics,
+    RunTiming,
     ToolCall,
 )
 from ..permissions import AuthorizationResult
@@ -448,6 +449,20 @@ class RunCompletedEvent(SessionEventModel):
     _normalize_started_at = field_validator("started_at")(as_utc)
 
 
+class RunSegmentCompletedEvent(SessionEventModel):
+    """Keep measured time when execution stops before the durable run settles.
+
+    Args:
+        type (Literal["run_segment_completed"]): Event discriminator.
+        run_id (str): Durable run whose execution can still be resumed.
+        timing (RunTiming): Exclusive stage durations for this execution segment.
+    """
+
+    type: Literal["run_segment_completed"] = "run_segment_completed"
+    run_id: str = Field(min_length=1)
+    timing: RunTiming
+
+
 class RunFailedEvent(SessionEventModel):
     """Record that an active run stopped at a recoverable failure boundary.
 
@@ -527,6 +542,7 @@ SessionEvent = Annotated[
     | RunStartedEvent
     | ModelRequestCompletedEvent
     | RunCompletedEvent
+    | RunSegmentCompletedEvent
     | RunFailedEvent
     | RunRetryStartedEvent
     | ToolExecutionStartedEvent

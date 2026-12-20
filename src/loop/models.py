@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
+from math import isfinite
 from typing import Annotated, Any, Literal
 
 from jsonschema import FormatChecker, SchemaError
@@ -34,6 +35,7 @@ type ContextReferenceKind = Literal["file", "directory"]
 type MessageRole = Literal["user", "assistant"]
 
 _JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", re.IGNORECASE | re.DOTALL)
+_MIN_PREFILL_DELTA_SECONDS = 0.001
 
 
 class SandboxOutputPath(BaseModel):
@@ -387,6 +389,63 @@ class Usage(BaseModel):
     cached_tokens: int | None = Field(default=None, exclude_if=lambda value: value is None)
     reasoning_tokens: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
+    def available_counts(self) -> dict[str, int]:
+        """Complete a reported count from its matching input, output, or total.
+
+        Returns:
+            dict[str, int]: Nonnegative reported counts and any count that follows from them.
+        """
+        counts = {name: value for name, value in self.model_dump().items() if value >= 0}
+        input_tokens = counts.get("input_tokens")
+        output_tokens = counts.get("output_tokens")
+        total = counts.get("total_tokens")
+        if total is None and input_tokens is not None and output_tokens is not None:
+            counts["total_tokens"] = input_tokens + output_tokens
+        elif (
+            input_tokens is None
+            and total is not None
+            and output_tokens is not None
+            and output_tokens <= total
+        ):
+            counts["input_tokens"] = total - output_tokens
+        elif (
+            output_tokens is None
+            and total is not None
+            and input_tokens is not None
+            and input_tokens <= total
+        ):
+            counts["output_tokens"] = total - input_tokens
+        return counts
+
+    @classmethod
+    def sum_reported(cls, samples: Iterable[Usage], *, require_all: bool) -> Usage:
+        """Sum usage fields across recorded operations.
+
+        Args:
+            samples (Iterable[Usage]): Usage receipts for distinct operations.
+            require_all (bool): Omit fields missing from any receipt when true. Otherwise sum
+                available values and omit fields that were never reported.
+
+        Returns:
+            Usage: Sums of the reported fields.
+        """
+        totals: dict[str, int] = {}
+        missing: set[str] = set()
+        for sample in samples:
+            for name in cls.model_fields:
+                count = getattr(sample, name)
+                if count is None or count < 0:
+                    missing.add(name)
+                else:
+                    totals[name] = totals.get(name, 0) + count
+        return cls(
+            **{
+                name: total
+                for name, total in totals.items()
+                if not require_all or name not in missing
+            },
+        )
+
     @property
     def context_tokens(self) -> int | None:
         """Derive context occupancy from the provider's complete usage figures.
@@ -401,6 +460,18 @@ class Usage(BaseModel):
             return None
         return input_tokens + output_tokens or None
 
+    @property
+    def uncached_input_tokens(self) -> int | None:
+        """Return the input tokens that were not reused from cache.
+
+        Returns:
+            int | None: Uncached count when the available input and cache counts are consistent.
+        """
+        total, cached = self.available_counts().get("input_tokens"), self.cached_tokens
+        if total is not None and cached is not None and 0 <= cached <= total:
+            return total - cached
+        return None
+
 
 class ResponseMetrics(BaseModel):
     """Describe client-observed timing for one completed response.
@@ -408,10 +479,78 @@ class ResponseMetrics(BaseModel):
     Args:
         duration_seconds (float): Time from dispatch to receipt of the terminal response event.
         time_to_first_chunk_seconds (float | None): Time to the first streamed output, when known.
+        stream_timing (TokenTiming | None): Estimated streamed tokens and observed interval after
+            the first content chunk.
     """
 
     duration_seconds: float = Field(default=0, ge=0, allow_inf_nan=False)
     time_to_first_chunk_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    stream_timing: TokenTiming | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class TokenTiming(BaseModel):
+    """Pair a token count or reported rate with its measurement interval.
+
+    Args:
+        tokens (int | None): The matching measured or estimated token count.
+        seconds (float): Positive duration of that processing.
+        reported_rate (float | None): Tokens per second reported directly by the provider.
+    """
+
+    tokens: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    seconds: float = Field(gt=0, allow_inf_nan=False)
+    reported_rate: float | None = Field(
+        default=None,
+        ge=0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value is None,
+    )
+
+    @property
+    def rate(self) -> float | None:
+        """Return throughput over the recorded interval.
+
+        Returns:
+            float | None: Measured tokens per second, when available.
+        """
+        if self.reported_rate is not None:
+            return self.reported_rate
+        if self.tokens is None:
+            return None
+        try:
+            rate = self.tokens / self.seconds
+        except OverflowError:
+            return None
+        return rate if isfinite(rate) else None
+
+
+class PrefillBaseline(BaseModel, frozen=True):
+    """Record the observed reference for an overhead-adjusted prefill estimate.
+
+    Args:
+        tokens (int): Uncached input tokens in the selected reference request.
+        seconds (float): Its observed first-token latency.
+        spread_seconds (float): First-token latency range among the reference requests.
+    """
+
+    tokens: int = Field(ge=0)
+    seconds: float = Field(gt=0, allow_inf_nan=False)
+    spread_seconds: float = Field(ge=0, allow_inf_nan=False)
+
+
+class GenerationTiming(BaseModel):
+    """Preserve provider phase timings from saved request metrics.
+
+    Args:
+        prefill (TokenTiming | None): Prompt tokens actually processed and their timing.
+        decode (TokenTiming | None): Generated tokens and their timing.
+        prefill_excludes_cache (bool): Whether the prefill sample isolates computation from
+            cache reuse. Defaults to false for records without this guarantee.
+    """
+
+    prefill: TokenTiming | None = None
+    decode: TokenTiming | None = None
+    prefill_excludes_cache: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 @dataclass(frozen=True)
@@ -437,7 +576,7 @@ class RequestedGenerationSettings(BaseModel, frozen=True):
     temperature: float | None = Field(default=None, ge=0, le=2)
 
 
-class ModelCallMetrics(BaseModel):
+class ModelCallMetrics(ResponseMetrics):
     """Describe one completed model operation.
 
     Args:
@@ -445,17 +584,31 @@ class ModelCallMetrics(BaseModel):
         duration_seconds (float): Client-observed operation duration in seconds.
         time_to_first_chunk_seconds (float | None): Time from dispatch to the first streamed
             output observed by Loop, when known.
+        stream_timing (TokenTiming | None): Estimated streamed tokens and observed interval after
+            the first content chunk.
         usage (Usage): Provider-reported token usage.
+        estimated_output_tokens (int | None): Local estimate of the captured output when the
+            provider did not supply an output count.
+        generation_timing (GenerationTiming | None): Historical provider-measured timing.
         requested_settings (RequestedGenerationSettings | None): Loop's request settings when
             recorded. An absent record represents unknown settings.
         submitted_reasoning (ReasoningConfiguration | None): Reasoning setting submitted for
             the completed request, when recorded.
+        prefill_baseline (PrefillBaseline | None): Matched first-token reference, when observed.
     """
 
     model: str | None = None
     duration_seconds: float = Field(ge=0, allow_inf_nan=False)
-    time_to_first_chunk_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     usage: Usage = Field(default_factory=Usage)
+    estimated_output_tokens: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+    )
+    generation_timing: GenerationTiming | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     requested_settings: RequestedGenerationSettings | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -464,6 +617,55 @@ class ModelCallMetrics(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
+    prefill_baseline: PrefillBaseline | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+
+    @property
+    def measured_prefill(self) -> TokenTiming | None:
+        """Return a provider prefill sample with a cache-independent measurement.
+
+        Returns:
+            TokenTiming | None: Measured prefill, including legacy samples from known cold calls.
+        """
+        timing = self.generation_timing
+        if timing is not None and (timing.prefill_excludes_cache or self.usage.cached_tokens == 0):
+            return timing.prefill
+        return None
+
+    @property
+    def prefill_timing(self) -> TokenTiming | None:
+        """Pair uncached input tokens with the observable first-token interval.
+
+        Returns:
+            TokenTiming | None: Additional input and latency above the reference, or the full
+                uncached count and TTFT when no reference was observed. Below-resolution
+                differences supply no sample.
+        """
+        tokens = self.usage.uncached_input_tokens
+        seconds = self.time_to_first_chunk_seconds
+        if not tokens or not seconds or seconds > self.duration_seconds:
+            return None
+        if (baseline := self.prefill_baseline) is not None:
+            tokens -= baseline.tokens
+            seconds -= baseline.seconds
+            if tokens <= 0 or seconds <= max(_MIN_PREFILL_DELTA_SECONDS, baseline.spread_seconds):
+                return None
+        return TokenTiming(tokens=tokens, seconds=seconds)
+
+    @property
+    def reported_output_tokens(self) -> int | None:
+        """Return the available provider count for this model call.
+
+        Returns:
+            int | None: Output count from reported usage, or the provider's measured decode count.
+        """
+        if (tokens := self.usage.available_counts().get("output_tokens")) is not None:
+            return tokens
+        if self.generation_timing is not None and self.generation_timing.decode is not None:
+            return self.generation_timing.decode.tokens
+        return None
 
 
 class ToolExecutionMetrics(BaseModel):
@@ -481,17 +683,75 @@ class ToolExecutionMetrics(BaseModel):
     succeeded: bool
 
 
+class RunTiming(BaseModel):
+    """Partition elapsed time within one uninterrupted ownership of an agent run.
+
+    Args:
+        model (float): Generation request time, including failed requests.
+        tools (float): Tool dispatch time, excluding user waits.
+        compaction (float): Time spent attempting context compaction.
+        sizing (float): Time estimating context usage and output headroom.
+        retry_wait (float): Explicit retry delays controlled by Loop.
+        user_wait (float): Time blocked on input or a paused run.
+        overhead (float): Other elapsed time, including preparation and persistence.
+    """
+
+    model: float = Field(ge=0, allow_inf_nan=False)
+    tools: float = Field(ge=0, allow_inf_nan=False)
+    compaction: float = Field(ge=0, allow_inf_nan=False)
+    sizing: float = Field(ge=0, allow_inf_nan=False)
+    retry_wait: float = Field(ge=0, allow_inf_nan=False)
+    user_wait: float = Field(ge=0, allow_inf_nan=False)
+    overhead: float = Field(ge=0, allow_inf_nan=False)
+
+    @property
+    def active_seconds(self) -> float:
+        """Return elapsed time excluding user waits.
+
+        Returns:
+            float: Total active seconds across the recorded stages.
+        """
+        return (
+            self.model
+            + self.tools
+            + self.compaction
+            + self.sizing
+            + self.retry_wait
+            + self.overhead
+        )
+
+    @classmethod
+    def total(cls, samples: Iterable[RunTiming]) -> RunTiming:
+        """Combine separately measured execution intervals.
+
+        Args:
+            samples (Iterable[RunTiming]): Disjoint stage timing records.
+
+        Returns:
+            RunTiming: Elapsed durations summed by stage.
+        """
+        totals = dict.fromkeys(cls.model_fields, 0.0)
+        for sample in samples:
+            for name in totals:
+                totals[name] += getattr(sample, name)
+        return cls(**totals)
+
+
 class RunMetrics(BaseModel):
     """Describe durable statistics for one completed agent run.
 
     Args:
-        active_duration_seconds (float): Sum of measured model and tool durations.
+        active_duration_seconds (float): Elapsed execution time excluding user waits.
+            Older records contain the sum of measured model and tool durations.
         elapsed_duration_seconds (float | None): Historical end-to-end wall duration when a
             legacy record supplied it; this may include human wait time.
         model_duration_seconds (float): Sum of completed model-operation durations.
         tool_duration_seconds (float): Sum of tool-function execution durations.
         model_calls (tuple[ModelCallMetrics, ...]): Completed model operations.
         tools (tuple[ToolExecutionMetrics, ...]): Dispatched tool operations.
+        timing (RunTiming | None): Stage breakdown for the measured execution segments.
+        turn_count (int | None): Completed generation turns in the durable run, when recorded.
+        compaction_count (int | None): Committed compactions in the durable run, when recorded.
         message_count (int): Total user and assistant messages after the run.
         item_count (int): Total canonical conversation items after the run.
         usage (Usage): Aggregate provider counts for fields reported by every completed call.
@@ -506,6 +766,9 @@ class RunMetrics(BaseModel):
     tool_duration_seconds: float = Field(ge=0, allow_inf_nan=False)
     model_calls: tuple[ModelCallMetrics, ...] = ()
     tools: tuple[ToolExecutionMetrics, ...] = ()
+    timing: RunTiming | None = Field(default=None, exclude_if=lambda value: value is None)
+    turn_count: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    compaction_count: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     message_count: int = Field(ge=0)
     item_count: int = Field(ge=0)
     usage: Usage = Field(default_factory=Usage)
@@ -864,6 +1127,18 @@ class AnswerCompleted(BaseModel):
     text: str
 
 
+class ToolCallArgumentsDelta(BaseModel):
+    """Carry a streamed function argument fragment without authorizing a tool call.
+
+    Args:
+        item_id (str): Stable identifier of the output item within this response.
+        text (str): Incremental argument text.
+    """
+
+    item_id: str
+    text: str = Field(repr=False)
+
+
 class ToolCallCompleted(BaseModel):
     """Report a completed function-tool request.
 
@@ -907,6 +1182,7 @@ type ResponseEvent = (
     | AnswerDelta
     | ReasoningCompleted
     | AnswerCompleted
+    | ToolCallArgumentsDelta
     | ToolCallCompleted
     | ResponseCompleted
 )

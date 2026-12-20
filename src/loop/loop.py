@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import get_ident
+from time import perf_counter
 from typing import Self
 
 from . import constants
@@ -924,6 +925,7 @@ class Loop:
                             self._model_selection.restore_session()
                             self._recover_session()
                     continue
+                admitted_at = perf_counter()
                 if self._skill_marker is not None:
                     try:
                         if not self._instructions_manager.set_skill_catalog_priorities(
@@ -986,9 +988,9 @@ class Loop:
                         )
                         telemetry_activity("message.accepted", component="session_manager")
                         if recovering:
-                            self._recover_session(explicit=True)
+                            self._recover_session(explicit=True, admitted_at=admitted_at)
                         else:
-                            result = self._agent_runner.run()
+                            result = self._agent_runner.run(admitted_at=admitted_at)
                             self._complete_agent_run(result)
                 finally:
                     if self._skill_marker is not None:
@@ -1065,6 +1067,7 @@ class Loop:
                             await self._model_selection.restore_session_async()
                             await self._recover_session_async()
                     continue
+                admitted_at = perf_counter()
                 if self._skill_marker is not None:
                     try:
                         if not await self._instructions_manager.set_skill_catalog_priorities_async(
@@ -1128,9 +1131,12 @@ class Loop:
                         telemetry_activity("message.accepted", component="session_manager")
                         self._session_name_attempted_this_run = False
                         if recovering:
-                            await self._recover_session_async(explicit=True)
+                            await self._recover_session_async(
+                                explicit=True,
+                                admitted_at=admitted_at,
+                            )
                         else:
-                            result = await self._agent_runner.run_async()
+                            result = await self._agent_runner.run_async(admitted_at=admitted_at)
                             await self._complete_agent_run_async(result)
                 finally:
                     if self._skill_marker is not None:
@@ -1284,24 +1290,32 @@ class Loop:
             self._run_control.checkpoint()
         self._schedule_session_name_generation()
 
-    def _recover_session(self, *, explicit: bool = False) -> bool:
+    def _recover_session(
+        self,
+        *,
+        explicit: bool = False,
+        admitted_at: float | None = None,
+    ) -> bool:
         """Recover a previously interrupted run, if any."""
-        recovery = (
-            self._agent_runner.recover_session(confirmed=True)
-            if explicit
-            else self._agent_runner.recover_session()
+        recovery = self._agent_runner.recover_session(
+            confirmed=explicit,
+            admitted_at=admitted_at,
         )
         if recovery.result is not None:
             self._complete_agent_run(recovery.result)
         return recovery.pending or self._session_manager.recovery_pending
 
-    async def _recover_session_async(self, *, explicit: bool = False) -> bool:
+    async def _recover_session_async(
+        self,
+        *,
+        explicit: bool = False,
+        admitted_at: float | None = None,
+    ) -> bool:
         """Recover an interrupted run through its existing async recovery procedure."""
         self._session_name_attempted_this_run = False
-        recovery = (
-            await self._agent_runner.recover_session_async(confirmed=True)
-            if explicit
-            else await self._agent_runner.recover_session_async()
+        recovery = await self._agent_runner.recover_session_async(
+            confirmed=explicit,
+            admitted_at=admitted_at,
         )
         if recovery.result is not None:
             await self._complete_agent_run_async(recovery.result)

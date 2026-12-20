@@ -1,12 +1,14 @@
 """Verify optional interaction scopes for existing synchronous adapters."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from loop import Interaction
-from loop.interaction import prompt_with_context
+from loop.interaction import ConsoleInteraction, prompt_with_context, prompt_with_context_async
+from loop.telemetry import RunStage, current_run_timing, measure_run, measure_stage
 
 
 def test_default_conversation_context_uses_the_supplied_surface():
@@ -59,6 +61,38 @@ def test_direct_scoped_prompt_only_returns_a_current_answer(stage):
 
     assert answer == ("allow" if stage == "current" else False)
     assert interaction.prompt.call_count == (stage != "before")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_direct_scoped_prompt_excludes_user_wait_from_active_time(monkeypatch, asynchronous):
+    """Direct input adapters attribute the approval wait separately from tool work."""
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr("loop.telemetry.timing.perf_counter", lambda: clock.now)
+    interaction = Mock(spec=ConsoleInteraction)
+    options = {"intro": "Review scope", "choices": {"allow": "Allow"}, "index": {"allow": "Y"}}
+
+    def wait_for_approval(*args, **kwargs):
+        """Return the allowed choice after an observed user wait."""
+        clock.now += 20.0
+        return "allow"
+
+    interaction.prompt.side_effect = wait_for_approval
+    interaction.prompt_async.side_effect = wait_for_approval
+    with measure_run():
+        with measure_stage(RunStage.TOOLS):
+            clock.now += 1.0
+            if asynchronous:
+                answer = asyncio.run(
+                    prompt_with_context_async(interaction, "Allow?", operation="test", **options),
+                )
+            else:
+                answer = prompt_with_context(interaction, "Allow?", **options)
+            clock.now += 2.0
+        timing = current_run_timing()
+
+    assert answer == "allow"
+    assert timing.user_wait == 20.0
+    assert timing.tools == timing.active_seconds == 3.0
 
 
 @pytest.mark.parametrize("choice", [None, "exit", "unknown", []])

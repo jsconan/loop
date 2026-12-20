@@ -33,6 +33,7 @@ from ..models import (
     Response,
     ResponseEvent,
     RunMetrics,
+    RunTiming,
     ToolCall,
     ToolResult,
 )
@@ -87,6 +88,7 @@ from .models import (
     RunCompletedEvent,
     RunFailedEvent,
     RunRetryStartedEvent,
+    RunSegmentCompletedEvent,
     RunStartedEvent,
     SessionEventModel,
     SessionExecutionConflictError,
@@ -101,6 +103,7 @@ from .models import (
 from .naming import BackendSessionNameGenerator, initial_session_name
 from .session import Session
 from .store import MemorySessionStore, SessionStore, WorkingDirectoryBinding
+from .usage import PrefillCalibration
 from .window import ModelDispatch, ModelWindow
 
 type ExecutionKey = tuple[tuple[str, str | int], str]
@@ -162,6 +165,7 @@ class SessionManager:
     _commit_lock: Lock
     _async_commit_lock: asyncio.Lock
     _context_window_target: tuple[str, str] | None
+    _prefill_calibration: PrefillCalibration
 
     def __init__(
         self,
@@ -185,6 +189,7 @@ class SessionManager:
         self._persistence_lock = Lock()
         self._commit_lock = Lock()
         self._async_commit_lock = asyncio.Lock()
+        self._prefill_calibration = PrefillCalibration()
         if workspace_id == "":
             raise ValueError("Workspace identifier must not be empty.")
         self._workspace_id = workspace_id
@@ -805,6 +810,7 @@ class SessionManager:
                     ModelRequestCompletedEvent,
                     RunFailedEvent,
                     RunRetryStartedEvent,
+                    RunSegmentCompletedEvent,
                     RunStartedEvent,
                 ),
             ):
@@ -2730,6 +2736,40 @@ class SessionManager:
         await self._persist_event_async(event)
         return event
 
+    def record_run_segment(self, timing: RunTiming) -> None:
+        """Persist measured time before leaving a resumable execution.
+
+        Args:
+            timing (RunTiming): Timings for this execution segment.
+        """
+        self._commit(lambda session: self._add_run_segment(session, timing))
+
+    async def record_run_segment_async(self, timing: RunTiming) -> None:
+        """Persist measured time through the asynchronous session writer.
+
+        Args:
+            timing (RunTiming): Timings for this execution segment.
+
+        Raises:
+            asyncio.CancelledError: If cancellation arrives while persistence settles.
+        """
+        await self._commit_async(lambda session: self._add_run_segment(session, timing))
+
+    @staticmethod
+    def _add_run_segment(session: Session, timing: RunTiming) -> bool:
+        """Append measurements only while the durable run remains open."""
+        if (run_id := session.active_run_id) is None:
+            return False
+        session.events.append(
+            RunSegmentCompletedEvent(
+                id=str(new_uuid()),
+                created_at=utc_now(),
+                run_id=run_id,
+                timing=timing,
+            ),
+        )
+        return True
+
     def _persist_event(self, event: SessionEventModel) -> None:
         """Append and persist one standalone timeline event."""
         self._commit(lambda session: session.events.append(event))
@@ -2746,6 +2786,7 @@ class SessionManager:
             try:
                 if mutation(current) is False:
                     return
+                observations = self._prefill_calibration.prepare(current, len(previous.events))
                 telemetry_activity("session.persistence.started", component="session_manager")
                 self._save_snapshot(self._session_store, self._persistence_lock, current)
                 telemetry_activity(
@@ -2767,6 +2808,7 @@ class SessionManager:
                 raise
             if self._session is not current:
                 raise RuntimeError("The active session changed while its snapshot was being saved.")
+            self._prefill_calibration.retain(observations)
 
     async def _commit_async(
         self,
@@ -2816,9 +2858,11 @@ class SessionManager:
             await self._acquire_commit_lock_async()
             try:
                 current = self._session
+                first_new_event = len(current.events)
                 candidate = deepcopy(current)
                 if mutation(candidate) is False:
                     return
+                observations = self._prefill_calibration.prepare(candidate, first_new_event)
                 telemetry_activity("session.persistence.started", component="session_manager")
                 try:
                     await persist_async(
@@ -2875,6 +2919,7 @@ class SessionManager:
                             deepcopy(getattr(candidate, session_field.name)),
                         )
                 telemetry_activity("session.persistence.completed", component="session_manager")
+                self._prefill_calibration.retain(observations)
                 committed_session_id = current.id
             finally:
                 self._commit_lock.release()

@@ -10,6 +10,7 @@ from typing import Self
 
 from pydantic import TypeAdapter
 
+from ..backend import estimate_response_tokens
 from ..models import (
     AgentRunStopReason,
     ConversationItem,
@@ -20,6 +21,7 @@ from ..models import (
     ModelPreference,
     Reasoning,
     Response,
+    RunTiming,
     ToolCall,
     ToolExecutionMetrics,
     ToolResult,
@@ -54,6 +56,7 @@ from .models import (
     RunCompletedEvent,
     RunFailedEvent,
     RunRetryStartedEvent,
+    RunSegmentCompletedEvent,
     RunStartedEvent,
     SerializedMessage,
     SerializedSession,
@@ -70,8 +73,8 @@ from .models import (
 from .naming import initial_session_name, normalize_session_name, validate_session_source
 from .window import ModelDispatch, ModelWindow
 
-_SCHEMA_VERSION = 20
-_READABLE_VERSIONS = {19, _SCHEMA_VERSION}
+_SCHEMA_VERSION = 21
+_READABLE_VERSIONS = {19, 20, _SCHEMA_VERSION}
 _MIGRATED_VERSIONS = {*range(1, 15), 16, 17, 18}
 _EVENT_ADAPTER = TypeAdapter(SessionEvent)
 _ITEM_TYPES = {
@@ -164,6 +167,15 @@ class Session:
             bool: Whether conversation items, timeline events, or model checkpoints exist.
         """
         return bool(self.messages or self.events or self.compactions or self.windows)
+
+    @property
+    def context_tokens(self) -> int | None:
+        """Return the retained context occupancy.
+
+        Returns:
+            int | None: Last usable recorded token count, or None before an observation.
+        """
+        return self.tokens if self.tokens or self.usage_boundary is not None else None
 
     def saved_reasoning(self, model: str) -> ModelPreference | None:
         """Recover requested reasoning associated with a model in an older session.
@@ -316,22 +328,22 @@ class Session:
             if message.assignment is not None:
                 self.assignment = message.assignment
             if message.metrics is not None:
+                metrics = ModelCallMetrics(
+                    model=message.model
+                    or (message.assignment.model if message.assignment is not None else None),
+                    usage=message.usage,
+                    requested_settings=message.requested_settings,
+                    submitted_reasoning=message.submitted_reasoning,
+                    **message.metrics.model_dump(),
+                )
+                if metrics.reported_output_tokens is None:
+                    metrics.estimated_output_tokens = estimate_response_tokens(message)
                 self.events.append(
                     ModelRequestCompletedEvent(
                         id=str(new_uuid()),
                         created_at=utc_now(),
                         run_id=self.active_run_id,
-                        metrics=ModelCallMetrics(
-                            model=message.model
-                            or (
-                                message.assignment.model if message.assignment is not None else None
-                            ),
-                            duration_seconds=message.metrics.duration_seconds,
-                            time_to_first_chunk_seconds=message.metrics.time_to_first_chunk_seconds,
-                            usage=message.usage,
-                            requested_settings=message.requested_settings,
-                            submitted_reasoning=message.submitted_reasoning,
-                        ),
+                        metrics=metrics,
                     ),
                 )
         else:
@@ -849,6 +861,18 @@ class Session:
             if isinstance(event, ModelRequestCompletedEvent)
         )
 
+    def active_run_timings(self) -> tuple[RunTiming, ...]:
+        """Return prior execution timings for the active durable run.
+
+        Returns:
+            tuple[RunTiming, ...]: Recorded segments preceding the current execution.
+        """
+        return tuple(
+            event.timing
+            for event in self._active_run_events()
+            if isinstance(event, RunSegmentCompletedEvent)
+        )
+
     def active_run_tool_metrics(self) -> list[ToolExecutionMetrics]:
         """Return settled tool measurements already recorded for the current run.
 
@@ -871,6 +895,14 @@ class Session:
                     ),
                 )
         return tools
+
+    def active_run_compaction_count(self) -> int:
+        """Count committed compactions since the current run's durable start.
+
+        Returns:
+            int: Compactions committed during the active run.
+        """
+        return sum(isinstance(event, CompactionEvent) for event in self._active_run_events())
 
     def _active_run_events(self) -> Iterable[SessionEvent]:
         """Return the suffix after the active run's start, in durable order."""
@@ -1593,6 +1625,9 @@ class Session:
             elif isinstance(event, ModelRequestCompletedEvent):
                 if event.run_id != active_run_id or failed_run_id is not None:
                     raise TypeError("Invalid serialized model request completion.")
+            elif isinstance(event, RunSegmentCompletedEvent):
+                if event.run_id != active_run_id:
+                    raise TypeError("Invalid serialized run segment completion.")
             elif isinstance(event, RunCompletedEvent):
                 if (
                     event.run_id is not None and event.run_id != active_run_id
