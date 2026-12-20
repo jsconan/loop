@@ -1555,13 +1555,11 @@ def test_generation_budget_includes_redaction_in_request_guidance(tmp_path, meas
     occupied = context.occupied_tokens(request, request.input)
 
     assert "api_key=dummy" in request.instructions
-    prepared = request.instructions.replace("api_key=dummy", "api_key=<redacted:secret>")
-    guidance = estimate_context((), instructions=prepared) - estimate_context(
-        (),
-        instructions=request.leading,
-    )
-    expected = usage.total_tokens + continuation + guidance
-    assert expected <= occupied <= expected + 1
+    separate = request.instructions.removeprefix(request.leading)
+    prepared = separate.replace("api_key=dummy", "api_key=<redacted:secret>")
+    guidance = estimate_context((), instructions=prepared)
+    assert guidance > estimate_context((), instructions=separate)
+    assert occupied == usage.total_tokens + continuation + guidance
 
 
 @pytest.mark.parametrize("layout", ["leading", "inline"])

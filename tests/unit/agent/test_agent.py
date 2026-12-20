@@ -9,11 +9,11 @@ def test_agent_instructions_load_render_and_digest_the_bundled_contract():
     """Default instructions are versioned, delimited, and expose stable provenance."""
     instructions = AgentInstructions.default()
 
-    assert instructions.version == "1"
+    assert instructions.version == "2"
     assert instructions.source == "loop.agent/instructions.md"
     assert "an agent that collaborates" in instructions.content
     assert instructions.render().startswith(
-        '<agent_instructions version="1" source="loop.agent/instructions.md">',
+        '<agent_instructions version="2" source="loop.agent/instructions.md">',
     )
     assert instructions.render().endswith("</agent_instructions>")
     assert len(instructions.digest) == 64
