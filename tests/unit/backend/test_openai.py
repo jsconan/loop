@@ -50,6 +50,7 @@ from loop import (
     BackendGenerationLimitError,
     BackendModelNotFoundError,
     BackendNotFoundError,
+    BackendOutputLimitError,
     BackendPermissionDeniedError,
     BackendRateLimitError,
     BackendRepetitionError,
@@ -209,12 +210,16 @@ def chat_media_schema(*parts, reasoning="reasoning_content", store=False):
     }
 
 
-def chat_result(text="Ready.", *, stream=False):
+def chat_result(text="Ready.", *, stream=False, finish_reason="stop", usage=None, refusal=None):
     """Return one valid Chat result with text and a terminal finish reason."""
     choice = {
         "index": 0,
-        "finish_reason": "stop",
-        ("delta" if stream else "message"): {"content": text, "role": "assistant"},
+        "finish_reason": finish_reason,
+        ("delta" if stream else "message"): {
+            "content": text,
+            "role": "assistant",
+            "refusal": refusal,
+        },
     }
     data = {
         "object": "chat.completion.chunk" if stream else "chat.completion",
@@ -224,11 +229,16 @@ def chat_result(text="Ready.", *, stream=False):
         "choices": [choice],
     }
     if stream:
+        chunks = [data]
+        if usage is not None:
+            chunks.append({**data, "choices": [], "usage": usage})
         return httpx.Response(
             200,
-            text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n",
+            text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n",
             headers={"content-type": "text/event-stream"},
         )
+    if usage is not None:
+        data["usage"] = usage
     return httpx.Response(200, json=data)
 
 
@@ -628,6 +638,69 @@ def test_schema_prompt_fallback_keeps_the_working_wire(compatibility_endpoint):
     assert len(requests) == 3
     assert "text" in requests[0] and "response_format" in requests[1]
     assert "input" in requests[2] and "text" not in requests[2]
+
+
+@pytest.mark.parametrize("asynchronous,stream", [(False, False), (True, True)])
+@pytest.mark.parametrize(
+    "ceiling,fixed,generated,refusal,sent,confirmed",
+    [
+        (80, None, 64, None, 64, 81),
+        (80, None, 64, "Request refused.", 64, None),
+        (80, 48, 48, None, 48, None),
+        (80, None, 32, None, 64, None),
+        (80, None, None, None, 64, None),
+        (None, None, 64, None, None, None),
+    ],
+)
+def test_chat_length_confirms_context_bound_only_when_usage_matches_the_submitted_limit(
+    compatibility_endpoint,
+    asynchronous,
+    stream,
+    ceiling,
+    fixed,
+    generated,
+    refusal,
+    sent,
+    confirmed,
+):
+    """Require confirming usage and a non-refused result before permitting output recovery."""
+    requests = []
+
+    def handle(request):
+        """Return a length stop with or without a terminal usage receipt."""
+        if request.method == "GET":
+            return catalog_record("fixture", "compatible")
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(405)
+        assert request.url.path.endswith("/chat/completions")
+        body = json.loads(request.content)
+        if stream and "max_tokens" in body:
+            return httpx.Response(400, json={"error": {"message": "Unsupported max_tokens"}})
+        requests.append(body)
+        usage = (
+            {"prompt_tokens": 16, "completion_tokens": generated, "total_tokens": 16 + generated}
+            if generated is not None
+            else None
+        )
+        return chat_result(stream=stream, finish_reason="length", usage=usage, refusal=refusal)
+
+    backend = compatibility_endpoint(handle, max_output_tokens=fixed)
+    operation = (
+        "get_response",
+        ("Check",),
+        {
+            "hyperparameters": GenerationHyperparameters(output_token_ceiling=ceiling),
+            "stream": stream,
+        },
+    )
+
+    with pytest.raises(BackendOutputLimitError, match="output token limit") as raised:
+        run_wire_operations(backend, asynchronous, operation)
+
+    [request] = requests
+    assert request.get("max_completion_tokens" if stream else "max_tokens") == sent
+    assert raised.value.output_limit == (sent if generated == sent and not refusal else None)
+    assert raised.value.minimum_retry_ceiling == confirmed
 
 
 def test_chat_retries_optional_usage_and_token_limit_spelling(compatibility_endpoint):
@@ -7822,6 +7895,62 @@ def test_sync_stream_rejects_provider_failure_terminals(status, error_type):
     if status == "failed":
         assert raised.value.code == "server_error"
         assert str(raised.value) == "provider exploded"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("reason", "controls", "configured", "limit", "retry_ceiling"),
+    [
+        ("max_output_tokens", 80, None, 64, 81),
+        ("max_output_tokens", 24, 20, 16, 33),
+        ("max_output_tokens", 80, 64, 64, None),
+        ("max_output_tokens", 80, None, 32, None),
+        ("max_output_tokens", None, None, 64, None),
+        ("max_output_tokens", 80, None, None, None),
+        ("content_filter", 80, None, 64, None),
+    ],
+)
+def test_incomplete_response_identifies_a_context_bound_output_limit(
+    asynchronous,
+    reason,
+    controls,
+    configured,
+    limit,
+    retry_ceiling,
+):
+    """Distinguish a measured context bound from a fixed cap or a content filter."""
+    event = sdk_terminal_event("incomplete")
+    event.response.incomplete_details.reason = reason
+    event.response.max_output_tokens = limit
+    sdk = Mock()
+    options = {"hyperparameters": GenerationHyperparameters(output_token_ceiling=controls)}
+    backend = OpenAIBackend(default_model="fixture", max_output_tokens=configured)
+    if asynchronous:
+        sdk.responses.create = AsyncMock(return_value=AsyncEvents([event]))
+    else:
+        sdk.responses.create.return_value = [event]
+    sdk_class = "AsyncOpenAI" if asynchronous else "OpenAI"
+    expected, detail = (
+        (BackendOutputLimitError, "output token limit")
+        if reason == "max_output_tokens"
+        else (BackendResponseError, "filtered the response")
+    )
+
+    with (
+        patch(f"loop.backend.openai.{sdk_class}", return_value=sdk),
+        pytest.raises(
+            expected,
+            match=detail,
+        ) as raised,
+    ):
+        if asynchronous:
+            asyncio.run(collect_events(backend.get_response_async("Check", stream=True, **options)))
+        else:
+            list(backend.get_response("Check", stream=True, **options))
+
+    assert raised.value.details["incomplete_details"]["reason"] == reason
+    if reason == "max_output_tokens":
+        assert raised.value.minimum_retry_ceiling == retry_ceiling
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

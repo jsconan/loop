@@ -133,6 +133,7 @@ from .errors import (
     BackendGenerationLimitError,
     BackendModelNotFoundError,
     BackendNotFoundError,
+    BackendOutputLimitError,
     BackendPermissionDeniedError,
     BackendRateLimitError,
     BackendRepetitionError,
@@ -1765,6 +1766,7 @@ class OpenAIBackend(Backend):
                         model,
                         route,
                         bool(request["tools"]),
+                        output_limit=effective.get("max_output_tokens"),
                     )
                     return _GenerationReply(response, self._submitted_reasoning(request, effective))
                 response = client.responses.create(**prepared)
@@ -1803,7 +1805,13 @@ class OpenAIBackend(Backend):
                 prepared = self._prepared_request(chat=route.chat, **effective)
                 if route.chat:
                     response = await client.chat.completions.create(**prepared)
-                    response = self._chat_reply(response, model, route, bool(request["tools"]))
+                    response = self._chat_reply(
+                        response,
+                        model,
+                        route,
+                        bool(request["tools"]),
+                        output_limit=effective.get("max_output_tokens"),
+                    )
                     return _GenerationReply(response, self._submitted_reasoning(request, effective))
                 response = await client.responses.create(**prepared)
                 raw = self._unexpected_stream(response)
@@ -1937,11 +1945,13 @@ class OpenAIBackend(Backend):
         model: str,
         route: _GenerationRoute,
         tools: bool,
+        *,
+        output_limit: int | None,
     ) -> ChatReply:
         """Remember a native schema accepted through Chat after a Responses rejection."""
         if route.schema_error is not None:
             self._chat_schema.add((model, tools))
-        return ChatReply(value)
+        return ChatReply(value, output_limit)
 
     @staticmethod
     def _unexpected_stream(value: object) -> httpx.Response | None:
@@ -2471,6 +2481,7 @@ class OpenAIBackend(Backend):
         except BackendError as error:
             error.operation = operation
             error.response_started = response_started
+            self._identify_context_output_limit(error, hyperparameters)
             raise
 
     def _get_response(
@@ -2628,7 +2639,24 @@ class OpenAIBackend(Backend):
         except BackendError as error:
             error.operation = operation
             error.response_started = response_started
+            self._identify_context_output_limit(error, hyperparameters)
             raise
+
+    def _identify_context_output_limit(
+        self,
+        error: BackendError,
+        controls: GenerationHyperparameters | None,
+    ) -> None:
+        """Record the smallest context ceiling that can raise a confirmed output cap."""
+        if (
+            isinstance(error, BackendOutputLimitError)
+            and error.output_limit is not None
+            and controls is not None
+            and controls.output_token_ceiling is not None
+            and (self._max_output_tokens is None or error.output_limit < self._max_output_tokens)
+            and error.output_limit == self._output_limit_request(controls)["max_output_tokens"]
+        ):
+            error.minimum_retry_ceiling = error.output_limit + _OUTPUT_FRAMING_TOKENS + 1
 
     async def _get_response_async(
         self,
@@ -4380,7 +4408,12 @@ class OpenAIBackend(Backend):
         def finish() -> Iterable[ResponseEvent]:
             """Publish terminal results after the provider's final event has been checked."""
             if chat is not None:
-                yield from self._chat_events(chat, output_format, watchdog=watchdog)
+                yield from self._chat_events(
+                    chat,
+                    output_format,
+                    output_limit=response.output_limit,
+                    watchdog=watchdog,
+                )
             elif terminal is None:
                 raise self._invalid_terminal_error("stream ended before response.completed")
             else:
@@ -4404,7 +4437,7 @@ class OpenAIBackend(Backend):
             chat = ChatDecoder(stream=False)
             chat.feed(raw)
             self._trace_provider_value("gen_ai.response", raw)
-            yield from self._chat_events(chat, output_format)
+            yield from self._chat_events(chat, output_format, output_limit=response.output_limit)
         else:
             self._trace_provider_value("gen_ai.response", raw)
             self._require_completed_response(raw)
@@ -4415,10 +4448,11 @@ class OpenAIBackend(Backend):
         chat: ChatDecoder,
         output_format: StructuredOutputFormat | None,
         *,
+        output_limit: int | None,
         watchdog: GenerationWatchdog | None = None,
     ) -> Iterator[ResponseEvent]:
         """Publish Chat calls and completed items only after terminal validation."""
-        calls = chat.finish()
+        calls = chat.finish(output_limit=output_limit)
         answer = chat.answer
         reasoning = chat.reasoning
         items = []
@@ -4684,14 +4718,28 @@ class OpenAIBackend(Backend):
                 else incomplete_details
             ),
         }
+        diagnostic = {
+            "provider": "openai",
+            "operation": "create_response",
+            "code": code if isinstance(code, str) else None,
+            "request_id": response_id if isinstance(response_id, str) else None,
+            "details": details,
+        }
+        if status == "incomplete" and terminal_reason == "max_output_tokens":
+            error = BackendOutputLimitError(
+                "The model reached its output token limit before completing the response.",
+                **diagnostic,
+            )
+            limit = getattr(response, "max_output_tokens", None)
+            if type(limit) is int and limit > 0:
+                error.output_limit = limit
+            return error
+        if status == "incomplete" and terminal_reason == "content_filter":
+            message = "The provider filtered the response before completion."
         error_type = BackendStatusError if status == "failed" else BackendResponseError
         return error_type(
             message or f"OpenAI response ended with terminal state {status!r}.",
-            provider="openai",
-            operation="create_response",
-            code=code if isinstance(code, str) else None,
-            request_id=response_id if isinstance(response_id, str) else None,
-            details=details,
+            **diagnostic,
         )
 
     def _complete_output(

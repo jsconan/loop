@@ -17,6 +17,7 @@ from ..backend import (
     Backend,
     BackendError,
     BackendModelNotFoundError,
+    BackendOutputLimitError,
     BackendRepetitionError,
     BackendRequestFormatChangedError,
     GenerationHyperparameters,
@@ -1534,17 +1535,33 @@ class AgentRunner:
             return await self._query_async()
 
     def _query(self, recovery: str | None = None) -> Response:
-        """Re-fit a bounded generation when pre-dispatch discovery changes its format."""
+        """Retry changed request formats and once with increased context headroom."""
         formats = []
+        exhausted = None
         while True:
             try:
-                return self._query_once(recovery, refitting=bool(formats))
+                return self._query_once(recovery, refitting=bool(formats), exhausted=exhausted)
             except BackendRequestFormatChangedError as error:
                 if error.scope in formats:
                     raise
                 formats.append(error.scope)
+            except BackendOutputLimitError as error:
+                if (
+                    exhausted is not None
+                    or not self._announce_output_refit(error)
+                    or not self._compaction.compact(retry=True, slice_oversized=True)
+                ):
+                    raise
+                exhausted = error
+                formats.clear()
 
-    def _query_once(self, recovery: str | None, *, refitting: bool) -> Response:
+    def _query_once(
+        self,
+        recovery: str | None,
+        *,
+        refitting: bool,
+        exhausted: BackendOutputLimitError | None,
+    ) -> Response:
         """Request and collect one response inside the active model-operation span."""
         self._checkpoint(steer=True)
         context = self._request_context
@@ -1602,6 +1619,7 @@ class AgentRunner:
             self._checkpoint(steer=True)
             context.verify(request, persisted=True)
         controls = self._fit_output(request, occupied) if sized else request.hyperparameters
+        self._require_greater_output_ceiling(controls, exhausted)
         context.remember_dispatch(request)
         context.apply_window(request.window)
         timing = _ResponseTiming(self._stream)
@@ -1652,17 +1670,37 @@ class AgentRunner:
         return response
 
     async def _query_async(self, recovery: str | None = None) -> Response:
-        """Re-fit an async generation when pre-dispatch discovery changes its format."""
+        """Retry changed async request formats and once with increased context headroom."""
         formats = []
+        exhausted = None
         while True:
             try:
-                return await self._query_once_async(recovery, refitting=bool(formats))
+                return await self._query_once_async(
+                    recovery,
+                    refitting=bool(formats),
+                    exhausted=exhausted,
+                )
             except BackendRequestFormatChangedError as error:
                 if error.scope in formats:
                     raise
                 formats.append(error.scope)
+            except BackendOutputLimitError as error:
+                if (
+                    exhausted is not None
+                    or not self._announce_output_refit(error)
+                    or not await self._compaction.compact_async(retry=True, slice_oversized=True)
+                ):
+                    raise
+                exhausted = error
+                formats.clear()
 
-    async def _query_once_async(self, recovery: str | None, *, refitting: bool) -> Response:
+    async def _query_once_async(
+        self,
+        recovery: str | None,
+        *,
+        refitting: bool,
+        exhausted: BackendOutputLimitError | None,
+    ) -> Response:
         """Collect one asynchronous response inside the active model-operation span."""
         await self._checkpoint_async(steer=True)
         context = self._request_context
@@ -1721,6 +1759,7 @@ class AgentRunner:
             await self._checkpoint_async(steer=True)
             context.verify(request, persisted=True)
         controls = self._fit_output(request, occupied) if sized else request.hyperparameters
+        self._require_greater_output_ceiling(controls, exhausted)
         context.remember_dispatch(request)
         context.apply_window(request.window)
         timing = _ResponseTiming(self._stream)
@@ -1797,6 +1836,32 @@ class AgentRunner:
                 and not self._compaction.can_compact(request.window)
             )
         )
+
+    def _announce_output_refit(self, error: BackendOutputLimitError) -> bool:
+        """Check that the failed request was context-bound and announce compaction."""
+        if error.minimum_retry_ceiling is None or not self._compaction.can_compact():
+            return False
+        telemetry_activity(
+            "agent.output_limit_recovery",
+            component="agent_runner",
+            minimum_retry_ceiling=error.minimum_retry_ceiling,
+        )
+        self._interaction.warning(
+            "The response reached its context-bound output limit. Trying to free context space.",
+        )
+        return True
+
+    @staticmethod
+    def _require_greater_output_ceiling(
+        controls: GenerationHyperparameters,
+        exhausted: BackendOutputLimitError | None,
+    ) -> None:
+        """Avoid repeating a truncated request with the same or less headroom."""
+        if exhausted is None:
+            return
+        minimum = exhausted.minimum_retry_ceiling
+        if minimum is None or (controls.output_token_ceiling or 0) < minimum:
+            raise exhausted
 
     def _fit_output(self, request: AgentRequest, occupied: int | None) -> GenerationHyperparameters:
         """Recheck live capacity at dispatch and apply the remaining output limit."""

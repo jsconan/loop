@@ -104,6 +104,13 @@ class BackendResponseError(BackendError):
     """Indicate that a backend returned an invalid response."""
 
 
+class BackendOutputLimitError(BackendResponseError):
+    """Report a truncated generation and the context headroom needed to raise its cap."""
+
+    output_limit: int | None = None
+    minimum_retry_ceiling: int | None = None
+
+
 class BackendCompactionRefusedError(BackendResponseError):
     """Indicate that a provider explicitly declined a context summary.
 

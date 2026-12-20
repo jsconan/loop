@@ -21,6 +21,7 @@ from loop import (
     BackendConnectionError,
     BackendError,
     BackendModelNotFoundError,
+    BackendOutputLimitError,
     BackendRepetitionError,
     ConsoleInteraction,
     ContextReference,
@@ -3868,6 +3869,95 @@ def test_generation_admission_respects_the_context_budget(tmp_path, asynchronous
     else:
         assert query().answer == "Done."
         assert dispatch.call_args.kwargs["hyperparameters"].output_token_ceiling == 8192 - occupied
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "fixed",
+        "already_compacted",
+        "unavailable",
+        "same",
+        "same_wire_limit",
+        "success",
+        "truncated",
+    ],
+)
+def test_output_limit_retry_needs_new_context_headroom(tmp_path, asynchronous, outcome):
+    """Retry a context-bound generation once after the output allowance actually increases."""
+    failure = BackendOutputLimitError(
+        "Output limit reached.",
+        provider="test",
+        operation="stream_response",
+    )
+    original = 24 if outcome == "same_wire_limit" else 4096
+    if outcome != "fixed":
+        failure.minimum_retry_ceiling = 33 if outcome == "same_wire_limit" else original + 1
+    allowances = []
+
+    def dispatch(hyperparameters, **kwargs):
+        """Return a partial stream first, then a completed answer only when specified."""
+        allowances.append(hyperparameters.output_token_ceiling)
+        if len(allowances) == 1 or outcome == "truncated":
+            yield AnswerDelta(text="partial")
+            raise failure
+        yield ResponseCompleted(answer="Complete.")
+
+    async def dispatch_async(**kwargs):
+        """Expose the same provider behavior on the async path."""
+        for event in dispatch(**kwargs):
+            yield event
+
+    backend = model_backend(
+        get_context_window=Mock(return_value=8192),
+        get_context_window_async=AsyncMock(return_value=8192),
+        get_response=Mock(side_effect=dispatch),
+        get_response_async=Mock(side_effect=dispatch_async),
+    )
+    if outcome == "same_wire_limit":
+        backend.generation_reserve = Mock(return_value=20)
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    runner = loop.agent_runner
+    runner.session_manager.add_user_message("Finish the report.")
+    runner.session_manager.begin_run()
+    next_ceiling = {"success": 6144, "truncated": 6144, "same_wire_limit": 30}.get(
+        outcome,
+        original,
+    )
+    occupied = [8192 - original, 8192 - next_ceiling]
+    runner.request_context.occupied_tokens = Mock(side_effect=occupied)
+    runner.request_context.occupied_tokens_async = AsyncMock(side_effect=occupied)
+    compact = Mock(return_value=outcome != "unavailable")
+    compact_async = AsyncMock(return_value=outcome != "unavailable")
+    runner.compaction.compact = compact
+    runner.compaction.compact_async = compact_async
+    runner.compaction.can_compact = Mock(return_value=outcome != "already_compacted")
+
+    def query():
+        """Exercise the selected public query path."""
+        return asyncio.run(runner.query_async()) if asynchronous else runner.query()
+
+    if outcome == "success":
+        assert query().answer == "Complete."
+    else:
+        with pytest.raises(BackendOutputLimitError, match="Output limit reached."):
+            query()
+
+    assert allowances == (
+        [original, next_ceiling] if outcome in {"success", "truncated"} else [original]
+    )
+    compaction = compact_async if asynchronous else compact
+    if outcome in {"fixed", "already_compacted"}:
+        compaction.assert_not_called()
+    else:
+        compaction.assert_called_once_with(retry=True, slice_oversized=True)
+    assert not any(isinstance(item, ToolCall) for item in loop.session.messages)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

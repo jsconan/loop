@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel
 
 from ..models import AnswerDelta, ReasoningDelta, ResponseEvent, ToolCall, Usage
-from .errors import BackendResponseError
+from .errors import BackendOutputLimitError, BackendResponseError
 
 
 @dataclass(slots=True)
@@ -15,9 +15,11 @@ class ChatReply:
 
     Args:
         value (object): SDK response or stream for the selected request.
+        output_limit (int | None): Output cap submitted for that request, if any.
     """
 
     value: object
+    output_limit: int | None
 
 
 @dataclass(slots=True)
@@ -135,8 +137,11 @@ class ChatDecoder:
         call.name += _text(function.get("name"))
         call.arguments += _text(function.get("arguments"))
 
-    def finish(self) -> tuple[ToolCall, ...]:
+    def finish(self, *, output_limit: int | None = None) -> tuple[ToolCall, ...]:
         """Check the terminal and return fully assembled typed calls.
+
+        Args:
+            output_limit (int | None): Submitted cap to verify against terminal usage, if any.
 
         Returns:
             tuple[ToolCall, ...]: Terminal function requests in provider order.
@@ -145,7 +150,7 @@ class ChatDecoder:
             BackendResponseError: If the generation is incomplete or invalid.
         """
         if self._finish == "length":
-            raise BackendResponseError(
+            error = BackendOutputLimitError(
                 "Chat Completions reached the output token limit.",
                 provider="openai",
                 operation="create_response",
@@ -155,6 +160,13 @@ class ChatDecoder:
                     "incomplete_details": {"reason": "max_output_tokens"},
                 },
             )
+            if (
+                not self.refused
+                and output_limit is not None
+                and self.usage.output_tokens == output_limit
+            ):
+                error.output_limit = output_limit
+            raise error
         if self._finish == "content_filter":
             self.refused = True
         elif self._finish not in ("stop", "tool_calls"):
