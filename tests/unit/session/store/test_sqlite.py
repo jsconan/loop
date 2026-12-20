@@ -24,6 +24,7 @@ from loop import (
     ToolCall,
     ToolResult,
 )
+from loop.session import InvalidSessionSnapshotError
 from loop.session.store import WorkingDirectoryBinding
 from loop.utils import PathHolder, content_identity
 
@@ -470,6 +471,25 @@ def test_store_lists_most_recent_sessions_first(tmp_path, monkeypatch):
         store.load("unknown")
 
 
+def test_store_isolates_sessions_with_unreadable_timestamps(tmp_path):
+    """Keep healthy sessions discoverable when a saved row has malformed dates."""
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
+    healthy = store.save(Session(messages=[Message(role="user", content="Healthy")]))
+    created = store.save(Session(messages=[Message(role="user", content="Bad creation")]))
+    updated = store.save(Session(messages=[Message(role="user", content="Bad update")]))
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("UPDATE sessions SET created_at = 'unknown' WHERE id = ?", (created,))
+        connection.execute("UPDATE sessions SET updated_at = 'unknown' WHERE id = ?", (updated,))
+
+    listed = {info.id for info in store.list()}
+
+    assert listed == {healthy, created}
+    for session_id in (created, updated):
+        with pytest.raises(InvalidSessionSnapshotError, match="Invalid saved session timestamp"):
+            store.load(session_id, migrate=False)
+    assert store.load(healthy, migrate=False).id == healthy
+
+
 def test_store_skips_legacy_empty_sessions_but_lists_durable_queued_input(tmp_path):
     """Old metadata-only rows stay accessible by ID and queued prompts stay discoverable."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
@@ -489,10 +509,11 @@ def test_store_skips_legacy_empty_sessions_but_lists_durable_queued_input(tmp_pa
 
 
 def test_store_migrates_and_names_existing_sessions(tmp_path):
-    """Opening a legacy database backfills display names without losing snapshots."""
+    """Legacy metadata migration names readable sessions and isolates unreadable snapshots."""
     path = tmp_path / "sessions.db"
     session = Session(messages=[Message(role="user", content="Recover legacy sessions")])
     payload = session.serialize()
+    activity = "2026-01-01T00:00:00+00:00"
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(
             """CREATE TABLE sessions (
@@ -500,26 +521,46 @@ def test_store_migrates_and_names_existing_sessions(tmp_path):
                     message_count INTEGER NOT NULL, session TEXT NOT NULL
                 )""",
         )
-        connection.execute(
+        connection.executemany(
             "INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
-            ("legacy", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00", 1, payload),
+            [
+                (session_id, activity, activity, 1, snapshot)
+                for session_id, snapshot in (
+                    ("legacy", payload),
+                    ("invalid", "{"),
+                    ("unsupported", '{"version":999}'),
+                )
+            ],
         )
 
     store = SQLiteSessionStore(path, workspace_id="workspace")
 
-    assert store.list()[0].name == "Recover legacy sessions"
+    listed = {info.id: info for info in store.list()}
+    assert listed["legacy"].name == "Recover legacy sessions"
+    assert listed["invalid"].name == listed["unsupported"].name == "Untitled session"
+    assert listed["legacy"].updated_at == datetime(2026, 1, 1, tzinfo=UTC)
+    for session_id, diagnostic in (
+        ("invalid", "Invalid serialized session"),
+        ("unsupported", "Unsupported session version 999"),
+    ):
+        with pytest.raises(InvalidSessionSnapshotError, match=diagnostic):
+            store.load(session_id, migrate=False)
     restored = store.load("legacy")
     assert restored.name == "Recover legacy sessions"
     assert restored.revision == 2
-    assert store.list()[0].updated_at == datetime(2026, 1, 1, tzinfo=UTC)
     store.save(restored)
     with closing(sqlite3.connect(path)) as connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)").fetchall()}
         revision = connection.execute(
             "SELECT revision FROM sessions WHERE id = 'legacy'",
         ).fetchone()[0]
+        unreadable = connection.execute(
+            "SELECT name, name_source, session, revision FROM sessions "
+            "WHERE id <> 'legacy' ORDER BY id",
+        ).fetchall()
     assert "revision" in columns
     assert revision == 3
+    assert unreadable == [(None, None, "{", 1), (None, None, '{"version":999}', 1)]
 
 
 def test_store_upgrades_path_owned_snapshots_once_on_load(tmp_path):

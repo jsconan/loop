@@ -1820,11 +1820,13 @@ class SessionManager:
                     )
             self._select_session(session, directory)
 
-    def load_persisted_session(self, session_id: str) -> Session:
+    def load_persisted_session(self, session_id: str, *, migrate: bool = True) -> Session:
         """Read a persisted session without changing the active session.
 
         Args:
             session_id (str): Identifier of the persisted session to load.
+            migrate (bool): Persist required storage updates for legacy snapshots. Defaults to
+                true. Use false when the caller only inspects the snapshot.
 
         Returns:
             Session: Reconstructed persisted session after workspace validation.
@@ -1836,7 +1838,7 @@ class SessionManager:
             SessionWorkspaceMismatchError: If the session belongs to another workspace.
             ValueError: If the persisted format is invalid or unsupported.
         """
-        session = self._session_store.load(session_id)
+        session = self._session_store.load(session_id, migrate=migrate)
         self._validate_session_workspace(session)
         return session
 

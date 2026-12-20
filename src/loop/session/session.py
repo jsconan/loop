@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from mimetypes import guess_type
 from typing import Self
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from ..models import (
     AgentRunStopReason,
@@ -47,6 +47,7 @@ from .models import (
     InputRejectedEvent,
     InteractionRequestedEvent,
     InteractionSettledEvent,
+    InvalidSessionSnapshotError,
     ModelRequestCompletedEvent,
     PendingToolCall,
     ReferenceArtifact,
@@ -64,11 +65,14 @@ from .models import (
     ToolExecutionStartedEvent,
     TurnRecalledEvent,
     UnsupportedConversationItemError,
+    UnsupportedSessionVersionError,
 )
 from .naming import initial_session_name, normalize_session_name, validate_session_source
 from .window import ModelDispatch, ModelWindow
 
 _SCHEMA_VERSION = 20
+_READABLE_VERSIONS = {19, _SCHEMA_VERSION}
+_MIGRATED_VERSIONS = {*range(1, 15), 16, 17, 18}
 _EVENT_ADAPTER = TypeAdapter(SessionEvent)
 _ITEM_TYPES = {
     "message": Message,
@@ -77,6 +81,23 @@ _ITEM_TYPES = {
     "tool_result": ToolResult,
 }
 _TYPE_NAMES = {model: name for name, model in _ITEM_TYPES.items()}
+
+
+def _read_snapshot(value: str) -> tuple[dict, int]:
+    """Parse a snapshot and distinguish a foreign schema from malformed data."""
+    try:
+        payload = json.loads(value)
+    except (TypeError, ValueError) as error:
+        raise InvalidSessionSnapshotError("Invalid serialized session.") from error
+    if not isinstance(payload, dict):
+        raise InvalidSessionSnapshotError("Invalid serialized session.")
+    version = payload.get("version")
+    if type(version) is not int:
+        invalid_type = type(version).__name__ if version is not None else None
+        raise InvalidSessionSnapshotError(f"Unsupported session version {invalid_type}.")
+    if version not in _READABLE_VERSIONS and version not in _MIGRATED_VERSIONS:
+        raise UnsupportedSessionVersionError(f"Unsupported session version {version}.")
+    return payload, version
 
 
 @dataclass
@@ -1399,25 +1420,14 @@ class Session:
             value (str): JSON representation of a session.
 
         Returns:
-            bool: Whether the representation uses a supported legacy schema.
+            bool: Whether the persisted snapshot needs a storage migration before use.
 
         Raises:
-            ValueError: If the serialized session is invalid or uses an unsupported version.
+            UnsupportedSessionVersionError: If the snapshot uses an unsupported schema.
+            InvalidSessionSnapshotError: If the serialized session is invalid.
         """
-        try:
-            payload = json.loads(value)
-        except json.JSONDecodeError as error:
-            raise ValueError("Invalid serialized session.") from error
-        if not isinstance(payload, dict):
-            raise ValueError(  # noqa: TRY004 - malformed snapshots share one public contract.
-                "Invalid serialized session.",
-            )
-        version = payload.get("version")
-        if version == _SCHEMA_VERSION:
-            return False
-        if version in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18}:
-            return True
-        raise ValueError(f"Unsupported session version {version}.")
+        _, version = _read_snapshot(value)
+        return version in _MIGRATED_VERSIONS
 
     @staticmethod
     def _validate_snapshot_metadata(
@@ -1619,48 +1629,24 @@ class Session:
         Raises:
             UnsupportedConversationItemError: If a serialized conversation item type is not
                 supported.
-            ValueError: If the serialized session is invalid or uses an unsupported version.
+            UnsupportedSessionVersionError: If the snapshot uses an unsupported schema.
+            InvalidSessionSnapshotError: If the serialized session is invalid.
         """
-        try:
-            payload = json.loads(value)
-        except json.JSONDecodeError as error:
-            raise ValueError("Invalid serialized session.") from error
-
-        if not isinstance(payload, dict):
-            raise ValueError(  # noqa: TRY004 - all malformed snapshots share one error contract.
-                "Invalid serialized session.",
-            )
-
-        version = payload.get("version")
-        legacy_compactions = version not in {18, 19, _SCHEMA_VERSION}
+        payload, version = _read_snapshot(value)
+        legacy_compactions = version < 18
         legacy_reasoning = version in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
         if version in {4, 5, 6, 7, 8, 9, 10, 11}:
             try:
                 payload = cls._externalize_legacy_references(payload)
             except (KeyError, TypeError, ValueError) as error:
-                raise ValueError("Invalid serialized session.") from error
-        if version == 11:
-            payload["version"] = _SCHEMA_VERSION
-            version = _SCHEMA_VERSION
-        elif version in {12, 13, 14, 16, 17, 18, 19}:
-            payload = dict(payload)
-            payload["version"] = _SCHEMA_VERSION
-            version = _SCHEMA_VERSION
-        elif version in {9, 10}:
-            payload = dict(payload)
-            if version == 9:
-                payload.pop("workspace_root", None)
-                payload["workspace_id"] = None
-            payload["version"] = _SCHEMA_VERSION
-            version = payload["version"]
+                raise InvalidSessionSnapshotError("Invalid serialized session.") from error
+        if version == 9:
+            payload["workspace_id"] = None
         elif version in {1, 2, 3, 4, 5, 6, 7, 8}:
             try:
                 payload = cls._upcast_payload(payload)
-            except (KeyError, TypeError, ValueError) as error:
-                raise ValueError("Invalid serialized session.") from error
-            version = payload["version"]
-        if version != _SCHEMA_VERSION:
-            raise ValueError(f"Unsupported session version {version}.")
+            except (KeyError, TypeError, ValueError, OverflowError) as error:
+                raise InvalidSessionSnapshotError("Invalid serialized session.") from error
 
         try:
             messages = []
@@ -1731,8 +1717,10 @@ class Session:
                 if "model_preference" in payload
                 else None
             )
-        except (KeyError, TypeError, ValidationError) as error:
-            raise ValueError("Invalid serialized session.") from error
+        except InvalidSessionSnapshotError:
+            raise
+        except (KeyError, TypeError, ValueError) as error:
+            raise InvalidSessionSnapshotError("Invalid serialized session.") from error
 
         return cls(
             id=session_id,

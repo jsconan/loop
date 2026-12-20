@@ -218,11 +218,13 @@ class MemorySessionStore:
             session.updated_at = stored_session["updated_at"]
         return session.id
 
-    def load(self, session_id: str) -> Session:
+    def load(self, session_id: str, *, migrate: bool = True) -> Session:
         """Load a session snapshot from memory.
 
         Args:
             session_id (str): Identifier of the session to load.
+            migrate (bool): Persist required storage updates for legacy snapshots. Defaults to
+                true. A false value leaves the persisted snapshot unchanged.
 
         Returns:
             Session: Reconstructed session state.
@@ -238,7 +240,7 @@ class MemorySessionStore:
             if stored_session is None:
                 raise SessionNotFoundError(f"Session '{session_id}' was not found.")
             payload = stored_session["session"]
-            needs_migration = Session.requires_migration(payload)
+            needs_migration = migrate and Session.requires_migration(payload)
             session = Session.deserialize(payload)
             session.id = session_id
             session.name = stored_session["name"]

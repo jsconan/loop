@@ -17,6 +17,7 @@ from ...utils import (
 )
 from ..models import (
     SESSION_NAME_SOURCE_INITIAL,
+    InvalidSessionSnapshotError,
     SessionInfo,
     SessionNotFoundError,
     SessionRevisionConflictError,
@@ -443,11 +444,13 @@ class SQLiteSessionStore:
         if stored is None or stored[1:] != (len(content), content):
             raise ValueError("Reference artifact failed integrity validation.")
 
-    def load(self, session_id: str) -> Session:
+    def load(self, session_id: str, *, migrate: bool = True) -> Session:
         """Load a persisted session snapshot.
 
         Args:
             session_id (str): Identifier of the session to load.
+            migrate (bool): Persist required storage updates for legacy snapshots. Defaults to
+                true. A false value leaves the persisted snapshot unchanged.
 
         Returns:
             Session: Reconstructed session state.
@@ -476,19 +479,22 @@ class SQLiteSessionStore:
                 row = cursor.fetchone()
             if row is None:
                 raise SessionNotFoundError(f"Session '{session_id}' was not found.")
-            needs_migration = Session.requires_migration(row[2])
+            needs_migration = migrate and Session.requires_migration(row[2])
             session = Session.deserialize(row[2])
             session.id = session_id
             session.name = row[0]
             session.name_source = row[1]
             session.revision = row[3]
-            session.created_at = as_utc(datetime.fromisoformat(row[4]))
-            session.updated_at = as_utc(datetime.fromisoformat(row[5]))
+            try:
+                session.created_at = as_utc(datetime.fromisoformat(row[4]))
+                session.updated_at = as_utc(datetime.fromisoformat(row[5]))
+            except (TypeError, ValueError, OverflowError) as error:
+                raise InvalidSessionSnapshotError("Invalid saved session timestamp.") from error
         needs_workspace = session.workspace_id is None
         if needs_workspace:
             session.workspace_id = self._workspace_id
         self._validate_workspace(session)
-        if needs_migration or needs_workspace:
+        if migrate and (needs_migration or needs_workspace):
             self.save(session, preserve_updated_at=True)
         return session
 
@@ -503,7 +509,8 @@ class SQLiteSessionStore:
     def list(self) -> list[SessionInfo]:
         """List persisted session history from most to least recently updated.
 
-        Legacy rows with only session metadata are skipped.
+        Omit legacy rows with only session metadata and rows without a valid activity date.
+        Unreadable snapshots remain discoverable for an explicit loading diagnostic.
 
         Returns:
             list[SessionInfo]: Lightweight persisted-session descriptions.
@@ -526,13 +533,22 @@ class SQLiteSessionStore:
                 rows = cursor.fetchall()
         sessions = []
         for session_id, name, updated_at, message_count, payload in rows:
+            try:
+                activity = datetime.fromisoformat(updated_at)
+            except TypeError, ValueError:
+                continue
             if payload is not None:
                 # Keep invalid snapshots discoverable so loading can report the error.
                 with suppress(ValueError):
                     if not Session.deserialize(payload).has_history:
                         continue
             sessions.append(
-                SessionInfo(session_id, name, datetime.fromisoformat(updated_at), message_count),
+                SessionInfo(
+                    session_id,
+                    name or initial_session_name(),
+                    activity,
+                    message_count,
+                ),
             )
         return sessions
 
@@ -650,7 +666,11 @@ class SQLiteSessionStore:
         ) as cursor:
             rows = cursor.fetchall()
         for session_id, payload in rows:
-            session = Session.deserialize(payload)
+            try:
+                session = Session.deserialize(payload)
+            except InvalidSessionSnapshotError:
+                # An unreadable snapshot cannot supply display metadata for its row.
+                continue
             first_message = next(
                 (
                     message.content

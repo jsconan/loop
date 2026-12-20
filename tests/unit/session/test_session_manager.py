@@ -723,7 +723,7 @@ def test_manager_reads_a_persisted_session_without_activating_it():
 
     assert loaded is persisted
     assert manager.session is active
-    store.load.assert_called_once_with("stored-id")
+    store.load.assert_called_once_with("stored-id", migrate=True)
 
 
 def test_manager_rejects_a_persisted_session_from_another_workspace():

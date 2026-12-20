@@ -112,11 +112,13 @@ class SessionStore(Protocol):
             ValueError: If an artifact is invalid or the session references missing content.
         """
 
-    def load(self, session_id: str) -> Session:
+    def load(self, session_id: str, *, migrate: bool = True) -> Session:
         """Load a persisted session with its stored creation and activity timestamps.
 
         Args:
             session_id (str): Identifier of the session to load.
+            migrate (bool): Persist required storage updates for legacy snapshots. Defaults to
+                true. Read-only callers can validate and inspect the in-memory snapshot.
 
         Returns:
             Session: Reconstructed session state.

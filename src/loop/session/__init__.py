@@ -22,6 +22,7 @@ __all__ = [
     "InstructionSnapshot",
     "InteractionRequestedEvent",
     "InteractionSettledEvent",
+    "InvalidSessionSnapshotError",
     "LocalSessionNameGenerator",
     "MemorySessionStore",
     "ModelDispatch",
@@ -61,6 +62,7 @@ __all__ = [
     "ToolRecoveryStatus",
     "TurnRecalledEvent",
     "UnsupportedConversationItemError",
+    "UnsupportedSessionVersionError",
     "WindowSettings",
     "export_session",
     "initial_session_name",
@@ -88,6 +90,7 @@ from .models import (
     InstructionSnapshot,
     InteractionRequestedEvent,
     InteractionSettledEvent,
+    InvalidSessionSnapshotError,
     ModelRequestCompletedEvent,
     ModelWindowConflictError,
     PendingToolCall,
@@ -117,6 +120,7 @@ from .models import (
     ToolRecoveryStatus,
     TurnRecalledEvent,
     UnsupportedConversationItemError,
+    UnsupportedSessionVersionError,
 )
 from .naming import (
     BackendSessionNameGenerator,

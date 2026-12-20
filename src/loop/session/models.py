@@ -115,8 +115,16 @@ class SessionExecutionConflictError(RuntimeError):
         super().__init__(f"Session '{session_id}' is already executing.")
 
 
-class UnsupportedConversationItemError(ValueError):
+class InvalidSessionSnapshotError(ValueError):
+    """Report a saved session that cannot be decoded and validated."""
+
+
+class UnsupportedConversationItemError(InvalidSessionSnapshotError):
     """Report an unsupported conversation item type in a serialized context."""
+
+
+class UnsupportedSessionVersionError(InvalidSessionSnapshotError):
+    """Report a snapshot schema that this version of Loop cannot read."""
 
 
 @dataclass(frozen=True)

@@ -49,6 +49,7 @@ from loop.session.models import (
     SESSION_NAME_SOURCE_INITIAL,
     SESSION_NAME_SOURCE_USER,
     RunCompletedEvent,
+    UnsupportedSessionVersionError,
 )
 from loop.utils import content_identity
 
@@ -950,8 +951,11 @@ def test_session_reports_whether_serialized_state_requires_migration():
     legacy["version"] = 11
     previous = json.loads(current)
     previous["version"] = 14
-
+    readable = json.loads(current)
     assert Session.requires_migration(current) is False
+    for version in (19, 20):
+        readable["version"] = version
+        assert Session.requires_migration(json.dumps(readable)) is False
     assert Session.requires_migration(json.dumps(legacy)) is True
     assert Session.requires_migration(json.dumps(previous)) is True
 
@@ -968,7 +972,7 @@ def test_session_migrates_v12_snapshots_without_changing_existing_history():
     assert json.loads(restored.serialize())["version"] == 20
 
 
-@pytest.mark.parametrize("version", [14, 18, 19])
+@pytest.mark.parametrize("version", [14, 18, 19, 20])
 def test_session_migrates_recent_snapshots_without_changing_existing_history(version):
     """Recent session versions retain canonical history while adopting the current schema."""
     original = Session(messages=[Message(role="user", content="question")])
@@ -986,6 +990,16 @@ def test_session_rejects_invalid_versions_during_migration_inspection(value):
     """Schema inspection shares deserialization's invalid-version contract."""
     with pytest.raises(ValueError, match="Invalid serialized session|Unsupported session version"):
         Session.requires_migration(value)
+
+
+def test_session_uses_the_same_unsupported_version_error_for_inspection_and_loading():
+    """Scan callers can skip an unsupported format while still detecting malformed data."""
+    for read in (Session.requires_migration, Session.deserialize):
+        with pytest.raises(UnsupportedSessionVersionError, match="Unsupported session version 99"):
+            read('{"version":99}')
+        with pytest.raises(ValueError, match="Unsupported session version list") as error:
+            read('{"version":[]}')
+        assert not isinstance(error.value, UnsupportedSessionVersionError)
 
 
 def test_session_tracks_input_interaction_and_run_lifecycles():
