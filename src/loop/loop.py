@@ -319,6 +319,7 @@ class Loop:
             async_blocking_runner=configured_commands.run_blocking_async,
             hyperparameters=configured_agent.hyperparameters,
             interaction=configured_interaction,
+            defer_initial_metadata=main_app,
         )
         if client_timezone is not None:
             configured_tools.settings = replace(

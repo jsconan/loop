@@ -84,6 +84,30 @@ async def _turn_async(loop, text):
     await runner.session_manager.add_response_async(response)
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_main_app_resolves_model_capacity_before_its_first_request(tmp_path, asynchronous):
+    """Startup stays local while the first model request still uses the discovered capacity."""
+    backend = _backend()
+    backend.get_context_window.return_value = 8192
+    backend.get_context_window_async.return_value = 8192
+    loop = Loop.create_default(backend, working_directory=tmp_path, main_app=True)
+
+    backend.get_context_window.assert_not_called()
+    backend.get_context_window_async.assert_not_awaited()
+
+    if asynchronous:
+        asyncio.run(_turn_async(loop, "First request"))
+    else:
+        _turn(loop, "First request")
+
+    assert loop.model_selection.context_window == 8192
+    if asynchronous:
+        backend.get_response_async.assert_called_once()
+        backend.get_context_window.assert_not_called()
+    else:
+        backend.get_response.assert_called_once()
+
+
 def test_inline_layout_keeps_environment_out_of_input_replay(tmp_path):
     """Keep non-time facts in a separate field and apply disclosure edits on the next turn."""
     backend = _backend(layout="inline")

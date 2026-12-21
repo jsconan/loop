@@ -61,6 +61,65 @@ def test_selection_initializes_from_its_input_or_backend_default():
     assert default_session.model == "default"
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("has_saved_preference", [False, True])
+def test_deferred_startup_restores_provider_metadata_once(asynchronous, has_saved_preference):
+    """Restore local preferences without discovery, then validate them before model work."""
+    remembered_model = "previous"
+    preference = ModelPreference(model=remembered_model, reasoning_effort="high")
+    saved = Session(
+        model=remembered_model, model_preference=preference if has_saved_preference else None
+    )
+    sessions = SessionManager(session=saved)
+    info = ModelInfo(id=remembered_model, reasoning_efforts=())
+    service = backend(
+        get_models=Mock(return_value=[info]),
+        get_models_async=AsyncMock(return_value=[info]),
+        reasoning_efforts=Mock(return_value=()),
+        reasoning_efforts_async=AsyncMock(return_value=()),
+    )
+
+    selection = ModelSelection(service, sessions, defer_initial_metadata=True)
+
+    assert selection.effective == remembered_model
+    assert selection.reasoning_effort == ("high" if has_saved_preference else None)
+    assert selection.context_window is None
+    service.get_context_window.assert_not_called()
+    service.get_models.assert_not_called()
+
+    for _ in range(2):
+        if asynchronous:
+            asyncio.run(selection.resolve_initial_metadata_async())
+        else:
+            selection.resolve_initial_metadata()
+
+    assert selection.context_window == 8192
+    assert selection.reasoning_effort is None
+    assert saved.model_preference == (preference if has_saved_preference else None)
+    if asynchronous:
+        service.get_context_window_async.assert_awaited_once_with(remembered_model)
+        assert service.get_models_async.await_count == int(has_saved_preference)
+        service.get_context_window.assert_not_called()
+    else:
+        service.get_context_window.assert_called_once_with(remembered_model)
+        assert service.get_models.call_count == int(has_saved_preference)
+        service.get_context_window_async.assert_not_awaited()
+
+
+def test_deferred_startup_keeps_an_explicit_reasoning_change():
+    """An explicit effort choice completes initial discovery without restoring stale preferences."""
+    service = backend()
+    sessions = SessionManager()
+    selection = ModelSelection(service, sessions, defer_initial_metadata=True)
+
+    asyncio.run(selection.select_async(None, ReasoningConfiguration("low")))
+    asyncio.run(selection.resolve_initial_metadata_async())
+
+    assert selection.reasoning_effort == "low"
+    assert selection.context_window == 8192
+    service.get_context_window_async.assert_awaited_once_with("default")
+
+
 @pytest.mark.parametrize("outcome", ["advertised", "unsupported", "offline"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_restore_matches_saved_reasoning_without_rewriting_the_preference(outcome, asynchronous):

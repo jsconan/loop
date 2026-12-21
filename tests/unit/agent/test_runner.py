@@ -125,6 +125,7 @@ def agent_runner(
     instructions = instructions_manager or InstructionsManager()
     session_manager = Mock()
     model_selection = Mock(effective="model", selected=None)
+    model_selection.resolve_initial_metadata_async = AsyncMock()
     model_selection.synchronize_session_async = AsyncMock()
     for async_name, sync_name in (
         ("add_response_async", "add_response"),
@@ -333,6 +334,7 @@ def file_runner(
     agent = Agent("Assistant", tools=registry or ToolRegistry(BUILTIN_TOOLS))
     selection = Mock()
     selection.effective = "local-model"
+    selection.resolve_initial_metadata_async = AsyncMock()
     selection.synchronize_session_async = AsyncMock()
     working_directory = PathHolder(tmp_path)
     return AgentRunner(

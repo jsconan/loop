@@ -274,6 +274,7 @@ class AgentContext:
         Returns:
             ModelWindow: Rebuild candidate.
         """
+        self._selection.resolve_initial_metadata()
         target = self._rebuild_target()
         snapshot = self._instructions.prepare(self._agent_for(target.settings))
         return self._new_window(target, snapshot)
@@ -284,6 +285,7 @@ class AgentContext:
         Returns:
             ModelWindow: Rebuild candidate.
         """
+        await self._selection.resolve_initial_metadata_async()
         target = self._rebuild_target()
         snapshot = await self._instructions.prepare_async(self._agent_for(target.settings))
         if self.backend is not target.backend or self._target_model() != target.model:
@@ -344,6 +346,7 @@ class AgentContext:
         Raises:
             ProblemException: The saved route is unavailable or the target changed.
         """
+        self._selection.resolve_initial_metadata()
         target = self._window_target()
         snapshot = self._pending_snapshot(target.current, recovery)
         if snapshot is None:
@@ -366,6 +369,7 @@ class AgentContext:
         Raises:
             ProblemException: The saved route is unavailable or the target changed.
         """
+        await self._selection.resolve_initial_metadata_async()
         target = self._window_target()
         snapshot = self._pending_snapshot(target.current, recovery)
         if snapshot is None:

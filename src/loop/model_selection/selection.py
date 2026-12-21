@@ -48,6 +48,8 @@ class ModelSelection:
         async_blocking_runner (Callable[..., Awaitable[Any]] | None): Optional application-owned
             worker for the synchronous preference writer. Defaults to a shared bounded process
             worker.
+        defer_initial_metadata (bool): Wait for model work before consulting the backend for
+            the initial model's context capacity and reasoning options.
     """
 
     _backend: Backend
@@ -57,6 +59,7 @@ class ModelSelection:
     _async_blocking_runner: Callable[..., Awaitable[Any]] | None
     _catalog: tuple[Backend, float, list[ModelInfo]] | None
     _resolved_assignment: tuple[Backend, ModelAssignment] | None
+    _initial_metadata_pending: bool
     preference: str | None
     preferred_reasoning_effort: ReasoningEffort | None
     _hyperparameters: GenerationHyperparameters
@@ -72,6 +75,7 @@ class ModelSelection:
         *,
         hyperparameters: GenerationHyperparameters | None = None,
         interaction: Interaction | None = None,
+        defer_initial_metadata: bool = False,
     ) -> None:
         self._backend = backend
         self._session_manager = session_manager
@@ -84,7 +88,15 @@ class ModelSelection:
         self._async_blocking_runner = async_blocking_runner
         self._catalog = None
         self._resolved_assignment = None
-        self.restore_session()
+        self._initial_metadata_pending = defer_initial_metadata
+        if defer_initial_metadata:
+            self._selected, saved = self._session_selection()
+            same_model = saved is not None and saved.model == (
+                self._selected or backend.default_model
+            )
+            self._hyperparameters.reasoning_effort = saved.reasoning_effort if same_model else None
+        else:
+            self.restore_session()
 
     @property
     def selected(self) -> str | None:
@@ -394,7 +406,7 @@ class ModelSelection:
             raise ModelSelectionError("No model was selected and the backend has no default model.")
         assignment = (
             None
-            if reasoning is not None and target == current
+            if reasoning is not None and target == current and not self._initial_metadata_pending
             else await self.resolve_assignment_async(backend, target)
         )
         requested = self.reasoning_effort if reasoning is None else reasoning.effort
@@ -428,6 +440,7 @@ class ModelSelection:
         self._require_selection_backend(backend)
         self._selected = selected
         self._hyperparameters.reasoning_effort = preference.reasoning_effort
+        self._initial_metadata_pending = False
         if remembered:
             self.preference = preference.model
             self.preferred_reasoning_effort = preference.reasoning_effort
@@ -593,12 +606,22 @@ class ModelSelection:
             self._hyperparameters.reasoning_effort = None
         self.restore(selected, saved)
 
+    def resolve_initial_metadata(self) -> None:
+        """Resolve deferred startup metadata before preparing a synchronous model operation."""
+        if self._initial_metadata_pending:
+            self.restore_session()
+
     async def restore_session_async(self) -> None:
         """Restore active session preferences using native async backend metadata."""
         selected, saved = self._session_selection()
         if saved is None:
             self._hyperparameters.reasoning_effort = None
         await self.restore_async(selected, saved)
+
+    async def resolve_initial_metadata_async(self) -> None:
+        """Resolve deferred startup metadata before preparing an asynchronous model operation."""
+        if self._initial_metadata_pending:
+            await self.restore_session_async()
 
     def restore(self, model: str | None, reasoning: ModelPreference | None = None) -> None:
         """Restore a session model and synchronize its available metadata.
@@ -612,6 +635,7 @@ class ModelSelection:
         if target is None:
             self._hyperparameters.reasoning_effort = None
             self._session_manager.refresh_model_context(self._backend.route, None)
+            self._initial_metadata_pending = False
             return
         self.synchronize_session()
         if reasoning is not None:
@@ -621,6 +645,7 @@ class ModelSelection:
                 same_model=target == reasoning.model,
             )
             self._apply_restored_effort(target, reasoning, effort)
+        self._initial_metadata_pending = False
 
     async def restore_async(
         self,
@@ -643,6 +668,7 @@ class ModelSelection:
         if target is None:
             self._hyperparameters.reasoning_effort = None
             self._session_manager.refresh_model_context(backend.route, None)
+            self._initial_metadata_pending = False
             return
         await self.synchronize_session_async()
         if reasoning is not None:
@@ -651,8 +677,10 @@ class ModelSelection:
                 reasoning.reasoning_effort,
                 same_model=target == reasoning.model,
             )
-            if self._backend is backend and (self._selected or backend.default_model) == target:
+        if self._backend is backend and (self._selected or backend.default_model) == target:
+            if reasoning is not None:
                 self._apply_restored_effort(target, reasoning, effort)
+            self._initial_metadata_pending = False
 
     def _apply_restored_effort(
         self,
