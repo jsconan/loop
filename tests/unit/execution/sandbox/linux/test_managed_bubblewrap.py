@@ -6,6 +6,7 @@ import json
 import subprocess
 import tarfile
 from contextlib import nullcontext
+from http.client import InvalidURL
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -149,7 +150,7 @@ def test_fixed_system_helper_is_copied_without_download(archive, monkeypatch):
     archive.process.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", [None, "offline", "integrity", "timeout", "extract"])
+@pytest.mark.parametrize("failure", [None, "offline", "proxy", "integrity", "timeout", "extract"])
 def test_older_fixed_helper_prefers_managed_upgrade_with_verified_fallback(
     archive,
     monkeypatch,
@@ -163,7 +164,9 @@ def test_older_fixed_helper_prefers_managed_upgrade_with_verified_fallback(
     monkeypatch.setattr(managed, "require_fixed_bubblewrap", Mock(return_value=(0, 12, 0)))
     monkeypatch.setattr(managed.os, "pread", Mock(return_value=data))
     if failure == "offline":
-        monkeypatch.setattr(managed, "_fetch", Mock(side_effect=OSError("offline")))
+        monkeypatch.setattr(managed.urllib.request, "urlopen", Mock(side_effect=OSError("offline")))
+    elif failure == "proxy":
+        monkeypatch.setattr(managed.urllib.request, "urlopen", Mock(side_effect=InvalidURL()))
     elif failure == "integrity":
         archive.objects[archive.path] = b"unexpected package"
     elif failure == "timeout":
@@ -171,7 +174,7 @@ def test_older_fixed_helper_prefers_managed_upgrade_with_verified_fallback(
     elif failure == "extract":
         archive.process.return_value.stdout = b"not an archive"
     assert managed.selected_bubblewrap_bytes() == (archive.binary if failure is None else data)
-    assert archive.process.call_count == (failure not in {"offline", "integrity"})
+    assert archive.process.call_count == (failure not in {"offline", "proxy", "integrity"})
 
 
 @pytest.mark.parametrize("value", [b"short", b"other"])

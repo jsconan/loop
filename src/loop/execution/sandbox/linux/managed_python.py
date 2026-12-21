@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPException
 from importlib.resources import files
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
@@ -233,8 +234,13 @@ def prepare_receiver_python(*, recovery: bool = False) -> dict[str, bytes]:
         f"{_DISTRIBUTION}{_RELEASE}/cpython-{_VERSION}%2B{_RELEASE}-{architecture}"
         "-unknown-linux-gnu-install_only_stripped.tar.gz"
     )
-    with urllib.request.urlopen(url, timeout=30) as response:
-        data = response.read(length + 1)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            data = response.read(length + 1)
+    except HTTPException as error:
+        raise OSError(
+            "Could not download managed receiver Python. Check the network and proxy settings.",
+        ) from error
     if len(data) != length or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("Downloaded receiver Python differs from the reviewed archive.")
     bundled = _receiver_files(data)

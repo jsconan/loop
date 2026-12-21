@@ -5,6 +5,7 @@ import io
 import subprocess
 import tarfile
 from contextlib import contextmanager, nullcontext
+from http.client import InvalidURL
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -148,6 +149,18 @@ def test_prepare_receiver_python_relocates_verified_files(archive, recovery):
         "x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
     )
     compiler.assert_called_once_with(prepared, recovery=recovery)
+
+
+def test_prepare_receiver_python_reports_transport_failure(archive):
+    """Report an invalid proxy without compiling an interpreter or displaying proxy details."""
+    _data, opened, compiler = archive
+    opened.side_effect = InvalidURL("private proxy value")
+
+    with pytest.raises(OSError, match="Check the network and proxy settings") as error:
+        module.prepare_receiver_python()
+
+    assert "private proxy value" not in str(error.value)
+    compiler.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["length", "digest"])

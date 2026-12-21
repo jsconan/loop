@@ -8,6 +8,7 @@ import os
 import subprocess
 import tarfile
 import urllib.request
+from http.client import HTTPException
 from importlib.resources import files
 from pathlib import Path
 
@@ -31,10 +32,15 @@ _LINUX_FULL_FILE_SEALS = 0xF
 def _fetch(path: str) -> bytes:
     """Fetch a bounded exact HTTPS object without accepting a mirror redirect."""
     url = _ARCHIVE + path
-    with urllib.request.urlopen(url, timeout=30) as response:
-        if response.url != url or response.status != 200:
-            raise OSError("Managed Bubblewrap archive location changed.")
-        data = response.read(_MAX_DOWNLOAD_BYTES + 1)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            if response.url != url or response.status != 200:
+                raise OSError("Managed Bubblewrap archive location changed.")
+            data = response.read(_MAX_DOWNLOAD_BYTES + 1)
+    except HTTPException as error:
+        raise OSError(
+            "Could not download managed Bubblewrap. Check the network and proxy settings.",
+        ) from error
     if len(data) > _MAX_DOWNLOAD_BYTES:
         raise ValueError("Managed Bubblewrap archive object exceeds its size limit.")
     return data
