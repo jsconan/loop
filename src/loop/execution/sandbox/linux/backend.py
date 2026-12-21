@@ -71,6 +71,7 @@ from .host import (
 )
 from .installation import _manager
 from .management import boot_activation_state, verify_uninstalled
+from .mountinfo import MINIMUM_MOUNTINFO_FIELDS, read_mountinfo
 from .namespace import _runtime_executable_aliases
 from .paths import prepare_paths, require_temporary_hardlink_root
 from .receiver_python import installed_python
@@ -1108,6 +1109,31 @@ def _boot_reload_pending(deadline: float) -> bool:
         )
     except OSError, ValueError:
         return False
+
+
+def find_mount_within(root: Path) -> Path | None:
+    """Find a Linux mount point, including bind mounts, in the current namespace.
+
+    Args:
+        root (Path): Canonical tree root to inspect, including the root itself.
+
+    Returns:
+        Path | None: A mount point within the tree, if found.
+
+    Raises:
+        OSError: The mount table could not be read.
+        ValueError: The mount table is empty, malformed, or ambiguous.
+    """
+    rows = read_mountinfo()
+    if not rows or any(len(row) < MINIMUM_MOUNTINFO_FIELDS for row in rows):
+        raise ValueError("Could not verify the Linux mount table.")
+    for row in rows:
+        mounted = Path(row[4])
+        if not mounted.is_absolute() or ".." in mounted.parts:
+            raise ValueError("Could not verify the Linux mount table.")
+        if mounted.is_relative_to(root):
+            return mounted
+    return None
 
 
 def installation_health() -> SandboxHealth:

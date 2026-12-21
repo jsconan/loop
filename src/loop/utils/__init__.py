@@ -13,6 +13,7 @@ __all__ = [
     "IntValueHolder",
     "InteractionCorrelation",
     "PathHolder",
+    "PathIdentityChangedError",
     "PathInput",
     "PathReference",
     "PrivateRotatingTextFile",
@@ -56,6 +57,7 @@ __all__ = [
     "ensure_private_directory",
     "filesystem_uuid",
     "filter_paths_by_globs",
+    "find_posix_mount_within",
     "find_project_root",
     "first_ignored_path",
     "format_content_diff",
@@ -115,6 +117,7 @@ __all__ = [
     "validate_term",
     "validate_timezone",
     "validate_timezone_selector",
+    "walk_tree",
     "write_text_atomically",
 ]
 
@@ -189,10 +192,12 @@ from .models import (
 )
 from .normalization import normalized_key, safe_scalar
 from .path import (
+    PathIdentityChangedError,
     canonical_path,
     ensure_private_directory,
     filesystem_uuid,
     filter_paths_by_globs,
+    find_posix_mount_within,
     find_project_root,
     first_ignored_path,
     has_extended_access_acl,
@@ -203,6 +208,7 @@ from .path import (
     open_selected_parent,
     path_entry_exists,
     private_directory_lock,
+    walk_tree,
 )
 from .process import (
     ProcessCapture,

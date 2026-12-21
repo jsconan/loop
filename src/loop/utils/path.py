@@ -7,7 +7,7 @@ import stat
 import struct
 import sys
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from importlib import import_module
 from pathlib import Path
 
@@ -34,6 +34,59 @@ _DARWIN_VOLUME_REQUEST = struct.pack(
     0,
 )
 _DARWIN_VOLUME_RESULT = struct.Struct("=6I16s")
+
+
+class PathIdentityChangedError(RuntimeError):
+    """Report that an opened filesystem object lost its expected path identity."""
+
+
+def walk_tree(root: Path) -> Generator[Path]:
+    """Yield paths as they are found without descending into symbolic links.
+
+    Close the generator after an early stop to release the active directory scan.
+
+    Args:
+        root (Path): File or directory to walk.
+
+    Yields:
+        Path: The root and each discovered directory entry.
+
+    Raises:
+        OSError: A path or directory could not be inspected.
+    """
+    yield root
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                child = directory / entry.name
+                yield child
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(child)
+
+
+def find_posix_mount_within(root: Path) -> Path | None:
+    """Find a visible filesystem boundary using POSIX directory identity.
+
+    Args:
+        root (Path): Canonical directory to inspect, including the root itself.
+
+    Returns:
+        Path | None: A mount point or entry on another device, if found.
+
+    Raises:
+        OSError: The tree could not be inspected.
+    """
+    device = root.lstat().st_dev
+    with closing(walk_tree(root)) as entries:
+        for path in entries:
+            details = path.lstat()
+            if details.st_dev != device or (stat.S_ISDIR(details.st_mode) and path.is_mount()):
+                return path
+    return None
 
 
 def path_entry_exists(path: Path, *, dir_fd: int) -> bool:
@@ -120,7 +173,7 @@ def open_selected_parent(path: Path, identity: tuple[int, int] | None = None) ->
     Raises:
         ValueError: The path is relative, root-only or contains parent traversal.
         OSError: An ancestor is a symlink or cannot be opened.
-        RuntimeError: The selected parent no longer has its authorized identity.
+        PathIdentityChangedError: The selected parent no longer has its authorized identity.
     """
     if not path.is_absolute() or path == Path(path.anchor) or ".." in path.parts:
         raise ValueError("Selected mutation requires an absolute normalized file path.")
@@ -137,7 +190,9 @@ def open_selected_parent(path: Path, identity: tuple[int, int] | None = None) ->
         if (bound.st_dev, bound.st_ino) != (current.st_dev, current.st_ino) or (
             identity is not None and (bound.st_dev, bound.st_ino) != identity
         ):
-            raise RuntimeError("The target parent changed after approval; mutation was cancelled.")
+            raise PathIdentityChangedError(
+                "The target parent changed after approval; mutation was cancelled.",
+            )
         yield directory
 
 
@@ -178,6 +233,7 @@ def open_private_directory(
     *,
     create: bool = False,
     anchor: tuple[Path, int] | None = None,
+    readable: bool = False,
 ) -> Generator[int]:
     """Open and hold a validated private directory without following aliases.
 
@@ -185,6 +241,7 @@ def open_private_directory(
         path (Path): Absolute canonical path to validate.
         create (bool): Create missing private directories when true.
         anchor (tuple[Path, int] | None): Approved containing directory and its held descriptor.
+        readable (bool): Open the final directory for reads as well as traversal.
 
     Yields:
         int: Validated directory descriptor, closed when the context exits.
@@ -199,7 +256,7 @@ def open_private_directory(
     common_flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     search_flags = search_access | common_flags
     final_flags = (
-        os.O_RDONLY if search_access == getattr(os, "O_PATH", None) else search_access
+        os.O_RDONLY if readable or search_access == getattr(os, "O_PATH", None) else search_access
     ) | common_flags
     components = path.parts[1:]
     if anchor is None:

@@ -100,6 +100,30 @@ class SQLitePermissionAudit:
                     rows,
                 )
 
+    @staticmethod
+    def purge_workspace(path: Path, workspace_id: str) -> None:
+        """Remove one workspace's audit records from an existing shared store.
+
+        A database whose schema initialization has not finished has no audit records to remove.
+
+        Args:
+            path (Path): Existing application-owned audit database.
+            workspace_id (str): Workspace whose records were explicitly selected for removal.
+
+        Raises:
+            sqlite3.Error: The existing database cannot be opened or updated.
+        """
+        with (
+            closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as connection,
+            connection,
+        ):
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("PRAGMA table_info(permission_audit_records)").fetchone():
+                connection.execute(
+                    "DELETE FROM permission_audit_records WHERE workspace_id = ?",
+                    (workspace_id,),
+                )
+
     def import_legacy_jsonl(self, source: Path | str, *, workspace_id: str) -> int:
         """Import a legacy JSONL audit stream into centralized storage.
 

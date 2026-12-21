@@ -54,7 +54,7 @@ from ....utils import (
     read_bounded_stream,
     supervise_process,
 )
-from ....utils.path import has_extended_access_acl
+from ....utils.path import find_posix_mount_within, has_extended_access_acl
 from ....utils.process import ProvisionalTextOutput, is_finite_deadline
 from ..commands import SandboxHealth
 from ..constants import (
@@ -3920,6 +3920,21 @@ def create_backend() -> MacOSSeatbeltBackend:
         MacOSSeatbeltBackend: Backend for the host's Seatbelt confinement.
     """
     return MacOSSeatbeltBackend()
+
+
+def find_mount_within(root: Path) -> Path | None:
+    """Inspect the macOS filesystem topology without starting Seatbelt.
+
+    Args:
+        root (Path): Canonical tree root to inspect, including the root itself.
+
+    Returns:
+        Path | None: A mounted path within the tree, if found.
+
+    Raises:
+        OSError: The tree could not be inspected.
+    """
+    return find_posix_mount_within(root)
 
 
 def installation_health() -> SandboxHealth:

@@ -28,6 +28,35 @@ from loop.utils.process import ProcessCaptureStatus
 from ..helpers import logical_private_name
 
 
+@pytest.mark.parametrize("mount", ["ancestor", "root", "file"])
+def test_linux_find_mount_within_detects_same_device_binds(monkeypatch, tmp_path, mount):
+    """Use kernel mount points, including a bind-mounted root or file on the same device."""
+    root = tmp_path / "tree"
+    root.mkdir()
+    file = root / "file"
+    file.touch()
+    mounted = {"ancestor": tmp_path, "root": root, "file": file}[mount]
+    device = root.stat().st_dev
+    row = ["1", "2", str(device), "/", str(mounted), "rw", "-", "ext4", "/dev/test", "rw"]
+    monkeypatch.setattr(linux, "read_mountinfo", lambda: [row])
+
+    assert linux.find_mount_within(root) == (None if mount == "ancestor" else mounted)
+
+
+@pytest.mark.parametrize("mount", [None, "truncated", "relative/path", "/root/../mount"])
+def test_linux_find_mount_within_refuses_invalid_inventory(monkeypatch, tmp_path, mount):
+    """An incomplete or ambiguous inventory cannot establish a safe deletion boundary."""
+    if mount is None:
+        rows = []
+    else:
+        row = ["1", "2", "0:1", "/", mount, "rw", "-", "ext4", "/dev/test", "rw"]
+        rows = [row[:4] if mount == "truncated" else row]
+    monkeypatch.setattr(linux, "read_mountinfo", lambda: rows)
+
+    with pytest.raises(ValueError, match="Could not verify the Linux mount table"):
+        linux.find_mount_within(tmp_path)
+
+
 def _command_request(**fields):
     """Build an ordinary request double with no optional filesystem authorities."""
     return Mock(spec=SandboxRequest, backend_options=(), hardlink_sources=(), **fields)

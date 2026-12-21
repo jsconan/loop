@@ -13,6 +13,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from re import compile as compile_pattern
+from re import escape
 from typing import Any, Literal
 
 import tomlkit
@@ -981,6 +983,25 @@ class ConfigurationManager:
             with backup.open("xb") as stream:
                 stream.write(expected)
             backup.chmod(constants.PRIVATE_FILE_MODE)
+
+    @staticmethod
+    def staged_write_paths(path: Path) -> tuple[Path, ...]:
+        """Locate unpublished settings files left by interrupted atomic writes.
+
+        Args:
+            path (Path): Durable settings file for the selected scope.
+
+        Returns:
+            tuple[Path, ...]: Names in the writer's PID and timestamp format, for ownership review.
+        """
+        name_pattern = compile_pattern(rf"\.{escape(path.name)}\.[0-9]+\.[0-9]+\.tmp")
+        return tuple(
+            sorted(
+                candidate
+                for candidate in path.parent.glob(".*.tmp")
+                if name_pattern.fullmatch(candidate.name)
+            )
+        )
 
     @staticmethod
     def _save_document(path: Path, document: tomlkit.TOMLDocument) -> Path:

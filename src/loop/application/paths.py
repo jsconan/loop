@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from os.path import samestat
 from pathlib import Path
 
@@ -13,8 +13,19 @@ from platformdirs import PlatformDirs
 from .. import constants
 
 
-def _contains_directory(root: Path, path: Path) -> bool:
-    """Recognize containment through both spelling and existing directory identity."""
+def contains_directory(root: Path, path: Path) -> bool:
+    """Recognize containment by path spelling or existing directory identity.
+
+    Args:
+        root (Path): Possible containing directory.
+        path (Path): Directory to test.
+
+    Returns:
+        bool: Whether the root is itself the path or one of its ancestors.
+
+    Raises:
+        OSError: An existing path's identity could not be inspected.
+    """
     if path.is_relative_to(root):
         return True
     try:
@@ -53,6 +64,8 @@ class WorkspacePaths:
 class ApplicationPaths:
     """Describe immutable platform-native application storage.
 
+    Capture the home scratch namespace and default profile roots with the resolved paths.
+
     Args:
         configuration_root (Path): User-editable configuration directory.
         data_root (Path): Durable application data directory.
@@ -62,6 +75,8 @@ class ApplicationPaths:
     configuration_root: Path
     data_root: Path
     state_root: Path
+    session_scratch: Path = field(init=False, repr=False)
+    default_profile_roots: frozenset[Path] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         for name in ("configuration_root", "data_root", "state_root"):
@@ -69,6 +84,17 @@ class ApplicationPaths:
             if not path.is_absolute():
                 raise ValueError(f"Application {name.removesuffix('_root')} root must be absolute.")
             object.__setattr__(self, name, path.resolve())
+        object.__setattr__(
+            self,
+            "session_scratch",
+            Path.home().resolve() / f".{constants.APP_NAME}-scratch",
+        )
+        roots = {self.configuration_root, self.data_root, self.state_root}
+        object.__setattr__(
+            self,
+            "default_profile_roots",
+            frozenset(roots.intersection(self.default_roots())),
+        )
 
     @classmethod
     def discover(cls, environment: Mapping[str, str] | None = None) -> ApplicationPaths:
@@ -85,12 +111,22 @@ class ApplicationPaths:
             ValueError: If an explicit override is relative.
         """
         values = os.environ if environment is None else environment
-        directories = PlatformDirs(constants.APP_NAME, appauthor=False, roaming=False)
+        config, data, state = cls.default_roots()
         return cls(
-            cls._root(values, "LOOP_CONFIG_HOME", directories.user_config_path),
-            cls._root(values, "LOOP_DATA_HOME", directories.user_data_path),
-            cls._root(values, "LOOP_STATE_HOME", directories.user_state_path),
+            cls._root(values, "LOOP_CONFIG_HOME", config),
+            cls._root(values, "LOOP_DATA_HOME", data),
+            cls._root(values, "LOOP_STATE_HOME", state),
         )
+
+    @staticmethod
+    def default_roots() -> tuple[Path, Path, Path]:
+        """Return the native default profile locations before resolving aliases.
+
+        Returns:
+            tuple[Path, Path, Path]: Configuration, data, and state directories.
+        """
+        directories = PlatformDirs(constants.APP_NAME, appauthor=False, roaming=False)
+        return directories.user_config_path, directories.user_data_path, directories.user_state_path
 
     @staticmethod
     def _root(environment: Mapping[str, str], variable: str, default: Path) -> Path:
@@ -158,13 +194,13 @@ class ApplicationPaths:
         return self.state_root / constants.OPERATIONAL_LOG_FILENAME
 
     @property
-    def session_scratch(self) -> Path:
-        """Return the default namespace for durable session working files.
+    def scratch_namespaces(self) -> tuple[Path, ...]:
+        """List the profile's supported external session scratch namespaces.
 
         Returns:
-            Path: Dedicated user-home path independent of application directory overrides.
+            tuple[Path, ...]: Account and profile-specific scratch roots before workspace filtering.
         """
-        return Path.home().resolve() / f".{constants.APP_NAME}-scratch"
+        return (self.session_scratch, self.data_root / "scratch")
 
     def for_workspace(self, workspace_id: str, root: Path | str) -> WorkspacePaths:
         """Derive immutable storage paths for an initialized workspace.
@@ -184,9 +220,9 @@ class ApplicationPaths:
         checkout = Path(root).resolve()
         eligible = (
             scratch
-            for scratch in (self.session_scratch, self.data_root / "scratch")
-            if not _contains_directory(checkout, scratch)
-            and not _contains_directory(scratch, checkout)
+            for scratch in self.scratch_namespaces
+            if not contains_directory(checkout, scratch)
+            and not contains_directory(scratch, checkout)
         )
         scratch_roots = tuple(
             sorted(eligible, key=lambda path: any(character.isspace() for character in str(path))),

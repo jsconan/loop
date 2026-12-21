@@ -1155,6 +1155,67 @@ def test_working_bindings_are_scoped_to_database_workspace(tmp_path):
     second.bind_working_directory("same-id", WorkingDirectoryBinding("second/files", 1, 3))
     assert first.working_binding("same-id") == binding
     assert second.working_binding("same-id").inode == 3
+    assert first.working_directory_bindings() == (("same-id", binding),)
+
+
+def test_reviewed_working_directory_replacement_requires_exact_current_identity(tmp_path):
+    """A rejected compare-and-swap cannot overwrite a binding or insert an absent one."""
+    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
+    binding = WorkingDirectoryBinding("old/files", 1, 2)
+    repaired = WorkingDirectoryBinding("new/files", 3, 4, volume_uuid="volume")
+    original = replace(binding, device=3, volume_uuid="volume")
+    store.bind_working_directory("session", binding)
+
+    replaced = store.replace_working_directory("session", binding, repaired, source=original)
+    replaced_again = store.replace_working_directory("session", binding, binding, source=original)
+    inserted = store.replace_working_directory("absent", binding, repaired, source=original)
+
+    assert replaced and not replaced_again and not inserted
+    assert store.working_binding("session") == repaired
+    assert store.working_binding("absent") is None
+    assert store.working_directory_bindings(include_recovery_sources=True) == (
+        ("session", repaired),
+        ("session", replace(original, retired=True)),
+    )
+
+
+def test_working_directory_inventory_does_not_initialize_old_stores(tmp_path):
+    """Maintenance can inventory pre-scratch stores without writing the current schema."""
+    path = tmp_path / "sessions.db"
+    store = SQLiteSessionStore(path, workspace_id="workspace")
+
+    assert store.working_directory_bindings() == ()
+    assert not path.exists()
+    with closing(sqlite3.connect(path)), path.open("rb") as stream:
+        before = stream.read()
+    assert store.working_directory_bindings() == ()
+    assert path.read_bytes() == before
+
+
+def test_working_directory_reads_reject_malformed_volume_ids(tmp_path):
+    """Both lookup and inventory refuse an undecodable volume identity."""
+    path = tmp_path / "sessions.db"
+    store = SQLiteSessionStore(path, workspace_id="workspace")
+    store.bind_working_directory("session", WorkingDirectoryBinding("files", 1, 2))
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE working_directories SET volume_uuid=?", (b"invalid",))
+
+    with pytest.raises(sqlite3.DatabaseError, match="invalid scratch binding"):
+        store.working_binding("session")
+    with pytest.raises(sqlite3.DatabaseError, match="invalid scratch binding"):
+        store.working_directory_bindings()
+
+
+def test_working_directory_inventory_rejects_nontext_session_ids(tmp_path):
+    """Maintenance cannot associate a scratch directory with an undecodable session identity."""
+    path = tmp_path / "sessions.db"
+    store = SQLiteSessionStore(path, workspace_id="workspace")
+    store.bind_working_directory("session", WorkingDirectoryBinding("files", 1, 2))
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE working_directories SET id=?", (b"session",))
+
+    with pytest.raises(sqlite3.DatabaseError, match="invalid session identifier"):
+        store.working_directory_bindings()
 
 
 def test_working_binding_migration_preserves_restricted_legacy_generations(tmp_path):
@@ -1170,6 +1231,7 @@ def test_working_binding_migration_preserves_restricted_legacy_generations(tmp_p
         )
         connection.commit()
     store = SQLiteSessionStore(path, workspace_id="workspace")
+    assert store.working_directory_bindings() == (("old", WorkingDirectoryBinding("files", 1, 2)),)
     assert store.working_binding("old") == WorkingDirectoryBinding("files", 1, 2)
     binding = WorkingDirectoryBinding("fresh/files", 3, 4, ordinary_names=True)
     store.bind_working_directory("fresh", binding)

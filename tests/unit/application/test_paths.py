@@ -69,6 +69,32 @@ def test_workspace_scratch_falls_back_to_external_durable_data(tmp_path, monkeyp
     )
 
 
+def test_application_handoff_preserves_the_resolved_scratch_home(tmp_path, monkeypatch):
+    """Reverting launch environment overrides must preserve the selected scratch namespace."""
+    home = tmp_path / "session-home"
+    monkeypatch.setenv("HOME", str(home))
+    data = home / "data"
+    monkeypatch.setattr(
+        ApplicationPaths,
+        "default_roots",
+        staticmethod(lambda: (data, data, data)),
+    )
+    paths = ApplicationPaths(tmp_path / "config", data, tmp_path / "state")
+    workspace = tmp_path / "workspace"
+    before = paths.for_workspace("workspace", workspace).scratch_roots
+
+    monkeypatch.setenv("HOME", str(tmp_path / "launch-home"))
+    monkeypatch.setattr(
+        ApplicationPaths,
+        "default_roots",
+        staticmethod(lambda: (tmp_path,) * 3),
+    )
+
+    assert paths.session_scratch == home / ".loop-scratch"
+    assert paths.default_profile_roots == {data}
+    assert paths.for_workspace("workspace", workspace).scratch_roots == before
+
+
 @pytest.mark.parametrize("data_name", ["data", "data with spaces"])
 def test_workspace_scratch_prefers_paths_without_whitespace(tmp_path, monkeypatch, data_name):
     """A safe workspace starts even when all external scratch paths contain spaces."""

@@ -4,6 +4,7 @@ import errno
 import os
 import stat
 import struct
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,6 +16,7 @@ from loop.utils import (
     ensure_private_directory,
     filesystem_uuid,
     filter_paths_by_globs,
+    find_posix_mount_within,
     find_project_root,
     has_extended_access_acl,
     is_path_ignored,
@@ -23,8 +25,74 @@ from loop.utils import (
     open_selected_file,
     open_selected_parent,
     private_directory_lock,
+    walk_tree,
 )
 from loop.utils import path as path_module
+
+
+def test_walk_tree_can_stop_before_reading_the_rest_of_a_directory(tmp_path, monkeypatch):
+    """A bounded caller reads only the entries it needs and releases the scan."""
+    root = tmp_path / "tree"
+    root.mkdir()
+    for number in range(3):
+        (root / str(number)).touch()
+    scandir = os.scandir
+    observed = []
+    closed = Mock()
+
+    @contextmanager
+    def observe(directory):
+        """Track the directory entries requested by the walker."""
+        try:
+            with scandir(directory) as entries:
+
+                def read():
+                    """Record each requested entry before yielding it."""
+                    for entry in entries:
+                        observed.append(entry.name)
+                        yield entry
+
+                yield read()
+        finally:
+            closed()
+
+    monkeypatch.setattr(os, "scandir", observe)
+    with closing(walk_tree(root)) as entries:
+        assert next(entries) == root
+        assert next(entries).parent == root
+
+    assert len(observed) == 1
+    closed.assert_called_once_with()
+
+
+def test_posix_mount_inspection_detects_directory_mounts_and_ignores_links(tmp_path, monkeypatch):
+    """Inspect the root and its directories without following symbolic links."""
+    root = tmp_path / "tree"
+    root.mkdir()
+    directory = root / "directory"
+    directory.mkdir()
+    link = root / "link"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == link)
+
+    assert find_posix_mount_within(root) is None
+
+    for mounted in (root, directory):
+        monkeypatch.setattr(Path, "is_mount", lambda path, mounted=mounted: path == mounted)
+        assert find_posix_mount_within(root) == mounted
+
+
+def test_posix_mount_inspection_checks_device_identity_of_files(tmp_path, monkeypatch):
+    """A nondirectory from another device also prevents crossing a filesystem boundary."""
+    file = tmp_path / "file"
+    file.touch()
+    lstat = Path.lstat
+    different_device = SimpleNamespace(st_dev=lstat(tmp_path).st_dev + 1)
+    monkeypatch.setattr(
+        Path, "lstat", lambda path: different_device if path == file else lstat(path)
+    )
+
+    assert find_posix_mount_within(tmp_path) == file
 
 
 @pytest.mark.parametrize("path", [Path("relative"), Path("/"), Path("/tmp/../file")])

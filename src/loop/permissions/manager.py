@@ -275,6 +275,7 @@ class PermissionPolicyStatus(NamedTuple):
         managed_error (str | None): Why administrator policy requires recovery, if applicable.
         namespace_identities (dict[str, str]): Expected identities by enrolled scope.
         namespace_errors (dict[str, str]): Recovery diagnostics by scope.
+        temporary_default_scopes (tuple[str, ...]): Scopes running with user-selected defaults.
         sandbox_option_blocks (dict[str, str]): Boundaries blocking enabled or remembered options.
         workspace (PermissionConfiguration): Defined workspace policy.
         session (SessionPolicyOverrides): Defined session overrides and retry records.
@@ -295,6 +296,7 @@ class PermissionPolicyStatus(NamedTuple):
     managed_error: str | None
     namespace_identities: dict[str, str]
     namespace_errors: dict[str, str]
+    temporary_default_scopes: tuple[str, ...]
     sandbox_option_blocks: dict[str, str]
     workspace: PermissionConfiguration
     session: SessionPolicyOverrides
@@ -7044,6 +7046,14 @@ class PermissionManager:
                 if self._namespace_catalog_path is not None
                 else {},
                 namespace_errors=dict(self._namespace_errors),
+                temporary_default_scopes=tuple(
+                    scope
+                    for scope, path in (
+                        ("user", self._user_configuration_path),
+                        ("workspace", self._configuration_path),
+                    )
+                    if path in self._recovery_defaults
+                ),
                 sandbox_option_blocks=sandbox_option_blocks,
                 workspace=self.configuration,
                 session=session,
@@ -7190,7 +7200,7 @@ class PermissionManager:
                 return None, None
             if not hasattr(os, "O_NOFOLLOW"):
                 raise PermissionNamespaceError(path, "No-follow policy loading is unavailable.")
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
                 opened = os.fstat(descriptor)
                 if (
@@ -7302,6 +7312,229 @@ class PermissionManager:
             return "workspace", f"Independent policy registry is unavailable: {error}"
         return None
 
+    @classmethod
+    def clear_saved_policy_registrations(
+        cls,
+        catalog: Path,
+        registrations: tuple[tuple[Literal["workspace", "user"], str, Path], ...],
+    ) -> None:
+        """Clear the selected permission enrollments after an approved offline reset.
+
+        Args:
+            catalog (Path): Existing registry in the selected application profile.
+            registrations (tuple[tuple[str, str, Path], ...]): Scope, identity and the path
+                expected to be absent after removing each selected policy.
+
+        Raises:
+            PermissionNamespaceError: The registry cannot be verified or a policy reappeared.
+            OSError: The absence of a selected policy cannot be verified.
+            PathIdentityChangedError: A policy parent changed during verification.
+            sqlite3.Error: The existing registry cannot be opened or updated.
+        """
+        cls._validate_namespace_catalog(catalog, catalog)
+        with (
+            closing(sqlite3.connect(catalog.as_uri() + "?mode=rw", uri=True)) as connection,
+            connection,
+        ):
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_namespaces'",
+            ).fetchone()
+            if exists:
+                for _, _, path in registrations:
+                    try:
+                        with open_selected_parent(path) as parent:
+                            if path_entry_exists(Path(path.name), dir_fd=parent):
+                                raise PermissionNamespaceError(
+                                    path, "Policy appeared during reset."
+                                )
+                    except FileNotFoundError:
+                        continue
+                connection.executemany(
+                    "DELETE FROM policy_namespaces WHERE scope=? AND identity=?",
+                    ((scope, identity) for scope, identity, _ in registrations),
+                )
+
+    @classmethod
+    def verify_saved_policy(
+        cls,
+        path: Path,
+        *,
+        scope: Literal["workspace", "user"],
+        identity: str,
+        catalog: Path,
+    ) -> bool:
+        """Inspect a saved permission policy and its registry anchor without changing either.
+
+        Args:
+            path (Path): Local policy file for the selected scope.
+            scope (str): Workspace or user policy.
+            identity (str): Expected workspace or user identity.
+            catalog (Path): Independent workspace and policy registry.
+
+        Returns:
+            bool: Whether a valid saved policy exists.
+
+        Raises:
+            PermissionNamespaceError: The policy, recovery marker or anchor needs attention.
+            OSError: The registry cannot be read.
+            sqlite3.Error: Registry structure or contents cannot be inspected.
+        """
+        if os.path.lexists(path.with_name(path.name + _RESET_PENDING_SUFFIX)):
+            raise PermissionNamespaceError(path, "A previous policy reset needs recovery.")
+        revision, file_mode = cls._read_namespaced_file(path)
+        configuration = cls._validate_namespaced_policy(path, scope, revision, file_mode)
+        generation = configuration.namespace_generation if configuration is not None else None
+        row = None
+        cls._validate_namespace_catalog(path, catalog)
+        uri = catalog.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_namespaces'",
+            ).fetchone()
+            if exists:
+                row = connection.execute(
+                    "SELECT generation,status,legacy_hash FROM policy_namespaces "
+                    "WHERE scope=? AND identity=?",
+                    (scope, identity),
+                ).fetchone()
+        if row is None:
+            if generation is not None:
+                raise PermissionNamespaceError(
+                    path, "Policy marker has no independent registry anchor."
+                )
+        elif row[1] not in {"initialized", "reserved_new", "reserved_legacy"}:
+            raise PermissionNamespaceError(path, "Policy namespace reservation is invalid.")
+        elif revision is None:
+            if row[1] not in {"initialized", "reserved_new"}:
+                raise PermissionNamespaceError(path, "Previously enrolled policy is missing.")
+        elif generation != row[0] and not (
+            generation is None and row[1] == "reserved_legacy" and sha256_digest(revision) == row[2]
+        ):
+            raise PermissionNamespaceError(
+                path, "Saved policy generation does not match the registry."
+            )
+        return configuration is not None
+
+    @classmethod
+    def _validate_namespaced_policy(
+        cls,
+        path: Path,
+        scope: str,
+        revision: bytes | None,
+        file_mode: int | None,
+    ) -> PermissionConfiguration | UserPermissionConfiguration | None:
+        """Verify policy content and file provenance for inspection and admission."""
+        writable_by_others = file_mode is not None and bool(file_mode & 0o022)
+        if writable_by_others:
+            # Legacy files could inherit a permissive umask within private storage.
+            for ancestor in path.parents:
+                try:
+                    ensure_private_directory(ancestor, create=False)
+                except OSError, ValueError:
+                    continue
+                break
+            else:
+                raise PermissionNamespaceError(path, "Policy file provenance is invalid.")
+        model = PermissionConfiguration if scope == "workspace" else UserPermissionConfiguration
+        try:
+            payload = load_yaml(revision.decode("utf-8")) if revision is not None else None
+            if revision is not None and not isinstance(payload, dict):
+                raise ValueError("Policy document must be a mapping.")
+            if revision is not None and not payload:
+                raise ValueError("Policy document must not be empty.")
+            if (
+                revision is not None
+                and scope == "workspace"
+                and payload.get("namespace_generation") is None
+            ):
+                # Checkout policy did not own native command approvals before registration.
+                payload.pop("sandboxed_command_rules", None)
+                limits = payload.setdefault("limits", {})
+                if isinstance(limits, dict):
+                    limits.setdefault("deny_local_networks", True)
+            if revision is not None and scope == "workspace":
+                payload = cls._without_legacy_host_limit(payload)
+                payload.setdefault("workspace_command_writes", False)
+                payload.setdefault("sandboxed_command_rules", [])
+                if payload.get("namespace_generation") is None or payload.get(
+                    "version",
+                ) in range(1, 8):
+                    payload["backend_options"] = ()
+                    payload["command_backend_options"] = {}
+            if revision is not None and payload.get("namespace_generation") is not None:
+                fields = set(model.model_fields)
+                version = payload.get("version")
+                if (
+                    scope == "workspace"
+                    and version in range(1, 10)
+                    and "backend_option_revisions" not in payload
+                ):
+                    fields.remove("backend_option_revisions")
+                if isinstance(version, int) and not isinstance(version, bool) and version < 6:
+                    payload.setdefault("sandbox_paths", {})
+                if payload.get("version") == 1:
+                    if scope == "user" and set(payload) == fields - {
+                        "trusted_host_command_rules",
+                    }:
+                        payload["trusted_host_command_rules"] = []
+                    elif scope == "workspace" and set(payload) == fields:
+                        limits = payload.get("limits")
+                        if isinstance(limits, dict) and set(limits) == set(
+                            PolicyLimits.model_fields,
+                        ) - {"deny_local_networks"}:
+                            limits["deny_local_networks"] = True
+                if set(payload) != fields:
+                    raise ValueError("Marked policy fields are incomplete.")
+                if scope == "workspace":
+                    required = {
+                        "limits": set(PolicyLimits.model_fields),
+                        "limit_classifications": set(PolicyLimitClassifications.model_fields),
+                        "defaults": {
+                            action.value
+                            for action in Action
+                            if not isinstance(payload.get("version", 1), int)
+                            or isinstance(payload.get("version", 1), bool)
+                            or not (
+                                action is Action.FILESYSTEM_EXECUTE
+                                and 1 <= payload.get("version", 1) < 4
+                                or action
+                                in {
+                                    Action.NETWORK_LOCAL,
+                                    Action.NETWORK_BROAD,
+                                    Action.NETWORK_INGRESS,
+                                }
+                                and 1 <= payload.get("version", 1) < 5
+                            )
+                        },
+                    }
+                    if any(
+                        not isinstance(payload[name], dict) or payload[name].keys() != fields
+                        for name, fields in required.items()
+                    ):
+                        raise ValueError("Marked policy limits or provenance are incomplete.")
+            configuration = (
+                model.model_validate(payload, extra="forbid") if revision is not None else None
+            )
+        except (UnicodeError, ValueError, YAMLError) as error:
+            raise PermissionNamespaceError(
+                path,
+                f"Policy content is invalid: {
+                    safe_error_detail(
+                        error,
+                        model,
+                        trusted_types=(YAMLError,),
+                        trusted_messages=_TRUSTED_POLICY_ERRORS,
+                    )
+                }",
+            ) from error
+        if (
+            writable_by_others
+            and configuration is not None
+            and configuration.namespace_generation is not None
+        ):
+            raise PermissionNamespaceError(path, "Policy file provenance is invalid.")
+        return configuration
+
     def _read_namespaced_configuration(
         self,
         path: Path,
@@ -7332,110 +7565,8 @@ class PermissionManager:
                         "until you explicitly save or reset this policy.",
                     )
                 return configuration
-            try:
-                payload = load_yaml(revision.decode("utf-8")) if revision is not None else None
-                if revision is not None and not isinstance(payload, dict):
-                    raise ValueError("Policy document must be a mapping.")
-                if revision is not None and not payload:
-                    raise ValueError("Policy document must not be empty.")
-                if (
-                    revision is not None
-                    and scope == "workspace"
-                    and payload.get("namespace_generation") is None
-                ):
-                    # Checkout policy did not own native command approvals before registration.
-                    payload.pop("sandboxed_command_rules", None)
-                    limits = payload.setdefault("limits", {})
-                    if isinstance(limits, dict):
-                        limits.setdefault("deny_local_networks", True)
-                if revision is not None and scope == "workspace":
-                    payload = self._without_legacy_host_limit(payload)
-                    payload.setdefault("workspace_command_writes", False)
-                    payload.setdefault("sandboxed_command_rules", [])
-                    if payload.get("namespace_generation") is None or payload.get(
-                        "version",
-                    ) in range(1, 8):
-                        payload["backend_options"] = ()
-                        payload["command_backend_options"] = {}
-                if revision is not None and payload.get("namespace_generation") is not None:
-                    fields = set(model.model_fields)
-                    version = payload.get("version")
-                    if (
-                        scope == "workspace"
-                        and version in range(1, 10)
-                        and "backend_option_revisions" not in payload
-                    ):
-                        fields.remove("backend_option_revisions")
-                    if isinstance(version, int) and not isinstance(version, bool) and version < 6:
-                        payload.setdefault("sandbox_paths", {})
-                    if payload.get("version") == 1:
-                        if scope == "user" and set(payload) == fields - {
-                            "trusted_host_command_rules",
-                        }:
-                            payload["trusted_host_command_rules"] = []
-                        elif scope == "workspace" and set(payload) == fields:
-                            limits = payload.get("limits")
-                            if isinstance(limits, dict) and set(limits) == set(
-                                PolicyLimits.model_fields,
-                            ) - {"deny_local_networks"}:
-                                limits["deny_local_networks"] = True
-                    if set(payload) != fields:
-                        raise ValueError("Marked policy fields are incomplete.")
-                    if scope == "workspace":
-                        required = {
-                            "limits": set(PolicyLimits.model_fields),
-                            "limit_classifications": set(PolicyLimitClassifications.model_fields),
-                            "defaults": {
-                                action.value
-                                for action in Action
-                                if not isinstance(payload.get("version", 1), int)
-                                or isinstance(payload.get("version", 1), bool)
-                                or not (
-                                    action is Action.FILESYSTEM_EXECUTE
-                                    and 1 <= payload.get("version", 1) < 4
-                                    or action
-                                    in {
-                                        Action.NETWORK_LOCAL,
-                                        Action.NETWORK_BROAD,
-                                        Action.NETWORK_INGRESS,
-                                    }
-                                    and 1 <= payload.get("version", 1) < 5
-                                )
-                            },
-                        }
-                        if any(
-                            not isinstance(payload[name], dict) or payload[name].keys() != fields
-                            for name, fields in required.items()
-                        ):
-                            raise ValueError("Marked policy limits or provenance are incomplete.")
-                configuration = (
-                    model.model_validate(payload, extra="forbid") if revision is not None else None
-                )
-            except (UnicodeError, ValueError, YAMLError) as error:
-                raise PermissionNamespaceError(
-                    path,
-                    f"Policy content is invalid: {
-                        safe_error_detail(
-                            error,
-                            model,
-                            trusted_types=(YAMLError,),
-                            trusted_messages=_TRUSTED_POLICY_ERRORS,
-                        )
-                    }",
-                ) from error
+            configuration = self._validate_namespaced_policy(path, scope, revision, file_mode)
             generation = configuration.namespace_generation if configuration is not None else None
-            if revision is not None and file_mode & 0o022:
-                private_ancestor = False
-                if generation is None:
-                    for ancestor in (path.parent, *path.parent.parents):
-                        try:
-                            ensure_private_directory(ancestor, create=False)
-                        except OSError, ValueError:
-                            continue
-                        private_ancestor = True
-                        break
-                if not private_ancestor:
-                    raise PermissionNamespaceError(path, "Policy file provenance is invalid.")
             with closing(sqlite3.connect(catalog, timeout=5)) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
@@ -7642,7 +7773,8 @@ class PermissionManager:
                 self._failed_user_revision = None
             return configuration
 
-    def _validate_namespace_catalog(self, path: Path, catalog: Path) -> tuple[int, int]:
+    @staticmethod
+    def _validate_namespace_catalog(path: Path, catalog: Path) -> tuple[int, int]:
         """Validate the independent policy registry and return its device and inode."""
         try:
             catalog_details = catalog.lstat()

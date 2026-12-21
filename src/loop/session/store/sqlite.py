@@ -28,6 +28,28 @@ from ..session import Session
 from .adapter import WorkingDirectoryBinding
 
 
+def _working_directory_binding(row: tuple[object, ...]) -> WorkingDirectoryBinding:
+    """Decode scratch ownership fields without coercing malformed SQLite values."""
+    generation, device, inode, retired, ordinary_names, volume_uuid = row
+    if (
+        not isinstance(generation, str)
+        or not isinstance(device, int)
+        or not isinstance(inode, int)
+        or retired not in (0, 1)
+        or ordinary_names not in (0, 1)
+        or (volume_uuid is not None and not isinstance(volume_uuid, str))
+    ):
+        raise sqlite3.DatabaseError("Session storage contains an invalid scratch binding.")
+    return WorkingDirectoryBinding(
+        generation,
+        device,
+        inode,
+        bool(retired),
+        bool(ordinary_names),
+        volume_uuid,
+    )
+
+
 class SQLiteSessionStore:
     """Store complete session snapshots in SQLite.
 
@@ -93,6 +115,7 @@ class SQLiteSessionStore:
         Raises:
             ValueError: The existing namespace parent is not a private real directory.
             OSError: The namespace parent cannot be inspected.
+            sqlite3.DatabaseError: The stored scratch binding cannot be decoded.
         """
         parent = self.temporary_root.parent
         if parent.exists() or parent.is_symlink():
@@ -107,11 +130,136 @@ class SQLiteSessionStore:
                 "WHERE workspace_id = ? AND id = ?",
                 (self._workspace_id, session_id),
             ).fetchone()
-        return (
-            WorkingDirectoryBinding(row[0], row[1], row[2], bool(row[3]), bool(row[4]), row[5])
-            if row
-            else None
-        )
+        return _working_directory_binding(row) if row is not None else None
+
+    def working_directory_bindings(
+        self,
+        *,
+        include_recovery_sources: bool = False,
+    ) -> tuple[tuple[str, WorkingDirectoryBinding], ...]:
+        """Read stored scratch identities without creating or migrating a session database.
+
+        Args:
+            include_recovery_sources (bool): Include reviewed originals retained for cleanup.
+
+        Returns:
+            tuple[tuple[str, WorkingDirectoryBinding], ...]: Session IDs and bindings for this
+                workspace, including retained retired bindings. Databases predating durable
+                bindings return an empty tuple.
+
+        Raises:
+            sqlite3.DatabaseError: A stored scratch binding or its session identifier is invalid.
+        """
+        if not self.path.exists():
+            return ()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as connection:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(working_directories)")
+            }
+            if not columns:
+                return ()
+            ordinary_names = "ordinary_names" if "ordinary_names" in columns else "0"
+            volume_uuid = "volume_uuid" if "volume_uuid" in columns else "NULL"
+            query = (
+                f"SELECT id, generation, device, inode, retired, {ordinary_names}, {volume_uuid} "
+                "FROM working_directories WHERE workspace_id = ?"
+            )
+            parameters = (self._workspace_id,)
+            if (
+                include_recovery_sources
+                and connection.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='recovery_sources'",
+                ).fetchone()
+            ):
+                query += (
+                    " UNION ALL SELECT id, generation, device, inode, 1, 0, volume_uuid "
+                    "FROM recovery_sources WHERE workspace_id = ?"
+                )
+                parameters *= 2
+            bindings = []
+            for row in connection.execute(query, parameters):
+                session_id = row[0]
+                if not isinstance(session_id, str):
+                    raise sqlite3.DatabaseError(
+                        "Scratch storage has an invalid session identifier."
+                    )
+                bindings.append((session_id, _working_directory_binding(row[1:])))
+            return tuple(bindings)
+
+    def replace_working_directory(
+        self,
+        session_id: str,
+        expected: WorkingDirectoryBinding,
+        binding: WorkingDirectoryBinding,
+        *,
+        source: WorkingDirectoryBinding,
+    ) -> bool:
+        """Commit a replacement only while the reviewed binding is still current.
+
+        Args:
+            session_id (str): Opaque session identifier.
+            expected (WorkingDirectoryBinding): Binding selected before the repair.
+            binding (WorkingDirectoryBinding): Independently verified replacement.
+            source (WorkingDirectoryBinding): Current identity of the owner-reviewed original.
+                Retained for scoped cleanup and never used to open a session.
+
+        Returns:
+            bool: Whether this workspace's matching binding was replaced.
+
+        Raises:
+            OSError: The existing database namespace cannot be inspected.
+            ValueError: The database namespace is unsafe.
+            sqlite3.Error: The existing database cannot be opened, migrated or written.
+        """
+        ensure_private_directory(self._path.parent, create=False)
+        with (
+            closing(sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True)) as connection,
+            connection,
+        ):
+            self._enforce_private_modes()
+            self._create_schema(connection)
+            cursor = connection.execute(
+                "UPDATE working_directories SET generation=?, device=?, inode=?, retired=?, "
+                "ordinary_names=?, volume_uuid=? WHERE workspace_id=? AND id=? "
+                "AND generation=? AND device=? AND inode=? AND retired=? AND ordinary_names=? "
+                "AND volume_uuid IS ?",
+                (
+                    binding.generation,
+                    binding.device,
+                    binding.inode,
+                    binding.retired,
+                    binding.ordinary_names,
+                    binding.volume_uuid,
+                    self._workspace_id,
+                    session_id,
+                    expected.generation,
+                    expected.device,
+                    expected.inode,
+                    expected.retired,
+                    expected.ordinary_names,
+                    expected.volume_uuid,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS recovery_sources ("
+                "workspace_id TEXT NOT NULL, id TEXT NOT NULL, generation TEXT NOT NULL, "
+                "device INTEGER NOT NULL, inode INTEGER NOT NULL, volume_uuid TEXT NOT NULL, "
+                "PRIMARY KEY (workspace_id, generation))",
+            )
+            connection.execute(
+                "INSERT INTO recovery_sources VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    self._workspace_id,
+                    session_id,
+                    source.generation,
+                    source.device,
+                    source.inode,
+                    source.volume_uuid,
+                ),
+            )
+            return True
 
     def bind_working_directory(self, session_id: str, binding: WorkingDirectoryBinding) -> None:
         """Commit a validated generation before filesystem tools can use it.

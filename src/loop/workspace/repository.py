@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -10,12 +11,15 @@ import time
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from filelock import FileLock, Timeout
 
 from .. import constants
+from ..utils import open_selected_parent
 from .models import Workspace, WorkspaceNameSource
+
+_REKEY_STAGING_SUFFIX = ".rekey.tmp"
 
 
 class WorkspaceRepository:
@@ -41,6 +45,52 @@ class WorkspaceRepository:
             if workspace_data_root is not None
             else self._catalog.parent / "workspaces"
         )
+
+    @property
+    def rekey_lock_path(self) -> Path:
+        """Locate the catalog's persistent workspace rekey lock.
+
+        Returns:
+            Path: The file used for coordination across workspace rekeys.
+        """
+        return self._catalog.with_name(f".{self._catalog.name}.rekey.lock")
+
+    @staticmethod
+    def staged_rekey_paths(root: Path) -> tuple[Path, ...]:
+        """List unpublished rekey copies by their reserved names for offline maintenance.
+
+        Args:
+            root (Path): Application-selected workspace data directory to inspect.
+
+        Returns:
+            tuple[Path, ...]: Candidate staging paths requiring verification before removal.
+
+        Raises:
+            OSError: The workspace data namespace could not be opened safely.
+        """
+        try:
+            with open_selected_parent(root) as parent:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                descriptor = os.open(root.name, flags, dir_fd=parent)
+                try:
+                    names = os.listdir(descriptor)
+                finally:
+                    os.close(descriptor)
+        except FileNotFoundError:
+            return ()
+
+        paths = []
+        for name in sorted(names):
+            if not name.startswith(".") or not name.endswith(_REKEY_STAGING_SUFFIX):
+                continue
+            identifier = name[1:].removesuffix(_REKEY_STAGING_SUFFIX)
+            try:
+                workspace_id = UUID(identifier)
+            except ValueError:
+                continue
+            if workspace_id.version == 4 and str(workspace_id) == identifier:
+                paths.append(root / name)
+        return tuple(paths)
 
     def initialize(
         self,
@@ -355,6 +405,85 @@ class WorkspaceRepository:
             )
         return cursor.rowcount > 0
 
+    def maintenance_locations(
+        self,
+        *,
+        selected_root: Path | None = None,
+    ) -> tuple[tuple[str, Path | None], ...]:
+        """Find workspace identities and still-bound locations without provisioning a catalog.
+
+        Include inactive identities so cleanup can find retained data after a location was
+        forgotten. Workspace scope ignores detached locations once their identity is active at
+        another checkout. An inaccessible or replaced checkout grants no local cleanup authority.
+
+        Args:
+            selected_root (Path | None): An explicit workspace target whose registered location
+                must still be verified.
+
+        Returns:
+            tuple[tuple[str, Path | None], ...]: Registered IDs paired with verified local roots,
+                or None for identities without a verified location.
+
+        Raises:
+            ValueError: The selected registered workspace location has changed identity.
+            sqlite3.DatabaseError: A stored workspace identifier or path is invalid.
+        """
+        with closing(sqlite3.connect(self._catalog.as_uri() + "?mode=ro", uri=True)) as connection:
+            rows = connection.execute(
+                "SELECT w.workspace_id, l.canonical_path, l.locator_kind, l.locator, l.status "
+                "FROM workspaces AS w LEFT JOIN workspace_locations AS l "
+                "ON l.workspace_id = w.workspace_id ORDER BY w.workspace_id, l.canonical_path",
+            ).fetchall()
+        active = {workspace_id for workspace_id, _, _, _, state in rows if state == "active"}
+        locations = []
+        for workspace_id, location, kind, locator, state in rows:
+            if not isinstance(workspace_id, str) or (
+                location is not None and not isinstance(location, str)
+            ):
+                raise sqlite3.DatabaseError(
+                    "Registry contains an invalid workspace identity or path."
+                )
+            if selected_root is not None and state == "inactive" and workspace_id in active:
+                continue
+            root = Path(location) if location is not None else None
+            if (
+                root is not None
+                and root.is_absolute()
+                and root.resolve() == root
+                and locator is not None
+                and self._locator(root) == (kind, locator)
+            ):
+                locations.append((workspace_id, root))
+            else:
+                if selected_root is not None and root == selected_root:
+                    raise ValueError(f"Registered workspace location changed identity at {root}.")
+                locations.append((workspace_id, None))
+        return tuple(locations)
+
+    def purge(self, workspace_id: str) -> None:
+        """Forget an application's workspace identity and all its location records.
+
+        Args:
+            workspace_id (str): Workspace identity whose owned storage has already been removed.
+        """
+        with (
+            closing(self._connect(constants.DEFAULT_STORAGE_SQLITE_BUSY_TIMEOUT_MS)) as connection,
+            connection,
+        ):
+            connection.execute(
+                "DELETE FROM workspace_locations WHERE workspace_id = ?",
+                (workspace_id,),
+            )
+            connection.execute("DELETE FROM workspaces WHERE workspace_id = ?", (workspace_id,))
+            existing = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_namespaces'",
+            ).fetchone()
+            if existing:
+                connection.execute(
+                    "DELETE FROM policy_namespaces WHERE scope='workspace' AND identity=?",
+                    (workspace_id,),
+                )
+
     def rekey(self, path: Path | str) -> Workspace:
         """Assign a fresh UUID to an attached copied workspace path.
 
@@ -374,7 +503,7 @@ class WorkspaceRepository:
         )
         self._catalog.parent.chmod(constants.PRIVATE_DIRECTORY_MODE)
         lock = FileLock(
-            self._catalog.with_name(f".{self._catalog.name}.rekey.lock"),
+            self.rekey_lock_path,
             timeout=0,
             mode=constants.PRIVATE_FILE_MODE,
         )
@@ -491,7 +620,7 @@ class WorkspaceRepository:
         if not source.is_dir():
             return None
         destination = self._workspace_data_root / workspace_id
-        temporary = destination.with_name(f".{workspace_id}.rekey.tmp")
+        temporary = destination.with_name(f".{workspace_id}{_REKEY_STAGING_SUFFIX}")
         if destination.exists() or temporary.exists():
             raise FileExistsError(f"Rekey destination already exists: {destination}")
         shutil.copytree(source, temporary)

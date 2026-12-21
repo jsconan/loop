@@ -44,6 +44,52 @@ def test_sqlite_adapter_separates_payloads_and_indexes_metadata(tmp_path, teleme
     assert path.stat().st_mode & 0o777 == 0o600
 
 
+def test_workspace_telemetry_purge_preserves_shared_payloads(tmp_path, telemetry_record):
+    """One workspace's traces and unshared payloads can be deleted independently."""
+    path = tmp_path / "telemetry.db"
+    first = SQLiteTelemetryAdapter(path, workspace_id=telemetry_record.workspace_id)
+    second = SQLiteTelemetryAdapter(path, workspace_id="retained")
+    first.write_batch((telemetry_record, replace(telemetry_record, record_id="private")))
+    first.close()
+    second.write_batch((replace(telemetry_record, record_id="shared", workspace_id="retained"),))
+    second.close()
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "UPDATE telemetry_records SET payload_id = 1 WHERE record_id = 'shared'",
+        )
+
+    SQLiteTelemetryAdapter.purge_workspace(path, telemetry_record.workspace_id)
+
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT workspace_id FROM telemetry_records").fetchall() == [
+            ("retained",),
+        ]
+        assert connection.execute(
+            "SELECT payload_id FROM telemetry_payloads WHERE payload_id IN (1, 2)",
+        ).fetchall() == [(1,)]
+        # Databases created before cleanup existed also need indexed foreign-key lookups.
+        connection.execute("PRAGMA foreign_keys=ON")
+        query = connection.execute(
+            "EXPLAIN QUERY PLAN DELETE FROM telemetry_payloads WHERE payload_id = 1",
+        )
+        assert any("SEARCH telemetry_records USING" in row[3] for row in query)
+
+
+def test_workspace_purge_retains_records_without_legacy_attribution(tmp_path):
+    """Legacy records lacking workspace identity cannot be assigned to a removal scope."""
+    path = tmp_path / "telemetry.db"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("CREATE TABLE telemetry_records (record_id TEXT PRIMARY KEY)")
+        connection.execute("INSERT INTO telemetry_records VALUES ('retained')")
+
+    SQLiteTelemetryAdapter.purge_workspace(path, "workspace")
+
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT record_id FROM telemetry_records").fetchall() == [
+            ("retained",),
+        ]
+
+
 def test_sqlite_adapter_rejects_non_positive_busy_timeouts(tmp_path):
     """SQLite configuration rejects timeouts that cannot make progress."""
     with pytest.raises(ValueError, match="busy timeout"):

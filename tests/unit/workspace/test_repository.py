@@ -20,6 +20,14 @@ def repository(tmp_path: Path) -> WorkspaceRepository:
     return WorkspaceRepository(tmp_path / "app" / "workspaces.db")
 
 
+def test_repository_lists_no_rekey_staging_before_storage_exists(tmp_path: Path) -> None:
+    """Rekey staging discovery leaves a fresh profile uninitialized."""
+    root = tmp_path / "app" / "workspaces"
+
+    assert WorkspaceRepository.staged_rekey_paths(root) == ()
+    assert not root.parent.exists()
+
+
 def test_repository_creates_reopens_and_short_circuits_identity(tmp_path: Path) -> None:
     """Initialization persists one complete UUID-backed identity per canonical location."""
     store = repository(tmp_path)
@@ -50,6 +58,58 @@ def test_repository_lists_and_renames_registered_workspaces(tmp_path: Path) -> N
     assert renamed[0].name == "My project"
     assert renamed[0].name_source == "user"
     assert store.list("missing") == ()
+
+
+def test_maintenance_inventory_refuses_a_replaced_or_unverified_checkout(tmp_path):
+    """Stale locations retain their registered IDs without authorizing checkout mutations."""
+    root = tmp_path / "checkout"
+    root.mkdir()
+    store = repository(tmp_path)
+    registered = store.initialize(Workspace.discover(root))
+    root.rename(tmp_path / "moved")
+    root.mkdir()
+
+    assert store.maintenance_locations() == ((registered.id, None),)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE workspaces SET workspace_id=?",
+        "UPDATE workspace_locations SET canonical_path=?",
+    ],
+)
+def test_maintenance_inventory_rejects_nontext_registry_values(tmp_path, statement):
+    """Invalid durable values cannot identify owned workspace storage or a checkout."""
+    catalog = tmp_path / "workspaces.db"
+    store = WorkspaceRepository(catalog)
+    store.initialize(Workspace.discover(tmp_path))
+    with closing(sqlite3.connect(catalog)) as connection, connection:
+        connection.execute(statement, (b"invalid registry value",))
+
+    with pytest.raises(sqlite3.DatabaseError, match="invalid workspace identity or path"):
+        store.maintenance_locations()
+
+
+def test_workspace_purge_removes_only_the_selected_policy_anchor(tmp_path):
+    """Permanent workspace removal preserves the independent user policy registry entry."""
+    catalog = tmp_path / "workspaces.db"
+    store = WorkspaceRepository(catalog)
+    registered = store.initialize(Workspace.discover(tmp_path))
+    with closing(sqlite3.connect(catalog)) as connection, connection:
+        connection.execute("CREATE TABLE policy_namespaces (scope TEXT, identity TEXT)")
+        connection.executemany(
+            "INSERT INTO policy_namespaces VALUES (?, ?)",
+            [("workspace", registered.id), ("user", "shared")],
+        )
+
+    store.purge(registered.id)
+
+    assert store.maintenance_locations() == ()
+    with closing(sqlite3.connect(catalog)) as connection:
+        assert connection.execute("SELECT * FROM policy_namespaces").fetchall() == [
+            ("user", "shared"),
+        ]
 
 
 def test_repository_names_a_filesystem_root_with_the_default(tmp_path: Path, monkeypatch) -> None:

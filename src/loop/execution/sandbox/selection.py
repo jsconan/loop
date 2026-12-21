@@ -15,6 +15,7 @@ from threading import Event
 from types import ModuleType
 from typing import TYPE_CHECKING
 
+from ...utils import find_posix_mount_within
 from .constants import (
     COMMAND_SANDBOX_SCRATCH_PREFIX,
     LANG_ENVIRONMENT_VARIABLE,
@@ -49,6 +50,25 @@ def selected_backend_module() -> ModuleType | None:
     """
     name = _BACKEND_MODULES.get(platform.system())
     return import_module(name, __package__) if name is not None else None
+
+
+def find_host_mount_within(root: Path) -> Path | None:
+    """Inspect host mount boundaries without preparing a command sandbox.
+
+    Args:
+        root (Path): Canonical tree root to inspect, including the root itself.
+
+    Returns:
+        Path | None: A mounted path within the tree, if found.
+
+    Raises:
+        OSError: The mount information could not be read.
+        ValueError: The native mount inventory is invalid.
+    """
+    backend = selected_backend_module()
+    if backend is None:
+        return find_posix_mount_within(root)
+    return backend.find_mount_within(root)
 
 
 def public_network_route(address: str) -> bool:

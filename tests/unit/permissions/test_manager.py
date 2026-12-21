@@ -2,6 +2,7 @@
 
 import asyncio
 import errno
+import hashlib
 import io
 import json
 import os
@@ -13288,10 +13289,12 @@ def test_selected_recovery_defaults_preserve_policy_until_explicit_save(tmp_path
     original = path.read_bytes() if path.exists() else None
     recovered = PermissionManager(**arguments, recovery_defaults={path: "continue"})
     recovered.require_policy_ready()
+    assert recovered.policy_status().temporary_default_scopes == (scope,)
     assert recovered.configuration.defaults[Action.PROCESS_EXECUTE] is Decision.ASK
     assert not recovered.direct_host_execution_enabled
     assert (path.read_bytes() if path.exists() else None) == original
     recovered.save_recovery_defaults(scope)
+    assert recovered.policy_status().temporary_default_scopes == ()
     recovered.close()
     assert path.is_file()
     assert not path.with_name(path.name + ".reset-pending").exists()
@@ -13642,3 +13645,83 @@ def test_prepared_workspace_scope_respects_existing_write_and_inspection_limits(
         tmp_path / ".git",
         directory=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("reservation", "document", "error"),
+    [
+        (None, "legacy", None),
+        (None, "marked", "no independent registry anchor"),
+        ("initialized", "marked", None),
+        ("unexpected", "marked", "reservation is invalid"),
+        ("initialized", "mismatched", "does not match"),
+        ("initialized", "absent", None),
+        ("reserved_legacy", "absent", "Previously enrolled"),
+        ("reserved_legacy", "legacy", None),
+        ("reserved_legacy", "legacy-writable", None),
+        ("reserved_legacy", "legacy-exposed", "provenance"),
+        ("initialized", "pending", "needs recovery"),
+        ("initialized", "writable", "provenance"),
+    ],
+)
+def test_offline_permission_inspection_verifies_storage_without_reconciling(
+    tmp_path,
+    monkeypatch,
+    reservation,
+    document,
+    error,
+):
+    """Doctor shares policy decoding and validates enrollment while leaving every file intact."""
+    identity = "data-root"
+    generation = "1" * 32
+    policy_path = tmp_path / "permissions.yaml"
+    database = tmp_path / "workspaces.db"
+    tmp_path.chmod(0o700)
+    marker = "2" * 32 if document == "mismatched" else generation
+    policy = UserPermissionConfiguration(
+        namespace_generation=None if document.startswith("legacy") else marker,
+    )
+    serialized = dump_yaml(policy.model_dump(mode="json")).encode("utf-8")
+    mode = 0o660 if document in {"writable", "legacy-writable", "legacy-exposed"} else 0o600
+    if document != "absent":
+        policy_path.write_bytes(serialized)
+        policy_path.chmod(mode)
+    if document == "legacy-exposed":
+        monkeypatch.setattr(
+            manager_module, "ensure_private_directory", Mock(side_effect=ValueError)
+        )
+    if document == "pending":
+        policy_path.with_name("permissions.yaml.reset-pending").touch()
+    with closing(sqlite3.connect(database)) as connection, connection:
+        if reservation is not None:
+            connection.execute(
+                "CREATE TABLE policy_namespaces(scope TEXT, identity TEXT, generation TEXT, "
+                "status TEXT, legacy_hash TEXT)",
+            )
+            connection.execute(
+                "INSERT INTO policy_namespaces VALUES ('user', ?, ?, ?, ?)",
+                (identity, generation, reservation, hashlib.sha256(serialized).hexdigest()),
+            )
+    before = database.read_bytes()
+
+    if error is not None:
+        with pytest.raises(PermissionNamespaceError, match=error):
+            PermissionManager.verify_saved_policy(
+                policy_path,
+                scope="user",
+                identity=identity,
+                catalog=database,
+            )
+    else:
+        present = PermissionManager.verify_saved_policy(
+            policy_path,
+            scope="user",
+            identity=identity,
+            catalog=database,
+        )
+        assert present is (document != "absent")
+
+    assert database.read_bytes() == before
+    if document != "absent":
+        assert policy_path.read_bytes() == serialized
+        assert policy_path.stat().st_mode & 0o777 == mode

@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from re import fullmatch
 from typing import Protocol
 
 from ..models import SessionInfo
@@ -29,6 +30,38 @@ class WorkingDirectoryBinding:
     retired: bool = False
     ordinary_names: bool = False
     volume_uuid: str | None = None
+
+    def external_root(self, roots: tuple[Path, ...]) -> Path | None:
+        """Identify the approved namespace of an absolute scratch generation.
+
+        Args:
+            roots (tuple[Path, ...]): Approved external scratch namespaces.
+
+        Returns:
+            Path | None: Matching namespace for a valid generation path.
+        """
+        return self.namespace_for(Path(self.generation), roots)
+
+    @staticmethod
+    def namespace_for(path: Path, roots: tuple[Path, ...]) -> Path | None:
+        """Check the path shape of external scratch independently of a binding.
+
+        Args:
+            path (Path): Candidate working directory.
+            roots (tuple[Path, ...]): Approved external scratch namespaces.
+
+        Returns:
+            Path | None: Matching namespace for a valid generation path.
+        """
+        root = path.parent.parent
+        if (
+            path.is_absolute()
+            and root in roots
+            and path.name == "files"
+            and fullmatch(r"[0-9a-f]{32}", path.parent.name)
+        ):
+            return root
+        return None
 
     def matches(self, device: int, inode: int, volume_uuid: str | None) -> bool:
         """Check storage identity using the strongest recorded volume evidence.

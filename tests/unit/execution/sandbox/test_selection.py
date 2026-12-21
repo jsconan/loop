@@ -18,6 +18,27 @@ from loop.execution.sandbox.linux.backend import LinuxNativeBackend
 from loop.execution.sandbox.macos.backend import MacOSSeatbeltBackend
 
 
+@pytest.mark.parametrize("host", ["Linux", "Darwin", "FreeBSD"])
+def test_host_mount_inspection_dispatches_without_sandbox_selection(monkeypatch, tmp_path, host):
+    """Route mount inspection without constructing or qualifying a command sandbox."""
+    inspect = Mock(return_value=tmp_path / "mounted")
+    backend = Mock(find_mount_within=inspect)
+    load = Mock(return_value=backend)
+    monkeypatch.setattr(selection, "import_module", load)
+    monkeypatch.setattr(selection.platform, "system", lambda: host)
+    monkeypatch.setattr(selection, "find_posix_mount_within", inspect)
+
+    assert selection.find_host_mount_within(tmp_path) == tmp_path / "mounted"
+
+    inspect.assert_called_once_with(tmp_path)
+    if host == "FreeBSD":
+        load.assert_not_called()
+    else:
+        name = ".linux.backend" if host == "Linux" else ".macos.backend"
+        load.assert_called_once_with(name, selection.__package__)
+    backend.create_backend.assert_not_called()
+
+
 @pytest.mark.parametrize("host", ["Linux", "Darwin", "Windows"])
 def test_direct_web_route_uses_the_host_backend(monkeypatch, host):
     """Qualify genuine public IPv6 on supported hosts and fail closed elsewhere."""

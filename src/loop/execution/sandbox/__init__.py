@@ -10,6 +10,7 @@ __all__ = [
     "SandboxOutcome",
     "SandboxRequest",
     "UnavailableSandboxBackend",
+    "find_host_mount_within",
     "path_search_roots",
     "resolve_host_executable",
     "select_sandbox_backend",
@@ -26,4 +27,4 @@ from .contracts import (
     path_search_roots,
     resolve_host_executable,
 )
-from .selection import UnavailableSandboxBackend, select_sandbox_backend
+from .selection import UnavailableSandboxBackend, find_host_mount_within, select_sandbox_backend

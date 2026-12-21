@@ -125,6 +125,47 @@ class SQLiteTelemetryAdapter:
             if audit:
                 self._audit_writer(audit)
 
+    @staticmethod
+    def purge_workspace(path: Path, workspace_id: str) -> None:
+        """Remove workspace telemetry and any payloads exclusively referenced by it.
+
+        Args:
+            path (Path): Existing application-owned telemetry database.
+            workspace_id (str): Workspace whose records were explicitly selected for removal.
+
+        Raises:
+            sqlite3.Error: The existing database cannot be opened or updated.
+        """
+        with (
+            closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as connection,
+            connection,
+        ):
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(telemetry_records)")}
+            if "workspace_id" not in columns:
+                # Legacy records without attribution cannot be removed by workspace identity.
+                return
+            # Both the orphan check and SQLite's foreign-key check look up each payload.
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS ix_telemetry_payload "
+                "ON telemetry_records(payload_id) WHERE payload_id IS NOT NULL",
+            )
+            payloads = connection.execute(
+                "SELECT DISTINCT payload_id FROM telemetry_records "
+                "WHERE workspace_id = ? AND payload_id IS NOT NULL",
+                (workspace_id,),
+            ).fetchall()
+            connection.execute(
+                "DELETE FROM telemetry_records WHERE workspace_id = ?", (workspace_id,)
+            )
+            connection.executemany(
+                "DELETE FROM telemetry_payloads WHERE payload_id = ? AND NOT EXISTS ("
+                "SELECT 1 FROM telemetry_records WHERE telemetry_records.payload_id = "
+                "telemetry_payloads.payload_id)",
+                payloads,
+            )
+
     def import_legacy(self, source: Path | str) -> int:
         """Import legacy telemetry records into this adapter's database.
 

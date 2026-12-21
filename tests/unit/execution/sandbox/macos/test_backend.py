@@ -36,6 +36,15 @@ _MOUNT_LOCAL_SOCKET_VOLUME = macos_backend._mount_local_socket_volume
 _EJECT_LOCAL_SOCKET_VOLUME = macos_backend._eject_local_socket_volume
 
 
+def test_macos_mount_inspection_uses_posix_tree_boundaries(monkeypatch, tmp_path):
+    """Inspect mounted storage through the host path utility without launching Seatbelt."""
+    inspect = Mock(return_value=tmp_path / "mount")
+    monkeypatch.setattr(macos_backend, "find_posix_mount_within", inspect)
+
+    assert macos_backend.find_mount_within(tmp_path) == tmp_path / "mount"
+    inspect.assert_called_once_with(tmp_path)
+
+
 @pytest.mark.parametrize(("available", "state"), [(True, "ready"), (False, "unavailable")])
 def test_macos_installation_health_uses_the_built_in_launcher(monkeypatch, available, state):
     """Seatbelt launcher availability has no separate installer or removal path."""
