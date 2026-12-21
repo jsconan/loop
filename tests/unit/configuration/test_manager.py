@@ -698,6 +698,78 @@ def test_initialize_returns_existing_configuration_without_replacing_it(tmp_path
     assert path.read_text(encoding="utf-8") == original
 
 
+def test_initialize_rejects_a_nonregular_configuration_path(tmp_path):
+    """An occupied path must be a usable file before initialization can succeed."""
+    path = tmp_path / "config.toml"
+    path.mkdir()
+    existing = path / "keep.txt"
+    existing.write_text("saved")
+
+    with pytest.raises(OSError, match="Configuration path is not a regular file"):
+        ConfigurationManager(path).initialize()
+
+    assert existing.read_text() == "saved"
+
+
+def test_initialize_preserves_a_symlink_to_regular_settings(tmp_path):
+    """Existing regular configuration aliases remain usable without replacing the link."""
+    target = tmp_path / "settings.toml"
+    target.write_text("[app]\ndebug = true\n")
+    alias = tmp_path / "config.toml"
+    alias.symlink_to(target)
+    manager = ConfigurationManager(alias)
+
+    assert manager.initialize() == alias
+    assert manager.load({}).app.debug is True
+    assert alias.is_symlink()
+
+
+@pytest.mark.parametrize("scope", ["user", "workspace"])
+def test_configuration_rejects_a_pipe_without_reading_it(tmp_path, monkeypatch, scope):
+    """A named pipe cannot block startup or a standalone diagnostic waiting for data."""
+    user = tmp_path / "user.toml"
+    workspace = tmp_path / "workspace.toml"
+    target = user if scope == "user" else workspace
+    os.mkfifo(target)
+    original = Path.read_bytes
+
+    def reject_read(path):
+        """Keep the regression check bounded even if configuration uses a blocking read."""
+        if path == target:
+            pytest.fail("Configuration attempted to read a named pipe.")
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", reject_read)
+
+    with pytest.raises(OSError, match="Configuration path is not a regular file"):
+        ConfigurationManager(user, workspace).load({})
+
+    assert target.is_fifo()
+
+
+def test_configuration_rejects_a_pipe_replacing_the_file_during_open(tmp_path, monkeypatch):
+    """Recheck the opened descriptor and avoid waiting for a writer after a path change."""
+    path = tmp_path / "config.toml"
+    path.write_text("[app]\ndebug = true\n")
+    original = os.open
+
+    def replace_before_open(candidate, flags, *args, **kwargs):
+        """Place an inert pipe at the fixture path just before opening it."""
+        if candidate == path:
+            assert flags & os.O_NONBLOCK
+            path.rename(tmp_path / "original.toml")
+            os.mkfifo(path)
+        return original(candidate, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_before_open)
+
+    with pytest.raises(OSError, match="Configuration path is not a regular file"):
+        ConfigurationManager(path).load({})
+
+    assert path.is_fifo()
+    assert (tmp_path / "original.toml").read_text() == "[app]\ndebug = true\n"
+
+
 def test_environment_overrides_persisted_values(tmp_path):
     """Environment values take precedence over configuration-file values."""
     manager = ConfigurationManager(tmp_path / ".loop" / "config.toml")
@@ -934,6 +1006,31 @@ def test_independent_managers_merge_writes_under_the_interprocess_lock(tmp_path)
     assert settings.app.debug is True
     assert settings.app.stream is False
     assert path.with_name(".config.toml.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_failed_settings_publication_discards_its_temporary_file(tmp_path, monkeypatch):
+    """A failed replacement leaves only the previous durable settings and its lock."""
+    manager = ConfigurationManager(tmp_path / "config.toml")
+    path = manager.initialize()
+    manager.load({})
+    original = path.read_bytes()
+    existing = set(tmp_path.iterdir())
+    attempted = []
+
+    def reject(stage, destination):
+        """Stop the managed write after the candidate has been fully written."""
+        assert destination == path
+        attempted.append(stage.read_bytes())
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(Path, "replace", reject)
+    with pytest.raises(OSError, match="publication failed"):
+        manager.set("app.debug", True, scope="user")
+
+    assert len(attempted) == 1 and b"debug = true" in attempted[0]
+    assert set(tmp_path.iterdir()) == existing
+    assert path.read_bytes() == original
+    assert manager.effective.app.debug is False
 
 
 def test_manager_exposes_effective_values_sources_and_reload(tmp_path):
@@ -1532,15 +1629,15 @@ def test_inaccessible_configuration_requires_interactive_recovery(tmp_path, monk
     target = user if scope == "user" else workspace
     target.write_text("[app]\ndebug = true\n", encoding="utf-8")
     target = target.resolve()
-    original = Path.read_bytes
+    original = os.open
 
-    def deny_read(path):
+    def deny_read(path, flags, *args, **kwargs):
         """Refuse the selected configuration read with its source path."""
         if path == target:
             raise PermissionError(13, "synthetic-secret", str(path))
-        return original(path)
+        return original(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", deny_read)
+    monkeypatch.setattr(os, "open", deny_read)
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt_async = AsyncMock(return_value="continue")
     manager = ConfigurationManager(user, workspace)
@@ -1550,7 +1647,7 @@ def test_inaccessible_configuration_requires_interactive_recovery(tmp_path, monk
     assert str(target) in problem.detail
     assert "synthetic-secret" not in problem.detail
     interaction.prompt_async.assert_awaited_once()
-    assert original(target) == b"[app]\ndebug = true\n"
+    assert target.read_bytes() == b"[app]\ndebug = true\n"
 
 
 def test_initialization_does_not_overwrite_inaccessible_user_configuration(tmp_path, monkeypatch):
@@ -1580,7 +1677,8 @@ def test_broken_configuration_symlink_is_not_treated_as_absent(tmp_path, scope):
     target.symlink_to(tmp_path / "missing.toml")
     manager = ConfigurationManager(user, workspace)
     if scope == "user":
-        manager.initialize()
+        with pytest.raises(FileNotFoundError):
+            manager.initialize()
     with pytest.raises(FileNotFoundError):
         manager.load({})
     assert target.is_symlink()
@@ -1757,15 +1855,15 @@ def test_unreadable_recovery_configuration_remains_unsaved(tmp_path, monkeypatch
     path = tmp_path / "config.toml"
     path.write_text("# preserve", encoding="utf-8")
     manager = ConfigurationManager(path)
-    original = Path.read_bytes
+    original = os.open
 
-    def refuse(candidate):
+    def refuse(candidate, flags, *args, **kwargs):
         """Deny just the owned configuration snapshot read."""
         if candidate == path:
             raise PermissionError("fixture read refused")
-        return original(candidate)
+        return original(candidate, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", refuse)
+    monkeypatch.setattr(os, "open", refuse)
     manager.use_defaults()
     with pytest.raises(OSError, match="could not be read for recovery"):
         manager.save()

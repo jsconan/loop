@@ -213,20 +213,37 @@ class ConfigurationManager:
         """
         return self._path
 
+    def verify_user_file(self) -> bool:
+        """Check the user settings destination without creating or changing files.
+
+        Returns:
+            bool: Whether the destination resolves to an existing regular file.
+
+        Raises:
+            OSError: The destination cannot be inspected or is occupied by an invalid entry.
+        """
+        try:
+            details = self.path.lstat()
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(details.st_mode):
+            details = self.path.stat()
+        self._require_regular_file(self.path, details)
+        return True
+
     def initialize(self) -> Path:
         """Create the complete default configuration document when it is absent.
 
         Returns:
             Path: The existing or newly created configuration path.
+
+        Raises:
+            OSError: The configuration path is inaccessible or does not name a regular file.
         """
         with self._state_lock, self._lock_for("user"):
-            try:
-                self.path.lstat()
-            except FileNotFoundError:
+            if not self.verify_user_file():
                 self._document = self._default_document()
                 self._save_scope("user")
-            else:
-                return self.path
         return self.path
 
     def load(self, environment: Mapping[str, str] | None = None) -> ApplicationSettings:
@@ -976,10 +993,14 @@ class ConfigurationManager:
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             constants.PRIVATE_FILE_MODE,
         )
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            output.write(tomlkit.dumps(document))
-            os.fchmod(output.fileno(), constants.PRIVATE_FILE_MODE)
-        temporary.replace(path)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                output.write(tomlkit.dumps(document))
+                os.fchmod(output.fileno(), constants.PRIVATE_FILE_MODE)
+            temporary.replace(path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
         return path
 
     def _read_document(self) -> tomlkit.TOMLDocument:
@@ -1084,10 +1105,21 @@ class ConfigurationManager:
         return self._parse_document(self._workspace_path, raw)
 
     @staticmethod
-    def _read_optional_file(path: Path) -> bytes | None:
-        """Read a file, distinguishing an absent path from a broken link or read failure."""
+    def _require_regular_file(path: Path, details: os.stat_result) -> None:
+        """Refuse directories and special objects at a configuration path."""
+        if not stat.S_ISREG(details.st_mode):
+            raise OSError(errno.EINVAL, "Configuration path is not a regular file", str(path))
+
+    @classmethod
+    def _read_optional_file(cls, path: Path) -> bytes | None:
+        """Read only regular files, preserving the distinction between absent and broken paths."""
         try:
-            return path.read_bytes()
+            cls._require_regular_file(path, path.stat())
+            # A path replaced after stat must not make open wait for another writer.
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(descriptor, "rb") as stream:
+                cls._require_regular_file(path, os.fstat(stream.fileno()))
+                return stream.read()
         except FileNotFoundError:
             try:
                 path.lstat()
