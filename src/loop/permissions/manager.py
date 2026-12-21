@@ -7360,7 +7360,7 @@ class PermissionManager:
         path: Path,
         *,
         scope: Literal["workspace", "user"],
-        identity: str,
+        identity: str | None,
         catalog: Path,
     ) -> bool:
         """Inspect a saved permission policy and its registry anchor without changing either.
@@ -7368,7 +7368,7 @@ class PermissionManager:
         Args:
             path (Path): Local policy file for the selected scope.
             scope (str): Workspace or user policy.
-            identity (str): Expected workspace or user identity.
+            identity (str | None): Expected workspace or user identity, if registered.
             catalog (Path): Independent workspace and policy registry.
 
         Returns:
@@ -7385,18 +7385,19 @@ class PermissionManager:
         configuration = cls._validate_namespaced_policy(path, scope, revision, file_mode)
         generation = configuration.namespace_generation if configuration is not None else None
         row = None
-        cls._validate_namespace_catalog(path, catalog)
-        uri = catalog.as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
-            exists = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_namespaces'",
-            ).fetchone()
-            if exists:
-                row = connection.execute(
-                    "SELECT generation,status,legacy_hash FROM policy_namespaces "
-                    "WHERE scope=? AND identity=?",
-                    (scope, identity),
+        if identity is not None and os.path.lexists(catalog):
+            cls._validate_namespace_catalog(path, catalog)
+            uri = catalog.as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+                exists = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_namespaces'",
                 ).fetchone()
+                if exists:
+                    row = connection.execute(
+                        "SELECT generation,status,legacy_hash FROM policy_namespaces "
+                        "WHERE scope=? AND identity=?",
+                        (scope, identity),
+                    ).fetchone()
         if row is None:
             if generation is not None:
                 raise PermissionNamespaceError(

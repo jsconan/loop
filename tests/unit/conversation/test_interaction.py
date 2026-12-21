@@ -465,6 +465,7 @@ def test_mailbox_does_not_dispatch_host_approval_for_headless_input():
     interaction.bind(dispatch, dispatch_async)
 
     assert interaction.confirm_host("Apply maintenance?") is False
+    assert asyncio.run(interaction.confirm_host_async("Apply maintenance?")) is False
 
     dispatch.assert_not_called()
     dispatch_async.assert_not_awaited()

@@ -4487,6 +4487,7 @@ def test_working_storage_creation_failure_leaves_the_session_unbound(tmp_path, m
         (None, "scratch-volume", False, True),
     ],
 )
+@pytest.mark.parametrize("external", [False, True])
 def test_working_storage_checks_durable_volume_identity(
     tmp_path,
     monkeypatch,
@@ -4494,13 +4495,18 @@ def test_working_storage_checks_durable_volume_identity(
     current_volume,
     renumbered,
     resumes,
+    external,
 ):
-    """Reopen only a verified generation and upgrade a legacy binding after a strict match."""
+    """Verify durable identities and guide only eligible external legacy mismatches to recovery."""
     identify = Mock(return_value=saved_volume)
     audit = Mock()
     monkeypatch.setattr(session_manager_module, "filesystem_uuid", identify)
     monkeypatch.setattr(session_manager_module, "telemetry_audit", audit)
-    store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="workspace")
+    store = SQLiteSessionStore(
+        tmp_path / "sessions.db",
+        workspace_id="workspace",
+        scratch_roots=(tmp_path / "external",) if external else (),
+    )
     manager = SessionManager(session_store=store)
     original = manager.temporary_directory.get()
     session_id = manager.session.id
@@ -4513,8 +4519,11 @@ def test_working_storage_checks_durable_volume_identity(
     audit.reset_mock()
 
     if not resumes:
-        with pytest.raises(ValueError, match="identity changed"):
+        with pytest.raises(ValueError, match="identity changed") as failure:
             _ = reopened.temporary_directory
+        assert ("loop recover --dry-run" in str(failure.value)) == (
+            external and saved_volume is None and current_volume is not None
+        )
         assert store.working_binding(session_id).volume_uuid == saved_volume
         audit.assert_not_called()
         return

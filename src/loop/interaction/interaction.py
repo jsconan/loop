@@ -445,6 +445,23 @@ class Interaction(InteractionInput, InteractionOutput):
             and self.confirm(message, default=False) is True
         )
 
+    async def confirm_host_async(self, message: str) -> bool:
+        """Request a fresh human maintenance decision through asynchronous input.
+
+        Args:
+            message (str): Exact question shown to the user.
+
+        Returns:
+            bool: Whether a direct interactive owner explicitly approved the operation.
+
+        Raises:
+            ProblemException: The direct input owner cannot accept asynchronous confirmation.
+        """
+        if self.supports_fresh_host_approval is not True:
+            return False
+        owner = require_async_interaction(self, "host confirmation")
+        return await owner.confirm_async(message, default=False) is True
+
     @asynccontextmanager
     async def conversation_context_async(self) -> AsyncGenerator[None]:
         """Own the presentation surface for the lifetime of a conversation.

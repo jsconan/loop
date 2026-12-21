@@ -1,8 +1,9 @@
-"""Expose application paths and operational exports."""
+"""Group application diagnostics, maintenance, and operational exports."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -11,16 +12,22 @@ from pydantic import BaseModel, Field
 from rich.text import Text
 
 from .. import constants
-from ..commands import CommandArgumentError, CommandContext, CommandRegistration
+from ..commands import CommandArgumentError, CommandContext, CommandRegistration, CommandRemainder
+from ..commands.utils import parse_model_arguments
 from ..completion import (
     CommandCompletion,
     CompletionValue,
     SchemaCompletionProviderRegistration,
 )
+from ..execution.sandbox import SandboxHealth
 from ..permissions import SQLitePermissionAudit
 from ..telemetry import get_telemetry
 from ..utils import is_sqlite_storage_path
+from ..workspace import Workspace
+from .doctor import Doctor
+from .maintenance import ApplicationMaintenanceRequested
 from .paths import ApplicationPaths, WorkspacePaths
+from .status import read_status, status_lines
 
 
 class LogExportArguments(BaseModel):
@@ -69,32 +76,99 @@ class AuditExportArguments(BaseModel):
     force: Annotated[bool, Field(description="Allow replacing an export file.")] = False
 
 
+class _DoctorArguments(BaseModel):
+    """Select the live diagnostic checks and whether to offer repair."""
+
+    offline: Annotated[bool, Field(description="Skip the backend network probe.")] = False
+    fix: Annotated[bool, Field(description="Offer a reviewed repair when available.")] = False
+
+
+class _ScopedArguments(BaseModel):
+    """Select the workspace or user profile for offline maintenance."""
+
+    scope: Literal["workspace", "user"] = "workspace"
+
+
+class _CleanupArguments(_ScopedArguments):
+    """Select cleanup scope and whether to keep native setup."""
+
+    keep_sandbox: Annotated[bool, Field(description="Keep native setup installed.")] = False
+
+
+class _ResetArguments(_ScopedArguments):
+    """Select reset scope and whether to purge data."""
+
+    purge: Annotated[bool, Field(description="Also remove saved data.")] = False
+
+
+class _InstallArguments(BaseModel):
+    """Select whether to initialize settings without native setup."""
+
+    skip_sandbox: Annotated[bool, Field(description="Initialize settings only.")] = False
+
+
+class _UninstallArguments(BaseModel):
+    """Select what to keep during offline uninstall."""
+
+    purge: Annotated[bool, Field(description="Also remove saved data.")] = False
+    keep_sandbox: Annotated[bool, Field(description="Keep native setup installed.")] = False
+
+
+class _RecoveryArguments(_ScopedArguments):
+    """Select the macOS scratch bindings to review."""
+
+    session: Annotated[str | None, Field(description="Select an exact saved session ID.")] = None
+
+
+_ACTIONS: dict[str, tuple[str, type[BaseModel]]] = {
+    "dirs": ("Show application directories.", BaseModel),
+    "status": ("Show installation and storage usage.", BaseModel),
+    "doctor": ("Check the live application and offer reviewed repair.", _DoctorArguments),
+    "audit": ("Export audit logs.", AuditExportArguments),
+    "logs": ("Export application logs.", LogExportArguments),
+    "cleanup": ("Close Loop and review offline cleanup.", _CleanupArguments),
+    "reset": ("Close Loop and review an offline reset.", _ResetArguments),
+    "install": ("Close Loop and initialize application setup.", _InstallArguments),
+    "uninstall": ("Close Loop and review removal of Loop-managed setup.", _UninstallArguments),
+    "recover": ("Close Loop and review legacy scratch recovery.", _RecoveryArguments),
+}
+
+
 class ApplicationCommands:
-    """Expose application directories, logs, and audit exports.
+    """Expose application status, diagnostics, exports, and offline maintenance.
 
     Args:
         paths (ApplicationPaths): Immutable global application paths.
         workspace_paths (WorkspacePaths): Immutable active-workspace storage paths.
-        workspace_id (str): Active initialized workspace identifier.
-        workspace_name (str): Human-readable active initialized workspace name.
+        workspace (Workspace): Active initialized workspace.
+        doctor (Doctor): Live configuration, sandbox, permission, and provider diagnostics.
+        sandbox_health (Callable[[], SandboxHealth]): Native installation inspection.
+        main_app (bool): Whether the host launcher can perform offline maintenance on exit.
     """
 
     _paths: ApplicationPaths
     _workspace_paths: WorkspacePaths
-    _workspace_id: str
-    _workspace_name: str
+    _workspace: Workspace
+    _doctor: Doctor
+    _sandbox_health: Callable[[], SandboxHealth]
+    _main_app: bool
 
     def __init__(
         self,
         paths: ApplicationPaths,
         workspace_paths: WorkspacePaths,
-        workspace_id: str,
-        workspace_name: str,
+        workspace: Workspace,
+        doctor: Doctor,
+        sandbox_health: Callable[[], SandboxHealth],
+        *,
+        main_app: bool = False,
     ) -> None:
         self._paths = paths
         self._workspace_paths = workspace_paths
-        self._workspace_id = workspace_id
-        self._workspace_name = workspace_name
+        self._workspace = workspace
+        self._doctor = doctor
+        self._sandbox_health = sandbox_health
+        self._main_app = main_app
 
     def get_commands(self) -> tuple[CommandRegistration, ...]:
         """Return the application command registration.
@@ -104,24 +178,23 @@ class ApplicationCommands:
         """
         return (
             CommandRegistration(
-                self.app,
+                self.app_async,
                 name="app",
                 completion=CommandCompletion(
-                    values=(
-                        CompletionValue("dirs", "Show application directories."),
-                        CompletionValue("audit", "Export audit logs."),
-                        CompletionValue("logs", "Export application logs."),
+                    values=tuple(
+                        CompletionValue(action, description)
+                        for action, (description, _) in _ACTIONS.items()
                     ),
                     children={
                         action: CommandCompletion(schema_provider="application_arguments")
-                        for action in ("dirs", "audit", "logs")
+                        for action in _ACTIONS
                     },
                 ),
             ),
         )
 
     def get_completion_providers(self) -> tuple[SchemaCompletionProviderRegistration, ...]:
-        """Return action-specific export argument schemas.
+        """Return action-specific argument schemas.
 
         Returns:
             tuple[SchemaCompletionProviderRegistration, ...]: The application argument schema.
@@ -131,95 +204,106 @@ class ApplicationCommands:
     @staticmethod
     def _arguments(tokens: tuple[str, ...]) -> type[BaseModel] | None:
         """Return only the argument schema for the selected application action."""
-        return {
-            ("logs",): LogExportArguments,
-            ("audit",): AuditExportArguments,
-        }.get(tokens)
+        if len(tokens) == 1 and tokens[0] in _ACTIONS:
+            return _ACTIONS[tokens[0]][1]
+        return None
 
-    def app(
+    async def app_async(
         self,
         context: CommandContext,
-        action: Annotated[
-            Literal["dirs", "logs", "audit"],
-            Field(description="Application operation."),
-        ] = "dirs",
-        destination: Annotated[
-            str | None,
-            Field(description="New export path for logs or audit records."),
-        ] = None,
-        workspace_id: Annotated[str | None, Field(description="Workspace filter.")] = None,
-        start_ns: Annotated[int | None, Field(description="Inclusive start timestamp.")] = None,
-        end_ns: Annotated[int | None, Field(description="Inclusive end timestamp.")] = None,
-        severity: Annotated[str | None, Field(description="Log severity filter.")] = None,
-        event_name: Annotated[str | None, Field(description="Event-name filter.")] = None,
-        session_id: Annotated[str | None, Field(description="Audit session filter.")] = None,
-        decision: Annotated[str | None, Field(description="Audit decision filter.")] = None,
-        force: Annotated[bool, Field(description="Allow replacing an export file.")] = False,
+        action: str = "dirs",
+        arguments: Annotated[tuple[str, ...], CommandRemainder()] = (),
     ) -> None:
-        """Print the active workspace name with application directories or export records."""
-        if action == "dirs":
-            if (
-                any(
-                    value is not None
-                    for value in (
-                        destination,
-                        workspace_id,
-                        start_ns,
-                        end_ns,
-                        severity,
-                        event_name,
-                        session_id,
-                        decision,
-                    )
+        """Show application status, diagnose issues, export records, or request maintenance.
+
+        Args:
+            context (CommandContext): Command-owned interaction and bounded worker.
+            action (str): Application operation. Defaults to showing directories.
+            arguments (tuple[str, ...]): Positional and named arguments for the selected action.
+
+        Raises:
+            CommandArgumentError: An action or its arguments are invalid or unavailable.
+            ValidationError: One or more action arguments failed schema validation.
+            ApplicationMaintenanceRequested: The user agreed to leave the runtime for maintenance.
+        """
+        model = self._arguments((action,))
+        if model is None:
+            raise CommandArgumentError(f"Unknown application operation {action!r}.")
+        if model is BaseModel:
+            if arguments:
+                raise CommandArgumentError(f"The {action} operation does not accept arguments.")
+            if action == "dirs":
+                title = Text("Application directories for ")
+                title.append(self._workspace.name or str(self._workspace.root), style="bold")
+                title.append(":")
+                rows = await context.run_blocking_async(self._directories)
+                context.interaction.table(rows, title=title, columns=("name", "path"))
+            else:
+                report = await context.run_blocking_async(self._read_status)
+                for line in status_lines(report):
+                    context.interaction.info(line)
+            return
+        options = parse_model_arguments(model, arguments)
+        if action == "doctor":
+            await self._doctor.show_async(context.interaction, **options.model_dump())
+        elif action in {"audit", "logs"}:
+            target, settled = await context.run_blocking_async(
+                self._export,
+                action,
+                options.model_dump(),
+            )
+            if not settled:
+                context.interaction.warning(
+                    "Exported saved audit records. Some queued usage records could not be flushed.",
                 )
-                or force
-            ):
-                raise CommandArgumentError("The dirs operation does not accept a destination.")
-            title = Text("Application directories for ")
-            title.append(self._workspace_name, style="bold")
-            title.append(":")
-            context.interaction.table(
-                self._directories(),
-                title=title,
-                columns=("name", "path"),
+            context.interaction.info(f"Exported {action} to {target}.")
+        else:
+            await self._request_maintenance_async(context, action, options)
+
+    def _read_status(self) -> dict:
+        """Collect status for the current workspace in one bounded worker."""
+        return read_status(self._paths, self._workspace.root, self._sandbox_health())
+
+    async def _request_maintenance_async(
+        self,
+        context: CommandContext,
+        action: str,
+        options: BaseModel,
+    ) -> None:
+        """Obtain consent to close Loop before invoking the offline review."""
+        cli_action = "clean" if action == "cleanup" else action
+        if not self._main_app or context.interaction.supports_fresh_host_approval is not True:
+            context.interaction.warning(
+                f"Run loop {cli_action} from a host terminal after closing other Loop sessions."
             )
             return
+        if (
+            await context.interaction.confirm_host_async(
+                f"Close this Loop session and open terminal maintenance for {action}?",
+            )
+            is not True
+        ):
+            context.interaction.info("Continuing the current Loop session.")
+            return
+        arguments = [cli_action]
+        for name, value in options.model_dump(exclude_defaults=True).items():
+            flag = "--" + name.replace("_", "-")
+            arguments.append(flag if value is True else f"{flag}={value}")
+        raise ApplicationMaintenanceRequested(tuple(arguments), self._paths, self._workspace.root)
+
+    def _export(self, action: str, options: dict) -> tuple[Path, bool]:
+        """Export through the selected owner and report whether accepted audit work settled."""
+        destination = options.pop("destination")
         if destination is None:
             raise CommandArgumentError(f"The {action} operation requires a destination.")
         target = Path(destination).expanduser().resolve()
         try:
             if action == "logs":
-                if session_id is not None or decision is not None:
-                    raise CommandArgumentError("Log exports do not accept audit-only filters.")
-                self._export_logs(
-                    target,
-                    workspace_id=workspace_id,
-                    start_ns=start_ns,
-                    end_ns=end_ns,
-                    severity=severity,
-                    event_name=event_name,
-                    force=force,
-                )
-            else:
-                if severity is not None:
-                    raise CommandArgumentError("Audit exports do not accept severity filters.")
-                audit_flushed = self._export_audit(
-                    target,
-                    workspace_id=workspace_id,
-                    start_ns=start_ns,
-                    end_ns=end_ns,
-                    event_name=event_name,
-                    session_id=session_id,
-                    decision=decision,
-                    force=force,
-                )
-                if not audit_flushed:
-                    context.interaction.warning(
-                        "Exported saved audit records. Some queued usage records could not be flushed.",
-                    )
+                self._export_logs(target, **options)
+                return target, True
+            return target, self._export_audit(target, **options)
         except (FileExistsError, ValueError) as error:
             raise CommandArgumentError(str(error)) from error
-        context.interaction.info(f"Exported {action} to {target}.")
 
     def _directories(self) -> tuple[dict[str, str], ...]:
         """Return resolved application and active workspace paths as table rows."""
@@ -235,7 +319,7 @@ class ApplicationCommands:
                 ("Telemetry", paths.telemetry),
                 ("Audit", paths.permissions_audit),
                 ("Operational log", paths.operational_log),
-                ("Active workspace ID", self._workspace_id),
+                ("Active workspace ID", self._workspace.id),
                 ("Workspace data", self._workspace_paths.data),
                 ("Local override", self._workspace_paths.configuration),
             )
@@ -253,7 +337,7 @@ class ApplicationCommands:
         destination.parent.mkdir(parents=True, exist_ok=True)
         SQLitePermissionAudit(self._paths.permissions_audit).export_jsonl(
             destination,
-            workspace_id=filters.pop("workspace_id") or self._workspace_id,
+            workspace_id=filters.pop("workspace_id") or self._workspace.id,
             **filters,
         )
         return flushed

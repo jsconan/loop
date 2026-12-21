@@ -131,6 +131,10 @@ class AppSettings(BaseModel):
         default=False,
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
+    startup_diagnostics: bool = Field(
+        default=True,
+        description="Check the configured backend and native sandbox before the first prompt.",
+    )
     allow_direct_host_execution: bool = Field(
         default=False,
         description="Allow separately approved unrestricted host commands; disabled by default.",

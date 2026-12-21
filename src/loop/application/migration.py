@@ -16,6 +16,18 @@ _MIGRATION_MARKER = ".central-storage-v1"
 _LEGACY_PERMISSIONS_AUDIT = "permissions-audit.jsonl"
 
 
+def _legacy_source(source: Path, destination: Path) -> Path | None:
+    """Select a former storage file that is distinct from the current profile destination."""
+    if not source.is_file():
+        return None
+    try:
+        if source.samefile(destination):
+            return None
+    except FileNotFoundError:
+        pass
+    return source
+
+
 class ApplicationMigration:
     """Import legacy artifacts for one initialized workspace.
 
@@ -53,26 +65,67 @@ class ApplicationMigration:
         self._workspace_paths = workspace_paths
         self._busy_timeout_ms = busy_timeout_ms
 
+    @staticmethod
+    def pending_workspace_policy(
+        root: Path,
+        destination: Path | None,
+        *,
+        user_policy: Path,
+    ) -> Path | None:
+        """Find a checkout policy still eligible for import.
+
+        Args:
+            root (Path): Workspace checkout root.
+            destination (Path | None): Central policy path, or None before registration.
+            user_policy (Path): Current user policy, which is outside the import scope.
+
+        Returns:
+            Path | None: The legacy source that would be considered for import, if any.
+        """
+        legacy = root / constants.APP_DIRECTORY
+        if (legacy / _MIGRATION_MARKER).is_file() or (
+            destination is not None and destination.exists()
+        ):
+            return None
+        return _legacy_source(legacy / constants.PERMISSIONS_FILENAME, user_policy)
+
     def run(self) -> None:
         """Import legacy files once and mark the source after every import succeeds."""
-        sources = (
-            self._legacy_root / constants.SESSION_DATABASE_FILENAME,
-            self._legacy_root / constants.PERMISSIONS_FILENAME,
-            self._legacy_root / constants.TELEMETRY_DATABASE_FILENAME,
-            self._legacy_root / _LEGACY_PERMISSIONS_AUDIT,
-            self._legacy_root / constants.OPERATIONAL_LOG_FILENAME,
-        )
         marker = self._legacy_root / _MIGRATION_MARKER
-        if marker.is_file() or not any(source.is_file() for source in sources):
+        if marker.is_file():
+            return
+        session_source = _legacy_source(
+            self._legacy_root / constants.SESSION_DATABASE_FILENAME,
+            self._workspace_paths.sessions,
+        )
+        policy_source = self.pending_workspace_policy(
+            self._workspace.root,
+            None,
+            user_policy=self._application_paths.user_permissions,
+        )
+        telemetry_source = _legacy_source(
+            self._legacy_root / constants.TELEMETRY_DATABASE_FILENAME,
+            self._application_paths.telemetry,
+        )
+        audit_source = _legacy_source(
+            self._legacy_root / _LEGACY_PERMISSIONS_AUDIT,
+            self._application_paths.permissions_audit,
+        )
+        log_source = _legacy_source(
+            self._legacy_root / constants.OPERATIONAL_LOG_FILENAME,
+            self._application_paths.operational_log,
+        )
+        if not any((session_source, policy_source, telemetry_source, audit_source, log_source)):
             return
 
-        SQLiteSessionStore(
-            self._workspace_paths.sessions,
-            workspace_id=self._workspace.id,
-        ).import_legacy(sources[0])
-        self._copy_policy()
-        telemetry_source = self._legacy_root / constants.TELEMETRY_DATABASE_FILENAME
-        if telemetry_source.is_file():
+        if session_source is not None:
+            SQLiteSessionStore(
+                self._workspace_paths.sessions,
+                workspace_id=self._workspace.id,
+            ).import_legacy(session_source)
+        if policy_source is not None and not self._workspace_paths.permissions.exists():
+            self._copy_policy(policy_source)
+        if telemetry_source is not None:
             telemetry = SQLiteTelemetryAdapter(
                 self._application_paths.telemetry,
                 workspace_id=self._workspace.id,
@@ -83,29 +136,26 @@ class ApplicationMigration:
                 telemetry.flush()
             finally:
                 telemetry.close()
-        audit_source = self._legacy_root / _LEGACY_PERMISSIONS_AUDIT
-        SQLitePermissionAudit(
-            self._application_paths.permissions_audit,
-            busy_timeout_ms=self._busy_timeout_ms,
-        ).import_legacy_jsonl(audit_source, workspace_id=self._workspace.id)
-        log_source = self._legacy_root / constants.OPERATIONAL_LOG_FILENAME
-        import_legacy_operational_log(
-            log_source,
-            self._application_paths.operational_log,
-            workspace_id=self._workspace.id,
-        )
+        if audit_source is not None:
+            SQLitePermissionAudit(
+                self._application_paths.permissions_audit,
+                busy_timeout_ms=self._busy_timeout_ms,
+            ).import_legacy_jsonl(audit_source, workspace_id=self._workspace.id)
+        if log_source is not None:
+            import_legacy_operational_log(
+                log_source,
+                self._application_paths.operational_log,
+                workspace_id=self._workspace.id,
+            )
         try:
             marker.touch(mode=constants.PRIVATE_FILE_MODE, exist_ok=True)
             marker.chmod(constants.PRIVATE_FILE_MODE)
         except OSError:
             pass
 
-    def _copy_policy(self) -> None:
+    def _copy_policy(self, source: Path) -> None:
         """Import legacy permission policy without granting centrally enrolled host services."""
-        source = self._legacy_root / constants.PERMISSIONS_FILENAME
         destination = self._workspace_paths.permissions
-        if not source.is_file() or destination.exists():
-            return
         content = source.read_bytes()
         try:
             policy = load_yaml(content.decode("utf-8"))

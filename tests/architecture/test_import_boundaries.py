@@ -32,19 +32,22 @@ def test_native_option_vocabulary_belongs_to_backends():
         )
 
 
-def test_app_import_avoids_other_platform_sandbox_modules(tmp_path):
-    """Importing the application loads no native implementation for another host."""
+def test_app_import_avoids_native_sandbox_modules(tmp_path):
+    """Importing the application does not select or load a native sandbox implementation."""
     source = """
 import sys
 import loop
+import loop.cli
 import loop.execution.sandbox
+import loop.main
 from loop.utils import VirtualPath
 from loop.utils.virtual_path import VirtualPath as OwnedVirtualPath
 assert VirtualPath is OwnedVirtualPath
-foreign = 'linux' if sys.platform == 'darwin' else 'macos'
 assert not any(
-    name == f'loop.execution.sandbox.{foreign}'
-    or name.startswith(f'loop.execution.sandbox.{foreign}_')
+    name.split('.')[:4] in (
+        ['loop', 'execution', 'sandbox', 'linux'],
+        ['loop', 'execution', 'sandbox', 'macos'],
+    )
     for name in sys.modules
 )
 """
@@ -177,3 +180,17 @@ def test_generic_command_and_facade_layers_avoid_host_specific_branches():
         }
         assert not {"Linux", "Darwin", "macos-kernel-log", "linux-kernel-journal"} & literals
         assert "platform" not in imports
+
+
+def test_application_maintenance_uses_the_host_dispatch_boundary():
+    """Keep native mount imports out of the application, including function-local imports."""
+    source = files("loop.application").joinpath("maintenance.py")
+    tree = ast.parse(source.read_text())
+    imports = [
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    ]
+    imports.extend(node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom))
+    assert all({"linux", "macos"}.isdisjoint(name.split(".")) for name in imports)

@@ -202,6 +202,28 @@ class ApplicationPaths:
         """
         return (self.session_scratch, self.data_root / "scratch")
 
+    def workspace_storage_conflict(self, root: Path) -> str | None:
+        """Check whether a checkout is disjoint from protected profile storage.
+
+        Args:
+            root (Path): Canonical workspace root.
+
+        Returns:
+            str | None: The conflicting path and remediation, if there is an overlap.
+        """
+        for storage in (
+            self.configuration_root,
+            self.data_root,
+            self.state_root,
+            self.session_scratch,
+        ):
+            if contains_directory(root, storage) or contains_directory(storage, root):
+                return (
+                    f"The workspace overlaps protected Loop storage at {str(storage)!r}. "
+                    "Move the profile storage outside the checkout or select a disjoint workspace."
+                )
+        return None
+
     def for_workspace(self, workspace_id: str, root: Path | str) -> WorkspacePaths:
         """Derive immutable storage paths for an initialized workspace.
 

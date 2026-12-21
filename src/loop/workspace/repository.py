@@ -428,6 +428,8 @@ class WorkspaceRepository:
             ValueError: The selected registered workspace location has changed identity.
             sqlite3.DatabaseError: A stored workspace identifier or path is invalid.
         """
+        if not self._catalog.exists():
+            return ()
         with closing(sqlite3.connect(self._catalog.as_uri() + "?mode=ro", uri=True)) as connection:
             rows = connection.execute(
                 "SELECT w.workspace_id, l.canonical_path, l.locator_kind, l.locator, l.status "

@@ -404,15 +404,16 @@ def test_runtime_command_providers_keep_contextual_completion_in_the_active_loop
     configuration.load()
     loop.register_command_provider(ConfigurationCommands(configuration, Mock()))
     paths = ApplicationPaths(tmp_path / "config", tmp_path / "data", tmp_path / "state")
+    workspace = Workspace(tmp_path, tmp_path, "workspace-id", "Project", "directory", 1, 1)
     loop.register_command_provider(
         ApplicationCommands(
             paths,
             paths.for_workspace("workspace-id", tmp_path),
-            "workspace-id",
-            "Project",
+            workspace,
+            Mock(),
+            Mock(),
         ),
     )
-    workspace = Workspace(tmp_path, tmp_path, "workspace-id", "Project", "directory", 1, 1)
     repository = Mock()
     repository.list.return_value = (workspace,)
     loop.register_command_provider(WorkspaceCommands(workspace, repository))

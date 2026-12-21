@@ -6,10 +6,10 @@ import asyncio
 import inspect
 import logging
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import TracebackType
-from typing import Self, cast
+from typing import Self
 
 from ..backend import OpenAIBackend
 from ..configuration import ApplicationSettings, ConfigurationCommands, ConfigurationManager
@@ -17,6 +17,7 @@ from ..conversation import ConversationCommands, ConversationRecoveryCommands, S
 from ..conversation.interaction import ApprovalInteraction
 from ..errors import Problem, log_problem
 from ..execution import CommandExecutionService
+from ..execution.sandbox import SandboxCommands
 from ..instructions import InstructionsManager
 from ..interaction import AsyncInteractionInput, Interaction
 from ..loop import Loop
@@ -42,6 +43,7 @@ from ..tools import create_default_tool_registry
 from ..utils import run_in_worker_async
 from ..workspace import Workspace, WorkspaceCommands, WorkspaceRepository
 from .commands import ApplicationCommands
+from .doctor import Doctor, permission_diagnostic
 from .paths import ApplicationPaths, WorkspacePaths
 from .verification import VerificationCommands
 
@@ -73,6 +75,7 @@ class ApplicationRuntime:
     _cleanup_callbacks: list[Callable[[], object]]
     _closed: bool
     _session_controller: SessionController | None
+    _startup_check: Callable[[], Awaitable[None]] | None
 
     def __init__(
         self,
@@ -99,6 +102,7 @@ class ApplicationRuntime:
         else:
             self._cleanup_callbacks = cleanup_callbacks
         self._closed = False
+        self._startup_check = None
 
     @classmethod
     async def create_interactively_async(
@@ -338,6 +342,7 @@ class ApplicationRuntime:
                     "automatic approval. Explicit activation is required after policy permits it.",
                 )
             execution_service = CommandExecutionService.for_host()
+            refresh_native = getattr(execution_service, "refresh_backend", None)
             execution_tracked = cls._track_close(execution_service, cleanup_callbacks)
             tool_registry = create_default_tool_registry(
                 interaction=active_interaction,
@@ -419,7 +424,7 @@ class ApplicationRuntime:
                 max_agent_turns=settings.app.max_agent_turns,
                 run_control=session_controller.control if session_controller is not None else None,
                 main_app=main_app,
-                refresh_sandbox_backend=getattr(execution_service, "refresh_backend", None),
+                refresh_sandbox_backend=refresh_native,
                 context_settings=settings.context,
             )
             loop.configure_context(settings)
@@ -450,15 +455,26 @@ class ApplicationRuntime:
                 model_selection=loop.model_selection,
             )
             loop.register_command_provider(configuration_commands)
+            sandbox = SandboxCommands(main_app=main_app, refresh_backend=refresh_native)
+            doctor = Doctor(
+                configuration,
+                sandbox,
+                lambda: permission_diagnostic(permission_manager.policy_status()),
+                qualified=lambda: bool(execution_service.backend_capabilities),
+            )
             loop.register_command_provider(
                 ApplicationCommands(
                     paths,
                     workspace_paths,
-                    workspace.id,
-                    cast(str, workspace.name),
+                    workspace,
+                    doctor,
+                    sandbox.health,
+                    main_app=main_app,
                 ),
             )
             loop.register_command_provider(WorkspaceCommands(workspace, workspace_repository))
+            if main_app and settings.app.startup_diagnostics:
+                runtime._startup_check = lambda: doctor.startup_async(interaction)
             loop.register_command_provider(
                 VerificationCommands(
                     workspace_paths.data,
@@ -511,6 +527,9 @@ class ApplicationRuntime:
         Returns:
             None: After the application exit command ends the conversation owner.
         """
+        if self._startup_check is not None:
+            check, self._startup_check = self._startup_check, None
+            await check()
         if self._session_controller is None:
             await self._loop.run_async()
             return

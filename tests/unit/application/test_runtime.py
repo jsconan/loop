@@ -399,6 +399,44 @@ def test_async_runtime_registers_and_binds_the_session_command_provider(
     runtime.close()
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_main_runtime_runs_startup_diagnostics_once_before_input(
+    dependencies,
+    assembled,
+    monkeypatch,
+    enabled,
+):
+    """The startup setting gates the pre-input health check for the interactive app."""
+    workspace, paths, workspace_paths, settings = assembled
+    settings = settings.model_copy(
+        update={"app": settings.app.model_copy(update={"startup_diagnostics": enabled})},
+    )
+    events = []
+    doctor = Mock(startup_async=AsyncMock(side_effect=lambda _: events.append("doctor")))
+    monkeypatch.setattr(runtime_module, "Doctor", Mock(return_value=doctor))
+    active_loop = dependencies["Loop"].create_default.return_value
+    active_loop.run_async = AsyncMock(side_effect=lambda: events.append("run"))
+    interaction = Mock()
+    runtime = ApplicationRuntime.create(
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        interaction,
+        main_app=True,
+    )
+
+    asyncio.run(runtime.run_async())
+    asyncio.run(runtime.run_async())
+    runtime.close()
+
+    assert events == (["doctor"] if enabled else []) + ["run", "run"]
+    if enabled:
+        doctor.startup_async.assert_awaited_once_with(interaction)
+
+
 def test_runtime_async_path_without_controller_awaits_loop_directly():
     """Legacy interaction compositions can use the runtime async facade directly."""
     loop = Mock()

@@ -59,6 +59,7 @@ The package uses a `src` layout. Its main components are:
 src/loop/agent/         Agent identity, instructions, and execution
 src/loop/application/   Application composition, immutable storage paths, and commands
 src/loop/backend/       Backend contract and OpenAI-compatible adapter
+src/loop/cli/           Host maintenance dispatch and terminal diagnostics
 src/loop/commands/      User-command definitions and dispatch
 src/loop/compaction/    Context compaction
 src/loop/completion/    Declarative completion models, adapters, and aggregation
@@ -83,6 +84,8 @@ src/loop/tools/         Built-in tool implementations
 src/loop/utils/         Common utilities
 src/loop/workspace/     Workspace discovery, identity, catalog, and commands
 ```
+
+The installed `loop` entry point and `python -m loop.main` share the same application launcher. The launcher delegates explicit host arguments to `loop.cli`. Application status and diagnostics are shared by the host CLI and `/app`. The launcher hands off approved requests for offline maintenance after the runtime closes and releases its shared lease. The CLI then takes its own lease and reviews operations against the active workspace and profile. Loop owns storage planning and scratch recovery, the host backend owns native setup, and the original installer owns the package. Recursive cleanup asks the selected host backend to inspect filesystem mounts without constructing or qualifying a command sandbox.
 
 ## Conversation ownership
 

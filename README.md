@@ -29,7 +29,21 @@ The project defaults to a local server at `http://localhost:8000/v1` running `nv
 
 ## Installation
 
-Clone the repository and install its dependencies:
+To install the CLI in an isolated environment, use your preferred Python tool installer. For example, with `pipx`:
+
+```bash
+pipx install --python python3.14 git+https://github.com/jsconan/loop.git
+```
+
+Or with `uv`:
+
+```bash
+uv tool install git+https://github.com/jsconan/loop.git
+```
+
+The installation provides the `loop` command.
+
+For development, clone the repository and install its dependencies:
 
 ```bash
 git clone https://github.com/jsconan/loop.git
@@ -43,13 +57,7 @@ To install optional ripgrep for shell commands, include the `tools` extra:
 uv sync --extra tools
 ```
 
-To install directly as a `uv` tool, run:
-
-```bash
-uv tool install git+https://github.com/jsconan/loop.git
-```
-
-The installation provides the `loop` command.
+Run `loop install` to initialize Loop's settings and set up its native sandbox. On Linux this can request administrator authentication in a real terminal. macOS uses the built-in Seatbelt sandbox. Run `loop status` for installation and storage information, or `loop doctor` to check configuration, permissions, native sandbox, and the configured backend. See [application maintenance](docs/using-loop.md#application-maintenance) for cleanup, reset, uninstall, and reviewed macOS scratch recovery.
 
 Start your OpenAI-compatible server before running the examples. By default, `loop` uses the following base URL.
 

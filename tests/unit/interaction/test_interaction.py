@@ -34,6 +34,7 @@ def test_unspecified_interaction_does_not_claim_fresh_host_approval():
     headless = Mock(supports_fresh_host_approval=False)
 
     assert Interaction.confirm_host(headless, "Apply maintenance?") is False
+    assert asyncio.run(Interaction.confirm_host_async(headless, "Apply maintenance?")) is False
 
     headless.confirm.assert_not_called()
     headless.confirm_async.assert_not_called()

@@ -861,6 +861,28 @@ def test_sync_dispatch_reports_async_editor_state_unavailable_to_legacy_interact
     manager.close()
 
 
+def test_sync_dispatch_uses_direct_host_confirmation_for_an_async_command():
+    """The synchronous adapter preserves the explicit host decision for async commands."""
+    interaction = Mock(spec=Interaction)
+    interaction.confirm_host.return_value = False
+    manager = CommandManager(interaction=interaction)
+    decisions = []
+
+    async def probe(context: CommandContext) -> None:
+        """Request a decision for a maintenance operation."""
+        decisions.append(await context.interaction.confirm_host_async("Apply maintenance?"))
+
+    manager.register(probe)
+    try:
+        manager.call("probe")
+    finally:
+        manager.close()
+
+    assert decisions == [False]
+    interaction.confirm_host.assert_called_once_with("Apply maintenance?")
+    interaction.confirm.assert_not_called()
+
+
 def test_sync_dispatch_requires_async_api_inside_a_running_loop():
     """A sync call cannot start the manager-owned runner inside a caller event loop."""
     manager = CommandManager()

@@ -84,6 +84,17 @@ class SyncCommandInteraction(AsyncInteractionInput):
         """
         return self._source.confirm(message, default=default)
 
+    async def confirm_host_async(self, message: str) -> bool:
+        """Request fresh maintenance confirmation on the synchronous command owner.
+
+        Args:
+            message (str): Exact question shown to the user.
+
+        Returns:
+            bool: The direct input owner's explicit decision.
+        """
+        return self._source.confirm_host(message)
+
 
 class CommandManager:
     """Collect command declarations and route user input to their functions.

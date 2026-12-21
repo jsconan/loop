@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from unittest.mock import Mock
 
 import pytest
 
@@ -105,6 +106,36 @@ def test_migration_preserves_policy_and_appends_to_existing_central_log(tmp_path
     lines = paths.operational_log.read_text(encoding="utf-8").splitlines()
     assert lines[0] == "central"
     assert json.loads(lines[1])["message"] == "legacy"
+
+
+def test_migration_skips_current_profile_files_in_checkout(tmp_path, monkeypatch):
+    """A project-local profile still imports independent workspace data exactly once."""
+    project = tmp_path / "project"
+    local = project / ".loop"
+    local.mkdir(parents=True)
+    paths = ApplicationPaths(local, local, local)
+    workspace = initialized_workspace(project)
+    owned = paths.for_workspace(workspace.id, project)
+    paths.user_permissions.write_text("version: 2\n")
+    paths.operational_log.write_text("current profile log\n")
+    paths.telemetry.touch()
+    with closing(sqlite3.connect(local / "sessions.db")) as connection, connection:
+        connection.execute("CREATE TABLE legacy_value (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO legacy_value VALUES ('preserved')")
+    telemetry = Mock()
+    log_import = Mock()
+    monkeypatch.setattr("loop.application.migration.SQLiteTelemetryAdapter", telemetry)
+    monkeypatch.setattr("loop.application.migration.import_legacy_operational_log", log_import)
+
+    ApplicationMigration(workspace, paths, owned).run()
+
+    telemetry.assert_not_called()
+    log_import.assert_not_called()
+    assert not owned.permissions.exists()
+    assert paths.user_permissions.read_text() == "version: 2\n"
+    assert paths.operational_log.read_text() == "current profile log\n"
+    with closing(sqlite3.connect(owned.sessions)) as connection:
+        assert connection.execute("SELECT value FROM legacy_value").fetchall() == [("preserved",)]
 
 
 @pytest.mark.parametrize("marker", ["matching", "orphan"])

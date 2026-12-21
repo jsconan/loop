@@ -35,6 +35,26 @@ _SQLITE_FILES = ("", "-wal", "-shm", "-journal")
 _MAX_STATUS_ENTRIES = 100_000
 
 
+class ApplicationMaintenanceRequested(Exception):
+    """Request offline maintenance after the launcher closes the current runtime.
+
+    Args:
+        arguments (tuple[str, ...]): Validated maintenance CLI arguments.
+        paths (ApplicationPaths): Effective profile from the running application.
+        root (Path): Active workspace root, which may differ from the launch directory.
+    """
+
+    arguments: tuple[str, ...]
+    paths: ApplicationPaths
+    root: Path
+
+    def __init__(self, arguments: tuple[str, ...], paths: ApplicationPaths, root: Path) -> None:
+        super().__init__("Application maintenance requested")
+        self.arguments = arguments
+        self.paths = paths
+        self.root = root
+
+
 @contextmanager
 def application_lease(*, exclusive: bool = False) -> Generator[None]:
     """Keep cooperating Loop sessions and offline maintenance from overlapping.

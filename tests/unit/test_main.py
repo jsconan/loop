@@ -1,7 +1,9 @@
 """Verify the application command-line composition root."""
 
 import asyncio
+import os
 import runpy
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call
 
@@ -9,6 +11,7 @@ import pytest
 
 from loop import ShutdownRequested
 from loop import main as application
+from loop.application.maintenance import ApplicationMaintenanceRequested
 from loop.application.runtime import ApplicationRuntime as RealApplicationRuntime
 from loop.configuration import ApplicationSettings
 from loop.configuration.manager import ConfigurationManager as RealConfigurationManager
@@ -31,6 +34,7 @@ def runtime_factory(create):
 @pytest.fixture(autouse=True)
 def isolate_main(monkeypatch, tmp_path):
     """Replace filesystem discovery and composition with isolated doubles."""
+    monkeypatch.setattr(application.sys, "argv", ["loop"])
     monkeypatch.setattr(application, "load_dotenv", Mock())
     workspace = Workspace(Path("/project"), Path("/project"))
     initialized = Workspace(Path("/project"), Path("/project"), "id", "project", "directory", 1, 1)
@@ -38,6 +42,7 @@ def isolate_main(monkeypatch, tmp_path):
     paths = Mock()
     paths.user_configuration = Path("/config/config.toml")
     paths.workspace_catalog = Path("/data/workspaces.db")
+    paths.workspace_storage_conflict.return_value = None
     paths.for_workspace.return_value = Mock()
     monkeypatch.setattr(application, "ApplicationPaths", Mock(discover=Mock(return_value=paths)))
     configuration = Mock()
@@ -57,6 +62,129 @@ def isolate_main(monkeypatch, tmp_path):
     monkeypatch.setattr(application, "set_telemetry", Mock())
 
 
+def test_maintenance_dispatches_without_interactive_startup(monkeypatch):
+    """Explicit CLI commands run outside conversation startup."""
+    monkeypatch.setattr(application.sys, "argv", ["loop", "doctor", "--offline"])
+    maintenance = Mock(return_value=1)
+    monkeypatch.setattr(application, "run_maintenance", maintenance)
+
+    with pytest.raises(SystemExit) as result:
+        application.run_application()
+
+    assert result.value.code == 1
+    arguments, load_environment = maintenance.call_args.args
+    assert arguments == ["doctor", "--offline"]
+    assert load_environment() == frozenset()
+    application.WorkspaceRepository.assert_not_called()
+
+
+@pytest.mark.parametrize("exit_code", [0, 2])
+def test_app_handoff_releases_the_runtime_and_profile_lease_before_maintenance(
+    monkeypatch,
+    exit_code,
+):
+    """Release the live runtime and lease before returning the offline command's result."""
+    events = []
+    selection = (application.ApplicationPaths.discover(), Path("/active"))
+    request = ApplicationMaintenanceRequested(("clean",), *selection)
+    monkeypatch.delenv("UV_CONFIG_FILE", raising=False)
+
+    @contextmanager
+    def lease():
+        """Record lease release before maintenance can take exclusive ownership."""
+        try:
+            yield
+        finally:
+            events.append("released")
+
+    def maintain(arguments, _environment, *, selection):
+        """Record the exact active profile and workspace handed to the offline command."""
+        assert "UV_CONFIG_FILE" not in os.environ
+        events.append((arguments, selection))
+        return exit_code
+
+    async def request_maintenance():
+        """Simulate dotenv changes during the closed runtime's conversation."""
+        monkeypatch.setenv("UV_CONFIG_FILE", "/workspace/uv.toml")
+        raise request
+
+    runtime = Mock(
+        run_async=request_maintenance,
+        close_async=AsyncMock(side_effect=lambda: events.append("closed")),
+    )
+    monkeypatch.setattr(application, "application_lease", lease)
+    monkeypatch.setattr(application, "ConsoleInteraction", Mock())
+    monkeypatch.setattr(application, "register_shutdown_signals", Mock())
+    monkeypatch.setattr(
+        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+    )
+    monkeypatch.setattr(application, "run_maintenance", maintain)
+
+    with pytest.raises(SystemExit) as result:
+        application.run_application()
+
+    assert result.value.code == exit_code
+    assert events == ["closed", "released", (("clean",), selection)]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("SSL_CERT_FILE", "/workspace/cert"),
+        ("OPENAI_CUSTOM_HEADERS", "X-Profile: local"),
+        ("OPENAI_ORG_ID", "workspace-organization"),
+        ("OPENAI_PROJECT_ID", "workspace-project"),
+    ],
+)
+def test_dotenv_routes_are_identified_without_replacing_exported_values(monkeypatch, name, value):
+    """Project dotenv settings carry routing provenance through interactive composition."""
+    monkeypatch.setenv("BASE_URL", "http://exported.invalid")
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        application,
+        "load_dotenv",
+        Mock(side_effect=lambda *_: monkeypatch.setenv(name, value)),
+    )
+    run = AsyncMock()
+    runtime = Mock(run_async=run, close_async=AsyncMock())
+    monkeypatch.setattr(application, "ConsoleInteraction", Mock())
+    monkeypatch.setattr(
+        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+    )
+    monkeypatch.setattr(application, "register_shutdown_signals", Mock())
+
+    asyncio.run(application.run_application_async())
+
+    assert application.ConfigurationManager.call_args.kwargs["dotenv_routing"] == {name}
+
+
+def test_session_refuses_to_start_during_exclusive_maintenance(monkeypatch, capsys):
+    """A conflicting lease reports failure before workspace state is touched."""
+    monkeypatch.setattr(application, "application_lease", Mock(side_effect=BlockingIOError))
+
+    with pytest.raises(SystemExit) as result:
+        application.run_application()
+
+    assert result.value.code == 1
+    assert "maintenance is active" in capsys.readouterr().err
+    application.WorkspaceRepository.assert_not_called()
+
+
+def test_session_reports_storage_overlap_before_preparing_workspace(monkeypatch):
+    """An unsafe layout produces guidance before settings, migration, or a catalog write."""
+    interaction = Mock(spec=ConsoleInteraction)
+    monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=interaction))
+    paths = application.ApplicationPaths.discover()
+    paths.workspace_storage_conflict.return_value = "Move the profile storage outside the checkout."
+
+    assert asyncio.run(application.run_application_async()) == 1
+
+    assert "Move the profile storage" in interaction.report.call_args.args[0].detail
+    application.WorkspaceRepository.assert_not_called()
+    application.ConfigurationManager.assert_not_called()
+    application.ApplicationMigration.assert_not_called()
+
+
 def test_run_application_async_closes_runtime(monkeypatch):
     """The async entry point runs and closes its composed runtime directly."""
     interaction = Mock(spec=ConsoleInteraction)
@@ -71,7 +199,7 @@ def test_run_application_async_closes_runtime(monkeypatch):
     )
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
 
-    asyncio.run(application.run_application_async())
+    assert asyncio.run(application.run_application_async()) == 0
 
     interaction.info.assert_called_once_with("Hello from loop!")
     runtime.run_async.assert_awaited_once_with()
@@ -156,8 +284,10 @@ def test_run_application_reports_runtime_failure_and_closes(monkeypatch):
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
     monkeypatch.setattr(application, "_LOGGER", logger)
 
-    application.run_application()
+    with pytest.raises(SystemExit) as result:
+        application.run_application()
 
+    assert result.value.code == 1
     logger.log.assert_called_once()
     interaction.report.assert_called_once()
     assert interaction.report.call_args.args[0].severity == "fatal"
@@ -212,8 +342,10 @@ def test_policy_recovery_before_console_setup_still_closes_cleanly(monkeypatch):
     monkeypatch.setattr(application, "ConsoleInteraction", Mock(side_effect=error))
     monkeypatch.setattr(application, "_LOGGER", Mock())
 
-    application.run_application()
+    with pytest.raises(SystemExit) as result:
+        application.run_application()
 
+    assert result.value.code == 1
     application.set_telemetry.assert_called_once_with(None)
 
 
@@ -226,8 +358,10 @@ def test_run_application_clears_telemetry_when_failure_prevents_runtime(monkeypa
     )
     monkeypatch.setattr(application, "_LOGGER", Mock())
 
-    application.run_application()
+    with pytest.raises(SystemExit) as result:
+        application.run_application()
 
+    assert result.value.code == 1
     application.set_telemetry.assert_called_once_with(None)
 
 
@@ -240,52 +374,6 @@ def test_run_application_rejects_an_active_event_loop():
             application.run_application()
 
     asyncio.run(scenario())
-
-
-def test_headless_policy_initialization_uses_explicit_host_cli(monkeypatch):
-    """The direct CLI operation provisions a named namespace without a model or prompt."""
-    manager = Mock()
-    monkeypatch.setattr(application, "PermissionManager", Mock(return_value=manager))
-    monkeypatch.setattr(application.sys, "argv", ["loop", "--initialize-policy", "workspace", "id"])
-
-    application.run_application()
-
-    manager.initialize_policy_namespace.assert_called_once_with("workspace", "id", authorized=True)
-    manager.close.assert_called_once_with()
-
-
-@pytest.mark.parametrize(
-    "arguments",
-    [["loop", "--initialize-policy"], ["loop", "--initialize-policy", "user"]],
-)
-def test_headless_policy_initialization_requires_scope_and_identity(monkeypatch, arguments):
-    """Incomplete provisioning fails with a non-success CLI result."""
-    monkeypatch.setattr(application.sys, "argv", arguments)
-    with pytest.raises(SystemExit, match="Usage: loop --initialize-policy"):
-        application.run_application()
-
-
-def test_headless_policy_initialization_rejects_namespace_errors(monkeypatch):
-    """A registry or identity failure remains a non-success, actionable CLI outcome."""
-    manager = Mock()
-    manager.initialize_policy_namespace.side_effect = PermissionNamespaceError(
-        Path("/policy"),
-        "Identity mismatch.",
-    )
-    monkeypatch.setattr(application, "PermissionManager", Mock(return_value=manager))
-    monkeypatch.setattr(application.sys, "argv", ["loop", "--initialize-policy", "user", "wrong"])
-
-    with pytest.raises(SystemExit, match="Identity mismatch"):
-        application.run_application()
-    manager.close.assert_called_once_with()
-
-
-def test_headless_policy_initialization_requires_workspace_identity(monkeypatch):
-    """Provisioning cannot create policy without a registered workspace UUID."""
-    repository = application.WorkspaceRepository.return_value
-    repository.initialize.return_value.id = None
-    with pytest.raises(ValueError, match="Workspace identity is unavailable"):
-        application._initialize_policy_namespace("workspace", "id")
 
 
 @pytest.mark.parametrize("with_interaction", [False, True])
@@ -337,6 +425,7 @@ def test_run_application_closes_runtime_before_workspace_switch(monkeypatch):
     first.run_async = AsyncMock(side_effect=WorkspaceSwitchRequested(target))
     first.close_async = AsyncMock()
     second = Mock()
+    second.run_async = AsyncMock()
     second.close_async = AsyncMock()
     factory = Mock(side_effect=[first, second])
     monkeypatch.setattr(application, "ConsoleInteraction", Mock(return_value=Mock()))
@@ -347,6 +436,7 @@ def test_run_application_closes_runtime_before_workspace_switch(monkeypatch):
 
     first.close_async.assert_awaited_once_with()
     assert factory.call_args_list[1].args[0] is target
+    second.run_async.assert_awaited_once_with()
     second.close_async.assert_awaited_once_with()
 
 
@@ -357,6 +447,7 @@ def test_run_application_restores_workspace_when_switch_rebuild_fails(monkeypatc
     first.run_async = AsyncMock(side_effect=WorkspaceSwitchRequested(target))
     first.close_async = AsyncMock()
     restored = Mock()
+    restored.run_async = AsyncMock()
     restored.close_async = AsyncMock()
     factory = Mock(side_effect=[first, RuntimeError("target failed"), restored])
     interaction = Mock(spec=ConsoleInteraction)
@@ -369,6 +460,7 @@ def test_run_application_restores_workspace_when_switch_rebuild_fails(monkeypatc
     assert factory.call_args_list[1].args[0] is target
     assert factory.call_args_list[2].args[0].id == "id"
     assert "restored workspace id" in interaction.warning.call_args.args[0]
+    restored.run_async.assert_awaited_once_with()
     restored.close_async.assert_awaited_once_with()
 
 
@@ -392,8 +484,9 @@ def test_workspace_switch_does_not_rebuild_after_unsafe_or_declined_recovery(mon
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
     monkeypatch.setattr(application, "_LOGGER", Mock())
 
-    application.run_application()
+    result = asyncio.run(application.run_application_async())
 
+    assert result == (1 if failure == "rollback" else 0)
     assert create.call_count == 2
     first.close_async.assert_awaited_once()
 
@@ -434,8 +527,10 @@ def test_startup_reports_a_namespace_failure_before_runtime(monkeypatch, caplog)
         "/policy",
         "invalid registry",
     )
-    asyncio.run(application.run_application_async())
-    interaction.report.assert_not_called()
+    assert asyncio.run(application.run_application_async()) == 1
+    problem = interaction.report.call_args.args[0]
+    assert problem.code == "permission.policy_recovery_required"
+    assert "invalid registry" in problem.detail
     assert "Permission policy recovery required" in caplog.text
 
 
@@ -452,6 +547,6 @@ def test_namespace_failure_during_runtime_is_reported_and_closed(monkeypatch):
         runtime_factory(Mock(return_value=runtime)),
     )
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
-    asyncio.run(application.run_application_async())
+    assert asyncio.run(application.run_application_async()) == 1
     assert interaction.report.call_args.args[0].code == "permission.policy_recovery_required"
     runtime.close_async.assert_awaited_once()

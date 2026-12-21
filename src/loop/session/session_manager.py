@@ -14,7 +14,6 @@ from copy import deepcopy
 from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
-from re import fullmatch
 from threading import Event, Lock, RLock, get_ident
 from typing import Any
 
@@ -313,11 +312,7 @@ class SessionManager:
             generation = Path(existing.generation)
             if generation.is_absolute():
                 root = generation.parent.parent
-                valid = (
-                    root in scratch_roots
-                    and generation.name == "files"
-                    and fullmatch(r"[0-9a-f]{32}", generation.parent.name)
-                )
+                valid = existing.external_root(scratch_roots) is not None
             else:
                 parts = generation.parts
                 valid = parts == (identity,) or (
@@ -370,6 +365,15 @@ class SessionManager:
             ) from error
         if binding is not None:
             if not binding.matches(details.st_dev, details.st_ino, volume_uuid):
+                if (
+                    binding.has_legacy_device_mismatch(details.st_dev, details.st_ino, volume_uuid)
+                    and binding.external_root(self._session_store.scratch_roots) is not None
+                ):
+                    raise ValueError(
+                        "Session working storage recovery failed: identity changed. "
+                        "Exit Loop and preview an owner-reviewed copy with "
+                        "loop recover --dry-run.",
+                    )
                 raise ValueError("Session working storage recovery failed: identity changed.")
             if binding.volume_uuid is None and volume_uuid is not None:
                 self._session_store.bind_working_directory(

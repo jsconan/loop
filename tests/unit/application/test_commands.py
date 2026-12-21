@@ -1,8 +1,11 @@
 """Verify application directory reporting and operational exports."""
 
+import asyncio
 import json
+import shlex
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from prompt_toolkit.document import Document
@@ -11,9 +14,15 @@ from rich.text import Text
 from loop import CommandCompletionAdapter, CompletionManager
 from loop.application import ApplicationPaths
 from loop.application.commands import ApplicationCommands
-from loop.commands import CommandArgumentError, CommandContext
-from loop.permissions import SQLitePermissionAudit
+from loop.application.doctor import Doctor
+from loop.application.maintenance import ApplicationMaintenanceRequested
+from loop.commands import Command, CommandArgumentError, CommandContext
+from loop.conversation.interaction import ApprovalInteraction
+from loop.execution.sandbox import SandboxHealth
+from loop.interaction import ConsoleInteraction
+from loop.permissions import PermissionManager, SQLitePermissionAudit
 from loop.telemetry import get_telemetry, set_telemetry
+from loop.workspace import Workspace
 
 
 @pytest.fixture
@@ -23,7 +32,22 @@ def application(tmp_path):
     project.mkdir()
     paths = ApplicationPaths(tmp_path / "config", tmp_path / "data", tmp_path / "state")
     workspace_paths = paths.for_workspace("workspace-id", project)
-    return ApplicationCommands(paths, workspace_paths, "workspace-id", "project"), paths
+    workspace = Workspace(project, project, "workspace-id", "project", "directory", 1, 1)
+    doctor = Mock(spec=Doctor, show_async=AsyncMock())
+    health = Mock(return_value=SandboxHealth("ready", "Built-in sandbox."))
+    return ApplicationCommands(
+        paths, workspace_paths, workspace, doctor, health, main_app=True
+    ), paths
+
+
+def _call_app(commands, context, *tokens, **options):
+    """Invoke the registered async application command using shell-like argument text."""
+    registration = commands.get_commands()[0]
+    command = Command(registration.function).registered(name=registration.name)
+    arguments = shlex.join(
+        [*map(str, tokens), *(f"{key}={value}" for key, value in options.items())]
+    )
+    asyncio.run(command.call_async(arguments, context))
 
 
 def test_dirs_prints_only_existing_global_and_workspace_paths(application):
@@ -34,7 +58,7 @@ def test_dirs_prints_only_existing_global_and_workspace_paths(application):
     paths.operational_log.parent.mkdir(parents=True)
     paths.operational_log.write_text("record\n", encoding="utf-8")
 
-    commands.app(CommandContext("app", interaction))
+    _call_app(commands, CommandContext("app", interaction))
 
     rows = interaction.table.call_args.args[0]
     assert {row["name"] for row in rows} == {
@@ -82,8 +106,8 @@ def test_logs_and_audit_export_create_files_and_filter_workspace(application, tm
     log_export = tmp_path / "exports" / "log.jsonl"
     audit_export = tmp_path / "exports" / "audit.jsonl"
 
-    commands.app(context, "logs", str(log_export))
-    commands.app(context, "audit", str(audit_export))
+    _call_app(commands, context, "logs", str(log_export))
+    _call_app(commands, context, "audit", str(audit_export))
 
     exported_log = json.loads(log_export.read_text(encoding="utf-8"))
     assert exported_log["message"] == "record"
@@ -93,9 +117,9 @@ def test_logs_and_audit_export_create_files_and_filter_workspace(application, tm
     assert "workspace-id" in audit_records[0]
     assert "other-workspace" not in audit_records[0]
     with pytest.raises(CommandArgumentError, match="already exists"):
-        commands.app(context, "logs", str(log_export))
+        _call_app(commands, context, "logs", str(log_export))
     with pytest.raises(CommandArgumentError, match="already exists"):
-        commands.app(context, "audit", str(audit_export))
+        _call_app(commands, context, "audit", str(audit_export))
 
 
 def test_audit_export_creates_empty_file_when_no_records(application, tmp_path):
@@ -104,7 +128,7 @@ def test_audit_export_creates_empty_file_when_no_records(application, tmp_path):
     context = CommandContext("app", Mock())
     target = tmp_path / "nested" / "audit.jsonl"
 
-    commands.app(context, "audit", str(target))
+    _call_app(commands, context, "audit", str(target))
 
     assert target.read_text(encoding="utf-8") == ""
 
@@ -126,7 +150,9 @@ def test_audit_export_drains_queued_usage_and_preserves_saved_records(
     previous = get_telemetry()
     set_telemetry(telemetry)
     try:
-        commands.app(CommandContext("app", interaction), "audit", str(target), session_id="s")
+        _call_app(
+            commands, CommandContext("app", interaction), "audit", str(target), session_id="s"
+        )
     finally:
         set_telemetry(previous)
 
@@ -142,7 +168,9 @@ def test_audit_export_cannot_replace_the_live_telemetry_database(application):
     paths.telemetry.write_bytes(b"telemetry")
 
     with pytest.raises(CommandArgumentError, match="must not be the telemetry database"):
-        commands.app(CommandContext("app", Mock()), "audit", str(paths.telemetry), force=True)
+        _call_app(
+            commands, CommandContext("app", Mock()), "audit", str(paths.telemetry), force=True
+        )
 
     assert paths.telemetry.read_bytes() == b"telemetry"
 
@@ -162,7 +190,7 @@ def test_audit_export_rejects_an_existing_alias_of_the_telemetry_database(
     monkeypatch.setattr(SQLitePermissionAudit, "export_jsonl", export)
 
     with pytest.raises(CommandArgumentError, match="must not be the telemetry database"):
-        commands.app(CommandContext("app", Mock()), "audit", str(alias), force=True)
+        _call_app(commands, CommandContext("app", Mock()), "audit", str(alias), force=True)
 
     export.assert_not_called()
     assert paths.telemetry.read_bytes() == b"telemetry"
@@ -174,16 +202,16 @@ def test_application_commands_validate_arguments_and_empty_log(application, tmp_
     context = CommandContext("app", Mock())
 
     with pytest.raises(CommandArgumentError, match="does not accept"):
-        commands.app(context, "dirs", "unused")
+        _call_app(commands, context, "dirs", "unused")
     with pytest.raises(CommandArgumentError, match="requires"):
-        commands.app(context, "audit")
+        _call_app(commands, context, "audit")
     target = tmp_path / "empty.log"
-    commands.app(context, "logs", str(target))
+    _call_app(commands, context, "logs", str(target))
     assert target.read_bytes() == b""
 
 
-def test_application_completion_lists_only_arguments_for_selected_export(application):
-    """Application completion shows export parameters after their action is selected."""
+def test_application_completion_lists_operations_and_selected_arguments(application):
+    """Application completion lists operations and each operation's supported arguments."""
     commands, _ = application
     completion = CompletionManager(
         (
@@ -199,9 +227,24 @@ def test_application_completion_lists_only_arguments_for_selected_export(applica
     logs = completion.get_completions(Document("/app logs "), Mock())
     log_force = completion.get_completions(Document("/app logs force="), Mock())
     audit = completion.get_completions(Document("/app audit "), Mock())
+    doctor = completion.get_completions(Document("/app doctor "), Mock())
+    cleanup = completion.get_completions(Document("/app cleanup "), Mock())
 
-    assert {value.text for value in actions} == {"dirs", "audit", "logs"}
+    assert {value.text for value in actions} == {
+        "dirs",
+        "status",
+        "doctor",
+        "audit",
+        "logs",
+        "cleanup",
+        "reset",
+        "install",
+        "uninstall",
+        "recover",
+    }
     assert list(directories) == []
+    assert {value.text for value in doctor} == {"true", "false", "fix="}
+    assert {value.text for value in cleanup} == {"workspace", "user", "keep_sandbox="}
     assert {value.text for value in logs} == {
         "destination=",
         "workspace_id=",
@@ -224,6 +267,109 @@ def test_application_completion_lists_only_arguments_for_selected_export(applica
     }
 
 
+def test_app_runs_diagnostics_and_status_inside_the_current_runtime(application):
+    """Route diagnostics and measured storage status through one application command."""
+    commands, paths = application
+    interaction = Mock()
+    context = CommandContext("app", interaction)
+
+    asyncio.run(commands.app_async(context, "doctor", ("offline=true", "fix=false")))
+    asyncio.run(commands.app_async(context, "status"))
+
+    messages = [call.args[0] for call in interaction.info.call_args_list]
+    assert f"Data  {str(paths.data_root)!r}" in messages
+    assert "Sandbox [ready] Built-in sandbox." in messages
+    assert "Workspace storage  0 bytes" in messages
+
+
+@pytest.mark.parametrize(
+    ("action", "options", "expected"),
+    [
+        (
+            "cleanup",
+            ("scope=user", "keep_sandbox=true"),
+            ("clean", "--scope=user", "--keep-sandbox"),
+        ),
+        ("reset", ("purge=true",), ("reset", "--purge")),
+        ("install", ("skip_sandbox=true",), ("install", "--skip-sandbox")),
+        ("uninstall", (), ("uninstall",)),
+        ("recover", ("session=--yes",), ("recover", "--session=--yes")),
+    ],
+)
+def test_app_requests_maintenance_with_validated_options(application, action, options, expected):
+    """Capture only the active profile and validated options after explicit consent to exit."""
+    commands, paths = application
+    interaction = Mock(
+        supports_fresh_host_approval=True, confirm_host_async=AsyncMock(return_value=True)
+    )
+
+    with pytest.raises(ApplicationMaintenanceRequested) as result:
+        asyncio.run(commands.app_async(CommandContext("app", interaction), action, options))
+
+    assert result.value.arguments == expected
+    assert result.value.paths is paths
+    assert result.value.root.name == "project"
+    interaction.confirm_host_async.assert_awaited_once_with(
+        f"Close this Loop session and open terminal maintenance for {action}?",
+    )
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_app_keeps_the_session_when_maintenance_cannot_handoff(application, terminal):
+    """Require a direct terminal and consent to leave the current conversation."""
+    commands, _ = application
+    interaction = Mock(
+        supports_fresh_host_approval=terminal,
+        confirm_host_async=AsyncMock(return_value=False),
+    )
+
+    asyncio.run(commands.app_async(CommandContext("app", interaction), "cleanup"))
+
+    if terminal:
+        interaction.confirm_host_async.assert_awaited_once()
+        interaction.info.assert_called_once_with("Continuing the current Loop session.")
+    else:
+        interaction.confirm_host_async.assert_not_awaited()
+        assert "Run loop clean" in interaction.warning.call_args.args[0]
+
+
+def test_app_handoff_requires_human_consent_in_yolo_mode(application, monkeypatch):
+    """An active automatic policy cannot supply consent to close the session."""
+    commands, paths = application
+    console = ConsoleInteraction()
+    decline = AsyncMock(return_value=False)
+    monkeypatch.setattr(ConsoleInteraction, "supports_fresh_host_approval", True)
+    monkeypatch.setattr(console, "confirm_async", decline)
+    with closing(PermissionManager(paths.data_root.parent, yolo=True)) as permissions:
+        interaction = ApprovalInteraction(console, permissions)
+
+        asyncio.run(commands.app_async(CommandContext("app", interaction), "cleanup"))
+
+    decline.assert_awaited_once_with(
+        "Close this Loop session and open terminal maintenance for cleanup?",
+        default=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("action", "options", "error"),
+    [
+        ("unknown", (), "Unknown application operation"),
+        ("status", ("extra",), "does not accept arguments"),
+        ("cleanup", ("yes=true",), "Unknown parameter 'yes'"),
+    ],
+)
+def test_app_rejects_invalid_actions_and_approval_bypasses(application, action, options, error):
+    """Reject unsupported operations and offline approval switches before prompting."""
+    commands, _ = application
+    interaction = Mock(confirm_host_async=AsyncMock())
+
+    with pytest.raises(CommandArgumentError, match=error):
+        asyncio.run(commands.app_async(CommandContext("app", interaction), action, options))
+
+    interaction.confirm_host_async.assert_not_awaited()
+
+
 def test_log_export_streams_archives_with_filters_and_force(application, tmp_path):
     """Rotated JSON logs export oldest-first across boundaries with exact filters."""
     commands, paths = application
@@ -244,25 +390,25 @@ def test_log_export_streams_archives_with_filters_and_force(application, tmp_pat
         '"workspace_id":"workspace-id","event.name":"keep"}\n',
         encoding="utf-8",
     )
-    target = tmp_path / "logs.jsonl"
+    target = tmp_path / "application logs.jsonl"
     context = CommandContext("app", Mock())
 
-    commands.app(context, "logs", str(target), "workspace-id", 1, 3, "info", "keep")
+    _call_app(commands, context, "logs", str(target), "workspace-id", 1, 3, "info", "keep")
     assert [json.loads(line)["timestamp_ns"] for line in target.read_text().splitlines()] == [1, 3]
-    commands.app(context, "logs", str(target), force=True)
+    _call_app(commands, context, "logs", str(target), force=True)
     assert any(
         json.loads(line).get("message") == "malformed" for line in target.read_text().splitlines()
     )
-    with pytest.raises(CommandArgumentError, match="audit-only"):
-        commands.app(context, "logs", str(tmp_path / "bad"), session_id="session")
+    with pytest.raises(CommandArgumentError, match="session_id"):
+        _call_app(commands, context, "logs", str(tmp_path / "bad"), session_id="session")
     empty = tmp_path / "empty-filtered"
-    commands.app(context, "logs", str(empty), "workspace-id", 5, 6, "warning", "missing")
+    _call_app(commands, context, "logs", str(empty), "workspace-id", 5, 6, "warning", "missing")
     assert empty.read_text(encoding="utf-8") == ""
     wrong_workspace = tmp_path / "wrong-workspace"
-    commands.app(context, "logs", str(wrong_workspace), "absent")
+    _call_app(commands, context, "logs", str(wrong_workspace), "absent")
     assert wrong_workspace.read_text(encoding="utf-8") == ""
     wrong_event = tmp_path / "wrong-event"
-    commands.app(context, "logs", str(wrong_event), event_name="absent")
+    _call_app(commands, context, "logs", str(wrong_event), event_name="absent")
     assert wrong_event.read_text(encoding="utf-8") == ""
 
 
@@ -276,10 +422,12 @@ def test_log_export_filters_iso_timestamps_and_rejects_source_overwrite(applicat
         encoding="utf-8",
     )
     target = tmp_path / "filtered.jsonl"
-    commands.app(CommandContext("app", Mock()), "logs", str(target), start_ns=1_000_000_000)
+    _call_app(commands, CommandContext("app", Mock()), "logs", str(target), start_ns=1_000_000_000)
     assert json.loads(target.read_text())["timestamp_ns"] == 1_000_000_000
     with pytest.raises(CommandArgumentError, match="must not be"):
-        commands.app(CommandContext("app", Mock()), "logs", str(paths.operational_log), force=True)
+        _call_app(
+            commands, CommandContext("app", Mock()), "logs", str(paths.operational_log), force=True
+        )
 
 
 def test_audit_export_supports_all_filters_and_force(application, tmp_path):
@@ -288,7 +436,8 @@ def test_audit_export_supports_all_filters_and_force(application, tmp_path):
     audit = SQLitePermissionAudit(paths.permissions_audit)
     audit.append("workspace-id", "permission.decided", {"session_id": "s", "decision": "allow"})
     target = tmp_path / "audit.jsonl"
-    commands.app(
+    _call_app(
+        commands,
         CommandContext("app", Mock()),
         "audit",
         str(target),
@@ -301,7 +450,8 @@ def test_audit_export_supports_all_filters_and_force(application, tmp_path):
     )
     assert len(target.read_text(encoding="utf-8").splitlines()) == 1
     filtered = tmp_path / "filtered.jsonl"
-    commands.app(
+    _call_app(
+        commands,
         CommandContext("app", Mock()),
         "audit",
         str(filtered),
@@ -310,7 +460,8 @@ def test_audit_export_supports_all_filters_and_force(application, tmp_path):
     )
     assert filtered.read_text(encoding="utf-8") == ""
     decision_filtered = tmp_path / "decision-filtered.jsonl"
-    commands.app(
+    _call_app(
+        commands,
         CommandContext("app", Mock()),
         "audit",
         str(decision_filtered),
@@ -318,8 +469,10 @@ def test_audit_export_supports_all_filters_and_force(application, tmp_path):
         decision="deny",
     )
     assert decision_filtered.read_text(encoding="utf-8") == ""
-    commands.app(CommandContext("app", Mock()), "audit", str(target), force=True)
+    _call_app(commands, CommandContext("app", Mock()), "audit", str(target), force=True)
     with pytest.raises(CommandArgumentError, match="severity"):
-        commands.app(CommandContext("app", Mock()), "audit", str(tmp_path / "bad"), severity="info")
-    with pytest.raises(CommandArgumentError, match="dirs"):
-        commands.app(CommandContext("app", Mock()), "dirs", force=True)
+        _call_app(
+            commands, CommandContext("app", Mock()), "audit", str(tmp_path / "bad"), severity="info"
+        )
+    with pytest.raises(CommandArgumentError, match="does not accept arguments"):
+        _call_app(commands, CommandContext("app", Mock()), "dirs", force=True)

@@ -65,6 +65,7 @@ _ENVIRONMENT_FIELDS = {
     "LOOP_REASONING_EFFORT": ("app", "reasoning_effort"),
     "LOOP_STREAM": ("app", "stream"),
     "LOOP_DEBUG": ("app", "debug"),
+    "LOOP_STARTUP_DIAGNOSTICS": ("app", "startup_diagnostics"),
     "LOOP_COMPACTION_MODE": ("app", "compaction_mode"),
     "LOOP_COMPACTION_RESERVE_TOKENS": ("app", "compaction_reserve_tokens"),
     "LOOP_PROMPT_ON_RECOVERABLE_ERROR": ("app", "prompt_on_recoverable_error"),

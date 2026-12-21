@@ -8,7 +8,7 @@ Most settings resolve in this order, from lowest to highest priority: built-in d
 
 The application uses one active workspace per process. Sessions and permission policies belong to that workspace. Telemetry, the audit database, and the `app.log` file are shared across workspaces.
 
-Set `LOOP_CONFIG_HOME`, `LOOP_DATA_HOME`, or `LOOP_STATE_HOME` to override the corresponding platform-native directory. Run `/app dirs` to see the resolved locations.
+Set `LOOP_CONFIG_HOME`, `LOOP_DATA_HOME`, or `LOOP_STATE_HOME` to override the corresponding platform-native directory. Run `/app dirs` to see the resolved locations. Keep profile directories disjoint from the active workspace. If they overlap, startup and doctor identify the conflicting path so you can move the storage or use a different workspace.
 
 New CLI sessions keep working files in a private directory under `~/.loop-scratch` or under `scratch` below `LOOP_DATA_HOME`. Loop prefers a path without whitespace and requires a location outside the checkout. Quote `$TMPDIR` in shell commands so they work with either path. Existing sessions reopen their recorded working directories while those locations remain safe and outside the active checkout.
 
@@ -59,6 +59,7 @@ agent_name = "Loop"
 # reasoning_effort = <unset>
 stream = true
 debug = false
+startup_diagnostics = true
 yolo = false
 compaction_mode = "append" # "append" | "prepend"
 # compaction_reserve_tokens = <unset>
@@ -98,6 +99,8 @@ sqlite_busy_timeout_ms = 2500
 ```
 
 ## OpenAI-compatible endpoints
+
+Loop checks sandbox setup and sends a bounded, authenticated model-catalog request before the first prompt. Set `app.startup_diagnostics = false` or export `LOOP_STARTUP_DIAGNOSTICS=false` to disable these checks. `/app doctor` remains available. The probe uses supported HTTP(S) routes from verified owner-private user settings or the inherited environment. Review and export any backend routing supplied by a workspace or its dotenv file before probing it, including custom headers and provider organization or project settings. Opening the conversation restores saved model preferences locally. Loop resolves model metadata when you start model work or run a command that needs it. Model requests use the effective settings from all supported layers.
 
 Set `backend.base_url` to the server's OpenAI-compatible base URL, including any deployment prefix. Set `backend.api_key` for authentication and `backend.default_model` to a model ID exposed by the server. Loop uses Responses where available and selects Chat Completions when the endpoint lacks Responses or an operation has a different supported contract. A route change requires a pre-generation capability rejection or known model or server metadata. Opaque Responses state requires a Responses route that can replay it.
 
