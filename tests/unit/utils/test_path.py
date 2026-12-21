@@ -13,6 +13,7 @@ import pytest
 
 from loop.utils import (
     canonical_path,
+    copy_darwin_file_data,
     ensure_private_directory,
     filesystem_uuid,
     filter_paths_by_globs,
@@ -687,6 +688,30 @@ def test_filesystem_uuid_requires_a_complete_native_volume_attribute(
         reader.assert_not_called()
     else:
         reader.assert_called_once()
+
+
+def test_macos_file_copy_uses_descriptors_and_leaves_access_control_behind(monkeypatch):
+    """macOS copies file data and attributes without authorizing changed ACLs or ownership."""
+    kernel_copy = Mock(side_effect=(0, 0, -1))
+    load = Mock(return_value=SimpleNamespace(fcopyfile=kernel_copy))
+    monkeypatch.setattr(path_module.ctypes, "CDLL", load)
+    monkeypatch.setattr(path_module.ctypes, "get_errno", lambda: errno.ENOSPC)
+    path_module._darwin_file_copier.cache_clear()
+
+    try:
+        copy_darwin_file_data(10, 11, directory=False)
+        copy_darwin_file_data(20, 21, directory=True)
+        with pytest.raises(OSError, match=os.strerror(errno.ENOSPC)):
+            copy_darwin_file_data(30, 31, directory=False)
+    finally:
+        path_module._darwin_file_copier.cache_clear()
+
+    load.assert_called_once_with(None, use_errno=True)
+    assert [call.args for call in kernel_copy.call_args_list] == [
+        (10, 11, None, 12),
+        (20, 21, None, 4),
+        (30, 31, None, 12),
+    ]
 
 
 @pytest.mark.parametrize(

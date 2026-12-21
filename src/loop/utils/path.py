@@ -8,6 +8,7 @@ import struct
 import sys
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 
@@ -34,6 +35,8 @@ _DARWIN_VOLUME_REQUEST = struct.pack(
     0,
 )
 _DARWIN_VOLUME_RESULT = struct.Struct("=6I16s")
+_DARWIN_COPYFILE_XATTR = 1 << 2
+_DARWIN_COPYFILE_DATA = 1 << 3
 
 
 class PathIdentityChangedError(RuntimeError):
@@ -335,6 +338,35 @@ def filesystem_uuid(descriptor: int) -> str | None:
     if length != len(response) or not volume & _DARWIN_VOLUME_UUID or not any(identifier):
         return None
     return identifier.hex()
+
+
+@cache
+def _darwin_file_copier() -> Callable[[int, int, None, int], int]:
+    """Load the descriptor-based macOS file copy API once per process."""
+    copier = ctypes.CDLL(None, use_errno=True).fcopyfile
+    copier.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    copier.restype = ctypes.c_int
+    return copier
+
+
+def copy_darwin_file_data(source: int, destination: int, *, directory: bool) -> None:
+    """Copy macOS file data and extended attributes through already-open descriptors.
+
+    Copy extended attributes, including file resource forks, without transferring ACLs,
+    ownership, or mode bits. Copy only extended attributes for directory descriptors.
+
+    Args:
+        source (int): Open descriptor referring to the selected source.
+        destination (int): Open descriptor referring to the fresh destination.
+        directory (bool): Whether the descriptors refer to directories.
+
+    Raises:
+        OSError: macOS could not complete the copy.
+    """
+    flags = _DARWIN_COPYFILE_XATTR | (0 if directory else _DARWIN_COPYFILE_DATA)
+    if _darwin_file_copier()(source, destination, None, flags):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
 
 
 def has_extended_access_acl(descriptor: int, *, ignore_darwin_denies: bool = False) -> bool:

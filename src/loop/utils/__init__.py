@@ -48,6 +48,7 @@ __all__ = [
     "close_awaitable",
     "content_digest",
     "content_identity",
+    "copy_darwin_file_data",
     "create_binary_file",
     "current_interaction_correlation",
     "data_url",
@@ -194,6 +195,7 @@ from .normalization import normalized_key, safe_scalar
 from .path import (
     PathIdentityChangedError,
     canonical_path,
+    copy_darwin_file_data,
     ensure_private_directory,
     filesystem_uuid,
     filter_paths_by_globs,

@@ -63,6 +63,30 @@ class WorkingDirectoryBinding:
             return root
         return None
 
+    def has_legacy_device_mismatch(
+        self,
+        device: int,
+        inode: int,
+        volume_uuid: str | None,
+    ) -> bool:
+        """Recognize a device-number change that may be eligible for a reviewed copy.
+
+        Args:
+            device (int): Observed device number.
+            inode (int): Observed directory inode.
+            volume_uuid (str | None): Observed persistent volume identifier, when available.
+
+        Returns:
+            bool: Whether an active binding lacks its original volume and matches only the inode.
+        """
+        return (
+            not self.retired
+            and self.volume_uuid is None
+            and volume_uuid is not None
+            and self.inode == inode
+            and self.device != device
+        )
+
     def matches(self, device: int, inode: int, volume_uuid: str | None) -> bool:
         """Check storage identity using the strongest recorded volume evidence.
 
