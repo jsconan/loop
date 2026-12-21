@@ -8,6 +8,7 @@ from pydantic import Field
 from ....commands import CommandArgumentError, CommandContext, CommandRegistration
 from ....completion import CommandCompletion, CompletionValue
 from ....errors import Problem, ProblemException
+from ....interaction import Interaction
 from ....telemetry import telemetry_audit, telemetry_span
 from .managed_bubblewrap import selected_bubblewrap_bytes
 from .managed_python import select_setup_python
@@ -117,17 +118,30 @@ class LinuxSandboxCommands:
             return
         if details:
             raise CommandArgumentError("The details option is available only with /sandbox status.")
+        self.manage(action, context.interaction)
 
+    def manage(self, action: str, interaction: Interaction) -> bool:
+        """Perform native setup with the same review in every application entry point.
+
+        Args:
+            action (str): Install, refresh, reinstall, or uninstall.
+            interaction (Interaction): Terminal interaction used for fresh human consent.
+
+        Returns:
+            bool: True after the requested operation completes, or False when declined.
+
+        Raises:
+            ProblemException: The operation cannot complete safely.
+        """
         setup_approved = False
         interpreter = None
 
         def review(description: str, operation: str = action) -> bool:
             """Display the user-facing effect and audit fresh direct human consent."""
             nonlocal setup_approved
-            context.interaction.info(description)
-            approved = context.interaction.confirm(
+            interaction.info(description)
+            approved = interaction.confirm_host(
                 f"{'Install' if operation == 'install' else 'Uninstall'} the Linux sandbox?",
-                default=False,
             )
             setup_approved = setup_approved or approved is True
             telemetry_audit(
@@ -142,7 +156,7 @@ class LinuxSandboxCommands:
             nonlocal setup_approved
             setup_approved = False
             try:
-                with context.interaction.terminal_context():
+                with interaction.terminal_context():
                     return manage_setup(
                         operation,
                         lambda description: review(description, operation),
@@ -160,7 +174,7 @@ class LinuxSandboxCommands:
                     # Do not retire a healthy generation until its replacement is ready.
                     replacement = selected_bubblewrap_bytes() if self._main_app else None
                     if self._main_app:
-                        with context.interaction.terminal_context():
+                        with interaction.terminal_context():
                             interpreter = select_setup_python()
                     outcomes = []
                     failure = None
@@ -198,11 +212,9 @@ class LinuxSandboxCommands:
                                 operation="sandbox.reinstall",
                             ),
                         ) from failure
+                    interaction.info("\n".join((*outcomes, installation_status())))
                     if not completed:
-                        context.interaction.info("\n".join((*outcomes, installation_status())))
-                        return
-                    context.interaction.info("\n".join((*outcomes, installation_status())))
-                    completed = True
+                        return False
                 else:
                     completed = manage(action)
         except CommandArgumentError:
@@ -229,7 +241,8 @@ class LinuxSandboxCommands:
         if completed:
             telemetry_audit("sandbox.management.finished", action=action, success=True)
             if action in {"reinstall", "refresh"}:
-                return
-            context.interaction.info(installation_status())
+                return True
+            interaction.info(installation_status())
         else:
-            context.interaction.info(f"{action.capitalize()}: declined.\n" + installation_status())
+            interaction.info(f"{action.capitalize()}: declined.\n" + installation_status())
+        return completed

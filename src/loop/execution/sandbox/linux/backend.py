@@ -30,6 +30,7 @@ from ....sandbox_catalog import (
 )
 from ....utils.process import ProcessCapture, ProcessCaptureStatus, is_finite_deadline
 from ....utils.virtual_path import VirtualPath
+from ..commands import SandboxHealth
 from ..constants import (
     COMMAND_SANDBOX_SCRATCH_PREFIX,
     LC_ALL_ENVIRONMENT_VARIABLE,
@@ -47,8 +48,10 @@ from ..contracts import (
     SandboxRequest,
 )
 from .alias_hints import AliasDirectoryHints, LinkWitness, review_scope
+from .catalog import runtime_sources_match
 from .commands import LinuxSandboxCommands
 from .constants import (
+    BOOT_SERVICE_NAME,
     INGRESS_PORT_ENVIRONMENT_VARIABLE,
     MANAGEMENT_RECORD_NAME,
     NATIVE_POLICY_VERSION,
@@ -56,6 +59,7 @@ from .constants import (
     NATIVE_SCRATCH_PATH,
     PROC_STATUS_PATH,
     SELECTED_DIRECTORY_NAME,
+    SYSTEMCTL_PATH,
 )
 from .diagnostics import DENIAL_RECORDS_PREFIX, LinuxDenialObserver
 from .host import (
@@ -65,7 +69,8 @@ from .host import (
     protected_path,
     runtime_read_roots,
 )
-from .management import boot_activation_state
+from .installation import _manager
+from .management import boot_activation_state, verify_uninstalled
 from .namespace import _runtime_executable_aliases
 from .paths import prepare_paths, require_temporary_hardlink_root
 from .receiver_python import installed_python
@@ -80,13 +85,13 @@ from .runtime import (
 from .transport import EgressLease
 
 if TYPE_CHECKING:
-    from ....commands import CommandRegistration
     from ....permissions.manager import PermissionManager
 
 _RECORD = NATIVE_INSTALLATION_DIRECTORY / MANAGEMENT_RECORD_NAME
 _MAX_SELECTED_FILE_DESCRIPTOR = 4096
 _BOOT_WAIT_SECONDS = 130.0
 _BOOT_POLL_SECONDS = 0.1
+_INSTALLATION_HEALTH_TIMEOUT_SECONDS = 5.0
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _SEARCH_EXEC = """
 import fcntl,json,os,sys
@@ -1089,17 +1094,103 @@ def create_backend() -> LinuxNativeBackend:
     return LinuxNativeBackend()
 
 
-def management_commands(
+def _boot_reload_pending(deadline: float) -> bool:
+    """Look for a stale manager view of Loop's boot unit before proposing maintenance."""
+    try:
+        tool = bind_host_file(SYSTEMCTL_PATH, deadline=deadline)
+        return (
+            _manager(
+                tool,
+                ["show", "--property=NeedDaemonReload", "--value", "--", BOOT_SERVICE_NAME],
+                deadline,
+            ).strip()
+            == "yes"
+        )
+    except OSError, ValueError:
+        return False
+
+
+def installation_health() -> SandboxHealth:
+    """Inspect authenticated Linux installation and release state for maintenance.
+
+    Returns:
+        SandboxHealth: Readiness, ownership, and applicable checked management action.
+    """
+    deadline = time.monotonic() + _INSTALLATION_HEALTH_TIMEOUT_SECONDS
+    try:
+        _RECORD.lstat()
+    except FileNotFoundError:
+        try:
+            verify_uninstalled(_RECORD.parent, deadline)
+        except OSError, ValueError:
+            return SandboxHealth(
+                "unavailable",
+                "Linux sandbox setup is incomplete or cannot be verified. "
+                "Inspect /sandbox status details=true.",
+                "refresh",
+                removable=True,
+            )
+        return SandboxHealth("missing", "Linux sandbox setup is absent.", "install")
+    except OSError:
+        return SandboxHealth("unavailable", "Linux sandbox setup could not be inspected.")
+
+    try:
+        installed, _authority = read_generation(_RECORD, deadline=deadline)
+        if (installed.config.uid, installed.config.gid) != (os.getuid(), os.getgid()):
+            return SandboxHealth(
+                "unavailable",
+                "Linux sandbox setup belongs to another account. Contact its administrator.",
+            )
+        if _boot_reload_pending(deadline):
+            return SandboxHealth(
+                "unavailable",
+                "Systemd has a stale view of Loop's boot unit. Ask an administrator to run "
+                "sudo systemctl daemon-reload, then retry doctor or native management.",
+            )
+        if not runtime_sources_match(installed.artifacts):
+            return SandboxHealth(
+                "stale",
+                "Linux sandbox setup was installed by a different version of Loop.",
+                "refresh",
+                removable=True,
+            )
+        if execution_authority(_RECORD).is_socket():
+            return SandboxHealth("ready", "Installed Linux sandbox is current.", removable=True)
+    except TimeoutError:
+        return SandboxHealth(
+            "unavailable",
+            "Linux sandbox inspection timed out. Retry /app doctor or inspect /sandbox status.",
+        )
+    except OSError, ValueError:
+        pass
+    try:
+        activating = boot_activation_state(_RECORD.parent, deadline) == "activating"
+    except OSError, ValueError:
+        activating = False
+    if activating:
+        return SandboxHealth(
+            "unavailable",
+            "Linux sandbox boot recovery is still running. Retry /app doctor after it completes.",
+        )
+    return SandboxHealth(
+        "unavailable",
+        "Linux sandbox setup needs attention. Inspect /sandbox status details=true.",
+        "refresh",
+        removable=True,
+    )
+
+
+def management(
     main_app: bool,
     refresh_backend: Callable[[], None] | None,
-) -> tuple[CommandRegistration, ...]:
-    """Register Linux native management commands.
+) -> LinuxSandboxCommands:
+    """Provide Linux native management for the application.
 
     Args:
         main_app (bool): Whether direct interactive consent is permitted.
         refresh_backend (Callable[[], None] | None): Reselect authority after approved changes.
 
     Returns:
-        tuple[CommandRegistration, ...]: Linux installation commands.
+        LinuxSandboxCommands: The reviewed Linux installation manager.
     """
-    return LinuxSandboxCommands(main_app=main_app, refresh_backend=refresh_backend).get_commands()
+    return LinuxSandboxCommands(main_app=main_app, refresh_backend=refresh_backend)

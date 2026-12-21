@@ -5,8 +5,10 @@ receiver admits authenticated bounded frames and composes trusted setup with enf
 entry. Catalog assembly grants no administrator consent or native qualification.
 """
 
+import hashlib
 import platform
 import re
+from collections.abc import Mapping
 from importlib.resources import files
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from .constants import (
     RECEIVER_FILENAME,
     UNINSTALLER_FILENAME,
 )
+from .host import HostFile
 from .installation import validate_generation_catalog
 from .link_check import LINK_CHECK_FILENAME
 from .managed_bubblewrap import selected_bubblewrap_bytes
@@ -99,6 +102,36 @@ def runtime_member_names() -> tuple[str, ...]:
     )
 
 
+def _packaged_runtime_sources() -> dict[str, bytes]:
+    """Read the fixed, release-dependent part of the retained runtime."""
+    package = files(PACKAGE_NAMESPACE)
+    sources = {
+        PACKAGE_ARTIFACT_PREFIX + name: package.joinpath(name).read_bytes()
+        for name in _PACKAGE_FILES
+    }
+    resources = package.joinpath("execution/sandbox/linux/resources")
+    sources.update(
+        {name: resources.joinpath(resource).read_bytes() for name, resource in _RESOURCES.items()},
+    )
+    return sources
+
+
+def runtime_sources_match(artifacts: Mapping[str, HostFile]) -> bool:
+    """Compare authenticated installed bindings with the running application's sources.
+
+    Args:
+        artifacts (Mapping[str, HostFile]): Verified generation artifact inventory.
+
+    Returns:
+        bool: Whether all fixed source files in this release match the installed generation.
+    """
+    return all(
+        (installed := artifacts.get(name)) is not None
+        and installed.digest == hashlib.sha256(content).hexdigest()
+        for name, content in _packaged_runtime_sources().items()
+    )
+
+
 def runtime_catalog(
     directory: Path,
     generation: str,
@@ -141,15 +174,9 @@ def runtime_catalog(
         raise ValueError("Invalid fixed runtime catalog location or generation.")
 
     package = files(PACKAGE_NAMESPACE)
-    catalog = {
-        PACKAGE_ARTIFACT_PREFIX + name: package.joinpath(name).read_bytes()
-        for name in _PACKAGE_FILES
-    }
+    catalog = _packaged_runtime_sources()
     catalog.update({PACKAGE_ARTIFACT_PREFIX + prefix + "__init__.py": b"" for prefix in _BARRELS})
     resources = package.joinpath("execution/sandbox/linux/resources")
-    catalog.update(
-        {name: resources.joinpath(resource).read_bytes() for name, resource in _RESOURCES.items()},
-    )
     if not management_only:
         catalog["helper"] = (
             helper_bytes if helper_bytes is not None else selected_bubblewrap_bytes()

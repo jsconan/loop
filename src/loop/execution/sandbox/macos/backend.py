@@ -56,6 +56,7 @@ from ....utils import (
 )
 from ....utils.path import has_extended_access_acl
 from ....utils.process import ProvisionalTextOutput, is_finite_deadline
+from ..commands import SandboxHealth
 from ..constants import (
     LANG_ENVIRONMENT_VARIABLE,
     MINIMAL_SYSTEM_PATH,
@@ -85,7 +86,6 @@ from .metadata import closing_inventory, directory_inventory
 from .synchronization import SynchronizationBroker
 
 if TYPE_CHECKING:
-    from ....commands import CommandRegistration
     from ....permissions.manager import PermissionManager
 
 _LAUNCHER = "/usr/bin/sandbox-exec"
@@ -3922,18 +3922,29 @@ def create_backend() -> MacOSSeatbeltBackend:
     return MacOSSeatbeltBackend()
 
 
-def management_commands(
+def installation_health() -> SandboxHealth:
+    """Report the built-in macOS sandbox's launcher availability.
+
+    Returns:
+        SandboxHealth: Built-in sandbox availability and terminal guidance.
+    """
+    if not os.access(_LAUNCHER, os.X_OK):
+        return SandboxHealth(
+            "unavailable",
+            "The macOS Seatbelt launcher is unavailable. Check your macOS installation.",
+        )
+    return SandboxHealth("ready", "Seatbelt is built into macOS.")
+
+
+def management(
     main_app: bool,
     refresh_backend: Callable[[], None] | None,
-) -> tuple[CommandRegistration, ...]:
-    """Return no installation commands for the unprivileged macOS backend.
+) -> None:
+    """Use the built-in macOS backend without a separate installation.
 
     Args:
         main_app (bool): Unused direct application status.
         refresh_backend (Callable[[], None] | None): Unused backend refresh callback.
 
-    Returns:
-        tuple[CommandRegistration, ...]: Empty command set.
     """
     del main_app, refresh_backend
-    return ()

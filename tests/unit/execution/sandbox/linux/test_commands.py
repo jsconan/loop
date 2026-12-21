@@ -1,6 +1,6 @@
 """Verify sandbox-owned command intent, fresh consent and sanitized management failures."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -8,8 +8,11 @@ from prompt_toolkit.document import Document
 
 from loop import CommandCompletionAdapter, CompletionManager, ProblemException
 from loop.commands import CommandArgumentError, CommandContext, CommandManager
+from loop.conversation.interaction import ApprovalInteraction
 from loop.execution.sandbox.linux import commands as module
 from loop.execution.sandbox.linux.commands import LinuxSandboxCommands as SandboxCommands
+from loop.interaction import ConsoleInteraction
+from loop.permissions import PermissionManager
 
 
 def management_interaction():
@@ -131,7 +134,7 @@ def test_sandbox_uninstall_delegates_intent_and_fresh_human_review(commands, mon
     """The app owns human consent and audits while management owns construction and execution."""
 
     interaction = management_interaction()
-    interaction.confirm.return_value = decision
+    interaction.confirm_host.return_value = decision
     audit = Mock()
     monkeypatch.setattr(module, "telemetry_audit", audit)
 
@@ -145,7 +148,7 @@ def test_sandbox_uninstall_delegates_intent_and_fresh_human_review(commands, mon
     monkeypatch.setattr(module, "manage_setup", manage)
     commands.sandbox(CommandContext("sandbox", interaction), "uninstall")
     assert interaction.info.call_args_list[0].args[0] == "exact reviewed action"
-    interaction.confirm.assert_called_once_with("Uninstall the Linux sandbox?", default=False)
+    interaction.confirm_host.assert_called_once_with("Uninstall the Linux sandbox?")
     audit.assert_any_call(
         "sandbox.management.decided",
         action="uninstall",
@@ -153,6 +156,29 @@ def test_sandbox_uninstall_delegates_intent_and_fresh_human_review(commands, mon
     )
     if decision is True:
         audit.assert_any_call("sandbox.management.finished", action="uninstall", success=True)
+
+
+def test_native_management_requires_human_consent_in_yolo_mode(monkeypatch, tmp_path):
+    """The native owner receives the terminal decision even when automatic approval is active."""
+    console = ConsoleInteraction()
+    decline = Mock(return_value=False)
+    monkeypatch.setattr(ConsoleInteraction, "supports_fresh_host_approval", True)
+    monkeypatch.setattr(console, "confirm", decline)
+    monkeypatch.setattr(module, "installation_status", Mock(return_value="Inventory"))
+    refresh_backend = Mock()
+    commands = SandboxCommands(main_app=True, refresh_backend=refresh_backend)
+
+    def review_only(_action, review, **_options):
+        """Exercise the consent callback without running native setup."""
+        return review("Review native installation")
+
+    monkeypatch.setattr(module, "manage_setup", review_only)
+    with closing(PermissionManager(tmp_path, yolo=True)) as permissions:
+        result = commands.manage("install", ApprovalInteraction(console, permissions))
+
+    assert result is False
+    decline.assert_called_once_with("Install the Linux sandbox?", default=False)
+    refresh_backend.assert_not_called()
 
 
 @pytest.mark.parametrize("message", ["Changed authority", "", "\ninternal detail"])
@@ -165,7 +191,7 @@ def test_sandbox_uninstall_owner_refusal_reports_unavailable(commands, monkeypat
     interaction = management_interaction()
     with pytest.raises(ProblemException) as caught:
         commands.sandbox(CommandContext("sandbox", interaction), "uninstall")
-    interaction.confirm.assert_not_called()
+    interaction.confirm_host.assert_not_called()
     assert caught.value.problem.title == "Native uninstall incomplete"
     assert caught.value.problem.detail == (
         f"Uninstall: {message if message == 'Changed authority' else 'Native management failed.'}"
@@ -215,14 +241,14 @@ def test_sandbox_preserves_argument_errors_from_setup_owner(commands, monkeypatc
     with pytest.raises(CommandArgumentError, match="Invalid setup action"):
         commands.sandbox(CommandContext("sandbox", interaction), "install")
 
-    interaction.confirm.assert_not_called()
+    interaction.confirm_host.assert_not_called()
 
 
 def test_refresh_dispatch_reports_native_failure_as_an_operational_problem(monkeypatch):
     """The public slash-command path reports setup failure without the invalid-arguments label."""
     monkeypatch.setattr(module, "installation_status", Mock(return_value="Inventory"))
     interaction = management_interaction()
-    interaction.confirm.return_value = True
+    interaction.confirm_host.return_value = True
 
     def manage(action, review, *, main_app, helper_bytes, interpreter=None):
         """Complete the reviewed removal and fail the install step."""
@@ -247,7 +273,7 @@ def test_refresh_dispatch_reports_native_failure_as_an_operational_problem(monke
     assert problem.title == "Native reinstall incomplete"
     assert "Install: incomplete (systemd activation refused)" in problem.detail
     assert "Inventory" in problem.detail
-    assert interaction.confirm.call_count == 2
+    assert interaction.confirm_host.call_count == 2
 
 
 def test_refresh_download_failure_preserves_installed_generation(monkeypatch, reviewed_replacement):
@@ -264,7 +290,7 @@ def test_refresh_download_failure_preserves_installed_generation(monkeypatch, re
     assert "Ubuntu archive unavailable" in caught.value.problem.detail
     assert "Installed." in caught.value.problem.detail
     managed.assert_not_called()
-    interaction.confirm.assert_not_called()
+    interaction.confirm_host.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["install"])
@@ -273,7 +299,7 @@ def test_sandbox_setup_delegates_one_intent_and_consent(monkeypatch, action):
 
     monkeypatch.setattr(module, "installation_status", Mock(return_value="Inventory"))
     interaction = management_interaction()
-    interaction.confirm.return_value = True
+    interaction.confirm_host.return_value = True
 
     def manage(operation, review, *, main_app, helper_bytes, interpreter=None):
         """Exercise the public setup boundary without constructing installation models."""
@@ -288,7 +314,7 @@ def test_sandbox_setup_delegates_one_intent_and_consent(monkeypatch, action):
     commands.sandbox(CommandContext("sandbox", interaction), action)
     refresh_backend.assert_called_once_with()
     assert interaction.info.call_args_list[0].args[0] == "exact setup bytes"
-    interaction.confirm.assert_called_once_with("Install the Linux sandbox?", default=False)
+    interaction.confirm_host.assert_called_once_with("Install the Linux sandbox?")
     assert [value.value for value in commands.get_commands()[0].completion.values] == [
         "status",
         "install",
@@ -304,7 +330,7 @@ def test_reinstall_runs_reviewed_steps_in_order(monkeypatch, uninstall, action):
     """Reinstall uses its prepared helper and stops after declined removal consent."""
     monkeypatch.setattr(module, "installation_status", Mock(return_value="Inventory"))
     interaction = management_interaction()
-    interaction.confirm.return_value = uninstall != "declined"
+    interaction.confirm_host.return_value = uninstall != "declined"
     refresh_backend = Mock()
     audit = Mock()
     monkeypatch.setattr(module, "telemetry_audit", audit)
@@ -325,14 +351,14 @@ def test_reinstall_runs_reviewed_steps_in_order(monkeypatch, uninstall, action):
     assert "Inventory" in interaction.info.call_args.args[0]
     assert interaction.info.call_args.args[0].count("Inventory") == 1
     if uninstall == "completed":
-        assert [call.args[0] for call in interaction.confirm.call_args_list] == [
+        assert [call.args[0] for call in interaction.confirm_host.call_args_list] == [
             "Uninstall the Linux sandbox?",
             "Install the Linux sandbox?",
         ]
         audit.assert_any_call("sandbox.management.finished", action=action, success=True)
         assert refresh_backend.call_count == 2
     else:
-        interaction.confirm.assert_called_once_with("Uninstall the Linux sandbox?", default=False)
+        interaction.confirm_host.assert_called_once_with("Uninstall the Linux sandbox?")
         refresh_backend.assert_not_called()
 
 
@@ -341,7 +367,7 @@ def test_reinstall_stops_after_failed_removal_or_install(monkeypatch, uninstall_
     """Failed retirement preserves the generation; failed installation reports both steps."""
     monkeypatch.setattr(module, "installation_status", Mock(return_value="Inventory"))
     interaction = management_interaction()
-    interaction.confirm.return_value = True
+    interaction.confirm_host.return_value = True
     audit = Mock()
     monkeypatch.setattr(module, "telemetry_audit", audit)
     calls = []
@@ -389,7 +415,7 @@ def test_reinstall_reports_grouped_install_failure(monkeypatch):
 
     monkeypatch.setattr(module, "manage_setup", manage)
     interaction = management_interaction()
-    interaction.confirm.return_value = True
+    interaction.confirm_host.return_value = True
 
     with pytest.raises(ProblemException) as caught:
         SandboxCommands(main_app=True).sandbox(CommandContext("sandbox", interaction), "reinstall")
@@ -408,7 +434,7 @@ def test_management_reserves_the_terminal_until_consent_and_execution_settle(
 ):
     """Direct management authentication cannot overlap the ordinary asynchronous editor."""
     interaction = management_interaction()
-    interaction.confirm.return_value = False
+    interaction.confirm_host.return_value = False
     events = []
 
     @contextmanager
@@ -439,4 +465,4 @@ def test_management_reserves_the_terminal_until_consent_and_execution_settle(
         commands.sandbox(CommandContext("sandbox", interaction), "uninstall")
 
     assert events == ["enter", "manage", "exit"]
-    interaction.confirm.assert_called_once_with("Uninstall the Linux sandbox?", default=False)
+    interaction.confirm_host.assert_called_once_with("Uninstall the Linux sandbox?")

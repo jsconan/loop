@@ -431,6 +431,20 @@ class InteractionOutput(ABC):
 class Interaction(InteractionInput, InteractionOutput):
     """Combine synchronous input and output for existing interaction adapters."""
 
+    def confirm_host(self, message: str) -> bool:
+        """Request a fresh human decision for application or native setup maintenance.
+
+        Args:
+            message (str): Exact question shown to the user.
+
+        Returns:
+            bool: Whether a direct interactive owner explicitly approved the operation.
+        """
+        return (
+            self.supports_fresh_host_approval is True
+            and self.confirm(message, default=False) is True
+        )
+
     @asynccontextmanager
     async def conversation_context_async(self) -> AsyncGenerator[None]:
         """Own the presentation surface for the lifetime of a conversation.

@@ -1,8 +1,10 @@
 """Verify packaged isolated runtime assembly, closed policy and exact helper byte authority."""
 
+import hashlib
 import importlib.util
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -69,6 +71,22 @@ def test_catalog_uses_distribution_resources_and_authenticated_helper(helper):
     assert catalog["cache.lock"] == b"native_test\n"
     assert b"execute_payload" in catalog["loop_payload.py"]
     assert b"def supervise_payload" in catalog["loop/execution/sandbox/linux/supervision.py"]
+
+
+@pytest.mark.parametrize("difference", [None, "missing", "changed"])
+def test_installed_runtime_source_identity_tracks_released_resources(helper, difference):
+    """A missing or mismatched retained source requires a native refresh."""
+    catalog, _, _, _ = linux_catalog.runtime_catalog(Path("/native"), "test")
+    artifacts = {
+        name: SimpleNamespace(digest=hashlib.sha256(content).hexdigest())
+        for name, content in catalog.items()
+    }
+    if difference == "missing":
+        del artifacts["loop_receiver.py"]
+    elif difference == "changed":
+        artifacts["loop_receiver.py"].digest = hashlib.sha256(b"old").hexdigest()
+
+    assert linux_catalog.runtime_sources_match(artifacts) is (difference is None)
 
 
 def test_catalog_uses_preselected_helper_once(helper):

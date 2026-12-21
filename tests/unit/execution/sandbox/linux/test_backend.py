@@ -65,6 +65,107 @@ def test_backend_declares_nested_seccomp_without_advertising_namespace_controls(
     assert "inner_user_namespace" not in backend.capabilities
 
 
+@pytest.mark.parametrize(("failure", "state"), [(None, "missing"), (OSError(), "unavailable")])
+def test_linux_management_health_checks_native_absence(monkeypatch, tmp_path, failure, state):
+    """Missing records are distinguished from incomplete or ambiguous native setup."""
+    monkeypatch.setattr(linux, "_RECORD", tmp_path / "management.json")
+    verification = Mock(side_effect=failure)
+    monkeypatch.setattr(linux, "verify_uninstalled", verification)
+
+    health = linux.installation_health()
+
+    assert health.state == state
+    assert health.repair == ("install" if failure is None else "refresh")
+    verification.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("owner", "matched", "socket", "read_error", "boot", "state", "removable"),
+    [
+        (False, True, True, None, "active", "unavailable", False),
+        (True, False, True, None, "active", "stale", True),
+        (True, True, True, None, "active", "ready", True),
+        (True, True, False, None, "activating", "unavailable", False),
+        (True, True, False, None, "failed", "unavailable", True),
+        (True, True, False, ValueError(), OSError(), "unavailable", True),
+        (True, True, False, TimeoutError(), "active", "unavailable", False),
+    ],
+)
+def test_linux_health_distinguishes_stale_and_unavailable_installations(
+    monkeypatch,
+    tmp_path,
+    owner,
+    matched,
+    socket,
+    read_error,
+    boot,
+    state,
+    removable,
+):
+    """Readiness respects installed ownership, release identity, and boot recovery."""
+    record = tmp_path / "management.json"
+    record.touch()
+    installed = SimpleNamespace(
+        config=SimpleNamespace(uid=os.getuid() + int(not owner), gid=os.getgid()),
+        artifacts={},
+    )
+    monkeypatch.setattr(linux, "_RECORD", record)
+    monkeypatch.setattr(
+        linux,
+        "read_generation",
+        Mock(return_value=(installed, record), side_effect=read_error),
+    )
+    monkeypatch.setattr(linux, "runtime_sources_match", Mock(return_value=matched))
+    monkeypatch.setattr(linux, "_manager", Mock(return_value="no\n"))
+    monkeypatch.setattr(
+        linux,
+        "execution_authority",
+        Mock(return_value=Mock(is_socket=Mock(return_value=socket))),
+    )
+    boot_state = Mock(side_effect=boot) if isinstance(boot, OSError) else Mock(return_value=boot)
+    monkeypatch.setattr(linux, "boot_activation_state", boot_state)
+
+    health = linux.installation_health()
+
+    assert health.state == state
+    assert health.removable is removable
+
+
+@pytest.mark.parametrize("needs_reload", [True, False])
+def test_linux_health_guides_reloading_the_boot_unit_before_repair(
+    monkeypatch,
+    tmp_path,
+    needs_reload,
+):
+    """A verified stale unit blocks native changes until systemd has refreshed its view."""
+    record = tmp_path / "management.json"
+    record.touch()
+    installed = SimpleNamespace(config=SimpleNamespace(uid=os.getuid(), gid=os.getgid()))
+    monkeypatch.setattr(linux, "_RECORD", record)
+    monkeypatch.setattr(linux, "read_generation", Mock(return_value=(installed, record)))
+    monkeypatch.setattr(linux, "bind_host_file", Mock())
+    report = Mock(return_value="yes\n") if needs_reload else Mock(side_effect=OSError)
+    monkeypatch.setattr(linux, "_manager", report)
+    installed.artifacts = {}
+    monkeypatch.setattr(linux, "runtime_sources_match", Mock(return_value=False))
+
+    observation = linux.installation_health()
+
+    assert observation.state == ("unavailable" if needs_reload else "stale")
+    assert observation.repair == (None if needs_reload else "refresh")
+    if needs_reload:
+        assert "systemctl daemon-reload" in observation.detail
+
+
+def test_linux_health_does_not_offer_repair_for_inaccessible_authority(monkeypatch):
+    """A failed authority lookup does not claim that setup is absent."""
+    monkeypatch.setattr(linux, "_RECORD", Mock(lstat=Mock(side_effect=PermissionError)))
+
+    health = linux.installation_health()
+
+    assert health.state == "unavailable" and health.repair is None
+
+
 @pytest.mark.parametrize("write_file_support", [False, True])
 @pytest.mark.parametrize("shared_dependencies", [False, True])
 @pytest.mark.parametrize("live_review", [False, True])

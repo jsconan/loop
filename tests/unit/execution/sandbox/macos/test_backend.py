@@ -36,6 +36,17 @@ _MOUNT_LOCAL_SOCKET_VOLUME = macos_backend._mount_local_socket_volume
 _EJECT_LOCAL_SOCKET_VOLUME = macos_backend._eject_local_socket_volume
 
 
+@pytest.mark.parametrize(("available", "state"), [(True, "ready"), (False, "unavailable")])
+def test_macos_installation_health_uses_the_built_in_launcher(monkeypatch, available, state):
+    """Seatbelt launcher availability has no separate installer or removal path."""
+    monkeypatch.setattr(macos_backend.os, "access", Mock(return_value=available))
+
+    health = macos_backend.installation_health()
+
+    assert health.state == state
+    assert health.repair is None and not health.removable
+
+
 @pytest.fixture(autouse=True)
 def macos_environment(monkeypatch, tmp_path, request, portable_directory_inventory):
     """Keep macOS backend unit tests independent of native host services."""

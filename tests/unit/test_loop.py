@@ -940,6 +940,8 @@ def test_default_loop_registers_single_sandbox_provider_with_main_app_authority(
     monkeypatch.setattr(linux_commands, "installation_status", Mock(return_value="Inventory"))
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     interaction = output_interaction()
+    interaction.supports_fresh_host_approval = True
+    interaction.confirm_host.return_value = True
 
     def manage(action, review, *, main_app, helper_bytes):
         """Model direct management consent only when the main app is authorized."""
@@ -960,8 +962,10 @@ def test_default_loop_registers_single_sandbox_provider_with_main_app_authority(
     loop.command_manager.call("sandbox", "uninstall")
     assert management.call_args.kwargs == {"main_app": main_app, "helper_bytes": None}
     if main_app:
+        interaction.confirm_host.assert_called_once_with("Uninstall the Linux sandbox?")
         refresh_backend.assert_called_once_with()
     else:
+        interaction.confirm_host.assert_not_called()
         refresh_backend.assert_not_called()
 
 

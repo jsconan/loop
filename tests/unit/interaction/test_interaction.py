@@ -31,6 +31,12 @@ def test_default_conversation_context_uses_the_supplied_surface():
 def test_unspecified_interaction_does_not_claim_fresh_host_approval():
     """Existing input adapters fail closed until they opt into fresh host decisions."""
     assert Interaction.supports_fresh_host_approval.fget(Mock()) is False
+    headless = Mock(supports_fresh_host_approval=False)
+
+    assert Interaction.confirm_host(headless, "Apply maintenance?") is False
+
+    headless.confirm.assert_not_called()
+    headless.confirm_async.assert_not_called()
 
 
 def test_default_terminal_context_preserves_synchronous_execution_and_errors():

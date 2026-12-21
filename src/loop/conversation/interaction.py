@@ -543,6 +543,19 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             kind=EVENT_CONFIRM,
         )
 
+    def confirm_host(self, message: str) -> bool:
+        """Relay a fresh maintenance decision to the direct synchronous input owner.
+
+        Args:
+            message (str): Exact question shown to the user.
+
+        Returns:
+            bool: The direct input owner's explicit decision.
+        """
+        if self.supports_fresh_host_approval is not True:
+            return False
+        return self._call(self._source.confirm_host, message, kind=EVENT_CONFIRM)
+
     def user(self, message: str) -> None:
         """Display a completed user message.
 

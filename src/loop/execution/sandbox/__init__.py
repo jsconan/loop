@@ -6,6 +6,7 @@ __all__ = [
     "SandboxBackend",
     "SandboxCapability",
     "SandboxCommands",
+    "SandboxHealth",
     "SandboxOutcome",
     "SandboxRequest",
     "UnavailableSandboxBackend",
@@ -14,7 +15,7 @@ __all__ = [
     "select_sandbox_backend",
 ]
 
-from .commands import SandboxCommands
+from .commands import SandboxCommands, SandboxHealth
 from .contracts import (
     CommandProcessResult,
     DirectoryIdentity,

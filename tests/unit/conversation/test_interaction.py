@@ -457,6 +457,19 @@ def test_mailbox_prompts_preserve_masking_choices_and_confirmation_defaults():
     source.confirm.assert_not_called()
 
 
+def test_mailbox_does_not_dispatch_host_approval_for_headless_input():
+    """A controller cannot publish a host approval request without an interactive owner."""
+    source = Mock(spec=Interaction, supports_fresh_host_approval=False)
+    interaction = MailboxInteraction(source)
+    dispatch, dispatch_async = Mock(), AsyncMock()
+    interaction.bind(dispatch, dispatch_async)
+
+    assert interaction.confirm_host("Apply maintenance?") is False
+
+    dispatch.assert_not_called()
+    dispatch_async.assert_not_awaited()
+
+
 def test_mailbox_requests_carry_scoped_session_run_and_operation_identity():
     """Every marshalled request has a unique ID and inherits its active operation identity."""
     source = Mock(spec=Interaction)
