@@ -167,6 +167,7 @@ class ConfigurationManager:
     Args:
         path (Path | str): Complete user TOML configuration path.
         workspace_path (Path | str | None): Optional sparse workspace override path.
+        dotenv_routing (frozenset[str]): Backend routing variables supplied by a local dotenv file.
     """
 
     _path: Path
@@ -183,8 +184,15 @@ class ConfigurationManager:
     _recovery_files: dict[Path, bytes | None]
     _recovery_saved: set[Path]
     _state_lock: RLock
+    _dotenv_routing: frozenset[str]
 
-    def __init__(self, path: Path | str, workspace_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | str,
+        workspace_path: Path | str | None = None,
+        *,
+        dotenv_routing: frozenset[str] = frozenset(),
+    ) -> None:
         self._path = Path(path).expanduser().absolute()
         self._workspace_source_path = (
             Path(workspace_path).expanduser().absolute() if workspace_path is not None else None
@@ -205,6 +213,38 @@ class ConfigurationManager:
         self._recovery_files = {}
         self._recovery_saved = set()
         self._state_lock = RLock()
+        self._dotenv_routing = dotenv_routing
+
+    def backend_probe_allowed(self) -> bool:
+        """Check whether diagnostics can contact the effective endpoint without workspace routing.
+
+        Returns:
+            bool: Whether the backend URL and transport settings permit an unattended probe.
+        """
+        source = self.source_for("backend.base_url")
+        route = self._dotenv_routing - {"BASE_URL", "OPENAI_BASE_URL"}
+        base_url = self.effective.backend.base_url
+        if (
+            source == "workspace"
+            or route
+            or (source == "environment" and "BASE_URL" in self._dotenv_routing)
+            or (not base_url and "OPENAI_BASE_URL" in self._dotenv_routing)
+        ):
+            return False
+        if source != "user":
+            return True
+        try:
+            raw = self._read_optional_file(self.path)
+            if raw is None:
+                return base_url == constants.DEFAULT_BASE_URL
+            self._verify_trusted_execution_source(raw, require_disjoint=False)
+            saved = self._parse_document(self.path, raw).unwrap().get("backend", {})
+            return (
+                isinstance(saved, dict)
+                and saved.get("base_url", constants.DEFAULT_BASE_URL) == base_url
+            )
+        except OSError, ValueError:
+            return False
 
     @property
     def path(self) -> Path:
@@ -519,6 +559,16 @@ class ConfigurationManager:
                     "files unchanged until you explicitly save replacement settings.",
                 )
                 return settings
+
+    @property
+    def using_recovery_defaults(self) -> bool:
+        """Report whether this session is using settings selected during recovery.
+
+        Returns:
+            bool: Whether the normal saved configuration and environment still need a reload.
+        """
+        with self._state_lock:
+            return self._defaults_only
 
     @property
     def effective(self) -> ApplicationSettings:
@@ -1065,11 +1115,16 @@ class ConfigurationManager:
             return value.strip().lower() == "true"
         raise ValueError(f"{dotted_path} requires true or false.")
 
-    def _verify_trusted_execution_source(self, raw: bytes) -> None:
-        """Reject a persistent activation whose owner or inode cannot be verified."""
+    def _verify_trusted_execution_source(
+        self, raw: bytes, *, require_disjoint: bool = True
+    ) -> None:
+        """Reject saved authority whose owner or inode cannot be verified."""
         path = self.path
         try:
-            self._require_trusted_execution_destination()
+            if require_disjoint:
+                self._require_trusted_execution_destination()
+            else:
+                ensure_private_directory(path.parent, create=False)
             before = path.lstat()
             if (
                 not stat.S_ISREG(before.st_mode)

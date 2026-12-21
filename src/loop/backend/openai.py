@@ -155,6 +155,8 @@ type _StructuredRequest = tuple[str, bool, frozenset[str]]
 type _CompactionCount = tuple[tuple[object, str], int, float]
 
 
+_OPENAI_API_BASE = "https://api.openai.com"
+_OPENAI_API_URL = f"{_OPENAI_API_BASE}/v1"
 _GPT_VERSION = re.compile(r"gpt-([0-9]+)(?:\.([0-9]+))?(?:-|$)")
 _INVALID_JSON = (json.JSONDecodeError, UnicodeDecodeError, RecursionError)
 _TOKEN_COUNT_OPTIONS = {"timeout": 2.0, "max_retries": 0}
@@ -162,6 +164,7 @@ _TOKEN_COUNT_OPTIONS = {"timeout": 2.0, "max_retries": 0}
 _OUTPUT_FRAMING_TOKENS = 16
 _RESPONSES_MIN_OUTPUT_TOKENS = 16
 _METADATA_MAX_BYTES = 2 * 1024 * 1024
+_HEALTH_PROBE_TIMEOUT_SECONDS = 3.0
 _ROUTE_ERROR_BYTES = 8192
 _RESPONSES_ROUTE_REJECTION = re.compile(
     r"Unexpected endpoint or method\. \(POST /(?:[^ ()]+/)?responses\)",
@@ -2374,6 +2377,75 @@ class OpenAIBackend(Backend):
             digest_payload=True,
         )
 
+    async def probe_health_async(self) -> None:
+        """Check model discovery with one bounded, non-generating provider request.
+
+        Raises:
+            BackendError: The configured discovery route is unavailable or invalid.
+            TimeoutError: The total probe deadline expires.
+            ValueError: The configured URL is unsuitable for a health check.
+        """
+        try:
+            url = httpx.URL(self.base_url or _OPENAI_API_URL)
+        except httpx.InvalidURL:
+            raise ValueError("Configure a valid HTTP(S) backend URL.") from None
+        if url.scheme not in {"http", "https"} or not url.host or url.userinfo:
+            raise ValueError("Configure an HTTP(S) backend URL without embedded credentials.")
+        path, separator, query = url.raw_path.partition(b"?")
+        endpoint = url.copy_with(raw_path=path.rstrip(b"/") + b"/models" + separator + query)
+        try:
+            async with (
+                asyncio.timeout(_HEALTH_PROBE_TIMEOUT_SECONDS),
+                DefaultAsyncHttpxClient(
+                    follow_redirects=False, timeout=_HEALTH_PROBE_TIMEOUT_SECONDS
+                ) as transport,
+            ):
+                # Reuse the SDK's authentication and configured headers. Read the response
+                # directly because the SDK buffers HTTP error bodies even in streaming mode.
+                client = AsyncOpenAI(base_url=url, api_key=self._api_key, http_client=transport)
+                headers = httpx.Headers(client.auth_headers)
+                headers.update(
+                    {
+                        key: value
+                        for key, value in client.default_headers.items()
+                        if isinstance(value, str)
+                    }
+                )
+                headers["Accept-Encoding"] = "identity"
+                async with transport.stream("GET", endpoint, headers=headers) as response:
+                    if not response.is_success:
+                        error_type = (
+                            BackendTimeoutError
+                            if response.status_code == 408
+                            else BackendStatusError
+                        )
+                        raise error_type(
+                            "The provider rejected the model discovery request.",
+                            provider="openai",
+                            operation="backend_health",
+                            status_code=response.status_code,
+                        )
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise self._invalid_model_catalog(operation="backend_health")
+                    payload = await anext(
+                        response.aiter_bytes(chunk_size=_METADATA_MAX_BYTES + 1), b""
+                    )
+        except TimeoutError:
+            raise
+        except (httpx.InvalidURL, httpx.RequestError, OpenAIError, OSError, ValueError) as error:
+            raise BackendConnectionError(
+                "Could not complete the model discovery request.",
+                provider="openai",
+                operation="backend_health",
+            ) from error
+        catalog = self._decode_metadata(payload)
+        models = catalog.get("data") if isinstance(catalog, dict) else None
+        if not isinstance(models, list) or not all(
+            isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip()
+            for model in models
+        ):
+            raise self._invalid_model_catalog(operation="backend_health")
+
     def get_models(self) -> list[ModelInfo]:
         """Return the models available from the configured backend.
 
@@ -2411,12 +2483,12 @@ class OpenAIBackend(Backend):
             raise self._invalid_model_catalog() from error
 
     @staticmethod
-    def _invalid_model_catalog() -> BackendResponseError:
+    def _invalid_model_catalog(*, operation: str = "list_models") -> BackendResponseError:
         """Report an invalid catalog without including its raw contents."""
         return BackendResponseError(
             "The provider returned an invalid model catalog.",
             provider="openai",
-            operation="list_models",
+            operation=operation,
         )
 
     def get_response(

@@ -4229,6 +4229,191 @@ def test_file_input_mode_defaults_from_the_endpoint_and_allows_overrides():
     assert content_for(file_input_mode="text")[1]["type"] == "input_text"
 
 
+@pytest.mark.parametrize(
+    ("base_url", "endpoint", "data"),
+    [
+        (None, "https://api.openai.com/v1/models", []),
+        (
+            "https://compatible.test/prefix/v1",
+            "https://compatible.test/prefix/v1/models",
+            [{"id": "test"}],
+        ),
+    ],
+)
+def test_probe_health_uses_one_bounded_model_discovery_request(
+    monkeypatch, base_url, endpoint, data
+):
+    """Reachability preserves SDK headers and the provider path without retrying or paginating."""
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_ORG_ID", "fixture-org")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Profile: fixture-profile")
+    reply = Mock(return_value=httpx.Response(200, json={"data": data, "next": "/page-2"}))
+    monkeypatch.setattr(
+        "loop.backend.openai.DefaultAsyncHttpxClient",
+        lambda **options: httpx.AsyncClient(transport=httpx.MockTransport(reply), **options),
+    )
+
+    asyncio.run(OpenAIBackend(base_url=base_url, api_key="fixture").probe_health_async())
+
+    reply.assert_called_once()
+    request = reply.call_args.args[0]
+    assert request.method == "GET" and str(request.url) == endpoint
+    assert request.headers["authorization"] == "Bearer fixture"
+    assert request.headers["openai-organization"] == "fixture-org"
+    assert request.headers["x-profile"] == "fixture-profile"
+    assert request.headers["accept-encoding"] == "identity"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["ftp://host.test/v1", "http:///v1", "http://user:secret@host.test", "http://host.test:abc"],
+)
+def test_probe_health_rejects_unsuitable_urls_before_creating_a_client(url):
+    """A bad diagnostic URL never leaves the client, even when it contains credentials."""
+    with (
+        patch("loop.backend.openai.AsyncOpenAI") as factory,
+        pytest.raises(ValueError, match="HTTP"),
+    ):
+        asyncio.run(OpenAIBackend(base_url=url).probe_health_async())
+
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [(httpx.ConnectError("unavailable"), BackendConnectionError), (TimeoutError(), TimeoutError)],
+)
+def test_probe_health_translates_connection_failures(monkeypatch, error, expected):
+    """Keep backend connection failures and the total deadline in separate categories."""
+    reply = Mock(side_effect=error)
+    monkeypatch.setattr(
+        "loop.backend.openai.DefaultAsyncHttpxClient",
+        lambda **options: httpx.AsyncClient(transport=httpx.MockTransport(reply), **options),
+    )
+
+    with pytest.raises(expected):
+        asyncio.run(
+            OpenAIBackend(base_url="https://backend.test", api_key="fixture").probe_health_async()
+        )
+    reply.assert_called_once()
+
+
+@pytest.mark.parametrize("setting", ["SSL_CERT_FILE", "https_proxy"])
+def test_probe_health_reports_unavailable_transport_configuration(monkeypatch, tmp_path, setting):
+    """Invalid TLS or proxy settings are diagnosed before sending an authenticated request."""
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    invalid_value = (
+        str(tmp_path / "missing-ca.pem") if setting == "SSL_CERT_FILE" else "http://proxy.test:bad"
+    )
+    monkeypatch.setenv(setting, invalid_value)
+    send = AsyncMock(side_effect=AssertionError("Invalid transport must prevent requests"))
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    backend = OpenAIBackend(base_url="https://backend.test/v1", api_key="fixture")
+
+    with pytest.raises(BackendConnectionError):
+        asyncio.run(backend.probe_health_async())
+
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("body", "media_type"),
+    [
+        (b"<html>Gateway landing page</html>", "text/html"),
+        (b"null", "application/json"),
+        (b"{}", "application/json"),
+        (b'{"data": null}', "application/json"),
+        (b'{"data": [null]}', "application/json"),
+        (b'{"data": [{"id": " "}]}', "application/json"),
+    ],
+)
+def test_probe_health_reports_unusable_http_replies(monkeypatch, body, media_type):
+    """An endpoint returning a non-catalog body produces a backend diagnostic without a retry."""
+    reply = Mock(
+        return_value=httpx.Response(200, content=body, headers={"Content-Type": media_type})
+    )
+    monkeypatch.setattr(
+        "loop.backend.openai.DefaultAsyncHttpxClient",
+        lambda **options: httpx.AsyncClient(transport=httpx.MockTransport(reply), **options),
+    )
+
+    async def probe():
+        """Check the health probe with a successful but unusable HTTP response."""
+        backend = OpenAIBackend(base_url="https://backend.test/v1", api_key="fixture")
+        try:
+            await backend.probe_health_async()
+        finally:
+            await backend.close_async()
+
+    with pytest.raises(BackendResponseError, match="invalid model catalog"):
+        asyncio.run(probe())
+
+    reply.assert_called_once()
+    request = reply.call_args.args[0]
+    assert request.method == "GET" and request.url.path == "/v1/models"
+
+
+@pytest.mark.parametrize(
+    ("status", "encoding", "expected", "expected_reads"),
+    [
+        (200, "identity", BackendResponseError, ["first"]),
+        (200, "gzip", BackendResponseError, []),
+        (307, "identity", BackendStatusError, []),
+        (401, "identity", BackendStatusError, []),
+        (408, "identity", BackendTimeoutError, []),
+    ],
+)
+def test_probe_health_closes_a_stream_without_reading_past_its_budget(
+    monkeypatch, status, encoding, expected, expected_reads
+):
+    """Cap a successful catalog and avoid redirect, HTTP error, or compressed bodies."""
+    reads = []
+    closed = Mock()
+
+    class Catalog(httpx.AsyncByteStream):
+        """Supply a large first chunk and an observable second chunk."""
+
+        async def __aiter__(self):
+            """Record every requested chunk."""
+            reads.append("first")
+            yield b" " * (2 * 1024 * 1024 + 1)
+            reads.append("second")
+            yield b'{"data": []}'
+
+        async def aclose(self):
+            """Record closure even when the response was not fully consumed."""
+            closed()
+
+    reply = Mock(
+        return_value=httpx.Response(
+            status,
+            stream=Catalog(),
+            headers={"Content-Encoding": encoding, "Location": "https://redirect.test/models"},
+        )
+    )
+    monkeypatch.setattr(
+        "loop.backend.openai.DefaultAsyncHttpxClient",
+        lambda **options: httpx.AsyncClient(transport=httpx.MockTransport(reply), **options),
+    )
+
+    async def probe():
+        """Run the health check and release its resources on rejection."""
+        backend = OpenAIBackend(base_url="https://backend.test/v1", api_key="fixture")
+        try:
+            await backend.probe_health_async()
+        finally:
+            await backend.close_async()
+
+    with pytest.raises(expected) as failure:
+        asyncio.run(probe())
+
+    assert reads == expected_reads
+    assert failure.value.status_code == (None if status == 200 else status)
+    closed.assert_called_once_with()
+    reply.assert_called_once()
+
+
 def test_models_are_listed_from_the_backend():
     """Model listing returns a concrete list from the synchronous SDK."""
     models = [

@@ -770,6 +770,60 @@ def test_configuration_rejects_a_pipe_replacing_the_file_during_open(tmp_path, m
     assert (tmp_path / "original.toml").read_text() == "[app]\ndebug = true\n"
 
 
+@pytest.mark.parametrize(
+    ("environment", "workspace_url", "dotenv_routing", "allowed"),
+    [
+        ({}, None, (), True),
+        ({}, "https://workspace.test/v1", (), False),
+        ({"BASE_URL": "https://exported.test/v1"}, "https://workspace.test/v1", (), True),
+        ({"BASE_URL": "https://dotenv.test/v1"}, None, ("BASE_URL",), False),
+        ({"BASE_URL": ""}, None, ("OPENAI_BASE_URL",), False),
+        ({}, None, ("HTTPS_PROXY",), False),
+    ],
+)
+def test_backend_probe_uses_only_trusted_routing(
+    tmp_path,
+    environment,
+    workspace_url,
+    dotenv_routing,
+    allowed,
+):
+    """Workspace URL and transport overrides cannot redirect unattended credential use."""
+    override = tmp_path / "workspace.toml"
+    if workspace_url is not None:
+        override.write_text(f'[backend]\nbase_url = "{workspace_url}"\n')
+    manager = ConfigurationManager(
+        tmp_path / "settings.toml",
+        override,
+        dotenv_routing=frozenset(dotenv_routing),
+    )
+    manager.load(environment)
+
+    assert manager.backend_probe_allowed() is allowed
+
+
+@pytest.mark.parametrize("changed", ["none", "world-readable", "value", "section-type", "missing"])
+def test_backend_probe_binds_user_routing_to_owner_private_current_settings(tmp_path, changed):
+    """Unattended authentication requires the loaded user route to remain verifiable."""
+    directory = tmp_path / "private"
+    directory.mkdir(mode=0o700)
+    path = directory / "config.toml"
+    path.write_text('[backend]\nbase_url = "https://configured.test/v1"\n')
+    path.chmod(0o600)
+    manager = ConfigurationManager(path)
+    manager.load({})
+    if changed == "world-readable":
+        path.chmod(0o644)
+    elif changed == "value":
+        path.write_text('[backend]\nbase_url = "https://replacement.test/v1"\n')
+    elif changed == "section-type":
+        path.write_text('backend = "being edited"\n')
+    elif changed == "missing":
+        path.unlink()
+
+    assert manager.backend_probe_allowed() is (changed == "none")
+
+
 def test_environment_overrides_persisted_values(tmp_path):
     """Environment values take precedence over configuration-file values."""
     manager = ConfigurationManager(tmp_path / ".loop" / "config.toml")
