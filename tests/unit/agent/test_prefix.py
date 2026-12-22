@@ -39,6 +39,7 @@ from loop.session import (
     SessionManager,
     SQLiteSessionStore,
 )
+from loop.tooling import ToolRuntimeSettings
 from loop.tools import BUILTIN_TOOLS, activate_skill, manage_skills
 from loop.tools.system import poll_command_job, run_command
 from loop.utils import sha256_digest, utc_now
@@ -504,6 +505,19 @@ def test_completed_response_is_saved_when_capacity_lookup_fails(tmp_path, caplog
     assert saved.messages[-1] == Message(role="user", content=request)
 
 
+@pytest.mark.parametrize(("wait", "reused"), [(20.0, True), (True, False)])
+def test_initial_window_reuses_already_normalized_tool_settings(tmp_path, wait, reused):
+    """Keep the startup settings snapshot when window validation produces the same timings."""
+    settings = ToolRuntimeSettings(command_default_initial_wait_seconds=wait)
+    tools = ToolRegistry(settings=settings)
+
+    Loop.create_default(_backend(), working_directory=tmp_path, tool_registry=tools)
+
+    assert (tools.settings is settings) is reused
+    assert type(tools.settings.command_default_initial_wait_seconds) is float
+    assert tools.settings.command_default_initial_wait_seconds == float(wait)
+
+
 def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
     """Deferred values remain pinned across mixed live updates, fresh clients, and resume."""
     wait_cap = 20.0
@@ -564,6 +578,7 @@ def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
     assert pinned.command_default_poll_wait_seconds == wait_cap
     assert pinned.command_max_wait_seconds == wait_cap
     resumed.configure_context(updated)
+    assert resumed.tool_registry.settings is pinned
     _turn(resumed, "After resume")
     assert resumed.session.window == before
     assert next_backend.get_response.call_args.kwargs["tools"] == first["tools"]

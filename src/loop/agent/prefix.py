@@ -252,22 +252,30 @@ class AgentContext:
         return None
 
     def apply_window(self, window: ModelWindow | None) -> None:
-        """Apply the established timing values to live tool behavior.
+        """Apply the effective command timings and current timezone to live tools.
 
         Args:
             window (ModelWindow | None): Active window, or None for current saved defaults.
         """
-        effective = window.settings if window is not None else self._candidate_settings()
+        effective = window.settings if window is not None else self._saved
         self._instructions.bind_agent_budget(
             self._agent_for(effective),
             pinned=window.baseline if window is not None else None,
         )
         registry = self.agent.tools.registry
-        registry.settings = replace(
-            registry.settings,
-            timezone=self._disclosure.timezone,
-            **{name: getattr(effective, name) for name in CommandTiming.model_fields},
-        )
+        current = registry.settings
+        updates = {}
+        for name in CommandTiming.model_fields:
+            value = getattr(effective, name)
+            previous = getattr(current, name)
+            # Keep validation's numeric normalization even if the values compare equal.
+            if type(previous) is not type(value) or previous != value:
+                updates[name] = value
+        timezone = self._disclosure.timezone
+        if current.timezone != timezone:
+            updates["timezone"] = timezone
+        if updates:
+            registry.settings = replace(current, **updates)
 
     def capture(self) -> ModelWindow:
         """Capture a rebuild with saved settings and freshly loaded instructions.

@@ -100,6 +100,7 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
     )
 
     active_loop = dependencies["Loop"].create_default.return_value
+    active_loop.configure_context.assert_not_called()
     assert [
         type(item.args[0]) for item in active_loop.register_command_provider.call_args_list
     ] == [

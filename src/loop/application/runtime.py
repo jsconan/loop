@@ -418,7 +418,6 @@ class ApplicationRuntime:
                 refresh_sandbox_backend=refresh_native,
                 context_settings=settings.context,
             )
-            loop.configure_context(settings)
             cls._track_close(loop.command_manager, cleanup_callbacks)
             runtime = cls(
                 loop,
