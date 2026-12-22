@@ -13,8 +13,10 @@ from typing import Annotated, Any, Literal
 
 from jsonschema import FormatChecker, SchemaError
 from jsonschema.validators import validator_for
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from pydantic import ValidationError as PydanticValidationError
+
+from . import constants
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
 type StructuredOutputValidator = Callable[[JsonValue], Any]
@@ -74,6 +76,78 @@ type SandboxEnvironment = Annotated[
     dict[str, str | SandboxOutputPath],
     AfterValidator(_validate_sandbox_environment),
 ]
+
+
+def _validate_command_wait_cap(wait: float, info: ValidationInfo) -> float:
+    """Check a wait against the cap in the same model."""
+    # Standalone field adapters check ranges before configuration scopes are merged.
+    maximum = info.data.get("command_max_wait_seconds") if info.data is not None else None
+    if maximum is not None and wait > maximum:
+        raise ValueError(
+            f"tools.{info.field_name}={wait:g} cannot exceed "
+            f"tools.command_max_wait_seconds={maximum:g}.",
+        )
+    return wait
+
+
+type CommandRuntimeLimit = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+type CommandWait = Annotated[
+    float,
+    Field(ge=0, allow_inf_nan=False),
+    AfterValidator(_validate_command_wait_cap),
+]
+type CommandWaitCap = Annotated[
+    float,
+    Field(ge=0, le=constants.MAX_COMMAND_WAIT_SECONDS, allow_inf_nan=False),
+]
+
+
+class CommandTiming(BaseModel):
+    """Resolve command timings for execution and persisted context windows.
+
+    Args:
+        command_job_runtime_limit_seconds (float): Total runtime limit starting at launch.
+        command_max_wait_seconds (float): Shared cap for the initial wait and polling.
+        command_default_initial_wait_seconds (float): Initial wait. Defaults to the built-in
+            duration within the cap.
+        command_default_poll_wait_seconds (float): Poll wait. Defaults to the built-in
+            duration within the cap.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    command_job_runtime_limit_seconds: CommandRuntimeLimit = (
+        constants.DEFAULT_COMMAND_JOB_RUNTIME_LIMIT_SECONDS
+    )
+    command_max_wait_seconds: CommandWaitCap = constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS
+    command_default_initial_wait_seconds: CommandWait = Field(
+        default_factory=lambda fields: CommandTiming.resolve_wait(
+            None,
+            default=constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS,
+            maximum=fields["command_max_wait_seconds"],
+        ),
+    )
+    command_default_poll_wait_seconds: CommandWait = Field(
+        default_factory=lambda fields: CommandTiming.resolve_wait(
+            None,
+            default=constants.DEFAULT_COMMAND_POLL_WAIT_SECONDS,
+            maximum=fields["command_max_wait_seconds"],
+        ),
+    )
+
+    @staticmethod
+    def resolve_wait(configured: float | None, *, default: float, maximum: float) -> float:
+        """Resolve an omitted wait to its capped built-in duration.
+
+        Args:
+            configured (float | None): Validated explicit wait, or None to use the default.
+            default (float): Built-in wait duration.
+            maximum (float): Validated shared wait cap.
+
+        Returns:
+            float: The explicit wait or the capped default.
+        """
+        return min(default, maximum) if configured is None else configured
 
 
 class AgentRunStopReason(StrEnum):

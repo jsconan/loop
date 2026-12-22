@@ -11,7 +11,7 @@ from loop import constants
 from loop.configuration import ApplicationSettings, ConfigurationManager
 from loop.configuration import manager as configuration_module
 from loop.configuration.models import BackendSettings, ToolSettings
-from loop.models import CommandCapability, ModelPreference
+from loop.models import CommandCapability, CommandTiming, ModelPreference
 
 
 @pytest.mark.parametrize(
@@ -681,8 +681,8 @@ def test_initialize_creates_private_commented_defaults(tmp_path):
     assert "# context_window = <unset>" in content
     assert "[tools]" in content
     assert "command_job_runtime_limit_seconds = 3600.0" in content
-    assert "command_default_initial_wait_seconds = 10.0" in content
-    assert "command_default_poll_wait_seconds = 30.0" in content
+    assert "# command_default_initial_wait_seconds = <unset>" in content
+    assert "# command_default_poll_wait_seconds = <unset>" in content
     assert f"command_max_wait_seconds = {constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS}" in content
     assert path.stat().st_mode & 0o777 == 0o600
     assert manager.load().backend.api_key.get_secret_value() == "local-api-key"
@@ -866,7 +866,10 @@ def test_command_initial_wait_requires_a_nonnegative_finite_duration(tmp_path, v
     with pytest.raises(ValidationError):
         manager.set_session("tools.command_default_initial_wait_seconds", value)
 
-    assert manager.effective.tools.command_default_initial_wait_seconds == 10.0
+    assert (
+        manager.effective.tools.command_timing()["command_default_initial_wait_seconds"]
+        == constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS
+    )
 
 
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("-inf"), float("nan")])
@@ -913,10 +916,11 @@ def test_command_poll_wait_requires_a_nonnegative_finite_duration(tmp_path, valu
     ["command_default_initial_wait_seconds", "command_default_poll_wait_seconds"],
 )
 def test_command_wait_defaults_cannot_exceed_the_shared_maximum(tmp_path, setting):
-    """Configuration rejects defaults larger than the explicit per-call wait cap."""
+    """Cap errors identify the offending wait and cap without including other settings."""
     manager = ConfigurationManager(tmp_path / ".loop" / "config.toml")
     manager.initialize()
     manager.load()
+    manager.set_session("tools.sandbox_environment", {"FIXTURE_VALUE": "private-cap-fixture"})
 
     excessive_wait = constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS + 1
     with pytest.raises(ValidationError) as exc_info:
@@ -927,6 +931,7 @@ def test_command_wait_defaults_cannot_exceed_the_shared_maximum(tmp_path, settin
     assert (
         f"tools.command_max_wait_seconds={constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS:g}" in message
     )
+    assert exc_info.value.errors()[0]["input"] == excessive_wait
 
 
 @pytest.mark.parametrize(
@@ -955,9 +960,14 @@ def test_legacy_command_environment_names_are_ignored(tmp_path):
         },
     )
 
-    assert settings.tools.command_default_initial_wait_seconds == 10.0
+    timing = settings.tools.command_timing()
+    assert timing["command_default_initial_wait_seconds"] == (
+        constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS
+    )
     assert settings.tools.command_job_runtime_limit_seconds == 3600.0
-    assert settings.tools.command_default_poll_wait_seconds == 30.0
+    assert (
+        timing["command_default_poll_wait_seconds"] == constants.DEFAULT_COMMAND_POLL_WAIT_SECONDS
+    )
 
 
 def test_legacy_command_setting_names_are_rejected_in_saved_configuration(tmp_path):
@@ -976,6 +986,67 @@ def test_legacy_command_setting_paths_are_rejected(tmp_path):
 
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         manager.set_session("tools.command_timeout", 60.0)
+
+
+def test_smaller_command_wait_cap_clamps_only_omitted_defaults(tmp_path):
+    """A saved lower cap stays usable with an explicit shorter wait and an omitted wait."""
+    manager = ConfigurationManager(tmp_path / "config.toml")
+    manager.path.write_text(
+        "[tools]\ncommand_max_wait_seconds = 20\ncommand_default_poll_wait_seconds = 15\n",
+        encoding="utf-8",
+    )
+
+    settings = manager.load({})
+
+    timing = settings.tools.command_timing()
+    assert timing["command_default_initial_wait_seconds"] == 20.0
+    assert timing["command_default_poll_wait_seconds"] == 15.0
+
+
+def test_initialized_configuration_accepts_a_lower_wait_cap(tmp_path):
+    """A generated file leaves wait defaults responsive to a cap override."""
+    manager = ConfigurationManager(tmp_path / "config.toml")
+    manager.initialize()
+
+    settings = manager.load({"LOOP_COMMAND_MAX_WAIT_SECONDS": "30"})
+
+    timing = settings.tools.command_timing()
+    assert timing["command_default_initial_wait_seconds"] == 30.0
+    assert timing["command_default_poll_wait_seconds"] == 30.0
+
+
+def test_command_wait_defaults_resolve_without_an_intermediate_model(tmp_path, monkeypatch):
+    """Apply capped waits directly while keeping unset configuration values."""
+    manager = ConfigurationManager(tmp_path / "config.toml")
+    manager.initialize()
+
+    def unexpected_timing_validation(*_args, **_kwargs):
+        """Detect validation of an intermediate timing model during configuration use."""
+        pytest.fail("Configuration should project wait values directly.")
+
+    monkeypatch.setattr(CommandTiming, "model_validate", unexpected_timing_validation)
+
+    tools = manager.load({"LOOP_COMMAND_MAX_WAIT_SECONDS": "20"}).tools
+    timing = tools.command_timing()
+
+    assert tools.command_default_initial_wait_seconds is None
+    assert tools.command_default_poll_wait_seconds is None
+    assert timing["command_default_initial_wait_seconds"] == 20.0
+    assert timing["command_default_poll_wait_seconds"] == 20.0
+
+
+@pytest.mark.parametrize("scope", ["user", "session"])
+def test_reset_command_wait_restores_the_default_under_the_active_cap(tmp_path, scope):
+    """Resetting one wait preserves the cap and restores the capped built-in duration."""
+    path = "tools.command_default_poll_wait_seconds"
+    manager = ConfigurationManager(tmp_path / "config.toml")
+    manager.path.write_text("[tools]\ncommand_default_poll_wait_seconds = 10\n", encoding="utf-8")
+    manager.load({"LOOP_COMMAND_MAX_WAIT_SECONDS": "30"})
+
+    settings = manager.reset(path, scope="user") if scope == "user" else manager.reset_session(path)
+
+    assert settings.tools.command_timing()["command_default_poll_wait_seconds"] == 30.0
+    assert settings.tools.command_max_wait_seconds == 30.0
 
 
 def test_zero_command_wait_cap_allows_immediate_default_waits(tmp_path):

@@ -19,7 +19,7 @@ from loop.application import ApplicationPaths
 from loop.application.commands import ApplicationCommands
 from loop.application.runtime import ApplicationRuntime
 from loop.application.verification import VerificationCommands
-from loop.configuration import ApplicationSettings, ConfigurationCommands
+from loop.configuration import ApplicationSettings, ConfigurationCommands, ToolSettings
 from loop.conversation import ConversationCommands, ConversationRecoveryCommands
 from loop.models import ModelPreference
 from loop.permissions import PermissionNamespaceError, SQLitePermissionAudit
@@ -76,11 +76,13 @@ def dependencies(monkeypatch):
 def test_create_composes_runtime_from_bound_references(dependencies, assembled):
     """One settings snapshot and reference graph configures every runtime component."""
     workspace, paths, workspace_paths, settings = assembled
+    wait_cap = 20.0
     settings = settings.model_copy(
         update={
             "app": settings.app.model_copy(
                 update={"temperature": 0.2, "reasoning_effort": "medium"},
             ),
+            "tools": ToolSettings(command_max_wait_seconds=wait_cap),
         },
     )
     configuration = Mock()
@@ -161,21 +163,13 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
     assert repository.list_by_path.call_args_list == [call(workspace.root)] * 4
     tool_kwargs = dependencies["create_default_tool_registry"].call_args.kwargs
     assert tool_kwargs["settings"].user_agent == settings.web.user_agent
-    assert (
-        tool_kwargs["settings"].command_default_initial_wait_seconds
-        == settings.tools.command_default_initial_wait_seconds
-    )
+    assert tool_kwargs["settings"].command_default_initial_wait_seconds == wait_cap
     assert (
         tool_kwargs["settings"].command_job_runtime_limit_seconds
         == settings.tools.command_job_runtime_limit_seconds
     )
-    assert (
-        tool_kwargs["settings"].command_default_poll_wait_seconds
-        == settings.tools.command_default_poll_wait_seconds
-    )
-    assert (
-        tool_kwargs["settings"].command_max_wait_seconds == settings.tools.command_max_wait_seconds
-    )
+    assert tool_kwargs["settings"].command_default_poll_wait_seconds == wait_cap
+    assert tool_kwargs["settings"].command_max_wait_seconds == wait_cap
     assert tool_kwargs["permission_manager"] is dependencies["PermissionManager"].return_value
     assert loop_kwargs["permission_manager"] is tool_kwargs["permission_manager"]
     assert loop_kwargs["refresh_sandbox_backend"] == (

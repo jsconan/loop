@@ -7,9 +7,9 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .. import constants
 from ..instructions import PreparedInstructions
 from ..models import (
+    CommandTiming,
     DeveloperInput,
     FileInputMode,
     InstructionLayout,
@@ -18,14 +18,6 @@ from ..models import (
     ToolDefinition,
 )
 from ..utils import sha256_digest
-
-COMMAND_TIMING_FIELDS = (
-    "command_job_runtime_limit_seconds",
-    "command_default_initial_wait_seconds",
-    "command_default_poll_wait_seconds",
-    "command_max_wait_seconds",
-)
-
 
 _HISTORY_GUIDANCE = (
     "Answer the most recent user message. A tool call for that message and its matching result "
@@ -46,8 +38,10 @@ _HISTORY_GUIDANCE = (
 )
 
 
-class WindowSettings(BaseModel):
+class WindowSettings(CommandTiming):
     """Keep non-secret settings that affect a context window's prefix.
+
+    Omitted waits use the built-in durations within the pinned cap.
 
     Args:
         agent_name (str): Effective agent identity for this window.
@@ -58,31 +52,8 @@ class WindowSettings(BaseModel):
         command_max_wait_seconds (float): Maximum initial or polling wait.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
     agent_name: str
     file_input_mode: FileInputMode | None = None
-    command_job_runtime_limit_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_JOB_RUNTIME_LIMIT_SECONDS,
-        gt=0,
-        allow_inf_nan=False,
-    )
-    command_default_initial_wait_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS,
-        ge=0,
-        allow_inf_nan=False,
-    )
-    command_default_poll_wait_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_POLL_WAIT_SECONDS,
-        ge=0,
-        allow_inf_nan=False,
-    )
-    command_max_wait_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS,
-        ge=0,
-        le=constants.MAX_COMMAND_WAIT_SECONDS,
-        allow_inf_nan=False,
-    )
 
     @model_validator(mode="before")
     @classmethod
@@ -91,23 +62,6 @@ class WindowSettings(BaseModel):
         if isinstance(data, dict) and "timezone" in data:
             return {key: value for key, value in data.items() if key != "timezone"}
         return data
-
-    @model_validator(mode="after")
-    def validate_waits(self) -> Self:
-        """Require each pinned command wait to fit within the supported cap.
-
-        Returns:
-            Self: Validated settings.
-
-        Raises:
-            ValueError: A default wait exceeds the pinned maximum.
-        """
-        if max(
-            self.command_default_initial_wait_seconds,
-            self.command_default_poll_wait_seconds,
-        ) > (self.command_max_wait_seconds):
-            raise ValueError("Pinned command waits exceed the configured maximum.")
-        return self
 
 
 class ModelWindow(BaseModel):

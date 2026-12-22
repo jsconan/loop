@@ -15,6 +15,7 @@ from ..errors import Problem, ProblemException
 from ..instructions import InstructionBudgetExceededError, InstructionsManager, PreparedInstructions
 from ..model_selection import ModelSelection
 from ..models import (
+    CommandTiming,
     CompactionContextItem,
     DeveloperInput,
     InstructionLayout,
@@ -25,7 +26,6 @@ from ..models import (
     ToolDefinition,
 )
 from ..session import (
-    COMMAND_TIMING_FIELDS,
     Compaction,
     InstructionRevision,
     ModelDispatch,
@@ -42,7 +42,7 @@ from .context import render_environment
 WINDOW_SETTING_PATHS = {
     "app.agent_name": "agent_name",
     "backend.file_input_mode": "file_input_mode",
-    **{f"tools.{name}": name for name in COMMAND_TIMING_FIELDS},
+    **{f"tools.{name}": name for name in CommandTiming.model_fields},
 }
 
 
@@ -178,7 +178,8 @@ class AgentContext:
             agent_name=agent.name,
             file_input_mode=backend.file_input_mode,
             **{
-                name: getattr(agent.tools.registry.settings, name) for name in COMMAND_TIMING_FIELDS
+                name: getattr(agent.tools.registry.settings, name)
+                for name in CommandTiming.model_fields
             },
         )
         self._disclosure = settings
@@ -222,7 +223,7 @@ class AgentContext:
         self._saved = WindowSettings(
             agent_name=settings.app.agent_name,
             file_input_mode=settings.backend.file_input_mode,
-            **{name: getattr(settings.tools, name) for name in COMMAND_TIMING_FIELDS},
+            **settings.tools.command_timing(),
         )
         if self._disclosure != settings.context and self._dispatch_sample is not None:
             self._dispatch_sample = replace(
@@ -265,7 +266,7 @@ class AgentContext:
         registry.settings = replace(
             registry.settings,
             timezone=self._disclosure.timezone,
-            **{name: getattr(effective, name) for name in COMMAND_TIMING_FIELDS},
+            **{name: getattr(effective, name) for name in CommandTiming.model_fields},
         )
 
     def capture(self) -> ModelWindow:
@@ -1068,7 +1069,7 @@ class AgentContext:
         registry = self.agent.tools.registry
         effective = replace(
             registry.settings,
-            **{name: getattr(settings, name) for name in COMMAND_TIMING_FIELDS},
+            **{name: getattr(settings, name) for name in CommandTiming.model_fields},
         )
         return tuple(registry.definitions(settings=effective))
 

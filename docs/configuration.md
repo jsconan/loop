@@ -81,9 +81,9 @@ show_workspace_path = false
 sandbox_environment = {}
 sandbox_path_aliases = []
 command_job_runtime_limit_seconds = 3600.0
-command_default_initial_wait_seconds = 10.0
-command_default_poll_wait_seconds = 30.0
 command_max_wait_seconds = 180.0
+# command_default_initial_wait_seconds = <unset>
+# command_default_poll_wait_seconds = <unset>
 
 [logging]
 level = "INFO"
@@ -139,7 +139,7 @@ Reset behavior depends on the scope. At workspace scope, reset removes the overr
 
 Session settings apply only to the current Loop process and take precedence over environment and file values. A file value remains saved when an environment variable overrides it, so the saved value applies again when the variable is absent. Live settings apply on the next relevant operation. Logging and telemetry changes require a restart. API-key input and configuration output are masked.
 
-The command settings name four separate durations. `tools.command_job_runtime_limit_seconds` sets the finite, positive deadline for the whole command, starting when the native process launches. `tools.command_default_initial_wait_seconds` is the default wait in the first `run_command` call; `tools.command_default_poll_wait_seconds` is the default wait in `poll_command_job`. Both defaults accept finite nonnegative values. `tools.command_max_wait_seconds` is the shared cap for an explicit or default `wait_seconds` value in either call; it defaults to 180 seconds and may be configured from 0 through 3,600 seconds. The initial and poll defaults must each be no greater than this cap. A wait of `0` returns immediately. A poll ends only when its wait expires or the command completes, regardless of output arriving during the wait. The runtime limit is captured when a job starts; wait settings apply to subsequent calls. Runtime limits that exceed the clock's ability to preserve the native preparation deadline are rejected.
+The command settings name four separate durations. `tools.command_job_runtime_limit_seconds` sets the finite, positive deadline for the whole command, starting when the native process launches. `tools.command_default_initial_wait_seconds` sets the default wait for `run_command`, and `tools.command_default_poll_wait_seconds` sets the default wait for `poll_command_job`. Leaving them unset uses 30 and 60 seconds respectively, each bounded by `tools.command_max_wait_seconds`. This cap defaults to 180 seconds and may be configured from 0 through 3,600 seconds. Explicitly configured default waits must be finite, nonnegative, and within the cap. A wait of `0` returns immediately. A poll ends when its wait expires or the command completes, regardless of output arriving during the wait. Active context windows retain their command timings until the next context rebuild. Each job keeps the runtime limit it started with. Runtime limits that exceed the clock's ability to preserve the native preparation deadline are rejected.
 
 Ordinary commands inherit the selected search path. When a project launcher or a linked workspace executable identifies an additional installed runtime, the command approval includes its readable paths. The settings below provide explicit overrides for other installations and project-specific environment variables.
 
@@ -245,9 +245,9 @@ The `loop` command accepts environment overrides for automation:
 | Hyperparameter policy       | `OPENAI_HYPERPARAMETER_POLICY`              | `fallback`                     |
 | Web user agent              | `USER_AGENT`                                | browser-like user agent        |
 | Command runtime limit       | `LOOP_COMMAND_JOB_RUNTIME_LIMIT_SECONDS`    | `3600.0`                       |
-| Command initial wait        | `LOOP_COMMAND_DEFAULT_INITIAL_WAIT_SECONDS` | `10.0`                         |
-| Command completion poll     | `LOOP_COMMAND_DEFAULT_POLL_WAIT_SECONDS`    | `30.0`                         |
-| Maximum command wait        | `LOOP_COMMAND_MAX_WAIT_SECONDS`             | `60.0`                         |
+| Command initial wait        | `LOOP_COMMAND_DEFAULT_INITIAL_WAIT_SECONDS` | `30.0`                         |
+| Command completion poll     | `LOOP_COMMAND_DEFAULT_POLL_WAIT_SECONDS`    | `60.0`                         |
+| Maximum command wait        | `LOOP_COMMAND_MAX_WAIT_SECONDS`             | `180.0`                        |
 | Agent name                  | `LOOP_AGENT_NAME`                           | `Loop`                         |
 | Active input mode           | `LOOP_CONVERSATION_INPUT_MODE`              | `queue`                        |
 | Model                       | `LOOP_MODEL`                                | unset                          |

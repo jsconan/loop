@@ -506,6 +506,7 @@ def test_completed_response_is_saved_when_capacity_lookup_fails(tmp_path, caplog
 
 def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
     """Deferred values remain pinned across mixed live updates, fresh clients, and resume."""
+    wait_cap = 20.0
     backend = _backend(layout="leading")
     tools = ToolRegistry([run_command, poll_command_job])
     loop = Loop.create_default(backend, working_directory=tmp_path, tool_registry=tools)
@@ -513,6 +514,7 @@ def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
         {
             "app": {"agent_name": "First identity"},
             "backend": {"file_input_mode": "text"},
+            "tools": {"command_max_wait_seconds": wait_cap},
         },
     )
     loop.configure_context(settings)
@@ -520,6 +522,8 @@ def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
     first = backend.get_response.call_args.kwargs
     assert "First identity" in first["instructions"]
     before = loop.session.window
+    assert before.settings.command_default_initial_wait_seconds == wait_cap
+    assert before.settings.command_default_poll_wait_seconds == wait_cap
     updated = ApplicationSettings.model_validate(
         {
             "app": {"agent_name": "Pending identity", "temperature": 0.6},
@@ -555,6 +559,10 @@ def test_saved_name_file_and_four_timings_wait_for_rebuild(tmp_path):
         working_directory=tmp_path,
         tool_registry=ToolRegistry([run_command, poll_command_job]),
     )
+    pinned = resumed.tool_registry.settings
+    assert pinned.command_default_initial_wait_seconds == wait_cap
+    assert pinned.command_default_poll_wait_seconds == wait_cap
+    assert pinned.command_max_wait_seconds == wait_cap
     resumed.configure_context(updated)
     _turn(resumed, "After resume")
     assert resumed.session.window == before

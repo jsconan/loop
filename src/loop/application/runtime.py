@@ -351,16 +351,7 @@ class ApplicationRuntime:
                     user_agent=settings.web.user_agent,
                     sandbox_environment=settings.tools.sandbox_environment,
                     sandbox_path_aliases=settings.tools.sandbox_path_aliases,
-                    command_job_runtime_limit_seconds=(
-                        settings.tools.command_job_runtime_limit_seconds
-                    ),
-                    command_default_initial_wait_seconds=(
-                        settings.tools.command_default_initial_wait_seconds
-                    ),
-                    command_default_poll_wait_seconds=(
-                        settings.tools.command_default_poll_wait_seconds
-                    ),
-                    command_max_wait_seconds=settings.tools.command_max_wait_seconds,
+                    **settings.tools.command_timing(),
                 ),
                 execution_service=execution_service,
             )

@@ -1,7 +1,6 @@
 """Expose session persistence contracts and implementations."""
 
 __all__ = [
-    "COMMAND_TIMING_FIELDS",
     "SESSION_NAME_SOURCES",
     "SESSION_NAME_SOURCE_GENERATED",
     "SESSION_NAME_SOURCE_INITIAL",
@@ -133,7 +132,6 @@ from .session import Session
 from .session_manager import SessionManager
 from .store import MemorySessionStore, SessionStore, SQLiteSessionStore
 from .window import (
-    COMMAND_TIMING_FIELDS,
     CompactionCoverage,
     InstructionRevision,
     ModelDispatch,

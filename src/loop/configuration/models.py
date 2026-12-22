@@ -12,7 +12,6 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
-    model_validator,
 )
 from pydantic_core import PydanticCustomError
 
@@ -20,6 +19,10 @@ from .. import constants
 from ..models import (
     DEFAULT_REASONING_OPTION,
     CommandCapability,
+    CommandRuntimeLimit,
+    CommandTiming,
+    CommandWait,
+    CommandWaitCap,
     CompactionMode,
     ConversationInputMode,
     FileInputMode,
@@ -239,48 +242,46 @@ class ToolSettings(BaseModel):
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
 
-    command_job_runtime_limit_seconds: float = Field(
+    command_job_runtime_limit_seconds: CommandRuntimeLimit = Field(
         default=constants.DEFAULT_COMMAND_JOB_RUNTIME_LIMIT_SECONDS,
-        gt=0,
-        allow_inf_nan=False,
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
-    command_default_initial_wait_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS,
-        ge=0,
-        allow_inf_nan=False,
-        json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
-    )
-    command_default_poll_wait_seconds: float = Field(
-        default=constants.DEFAULT_COMMAND_POLL_WAIT_SECONDS,
-        ge=0,
-        allow_inf_nan=False,
-        json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
-    )
-    command_max_wait_seconds: float = Field(
+    command_max_wait_seconds: CommandWaitCap = Field(
         default=constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS,
-        ge=0,
-        le=constants.MAX_COMMAND_WAIT_SECONDS,
-        allow_inf_nan=False,
+        json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
+    )
+    command_default_initial_wait_seconds: CommandWait | None = Field(
+        default=None,
+        description="Initial command wait. Leave unset to use the built-in wait within the cap.",
+        json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
+    )
+    command_default_poll_wait_seconds: CommandWait | None = Field(
+        default=None,
+        description="Command poll wait. Leave unset to use the built-in wait within the cap.",
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
 
-    @model_validator(mode="after")
-    def validate_command_waits(self) -> ToolSettings:
-        """Require defaults for both waits to fit within their shared configured cap."""
-        if self.command_default_initial_wait_seconds > self.command_max_wait_seconds:
-            raise ValueError(
-                f"tools.command_default_initial_wait_seconds="
-                f"{self.command_default_initial_wait_seconds:g} cannot exceed "
-                f"tools.command_max_wait_seconds={self.command_max_wait_seconds:g}.",
-            )
-        if self.command_default_poll_wait_seconds > self.command_max_wait_seconds:
-            raise ValueError(
-                f"tools.command_default_poll_wait_seconds="
-                f"{self.command_default_poll_wait_seconds:g} cannot exceed "
-                f"tools.command_max_wait_seconds={self.command_max_wait_seconds:g}.",
-            )
-        return self
+    def command_timing(self) -> dict[str, float]:
+        """Resolve timings for execution and model-visible tool definitions.
+
+        Returns:
+            dict[str, float]: The job runtime limit, both resolved waits, and the per-call cap.
+        """
+        maximum = self.command_max_wait_seconds
+        return {
+            "command_job_runtime_limit_seconds": self.command_job_runtime_limit_seconds,
+            "command_max_wait_seconds": maximum,
+            "command_default_initial_wait_seconds": CommandTiming.resolve_wait(
+                self.command_default_initial_wait_seconds,
+                default=constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS,
+                maximum=maximum,
+            ),
+            "command_default_poll_wait_seconds": CommandTiming.resolve_wait(
+                self.command_default_poll_wait_seconds,
+                default=constants.DEFAULT_COMMAND_POLL_WAIT_SECONDS,
+                maximum=maximum,
+            ),
+        }
 
 
 class LoggingSettings(BaseModel):

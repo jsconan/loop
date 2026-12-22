@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 from pydantic import ValidationError
 
+from loop import constants
 from loop.instructions import InstructionSection, PreparedInstructions
 from loop.session import CompactionCoverage, InstructionRevision, ModelWindow, WindowSettings
 from loop.utils import sha256_digest
@@ -95,10 +96,39 @@ def test_rebuilt_window_guides_tool_use_and_completion():
         assert result_guidance not in instructions
 
 
-def test_window_wait_defaults_must_fit_its_advertised_limit():
-    """The stored invocation timing and advertised bounds agree."""
-    with pytest.raises(ValidationError, match="Pinned command waits exceed"):
-        WindowSettings(agent_name="Loop", command_max_wait_seconds=1)
+@pytest.mark.parametrize(
+    "field",
+    ["command_default_initial_wait_seconds", "command_default_poll_wait_seconds"],
+)
+def test_window_explicit_waits_must_fit_its_advertised_limit(field):
+    """A pinned command wait must fit within the advertised cap."""
+    with pytest.raises(
+        ValidationError,
+        match=rf"tools\.{field}=2 cannot exceed tools\.command_max_wait_seconds=1\.",
+    ):
+        WindowSettings(agent_name="Loop", command_max_wait_seconds=1, **{field: 2})
+
+
+@pytest.mark.parametrize(
+    ("cap", "initial_wait", "poll_wait"),
+    [
+        (0.0, 0.0, 0.0),
+        (45.0, constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS, 45.0),
+        (
+            constants.DEFAULT_COMMAND_MAX_WAIT_SECONDS,
+            constants.DEFAULT_COMMAND_INITIAL_WAIT_SECONDS,
+            constants.DEFAULT_COMMAND_POLL_WAIT_SECONDS,
+        ),
+    ],
+)
+def test_saved_window_settings_resolve_omitted_waits_within_the_cap(cap, initial_wait, poll_wait):
+    """Omitted waits use the built-in durations within the pinned cap."""
+    settings = WindowSettings.model_validate(
+        {"agent_name": "Loop", "command_max_wait_seconds": cap},
+    )
+
+    assert settings.command_default_initial_wait_seconds == initial_wait
+    assert settings.command_default_poll_wait_seconds == poll_wait
 
 
 def test_saved_window_settings_load_without_the_obsolete_timezone_pin():
