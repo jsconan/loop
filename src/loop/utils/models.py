@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, ReadOnly, TypedDict
 
 from pathspec import GitIgnoreSpec
 
@@ -65,10 +65,10 @@ class CachedContentMetadata(TypedDict):
 
 
 class TextSearchContext(TypedDict):
-    """Describe one neighboring source line around a text match."""
+    """Describe a read-only neighboring source line that matches may share."""
 
-    line: int
-    text: str
+    line: ReadOnly[int]
+    text: ReadOnly[str]
 
 
 class TextSearchMatch(TypedDict):

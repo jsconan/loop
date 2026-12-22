@@ -208,6 +208,24 @@ def test_search_text_paths_never_executes_workspace_path_program(tmp_path, monke
     assert not (tmp_path / "outside").exists()
 
 
+def test_search_context_omits_lines_already_returned_as_matches(tmp_path):
+    """Adjacent matches retain surrounding context within the same result budget as ripgrep."""
+    source = tmp_path / "source.txt"
+    source.write_text("before\nneedle\nNEEDLE\nafter\n", encoding="ascii")
+    matches, truncated = search_text_paths(
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=2,
+        max_bytes=290,
+    )
+
+    assert not truncated
+    assert [match["line"] for match in matches] == [2, 3]
+    expected_context = [{"line": 1, "text": "before"}, {"line": 4, "text": "after"}]
+    assert [match["context"] for match in matches] == [expected_context, expected_context]
+
+
 def test_native_literal_search_binds_selected_fds_unicode_context_and_case(tmp_path):
     """Native JSON events retain selected paths, Unicode columns, context, and literal flags."""
     source = tmp_path / "source.txt"
@@ -304,10 +322,17 @@ def test_native_literal_search_binds_selected_fds_unicode_context_and_case(tmp_p
 
 
 @pytest.mark.parametrize("native", [False, True])
-def test_search_reserves_result_bytes_for_matches_and_counts_shared_context(tmp_path, native):
-    """Both matchers prioritize matches and charge each emitted copy of a neighboring line."""
+@pytest.mark.parametrize(("max_bytes", "truncated"), [(200, True), (260, False)])
+def test_search_reserves_result_bytes_for_matches_and_counts_shared_context(
+    tmp_path,
+    monkeypatch,
+    native,
+    max_bytes,
+    truncated,
+):
+    """Reuse a measured context entry while charging each occurrence in match order."""
     source = tmp_path / "source.txt"
-    source.write_text("needle\nshared\nneedle\n")
+    source.write_bytes(b"needle\r\nshared\r\nneedle\r\n")
 
     def run(_arguments, descriptors, _deadline):
         """Supply the shared line once in the native event stream."""
@@ -329,19 +354,248 @@ def test_search_reserves_result_bytes_for_matches_and_counts_shared_context(tmp_
             stdout="\n".join(json.dumps(event) for event in events),
         )
 
+    serialize = Mock(wraps=json.dumps)
+    monkeypatch.setattr(
+        "loop.utils.search.json",
+        SimpleNamespace(loads=json.loads, dumps=serialize),
+    )
+    matches, omitted = search_text_paths(
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=1,
+        max_bytes=max_bytes,
+        native_runner=run if native else None,
+    )
+
+    shared = {"line": 2, "text": "shared"}
+    assert omitted is truncated
+    assert [match["line"] for match in matches] == [1, 3]
+    assert [match.get("context") for match in matches] == [
+        [shared],
+        None if truncated else [shared],
+    ]
+    measured = [call.args[0] for call in serialize.call_args_list if call.args[0] == shared]
+    assert measured == [shared]
+    assert all(match["context"][0] is measured[0] for match in matches if "context" in match)
+    if not truncated:
+        assert matches[0]["context"] is not matches[1]["context"]
+
+
+@pytest.mark.parametrize("context_lines", [1, 2])
+@pytest.mark.parametrize(("max_bytes", "retained"), [(68, 0), (114, 1), (143, 1), (144, 2)])
+def test_search_context_truncates_in_neighbor_order(tmp_path, context_lines, max_bytes, retained):
+    """Apply the same byte cutoffs in both narrow and wider context windows."""
+    source = tmp_path / "source.txt"
+    source.write_text("before\nneedle\nafter\n", encoding="utf-8")
+
+    matches, truncated = search_text_paths(
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=context_lines,
+        max_bytes=max_bytes,
+    )
+
+    neighbors = [{"line": 1, "text": "before"}, {"line": 3, "text": "after"}]
+    assert truncated is (retained < len(neighbors))
+    [match] = matches
+    assert match.get("context") == (neighbors[:retained] or None)
+
+
+def test_search_one_line_context_skips_gaps_and_exhausted_lines(tmp_path):
+    """Keep adjacent context in order when some matches have no neighbor."""
+    source = tmp_path / "source.txt"
+    source.write_text(
+        "before\nneedle\nneedle\nneedle\nshared\nneedle\nneedle\nneedle\n", encoding="utf-8"
+    )
+
+    matches, truncated = search_text_paths([source], "needle", root=tmp_path, context_lines=1)
+
+    assert not truncated
+    shared = [{"line": 5, "text": "shared"}]
+    assert [match["line"] for match in matches] == [2, 3, 4, 6, 7, 8]
+    assert [match.get("context") for match in matches] == [
+        [{"line": 1, "text": "before"}],
+        None,
+        shared,
+        shared,
+        None,
+        None,
+    ]
+
+
+def test_search_keeps_overlapping_context_separate_across_files(tmp_path):
+    """Share context within a file and keep equal line numbers distinct across files."""
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+    first.write_text("needle\nfirst context\nneedle\n", encoding="utf-8")
+    second.write_text("needle\nsecond context\nneedle\n", encoding="utf-8")
+
+    matches, truncated = search_text_paths(
+        [second, first], "needle", root=tmp_path, context_lines=1
+    )
+
+    assert not truncated
+    assert [(match["path"], match["line"], match["context"]) for match in matches] == [
+        (first.name, 1, [{"line": 2, "text": "first context"}]),
+        (first.name, 3, [{"line": 2, "text": "first context"}]),
+        (second.name, 1, [{"line": 2, "text": "second context"}]),
+        (second.name, 3, [{"line": 2, "text": "second context"}]),
+    ]
+    assert matches[0]["context"][0] is matches[1]["context"][0]
+    assert matches[2]["context"][0] is matches[3]["context"][0]
+
+
+def test_search_context_advances_through_overlapping_and_disjoint_windows(tmp_path):
+    """Keep shared context and drop lines that fall out of later windows."""
+    source = tmp_path / "source.txt"
+    source.write_text(
+        "before\nneedle\nshared\nneedle\nafter\ntail\noutside\noutside\n"
+        "far before\nfar edge\nneedle\nfar after\nfar tail\n",
+        encoding="utf-8",
+    )
+
+    matches, truncated = search_text_paths([source], "needle", root=tmp_path, context_lines=2)
+
+    assert not truncated
+    assert [match["line"] for match in matches] == [2, 4, 11]
+    assert [[item["line"] for item in match["context"]] for match in matches] == [
+        [1, 3],
+        [3, 5, 6],
+        [9, 10, 12, 13],
+    ]
+    assert matches[0]["context"][-1] is matches[1]["context"][0]
+
+
+def test_search_context_truncates_inside_an_overlapping_window(tmp_path, monkeypatch):
+    """Use the remaining bytes for the earliest repeated lines in a partial window."""
+    source = tmp_path / "source.txt"
+    source.write_text("before\nneedle\nshared one\nshared two\nneedle\nafter\n", encoding="utf-8")
+    serialize = Mock(wraps=json.dumps)
+    monkeypatch.setattr(
+        "loop.utils.search.json",
+        SimpleNamespace(loads=json.loads, dumps=serialize),
+    )
+
+    matches, truncated = search_text_paths(
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=3,
+        max_bytes=300,
+    )
+
+    assert truncated
+    assert [match["line"] for match in matches] == [2, 5]
+    assert [[line["line"] for line in match["context"]] for match in matches] == [[1, 3, 4], [3]]
+    assert matches[0]["context"][1] is matches[1]["context"][0]
+    assert [
+        call.args[0]["line"] for call in serialize.call_args_list if "path" not in call.args[0]
+    ] == [1, 3, 4]
+
+
+def test_search_context_truncates_after_earlier_windows_expire(tmp_path):
+    """Keep the shared neighbor and charge each copy after earlier windows expire."""
+    source = tmp_path / "source.txt"
+    source.write_text("neighbor\n" + "needle\nneighbor\n" * 12, encoding="utf-8")
+
     matches, truncated = search_text_paths(
         [source],
         "needle",
         root=tmp_path,
         context_lines=1,
-        max_bytes=200,
-        native_runner=run if native else None,
+        max_bytes=1506,
     )
 
     assert truncated
-    assert [match["line"] for match in matches] == [1, 3]
-    assert matches[0]["context"] == [{"line": 2, "text": "shared"}]
-    assert "context" not in matches[1]
+    assert [match["line"] for match in matches] == list(range(2, 25, 2))
+    complete_windows = [[line - 1, line + 1] for line in range(2, 17, 2)]
+    assert [[line["line"] for line in match.get("context", ())] for match in matches] == [
+        *complete_windows,
+        [17],
+        [],
+        [],
+        [],
+    ]
+    assert matches[5]["context"][-1] is matches[6]["context"][0]
+
+
+@pytest.mark.parametrize(
+    ("earlier_match", "context_lines", "budget"),
+    [(False, 1, None), (True, 1, None), (False, 3, None), (True, 3, None), (True, 3, 366)],
+)
+def test_native_search_bounds_and_orders_sparse_context(
+    tmp_path,
+    earlier_match,
+    context_lines,
+    budget,
+):
+    """Keep sparse context within each window and apply the budget in line order."""
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"needle\r\n")
+    match_line = 6
+    distant_match = 15
+    lines = {
+        13: "distant context",
+        10: "outside after",
+        9: "right edge",
+        8: "after",
+        match_line: "needle",
+        3: "left edge",
+        2: "outside before",
+    }
+
+    def run(_arguments, descriptors, _deadline):
+        """Supply sparse context in reverse order and repeat the match as context."""
+        positions = [(number, "context") for number in lines]
+        if earlier_match:
+            positions.append((match_line - 1, "match"))
+        positions.extend(((match_line, "match"), (distant_match, "match")))
+        events = [
+            {
+                "type": kind,
+                "data": {
+                    "path": {"text": f"/dev/fd/{descriptors[0]}"},
+                    "line_number": number,
+                    "lines": {"text": "needle" if kind == "match" else lines[number]},
+                    "submatches": [{"start": 0}] if kind == "match" else [],
+                },
+            }
+            for number, kind in positions
+        ]
+        return ProcessCapture(
+            ProcessCaptureStatus.COMPLETED,
+            exit_code=0,
+            stdout="\n".join(json.dumps(event) for event in events),
+        )
+
+    matches, truncated = search_text_paths(
+        [source],
+        "needle",
+        root=tmp_path,
+        context_lines=context_lines,
+        max_bytes=constants.MAX_TOOL_CONTENT_BYTES if budget is None else budget,
+        native_runner=run,
+    )
+
+    assert truncated is (budget is not None)
+    assert [match["line"] for match in matches] == ([match_line - 1] if earlier_match else []) + [
+        match_line,
+        distant_match,
+    ]
+    if context_lines == 1 or budget is not None:
+        assert "context" not in matches[-2]
+        assert "context" not in matches[-1]
+    else:
+        assert matches[-2]["context"] == [
+            {"line": number, "text": lines[number]} for number in (3, 8, 9)
+        ]
+        assert matches[-1]["context"] == [{"line": 13, "text": lines[13]}]
+    if earlier_match:
+        assert [item["line"] for item in matches[0]["context"]] == (
+            [6] if context_lines == 1 else [2, 3, 6, 8]
+        )
 
 
 @pytest.mark.parametrize("native", [False, True])

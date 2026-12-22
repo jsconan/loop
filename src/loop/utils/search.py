@@ -8,9 +8,13 @@ import json
 import os
 import shutil
 import time
-from collections import deque
+from bisect import bisect_left, bisect_right
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
+from dataclasses import dataclass, field
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
 import regex as re
@@ -23,6 +27,41 @@ from .process import ProcessCapture, ProcessCaptureStatus
 _MAX_QUERY_CHARS = 1000
 _MAX_LINE_CHARS = 1000
 _SEARCH_SECONDS = 30
+_CONTEXT_FIELD_BYTES = len(', "context": []')
+
+
+@dataclass(slots=True)
+class _SearchResults:
+    """Apply one result budget to matching lines and their context."""
+
+    max_results: int
+    max_bytes: int
+    matches: list[TextSearchMatch] = field(default_factory=list, init=False)
+    contexts: defaultdict[str, dict[int, str]] = field(
+        default_factory=lambda: defaultdict(dict),
+        init=False,
+    )
+    truncated: bool = field(default=False, init=False)
+    _retained_bytes: int = field(default=len("[]"), init=False)
+
+    def add_match(self, match: TextSearchMatch, size: int) -> bool:
+        """Keep a match within the count and byte limits using its measured JSON size."""
+        if self._retained_bytes + size > self.max_bytes or len(self.matches) >= self.max_results:
+            self.truncated = True
+            return False
+        self._retained_bytes += size
+        self.matches.append(match)
+        return True
+
+    def finish(self, context_lines: int) -> tuple[list[TextSearchMatch], bool]:
+        """Use any remaining bytes for context in match order."""
+        context_truncated = _include_context(
+            self.matches,
+            self.contexts,
+            context_lines,
+            self.max_bytes - self._retained_bytes,
+        )
+        return self.matches, self.truncated or context_truncated
 
 
 def ripgrep_path() -> str:
@@ -52,30 +91,81 @@ def _rg_text(value: dict[str, str]) -> str:
 
 def _include_context(
     matches: list[TextSearchMatch],
-    contexts: dict[tuple[str, int], str],
+    contexts: dict[str, dict[int, str]],
     context_lines: int,
     remaining_bytes: int,
 ) -> bool:
-    """Use the remaining result budget for neighboring lines, including repeated context."""
+    """Budget context windows in match order using cumulative measured byte costs."""
     if not contexts:
         return False
-    for match in matches:
-        context: list[TextSearchContext] = []
-        for number in range(match["line"] - context_lines, match["line"] + context_lines + 1):
-            line = contexts.get((match["path"], number))
-            if line is None or number == match["line"]:
+    for relative, group in groupby(matches, key=itemgetter("path")):
+        lines = contexts.get(relative)
+        if not lines:
+            continue
+        line_numbers = sorted(lines)
+        line_count = len(line_numbers)
+        entries: list[TextSearchContext] = []
+        byte_offsets = [0]
+        measured_from = measured_end = measured_bytes = 0
+        # Amortize list shifts by trimming after two maximum windows expire.
+        trim_batch = 2 * (2 * context_lines + 1)
+        # Matches within a file are ordered by line, so both bounds advance monotonically.
+        start = end = 0
+        for match in group:
+            match_line = match["line"]
+            first_line = match_line - context_lines
+            last_line = match_line + context_lines
+            while end < line_count and line_numbers[end] <= last_line:
+                end += 1
+            while start < end and line_numbers[start] < first_line:
+                start += 1
+            if start == end or (end == start + 1 and line_numbers[start] == match_line):
                 continue
-            item: TextSearchContext = {"line": number, "text": line}
-            if not context:
-                remaining_bytes -= len(', "context": []')
-            remaining_bytes -= _result_item_bytes(item)
-            if remaining_bytes < 0:
-                if context:
-                    match["context"] = context
+            left = start - measured_from
+            # Restart the offsets at zero after a gap in measured context.
+            if measured_end < start:
+                measured_from = measured_end = start
+                entries.clear()
+                byte_offsets = [0]
+                measured_bytes = 0
+                left = 0
+            elif left >= trim_batch:
+                del entries[:left]
+                del byte_offsets[:left]
+                measured_from = start
+                left = 0
+            omitted = (
+                bisect_left(line_numbers, match_line, start, end) if match_line in lines else end
+            )
+            byte_limit = byte_offsets[left] + remaining_bytes - _CONTEXT_FIELD_BYTES
+            # A native context event can repeat the match line. Credit it when reached.
+            if omitted < measured_end:
+                index = omitted - measured_from
+                if byte_offsets[index] <= byte_limit:
+                    byte_limit += byte_offsets[index + 1] - byte_offsets[index]
+            while measured_end < end and measured_bytes <= byte_limit:
+                number = line_numbers[measured_end]
+                item: TextSearchContext = {"line": number, "text": lines[number]}
+                size = _result_item_bytes(item)
+                entries.append(item)
+                measured_bytes += size
+                byte_offsets.append(measured_bytes)
+                if measured_end == omitted:
+                    byte_limit += size
+                measured_end += 1
+            stop = (
+                end
+                if measured_bytes <= byte_limit
+                else measured_from + bisect_right(byte_offsets, byte_limit, lo=left + 1) - 1
+            )
+            context = entries[left : stop - measured_from]
+            if omitted < stop:
+                del context[omitted - start]
+            if context:
+                match["context"] = context
+            if stop < end:
                 return True
-            context.append(item)
-        if context:
-            match["context"] = context
+            remaining_bytes = byte_limit - measured_bytes
     return False
 
 
@@ -148,10 +238,7 @@ def search_text_paths(
         pattern = re.compile(query if regex else re.escape(query), flags)
     except re.error as exc:
         raise RuntimeError(f"regex parse error: {exc}") from exc
-    matches: list[TextSearchMatch] = []
-    contexts: dict[tuple[str, int], str] = {}
-    retained_bytes = len("[]")
-    truncated = False
+    results = _SearchResults(max_results, max_bytes)
     result_limit_reached = False
     deadline = time.monotonic() + _SEARCH_SECONDS
     for path in candidates:
@@ -173,7 +260,7 @@ def search_text_paths(
                 while raw := stream.readline(_MAX_LINE_CHARS + 2):
                     number += 1
                     if len(raw) > _MAX_LINE_CHARS and not raw.endswith("\n"):
-                        truncated = True
+                        results.truncated = True
                         while raw and not raw.endswith("\n"):
                             if time.monotonic() >= deadline:
                                 raise RuntimeError("Search exceeded its time limit.")
@@ -196,31 +283,22 @@ def search_text_paths(
                             "column": found.start() + 1,
                             "text": line,
                         }
-                        size = _result_item_bytes(match)
-                        if retained_bytes + size > max_bytes or len(matches) >= max_results:
-                            truncated = True
+                        if not results.add_match(match, _result_item_bytes(match)):
                             result_limit_reached = True
                             break
-                        retained_bytes += size
-                        matches.append(match)
-                        for prior_number, prior_line in previous:
-                            contexts[(relative, prior_number)] = prior_line
+                        if previous:
+                            results.contexts[relative].update(previous)
                         trailing = context_lines
-                    elif trailing:
-                        contexts[(relative, number)] = line
-                        trailing -= 1
-                    previous.append((number, line))
+                    else:
+                        if trailing:
+                            results.contexts[relative][number] = line
+                            trailing -= 1
+                        previous.append((number, line))
         except OSError as exc:
             raise RuntimeError(f"Could not search selected file: {path}") from exc
         if result_limit_reached:
             break
-    context_truncated = _include_context(
-        matches,
-        contexts,
-        context_lines,
-        max_bytes - retained_bytes,
-    )
-    return matches, truncated or context_truncated
+    return results.finish(context_lines)
 
 
 def _search_native(
@@ -238,10 +316,7 @@ def _search_native(
     runner: Callable[[tuple[str, ...], tuple[int, ...], float], ProcessCapture | None],
 ) -> tuple[list[TextSearchMatch], bool] | None:
     """Search selected descriptors through a read-only, bounded ripgrep launch."""
-    matches: list[TextSearchMatch] = []
-    contexts: dict[tuple[str, int], str] = {}
-    retained_bytes = len("[]")
-    truncated = False
+    results = _SearchResults(max_results, max_bytes)
     for offset in range(0, len(candidates), 200):
         with ExitStack() as stack:
             selected: dict[int, str] = {}
@@ -293,12 +368,12 @@ def _search_native(
                     capture.stderr.strip() or f"ripgrep exited with status {capture.exit_code}."
                 )
                 raise RuntimeError(f"regex parse error: {detail}" if regex else detail)
-            truncated = truncated or capture.stdout_discarded != 0
+            results.truncated = capture.stdout_discarded != 0
             for raw in capture.stdout.splitlines():
                 try:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
-                    if truncated:
+                    if results.truncated:
                         break
                     raise RuntimeError(
                         "Native search returned invalid structured output.",
@@ -315,7 +390,7 @@ def _search_native(
                 line = line.rstrip("\r\n")
                 number = data["line_number"]
                 if kind == "context":
-                    contexts[(relative, number)] = line
+                    results.contexts[relative][number] = line
                     continue
                 start = data["submatches"][0]["start"] if data["submatches"] else 0
                 column = len(line.encode("utf-8")[:start].decode("utf-8", errors="replace")) + 1
@@ -325,19 +400,9 @@ def _search_native(
                     "column": column,
                     "text": line,
                 }
-                size = _result_item_bytes(match)
-                if retained_bytes + size > max_bytes or len(matches) >= max_results:
-                    truncated = True
+                if not results.add_match(match, _result_item_bytes(match)):
                     break
-                retained_bytes += size
-                matches.append(match)
-            if truncated:
+            if results.truncated:
                 break
-    matches.sort(key=lambda item: (item["path"], item["line"], item["column"]))
-    context_truncated = _include_context(
-        matches,
-        contexts,
-        context_lines,
-        max_bytes - retained_bytes,
-    )
-    return matches, truncated or context_truncated
+    results.matches.sort(key=lambda item: (item["path"], item["line"], item["column"]))
+    return results.finish(context_lines)

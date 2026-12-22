@@ -320,7 +320,7 @@ Linux creates request-specific sandbox profiles and automatically reclaims them 
 
 ## Search files
 
-`search_text` searches folder contents or selected files. It supports smart-case literal matching, regular expressions, case control, Git-style globs, and up to 20 neighboring lines on each side of a match. The result byte budget counts the JSON representation of matches and each returned context line, including escaped characters. Matches take priority when the budget is limited. Folder searches honor ignore rules, skip binary files and symbolic links, and return paths relative to the selected folder.
+`search_text` searches folder contents or selected files. It supports smart-case literal matching, regular expressions, case control, and Git-style globs. Context includes nonmatching lines within the requested distance of each match, up to 20 lines on either side. The result byte budget counts the JSON representation of matches and each returned context line, including escaped characters. Matches take priority when the budget is limited. Folder searches honor ignore rules, skip binary files and symbolic links, and return paths relative to the selected folder.
 
 When trusted ripgrep is available, Loop runs it with fixed arguments inside a read-only native sandbox. The helper receives only the files selected and authorized by the file tool; it cannot browse other workspace or private files. Otherwise, Loop uses a bounded Python regex matcher. The two matchers have different regex dialects. Patterns are limited to 1,000 characters and searches to 30 seconds; long lines and results can be truncated. A changed native authority causes search to fail instead of switching to the Python matcher.
 

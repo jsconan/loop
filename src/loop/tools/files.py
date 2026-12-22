@@ -1194,7 +1194,10 @@ def search_text(
     context_lines: Annotated[
         int,
         Field(
-            description=f"Return up to {_MAX_SEARCH_CONTEXT_LINES} lines on each side of a match.",
+            description=(
+                f"Include nonmatching context from up to {_MAX_SEARCH_CONTEXT_LINES} nearby "
+                "lines on each side of a match."
+            ),
             ge=0,
             le=_MAX_SEARCH_CONTEXT_LINES,
         ),
