@@ -62,6 +62,7 @@ LIBRARY_DISCOVERY_SECONDS = 5.0
 _MAX_LINKER_CACHE_OUTPUT_BYTES = 1_048_576
 _MAX_LINKER_CACHE_ERROR_BYTES = 4_096
 _COMPRESSED_POLICY_HEADER = re.compile(rb"\x01[\x00-\xff]\x00{6}\x28\xb5\x2f\xfd")
+_UNCOMPRESSED_PARSER_OPTION = "--zstd-compress-level=0"
 _MIN_FIXED_BUBBLEWRAP_VERSION = (0, 12, 0)
 # Linux fcntl seals are not exported by every supported Python build.
 _LINUX_F_ADD_SEALS = 1033
@@ -1151,9 +1152,9 @@ def compile_policy_source(
     Pin and reverify protected parser, limiter and ABI inputs. Use a private anonymous input,
     empty parser configuration, one worker, no cache, no kernel loading and strict diagnostics.
     Bound address space to 256 MiB, CPU to five seconds, output to one MiB and diagnostics to
-    64 KiB. If a newer parser emits a compressed policy container, recompile without container
-    compression so kernel-exported bytes can still be attested exactly. The retry shares the same
-    input authority, bounds and deadline. Uncompressed parsers still require one launch.
+    64 KiB. Request uncompressed bytes so the kernel export can be attested exactly. A legacy
+    parser that explicitly rejects the compression option may retry with its defaults under
+    the same input authority, bounds and deadline. Accept only uncompressed policy bytes.
 
     Args:
         source (bytes): Nonempty administrator-generated policy source, at most 64 KiB.
@@ -1185,7 +1186,8 @@ def compile_policy_source(
             inputs.enter_context(authority.open_verified(deadline=deadline))
         stream = inputs.enter_context(tempfile.TemporaryFile())
         stream.write(source)
-        uncompressed = False
+        request_uncompressed = not names
+        unsupported_option = f"{parser.path}: unrecognized option '{_UNCOMPRESSED_PARSER_OPTION}'\n"
         while True:
             stream.seek(0)
             if cancel_event is not None and cancel_event.is_set():
@@ -1209,7 +1211,7 @@ def compile_policy_source(
                     "--skip-cache",
                     "--warn=all",
                     "--Werror",
-                    *(["--zstd-compress-level=0"] if uncompressed else []),
+                    *([_UNCOMPRESSED_PARSER_OPTION] if request_uncompressed else []),
                 ],
                 stdin=stream,
                 stdout=subprocess.PIPE,
@@ -1241,20 +1243,27 @@ def compile_policy_source(
 
             if (
                 result.status is not ProcessCaptureStatus.COMPLETED
-                or result.exit_code != 0
-                or not result.stdout
-                or result.stderr
                 or result.stdout_discarded != 0
                 or result.stderr_discarded != 0
             ):
                 raise OSError("Bounded policy compilation failed.")
 
+            legacy = (
+                request_uncompressed
+                and result.exit_code == 1
+                and not result.stdout
+                and result.stderr in (unsupported_option, unsupported_option * 2)
+            )
+            if not legacy and (result.exit_code != 0 or not result.stdout or result.stderr):
+                raise OSError("Bounded policy compilation failed.")
+
             for authority in (parser, limiter, abi):
                 inputs.enter_context(authority.open_verified(deadline=deadline))
 
+            if legacy:
+                request_uncompressed = False
+                continue
             output = result.stdout.encode("latin1")
-            if names or _COMPRESSED_POLICY_HEADER.match(output) is None:
-                return output
-            if uncompressed:
-                raise OSError("Parser returned compressed policy after uncompressed retry.")
-            uncompressed = True
+            if not names and _COMPRESSED_POLICY_HEADER.match(output) is not None:
+                raise OSError("Parser returned compressed policy where raw bytes are required.")
+            return output

@@ -1296,7 +1296,7 @@ def policy_compiler(monkeypatch):
         source=b"profile payload {}\n",
         times=iter([10, 10, 10]),
         output=b"\x00\xff\r\n\r\n\n",
-        outputs=[],
+        results=[],
         inputs=[],
         errors=b"",
         input=None,
@@ -1307,8 +1307,10 @@ def policy_compiler(monkeypatch):
         """Capture source and fixed launch controls without starting a process."""
         state.input = options["stdin"].read()
         state.inputs.append(state.input)
-        output = state.outputs.pop(0) if state.outputs else state.output
-        state.process = SimpleNamespace(stdout=io.BytesIO(output), stderr=io.BytesIO(state.errors))
+        state.process = SimpleNamespace(
+            stdout=io.BytesIO(state.output),
+            stderr=io.BytesIO(state.errors),
+        )
         return state.process
 
     def supervise(process, deadline, **limits):
@@ -1316,6 +1318,8 @@ def policy_compiler(monkeypatch):
         stdout, stderr = process.stdout.read(), process.stderr.read()
         process.stdout.close()
         process.stderr.close()
+        if state.results:
+            return state.results.pop(0)
         return state.result or ProcessCapture(ProcessCaptureStatus.COMPLETED, 0, stdout, stderr)
 
     state.launch = Mock(side_effect=launch)
@@ -1361,6 +1365,7 @@ def test_compile_policy_source_preserves_binary_and_bounds_every_launch(policy_c
         "--skip-cache",
         "--warn=all",
         "--Werror",
+        "--zstd-compress-level=0",
     ]
     options = policy_compiler.launch.call_args.kwargs
     assert options["cwd"] == "/" and options["close_fds"] and options["start_new_session"]
@@ -1376,35 +1381,47 @@ def test_compile_policy_source_preserves_binary_and_bounds_every_launch(policy_c
         assert bound.open_verified.call_count == 2
 
 
-@pytest.mark.parametrize("level", [0, 1, 3, 10, 20, 255])
-def test_compile_policy_source_recompiles_compressed_container_without_compression(
+def unsupported_compression_option(state, repetitions=2):
+    """Return the bounded legacy parser's specific option diagnostic."""
+    diagnostic = f"{state.parser.path}: unrecognized option '--zstd-compress-level=0'\n"
+    return ProcessCapture(ProcessCaptureStatus.COMPLETED, 1, "", diagnostic * repetitions)
+
+
+@pytest.mark.parametrize("repetitions", [1, 2])
+def test_compile_policy_source_retries_an_unsupported_compression_option(
     policy_compiler,
-    level,
+    repetitions,
 ):
-    """Compressed containers with any level byte are recompiled within the original budget."""
-    compressed = b"\x01" + bytes([level]) + b"\x00" * 6 + b"\x28\xb5\x2f\xfdpayload"
-    policy_compiler.outputs = [compressed, b"exact-policy"]
+    """A legacy parser can supply exact raw bytes under the original compilation budget."""
+    policy_compiler.results = [
+        unsupported_compression_option(policy_compiler, repetitions),
+        ProcessCapture(ProcessCaptureStatus.COMPLETED, 0, "exact-policy"),
+    ]
     policy_compiler.times = iter([10, 10, 10, 10])
 
     assert compile_source(policy_compiler) == b"exact-policy"
     assert policy_compiler.inputs == [policy_compiler.source, policy_compiler.source]
     first, second = policy_compiler.launch.call_args_list
-    assert "--zstd-compress-level=0" not in first.args[0]
-    assert "--zstd-compress-level=0" in second.args[0]
+    assert "--zstd-compress-level=0" in first.args[0]
+    assert "--zstd-compress-level=0" not in second.args[0]
     assert all(call.args[1] == 15 for call in policy_compiler.supervise.call_args_list)
     for authority in (policy_compiler.parser, policy_compiler.limiter, policy_compiler.abi):
         assert authority.open_verified.call_count == 3
 
 
-def test_compile_policy_source_refuses_compression_after_retry(policy_compiler):
-    """A parser that changes level instead of disabling compression cannot supply policy bytes."""
-    compressed = b"\x01\x03\x00\x00\x00\x00\x00\x00\x28\xb5\x2f\xfdpayload"
-    still_compressed = b"\x01\x14\x00\x00\x00\x00\x00\x00\x28\xb5\x2f\xfdpayload"
-    policy_compiler.outputs = [compressed, still_compressed]
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("level", [0, 1, 3, 10, 20, 255])
+def test_compile_policy_source_refuses_compressed_containers(policy_compiler, legacy, level):
+    """Neither a modern nor a legacy parser can offer compressed bytes for exact attestation."""
+    compressed = b"\x01" + bytes([level]) + b"\x00" * 6 + b"\x28\xb5\x2f\xfdpayload"
+    policy_compiler.output = compressed
+    if legacy:
+        policy_compiler.results = [unsupported_compression_option(policy_compiler)]
     policy_compiler.times = iter([10, 10, 10, 10])
 
     with pytest.raises(OSError, match="compressed policy"):
         compile_source(policy_compiler)
+    assert policy_compiler.launch.call_count == (2 if legacy else 1)
 
 
 def test_compile_policy_source_preserves_a_nonmatching_container(policy_compiler):
@@ -1415,13 +1432,24 @@ def test_compile_policy_source_preserves_a_nonmatching_container(policy_compiler
     policy_compiler.launch.assert_called_once()
 
 
-def test_compile_policy_source_honors_deadline_before_uncompressed_retry(policy_compiler):
+def test_compile_policy_source_honors_deadline_before_legacy_retry(policy_compiler):
     """The fallback cannot extend the original compilation deadline."""
-    policy_compiler.output = b"\x01\x03\x00\x00\x00\x00\x00\x00\x28\xb5\x2f\xfdpayload"
+    policy_compiler.result = unsupported_compression_option(policy_compiler)
     policy_compiler.times = iter([10, 10, 10, 15])
 
     with pytest.raises(TimeoutError, match="deadline expired"):
         compile_source(policy_compiler)
+    policy_compiler.launch.assert_called_once()
+
+
+def test_compile_policy_source_preserves_unexpected_legacy_diagnostics(policy_compiler):
+    """An additional error beside the expected option rejection prevents a retry."""
+    expected = unsupported_compression_option(policy_compiler)
+    policy_compiler.result = replace(expected, stderr=expected.stderr + "additional error\n")
+
+    with pytest.raises(OSError, match="compilation failed"):
+        compile_source(policy_compiler)
+
     policy_compiler.launch.assert_called_once()
 
 
@@ -1503,6 +1531,7 @@ def test_compile_policy_source_enumerates_with_identical_strict_controls(policy_
     assert linux_host.compile_policy_source(policy_compiler.source, 100, names=True) == b"payload\n"
     argv = policy_compiler.launch.call_args.args[0]
     assert "--names" in argv and "--stdout" not in argv
+    assert "--zstd-compress-level=0" not in argv
     assert "--Werror" in argv and "--skip-kernel-load" in argv
 
 
