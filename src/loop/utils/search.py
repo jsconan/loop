@@ -31,6 +31,7 @@ _MAX_LINE_CHARS = 1000
 _INLINE_LITERAL_MAX_BYTES = 1000
 _NATIVE_BATCH_SIZE = 200
 _SEARCH_SECONDS = 30
+_SEARCH_TIMEOUT_MESSAGE = "Search exceeded its time limit."
 _CONTEXT_FIELD_BYTES = len(', "context": []')
 
 type _FileState = tuple[int, int, int, int, int, int, int]
@@ -261,7 +262,7 @@ def search_text_paths(
         raise RuntimeError("Selected search file escaped its authorized root.")
     deadline = time.monotonic() + _SEARCH_SECONDS
     if native_runner is not None and candidates:
-        return _search_native(
+        result = _search_native(
             candidates,
             query,
             opener=opener,
@@ -275,18 +276,22 @@ def search_text_paths(
             runner=native_runner,
             revalidate=revalidate,
         )
-    return _search_in_process(
-        candidates,
-        query,
-        root=root,
-        regex=regex,
-        case=case,
-        context_lines=context_lines,
-        max_results=max_results,
-        max_bytes=max_bytes,
-        opener=opener,
-        deadline=deadline,
-    )
+    else:
+        result = _search_in_process(
+            candidates,
+            query,
+            root=root,
+            regex=regex,
+            case=case,
+            context_lines=context_lines,
+            max_results=max_results,
+            max_bytes=max_bytes,
+            opener=opener,
+            deadline=deadline,
+        )
+    if time.monotonic() >= deadline:
+        raise RuntimeError(_SEARCH_TIMEOUT_MESSAGE)
+    return result
 
 
 def _search_pattern(query: str, *, regex: bool, case: TextSearchCase) -> re.Pattern[str]:
@@ -321,7 +326,7 @@ def _search_in_process(
     result_limit_reached = False
     for path in candidates:
         if time.monotonic() >= deadline:
-            raise RuntimeError("Search exceeded its time limit.")
+            raise RuntimeError(_SEARCH_TIMEOUT_MESSAGE)
         relative = str(path.relative_to(root))
         completed = completed_literals.get(relative) if completed_literals is not None else None
         if completed is not None:
@@ -329,7 +334,7 @@ def _search_in_process(
                 revalidate(path, None)
             current = _file_is_current(path, completed.state)
             if time.monotonic() >= deadline:
-                raise RuntimeError("Search exceeded its time limit.")
+                raise RuntimeError(_SEARCH_TIMEOUT_MESSAGE)
             if current:
                 if not results.add_completed_literal(relative, completed):
                     break
@@ -360,14 +365,14 @@ def _search_in_process(
                         results.truncated = True
                         while raw and not raw.endswith("\n"):
                             if time.monotonic() >= deadline:
-                                raise RuntimeError("Search exceeded its time limit.")
+                                raise RuntimeError(_SEARCH_TIMEOUT_MESSAGE)
                             raw = stream.readline(_MAX_LINE_CHARS + 2)
                         previous.clear()
                         trailing = 0
                         continue
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise RuntimeError("Search exceeded its time limit.")
+                        raise RuntimeError(_SEARCH_TIMEOUT_MESSAGE)
                     line = raw.rstrip("\r\n")
                     try:
                         found = pattern.search(line, timeout=min(0.1, remaining))
@@ -466,6 +471,8 @@ def _search_native(
             selected: dict[Path, BinaryIO] = {}
             inline_snapshot: tuple[Path, bytes] | None = None
             for path in candidates[offset:end]:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(_SEARCH_TIMEOUT_MESSAGE)
                 try:
                     descriptor = _open_search_file(path, root, opener)
                     source = stack.enter_context(os.fdopen(descriptor, "rb", buffering=0))
@@ -536,6 +543,8 @@ def _search_native(
             if context_lines:
                 arguments.extend(("--context", str(context_lines)))
             arguments.extend(("--regexp", query, "--", *(f"/dev/fd/{fd}" for fd in names)))
+            if time.monotonic() >= deadline:
+                raise RuntimeError(_SEARCH_TIMEOUT_MESSAGE)
             capture = runner(tuple(arguments), tuple(names), deadline)
             if capture is None:
                 completed_literals = {

@@ -144,6 +144,49 @@ def test_search_text_paths_observes_total_deadline(tmp_path, monkeypatch):
         search_text_paths([source], "needle", root=tmp_path)
 
 
+@pytest.mark.parametrize("second_file", [False, True])
+def test_search_rejects_expired_native_preparation(tmp_path, monkeypatch, second_file):
+    """Stop admitting files and refuse native dispatch when preparation spends the budget."""
+    first = tmp_path / "first.txt"
+    first.write_bytes(b"needle\r\n")
+    candidates = [first]
+    if second_file:
+        second = tmp_path / "second.txt"
+        second.write_bytes(b"needle\r\n")
+        candidates.append(second)
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0))
+    monkeypatch.setattr("loop.utils.search.time", clock)
+
+    def open_file(path):
+        """Advance the clock during the first descriptor admission."""
+        clock.monotonic.return_value = 31.0
+        return os.open(path, os.O_RDONLY)
+
+    opener = Mock(side_effect=open_file)
+    runner = Mock(return_value=ProcessCapture(ProcessCaptureStatus.COMPLETED, exit_code=1))
+    with pytest.raises(RuntimeError, match="Search exceeded its time limit"):
+        search_text_paths(candidates, "needle", root=tmp_path, opener=opener, native_runner=runner)
+
+    opener.assert_called_once_with(first)
+    runner.assert_not_called()
+
+
+def test_search_rejects_results_delivered_after_the_deadline(tmp_path, monkeypatch):
+    """Reject a completed capture delivered after the shared search budget expires."""
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"needle\r\n")
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0))
+    monkeypatch.setattr("loop.utils.search.time", clock)
+
+    def run(_arguments, _descriptors, deadline):
+        """Deliver an empty capture as its deadline elapses."""
+        clock.monotonic.return_value = deadline
+        return ProcessCapture(ProcessCaptureStatus.COMPLETED, exit_code=1)
+
+    with pytest.raises(RuntimeError, match="Search exceeded its time limit"):
+        search_text_paths([source], "needle", root=tmp_path, native_runner=run)
+
+
 @pytest.mark.parametrize("expiry", ["first-batch", "late-fallback", "literal-revalidation"])
 def test_search_text_paths_shares_the_deadline_with_fallback(
     tmp_path,
