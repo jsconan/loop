@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from math import ceil
@@ -535,6 +536,12 @@ def _wait_for_process_exit(
     waitid_available = callable(getattr(os, "waitid", None)) and all(
         hasattr(os, name) for name in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
     )
+
+    def leader_exited() -> bool:
+        """Check whether the child is waitable without releasing its group identifier."""
+        status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return status is not None and status.si_pid == process.pid
+
     open_pidfd = getattr(os, "pidfd_open", None)
     if callable(open_pidfd) and waitid_available and hasattr(os, "P_PIDFD"):
         try:
@@ -575,49 +582,53 @@ def _wait_for_process_exit(
             finally:
                 os.close(descriptor)
 
+    if hasattr(select, "kqueue"):
+        if cancel_event is not None and cancel_event.is_set():
+            return ProcessCaptureStatus.CANCELLED
+        if waitid_available and leader_exited():
+            return ProcessCaptureStatus.COMPLETED
+        try:
+            with closing(select.kqueue()) as queue:
+                event = select.kevent(
+                    process.pid,
+                    filter=select.KQ_FILTER_PROC,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                    fflags=select.KQ_NOTE_EXIT,
+                )
+                queue.control([event], 0, 0)
+                window = (
+                    _PROCESS_WAIT_POLL_SECONDS
+                    if cancel_event is not None
+                    else _PROCESS_EXIT_FD_IDLE_SECONDS
+                )
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return ProcessCaptureStatus.CANCELLED
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return ProcessCaptureStatus.TIMED_OUT
+                    if queue.control(None, 1, min(remaining, window)):
+                        break
+        except ProcessLookupError:
+            # The unpolled Popen child is still waitable, so its PID cannot have been reused.
+            pass
+        except OSError:
+            if not waitid_available:
+                raise
+        if not waitid_available:
+            return ProcessCaptureStatus.COMPLETED
+        # Confirm waitability where possible before signaling the original group.
+
     if waitid_available:
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return ProcessCaptureStatus.CANCELLED
-            result = os.waitid(
-                os.P_PID,
-                process.pid,
-                os.WEXITED | os.WNOHANG | os.WNOWAIT,
-            )
-            if result is not None and result.si_pid == process.pid:
+            if leader_exited():
                 return ProcessCaptureStatus.COMPLETED
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return ProcessCaptureStatus.TIMED_OUT
             time.sleep(min(remaining, _PROCESS_WAIT_POLL_SECONDS))
-
-    if hasattr(select, "kqueue"):
-        queue = select.kqueue()
-        try:
-            event = select.kevent(
-                process.pid,
-                filter=select.KQ_FILTER_PROC,
-                flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
-                fflags=select.KQ_NOTE_EXIT,
-            )
-            queue.control([event], 0, 0)
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    return ProcessCaptureStatus.CANCELLED
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return ProcessCaptureStatus.TIMED_OUT
-                if queue.control(
-                    None,
-                    1,
-                    min(remaining, _PROCESS_WAIT_POLL_SECONDS),
-                ):
-                    return ProcessCaptureStatus.COMPLETED
-        except ProcessLookupError:
-            # The unpolled Popen child is still waitable, so its PID cannot have been reused.
-            return ProcessCaptureStatus.COMPLETED
-        finally:
-            queue.close()
 
     raise OSError("POSIX process exit cannot be observed without reaping its leader.")
 

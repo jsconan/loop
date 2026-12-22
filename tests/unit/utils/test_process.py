@@ -68,6 +68,16 @@ def test_terminal_output_renders_controls_without_executing_ansi_or_clipboard_se
 @pytest.fixture
 def process_os(monkeypatch):
     """Provide a waitable POSIX child boundary for supervisor unit cases."""
+    from loop.utils import process as process_utils
+
+    selector = SimpleNamespace(
+        poll=select.poll,
+        POLLIN=select.POLLIN,
+        POLLHUP=select.POLLHUP,
+        POLLERR=select.POLLERR,
+        POLLNVAL=select.POLLNVAL,
+    )
+    monkeypatch.setattr(process_utils, "select", selector)
     boundary = SimpleNamespace(
         name="posix",
         P_PID=1,
@@ -1157,8 +1167,9 @@ def test_supervise_process_bounds_cancellable_draining_after_leader_exit(
 @pytest.mark.parametrize(
     ("cancelled", "expected"),
     [
-        (False, ProcessCaptureStatus.TIMED_OUT),
-        (True, ProcessCaptureStatus.CANCELLED),
+        (None, ProcessCaptureStatus.TIMED_OUT),
+        ("before", ProcessCaptureStatus.CANCELLED),
+        ("during", ProcessCaptureStatus.CANCELLED),
     ],
 )
 def test_supervise_process_uses_kqueue_when_waitid_is_unavailable(
@@ -1186,8 +1197,10 @@ def test_supervise_process_uses_kqueue_when_waitid_is_unavailable(
     process.stdout.read.return_value = ""
     process.stderr.read.return_value = ""
     cancellation = threading.Event()
-    if cancelled:
+    if cancelled == "before":
         cancellation.set()
+    elif cancelled == "during":
+        queue.control.side_effect = lambda *_args: cancellation.set()
     deadline = time.monotonic() + 1 if cancelled else time.monotonic() - 1
 
     capture = supervise_process(
@@ -1198,6 +1211,9 @@ def test_supervise_process_uses_kqueue_when_waitid_is_unavailable(
     )
 
     assert capture.status is expected
+    if cancelled == "before":
+        selector.kqueue.assert_not_called()
+        return
     selector.kevent.assert_called_once_with(
         123,
         filter=selector.KQ_FILTER_PROC,
@@ -1230,15 +1246,21 @@ def test_supervise_process_fails_closed_without_a_non_reaping_posix_observer(
 
 
 @pytest.mark.parametrize("lookup_error", [False, True])
+@pytest.mark.parametrize("waitid_available", [False, True])
 def test_supervise_process_completes_through_kqueue_exit_or_vanished_child(
     monkeypatch,
     process_os,
     lookup_error,
+    waitid_available,
 ):
-    """The macOS observer accepts a queued exit event or an already exited child."""
+    """Prefer exit notifications and verify the child is still waitable when supported."""
     from loop.utils import process as process_utils
 
-    process_os.waitid = None
+    waitid = process_os.waitid
+    if waitid_available:
+        waitid.side_effect = [None, SimpleNamespace(si_pid=123)]
+    else:
+        process_os.waitid = None
     queue = MagicMock()
     event = object()
     queue.control.side_effect = ProcessLookupError if lookup_error else [None, [], [event]]
@@ -1260,6 +1282,57 @@ def test_supervise_process_completes_through_kqueue_exit_or_vanished_child(
     assert capture.status is ProcessCaptureStatus.COMPLETED
     queue.close.assert_called_once_with()
     assert queue.control.call_count == (1 if lookup_error else 3)
+    assert waitid.call_count == (2 if waitid_available else 0)
+
+
+def test_supervise_process_finishes_a_waitable_child_before_opening_kqueue(
+    monkeypatch,
+    process_os,
+):
+    """An already exited child can settle immediately without an exit registration."""
+    from loop.utils import process as process_utils
+
+    kqueue = MagicMock()
+    monkeypatch.setattr(process_utils, "select", SimpleNamespace(kqueue=kqueue))
+    process = MagicMock(pid=123, stdout=MagicMock(), stderr=MagicMock(), returncode=0)
+    process.stdout.read.return_value = ""
+    process.stderr.read.return_value = ""
+
+    capture = supervise_process(process, time.monotonic() + 1, terminate=MagicMock())
+
+    assert capture.status is ProcessCaptureStatus.COMPLETED
+    process_os.waitid.assert_called_once()
+    kqueue.assert_not_called()
+
+
+@pytest.mark.parametrize("waitid_available", [False, True])
+def test_supervise_process_uses_waitid_if_kqueue_is_blocked(
+    monkeypatch,
+    process_os,
+    waitid_available,
+):
+    """Keep the non-reaping observer available when an enclosing sandbox denies kqueue."""
+    from loop.utils import process as process_utils
+
+    if waitid_available:
+        process_os.waitid.side_effect = [None, SimpleNamespace(si_pid=123)]
+    else:
+        process_os.waitid = None
+    kqueue = MagicMock(side_effect=PermissionError("event queue blocked"))
+    monkeypatch.setattr(process_utils, "select", SimpleNamespace(kqueue=kqueue))
+    process = MagicMock(pid=123, stdout=MagicMock(), stderr=MagicMock(), returncode=0)
+    process.stdout.read.return_value = ""
+    process.stderr.read.return_value = ""
+    terminate = MagicMock()
+
+    if waitid_available:
+        capture = supervise_process(process, time.monotonic() + 1, terminate=terminate)
+        assert capture.status is ProcessCaptureStatus.COMPLETED
+        assert process_os.waitid.call_count == 2
+    else:
+        with pytest.raises(PermissionError, match="event queue blocked"):
+            supervise_process(process, time.monotonic() + 1, terminate=terminate)
+    terminate.assert_called_once_with(process)
 
 
 def test_supervise_process_keeps_the_portable_process_wait_path(monkeypatch, process_os):
