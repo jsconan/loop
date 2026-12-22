@@ -276,22 +276,91 @@ def test_search_text_paths_never_executes_workspace_path_program(tmp_path, monke
     assert not (tmp_path / "outside").exists()
 
 
-def test_search_context_omits_lines_already_returned_as_matches(tmp_path):
+@pytest.mark.parametrize("with_binary", [False, True])
+def test_small_literal_search_uses_the_authorized_snapshot_once(tmp_path, monkeypatch, with_binary):
+    """A single searchable ASCII file can return bounded matches without a helper."""
+    source = tmp_path / "source.txt"
+    source.write_text("before\n  NEEDLE\nafter\nneedle\n", encoding="ascii")
+    candidates = [source]
+    if with_binary:
+        binary = tmp_path / "binary"
+        binary.write_bytes(b"needle\0")
+        candidates.append(binary)
+    opener = Mock(side_effect=lambda path: os.open(path, os.O_RDONLY))
+    native = Mock(side_effect=AssertionError("small literal search spawned a process"))
+    rewind = Mock(side_effect=AssertionError("small literal search rewound a finished read"))
+    monkeypatch.setattr("loop.utils.search.os.lseek", rewind)
+
+    matches, truncated = search_text_paths(
+        candidates,
+        "needle",
+        root=tmp_path,
+        context_lines=1,
+        max_results=1,
+        opener=opener,
+        native_runner=native,
+    )
+
+    assert matches == [
+        {
+            "path": "source.txt",
+            "line": 2,
+            "column": 3,
+            "text": "  NEEDLE",
+            "context": [{"line": 1, "text": "before"}, {"line": 3, "text": "after"}],
+        },
+    ]
+    assert truncated
+    assert [item.args[0] for item in opener.call_args_list] == sorted(candidates)
+    rewind.assert_not_called()
+    native.assert_not_called()
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_search_context_omits_lines_already_returned_as_matches(tmp_path, inline):
     """Adjacent matches retain surrounding context within the same result budget as ripgrep."""
     source = tmp_path / "source.txt"
     source.write_text("before\nneedle\nNEEDLE\nafter\n", encoding="ascii")
+    native = Mock(side_effect=AssertionError("small literal search spawned a process"))
+
     matches, truncated = search_text_paths(
         [source],
         "needle",
         root=tmp_path,
         context_lines=2,
         max_bytes=290,
+        native_runner=native if inline else None,
     )
 
     assert not truncated
     assert [match["line"] for match in matches] == [2, 3]
     expected_context = [{"line": 1, "text": "before"}, {"line": 4, "text": "after"}]
     assert [match["context"] for match in matches] == [expected_context, expected_context]
+    native.assert_not_called()
+
+
+@pytest.mark.parametrize("query", ["needle", "needle\n", "néedle", "needle\0"])
+def test_small_literal_search_leaves_partial_input_or_other_patterns_to_native(
+    tmp_path,
+    monkeypatch,
+    query,
+):
+    """The native runner still gets the selected descriptor for ineligible searches."""
+    source = tmp_path / "source.txt"
+    source.write_text("needle\n", encoding="ascii")
+    original = os.read
+
+    def prefix(descriptor, size):
+        """Read a short prefix only for the otherwise eligible query."""
+        return original(descriptor, min(2, size) if query == "needle" else size)
+
+    monkeypatch.setattr("loop.utils.search.os.read", prefix)
+    native = Mock(return_value=ProcessCapture(ProcessCaptureStatus.COMPLETED, exit_code=1))
+
+    result = search_text_paths([source], query, root=tmp_path, native_runner=native)
+
+    assert result == ([], False)
+    native.assert_called_once()
 
 
 def test_native_search_refuses_a_descriptor_that_cannot_be_rewound(tmp_path, monkeypatch):

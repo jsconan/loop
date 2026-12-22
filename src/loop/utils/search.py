@@ -13,7 +13,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from io import TextIOWrapper
+from io import StringIO, TextIOWrapper
 from itertools import chain, groupby
 from operator import itemgetter
 from pathlib import Path
@@ -28,7 +28,7 @@ from .process import ProcessCapture, ProcessCaptureStatus
 
 _MAX_QUERY_CHARS = 1000
 _MAX_LINE_CHARS = 1000
-_ASCII_LITERAL_MAX_BYTES = 1000
+_INLINE_LITERAL_MAX_BYTES = 1000
 _NATIVE_BATCH_SIZE = 200
 _SEARCH_SECONDS = 30
 _CONTEXT_FIELD_BYTES = len(', "context": []')
@@ -310,6 +310,7 @@ def _search_in_process(
     max_bytes: int,
     deadline: float,
     opener: Callable[[Path], int] | None = None,
+    selected_text: str | None = None,
     opened: dict[Path, BinaryIO] | None = None,
     revalidate: _RevalidateRead | None = None,
     completed_literals: dict[str, _CompletedLiteral] | None = None,
@@ -342,13 +343,16 @@ def _search_in_process(
                     revalidate(path, source.fileno())
                 source.seek(0)
                 stream = TextIOWrapper(source, encoding="utf-8", errors="replace")
-            else:
+            elif selected_text is None:
                 descriptor = _open_search_file(path, root, opener)
                 stream = os.fdopen(descriptor, "r", encoding="utf-8", errors="replace")
+            else:
+                stream = StringIO(selected_text)
             with stream:
-                if "\0" in stream.read(constants.DEFAULT_STREAM_CHUNK_SIZE):
-                    continue
-                stream.seek(0)
+                if selected_text is None:
+                    if "\0" in stream.read(constants.DEFAULT_STREAM_CHUNK_SIZE):
+                        continue
+                    stream.seek(0)
                 number = 0
                 while raw := stream.readline(_MAX_LINE_CHARS + 2):
                     number += 1
@@ -405,7 +409,7 @@ def _open_search_file(path: Path, root: Path, opener: Callable[[Path], int] | No
 def _small_ascii_text(data: bytes) -> bool:
     """Check the shared input bounds for equivalent ASCII literal matching."""
     return (
-        len(data) <= min(_ASCII_LITERAL_MAX_BYTES, _MAX_LINE_CHARS)
+        len(data) <= min(_INLINE_LITERAL_MAX_BYTES, _MAX_LINE_CHARS)
         and data.isascii()
         and b"\r" not in data
     )
@@ -447,10 +451,11 @@ def _search_native(
     runner: Callable[[tuple[str, ...], tuple[int, ...], float], ProcessCapture | None],
     revalidate: _RevalidateRead | None,
 ) -> tuple[list[TextSearchMatch], bool]:
-    """Search selected descriptors through the bounded helper."""
+    """Search selected descriptors locally when eligible or through the bounded helper."""
     results = _SearchResults(max_results, max_bytes)
     completed_paths: list[Path] = []
     literal = not regex and query.isascii() and "\0" not in query and "\n" not in query
+    inline_literal = literal and len(candidates) <= _NATIVE_BATCH_SIZE
     reusable_files: dict[str, _FileState] = {}
     measured_matches: list[_MeasuredMatch] = []
     for offset in range(0, len(candidates), _NATIVE_BATCH_SIZE):
@@ -459,6 +464,7 @@ def _search_native(
         batch_states: dict[int, _FileState] = {}
         with ExitStack() as stack:
             selected: dict[Path, BinaryIO] = {}
+            inline_snapshot: tuple[Path, bytes] | None = None
             for path in candidates[offset:end]:
                 try:
                     descriptor = _open_search_file(path, root, opener)
@@ -468,6 +474,13 @@ def _search_native(
                     if b"\0" in head:
                         source.close()
                         continue
+                    if (
+                        inline_literal
+                        and not selected
+                        and _small_ascii_text(head)
+                        and len(head) == os.fstat(descriptor).st_size
+                    ):
+                        inline_snapshot = path, head
                     if (
                         before is not None
                         and len(head) == before.st_size
@@ -479,6 +492,21 @@ def _search_native(
                 selected[path] = source
             if not selected:
                 continue
+            if inline_snapshot is not None and len(selected) == 1:
+                # Both matchers agree on ASCII literals and line boundaries in this view.
+                path, head = inline_snapshot
+                return _search_in_process(
+                    [path],
+                    query,
+                    root=root,
+                    regex=False,
+                    case=case,
+                    context_lines=context_lines,
+                    max_results=max_results,
+                    max_bytes=max_bytes,
+                    deadline=deadline,
+                    selected_text=head.decode("ascii"),
+                )
             names = {}
             for path, source in selected.items():
                 try:

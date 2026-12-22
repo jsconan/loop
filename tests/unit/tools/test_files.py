@@ -1600,7 +1600,7 @@ def test_search_text_accepts_twenty_context_lines(tmp_path):
 def test_public_search_ignores_forged_virtual_environment_ripgrep(tmp_path, monkeypatch):
     """An unverified virtual environment helper cannot forge public search results."""
     source = tmp_path / "source.txt"
-    source.write_text("actual needle\n", encoding="utf-8")
+    source.write_bytes(b"actual needle\r\n")
     binary = tmp_path / "venv" / "bin" / "rg"
     binary.parent.mkdir(parents=True)
     marker = tmp_path / "forged-helper-ran"
@@ -1622,6 +1622,7 @@ def test_public_search_ignores_forged_virtual_environment_ripgrep(tmp_path, monk
     )
 
     assert result["result"]["matches"][0]["text"] == "actual needle"
+    backend.managed_tool_root.assert_called_once_with(binary.parent)
     assert not marker.exists()
     backend.run_read_only_argv.assert_not_called()
 
@@ -1807,7 +1808,7 @@ def test_public_regex_search_uses_qualified_native_runner(tmp_path, monkeypatch)
 def test_public_search_reports_native_integrity_failure(tmp_path, monkeypatch):
     """A failed native authority check cannot turn into a successful Python search."""
     source = tmp_path / "source.txt"
-    source.write_text("needle\n", encoding="utf-8")
+    source.write_bytes(b"needle\r\n")
     executable = tmp_path / "rg"
     executable.write_text("helper", encoding="utf-8")
     backend = MagicMock()
