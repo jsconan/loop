@@ -8685,6 +8685,45 @@ class PermissionManager:
             PermissionError: Policy, read scope or incomplete aliases prohibit access.
             OSError: The file is missing, nonregular or changed during opening.
         """
+        return self._bind_read_file(path, identity, tool_id, approved_root)
+
+    def revalidate_read_file(
+        self,
+        path: Path,
+        descriptor: int,
+        identity: tuple[int, int, int, int] | None = None,
+        *,
+        tool_id: str,
+        approved_root: FileTarget | None,
+    ) -> None:
+        """Recheck an existing read descriptor against current policy and the selected name.
+
+        Args:
+            path (Path): Selected absolute file path.
+            descriptor (int): Previously authorized read descriptor owned by the caller.
+            identity (tuple[int, int, int, int] | None): Authorized device, inode, change
+                timestamp and link count, or None to check the current regular file.
+            tool_id (str): Registered tool performing the read.
+            approved_root (FileTarget | None): Bound root already authorized for reading, or None
+                when the read must independently be allowed by policy.
+
+        Raises:
+            PermissionNamespaceError: Trusted policy requires recovery before access.
+            PermissionError: Current policy prohibits access.
+            OSError: The descriptor or its selected file identity is no longer current.
+        """
+        self._bind_read_file(path, identity, tool_id, approved_root, descriptor=descriptor)
+
+    def _bind_read_file(
+        self,
+        path: Path,
+        identity: tuple[int, int, int, int] | None,
+        tool_id: str,
+        approved_root: FileTarget | None,
+        *,
+        descriptor: int | None = None,
+    ) -> tuple[Path, int]:
+        """Open or verify one read descriptor under the current policy."""
         with self._policy_lock:
             self.require_policy_ready()
             denial = self._file_read_denial(path, tool_id, Action.FILESYSTEM_READ, approved_root)
@@ -8692,18 +8731,22 @@ class PermissionManager:
                 raise PermissionError(denial.reason)
             selected = path.resolve(strict=True)
             before = selected.lstat()
-            expected = identity or (
+            current = (
                 before.st_dev,
                 before.st_ino,
                 before.st_ctime_ns,
                 before.st_nlink,
             )
-            descriptor = open_selected_file(Path(selected.anchor), selected, expected[:2])
+            expected = identity or current
+            opened = descriptor is None
+            if descriptor is None:
+                descriptor = open_selected_file(Path(selected.anchor), selected, expected[:2])
             try:
                 details = os.fstat(descriptor)
                 if not stat.S_ISREG(details.st_mode):
                     raise OSError("Selected path is not a regular file.")
-                if (details.st_ctime_ns, details.st_nlink) != expected[2:]:
+                bound = details.st_dev, details.st_ino, details.st_ctime_ns, details.st_nlink
+                if bound != expected or (not opened and current != expected):
                     raise OSError("Selected file changed before opening.")
                 denial = self._file_read_denial(
                     selected,
@@ -8714,7 +8757,8 @@ class PermissionManager:
                 if denial is not None:
                     raise PermissionError(denial.reason)
             except BaseException:
-                os.close(descriptor)
+                if opened:
+                    os.close(descriptor)
                 raise
             return selected, descriptor
 

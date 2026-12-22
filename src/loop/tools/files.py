@@ -202,10 +202,9 @@ def _readable(
     return allowed
 
 
-def _open_read(context: ToolContext, path: Path, *, supporting: bool = False) -> int:
-    """Recheck current policy and open the authorized identity for one tool read."""
-    authority = _file_authority(context)
-    identity = next(
+def _read_identity(context: ToolContext, path: Path) -> tuple[int, int, int, int] | None:
+    """Find the selected file identity recorded at approval, if any."""
+    return next(
         (
             (
                 operation.target.expected_device,
@@ -225,9 +224,14 @@ def _open_read(context: ToolContext, path: Path, *, supporting: bool = False) ->
         ),
         None,
     )
+
+
+def _open_read(context: ToolContext, path: Path, *, supporting: bool = False) -> int:
+    """Recheck current policy and open the authorized identity for one tool read."""
+    authority = _file_authority(context)
     selected, descriptor = authority.open_read_file(
         path,
-        identity,
+        _read_identity(context, path),
         tool_id=context.tool_name,
         approved_root=(
             None if supporting else _approved_read_root(context, Action.FILESYSTEM_READ)
@@ -237,18 +241,23 @@ def _open_read(context: ToolContext, path: Path, *, supporting: bool = False) ->
     return descriptor
 
 
+def _revalidate_search_read(context: ToolContext, path: Path, descriptor: int) -> None:
+    """Recheck policy before reusing authorized search data."""
+    _file_authority(context).revalidate_read_file(
+        path,
+        descriptor,
+        _read_identity(context, path),
+        tool_id=context.tool_name,
+        approved_root=_approved_read_root(context, Action.FILESYSTEM_READ),
+    )
+
+
 def _read_ignore(context: ToolContext, path: Path) -> str | None:
     """Load ignore policy only through an independent, descriptor-bound read."""
     if not _readable(context, path, supporting=True) or not path.is_file():
         return None
     with os.fdopen(_open_read(context, path, supporting=True), "r", encoding="utf-8") as stream:
         return stream.read()
-
-
-def _searchable(context: ToolContext, path: Path) -> bool:
-    """Filter binary data through the same authorized descriptor boundary as text reads."""
-    with os.fdopen(_open_read(context, path), "rb") as stream:
-        return b"\0" not in stream.read(constants.DEFAULT_STREAM_CHUNK_SIZE)
 
 
 def _mutation_denial(context: ToolContext) -> Problem | None:
@@ -1253,13 +1262,8 @@ def search_text(
                 detail=f"Path '{path}' is not an existing file or folder.",
                 operation="search_text",
             )
-        candidates = [
-            entry
-            for entry in filter_paths_by_globs(candidates, root, include)
-            if _searchable(context, entry)
-        ]
         matches, truncated = search_text_paths(
-            candidates,
+            filter_paths_by_globs(candidates, root, include),
             query,
             root=root,
             regex=regex,
@@ -1273,6 +1277,7 @@ def search_text(
                 if context.execution_service is not None
                 else None
             ),
+            revalidate=partial(_revalidate_search_read, context),
         )
         if not _readable(context, requested):
             raise PermissionError("File policy no longer permits searching this path.")

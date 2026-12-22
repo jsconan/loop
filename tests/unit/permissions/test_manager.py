@@ -100,6 +100,39 @@ def test_open_read_file_checks_hard_policy_kind_and_authorized_identity(tmp_path
         assert stream.read() == "public"
 
 
+def test_revalidate_read_file_requires_the_descriptor_to_match_the_selected_name(tmp_path):
+    """An approved descriptor stays caller-owned and must still name the same file."""
+    manager = PermissionManager(tmp_path)
+    source = tmp_path / "source"
+    source.write_text("original", encoding="utf-8")
+    _, descriptor = manager.open_read_file(source)
+
+    with os.fdopen(descriptor, "r") as stream:
+        details = source.stat()
+        identity = details.st_dev, details.st_ino, details.st_ctime_ns, details.st_nlink
+        manager.revalidate_read_file(
+            source,
+            descriptor,
+            identity,
+            tool_id="search_text",
+            approved_root=None,
+        )
+        replacement = tmp_path / "replacement"
+        replacement.write_text("replacement", encoding="utf-8")
+        replacement.replace(source)
+
+        with pytest.raises(OSError, match="Selected file changed"):
+            manager.revalidate_read_file(
+                source,
+                descriptor,
+                identity,
+                tool_id="search_text",
+                approved_root=None,
+            )
+
+        assert stream.read() == "original"
+
+
 @pytest.mark.parametrize("change", ["link", "same-time-link", "scope"])
 def test_open_read_file_rechecks_aliases_and_scope_after_open(tmp_path, monkeypatch, change):
     """A changed alias or resolved scope closes the descriptor before returning authority."""

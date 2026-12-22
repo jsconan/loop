@@ -1675,6 +1675,39 @@ def test_public_regex_search_uses_python_fallback_without_qualified_ripgrep(
     backend.run_read_only_argv.assert_not_called()
 
 
+def test_public_search_fallback_rechecks_child_policy_without_reopening(tmp_path, monkeypatch):
+    """Withhold revoked child results and keep the original descriptor through fallback."""
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"entry retained in the file\r\n")
+    manager = PermissionManager(tmp_path)
+    execution = MagicMock(spec=CommandExecutionService)
+    registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=manager, execution_service=execution)
+    opened = MagicMock(wraps=manager.open_read_file)
+    monkeypatch.setattr(manager, "open_read_file", opened)
+
+    def decline(_arguments, _descriptors, _deadline):
+        """Revoke the selected child and decline native execution."""
+        manager.add_rule(
+            PermissionRule(
+                decision=Decision.DENY,
+                action=Action.FILESYSTEM_READ,
+                resource=str(source),
+            ),
+            scope=PolicyScope.SESSION,
+        )
+
+    execution.run_trusted_search.side_effect = decline
+    try:
+        result = registry.call("search_text", json.dumps({"path": str(tmp_path), "query": "entry"}))
+    finally:
+        registry.close()
+
+    assert problem(result)["code"] == "filesystem.search_failed"
+    assert "entry retained" not in result
+    assert [item.args[0] for item in opened.call_args_list] == [source]
+    execution.run_trusted_search.assert_called_once()
+
+
 def test_public_regex_search_uses_qualified_native_runner(tmp_path, monkeypatch):
     """A qualified helper receives regex patterns and reports its own dialect errors."""
     source = tmp_path / "source.txt"
@@ -1802,33 +1835,32 @@ def test_search_text_supports_regex_case_globs_files_and_result_limits(tmp_path,
 
 
 def test_search_text_skips_binary_and_ignored_content(tmp_path, monkeypatch):
-    """Folder search preserves ignore, binary, and symlink traversal protections."""
+    """Folder search opens each selected file once and skips binary and excluded data."""
     (tmp_path / ".git").mkdir()
     (tmp_path / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
-    (tmp_path / "visible.txt").write_text("needle\n", encoding="utf-8")
-    (tmp_path / "ignored.txt").write_text("needle\n", encoding="utf-8")
-    (tmp_path / "binary.dat").write_bytes(b"needle\0binary")
+    visible = tmp_path / "visible.txt"
+    visible.write_text("needle\n", encoding="utf-8")
+    ignored = tmp_path / "ignored.txt"
+    ignored.write_text("needle\n", encoding="utf-8")
+    binary = tmp_path / "binary.dat"
+    binary.write_bytes(b"needle\0binary")
     outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
     outside.write_text("needle\n", encoding="utf-8")
-    (tmp_path / "linked.txt").symlink_to(outside)
-    engine = MagicMock(
-        return_value=(
-            [{"path": "visible.txt", "line": 1, "column": 1, "text": "needle"}],
-            False,
-        ),
-    )
-    monkeypatch.setattr("loop.tools.files.search_text_paths", engine)
+    linked = tmp_path / "linked.txt"
+    linked.symlink_to(outside)
+    policy = tool_registry.permission_manager
+    open_file = MagicMock(wraps=policy.open_read_file)
+    monkeypatch.setattr(policy, "open_read_file", open_file)
 
     result = json.loads(search_text(tmp_path, "needle"))
-    ignored = search_text(tmp_path / "ignored.txt", "needle")
+    excluded = search_text(ignored, "needle")
 
     assert [match["path"] for match in result["matches"]] == ["visible.txt"]
-    assert problem(ignored)["code"] == "filesystem.path_ignored"
-    searched = set(engine.call_args.args[0])
-    assert tmp_path / "visible.txt" in searched
-    assert tmp_path / "ignored.txt" not in searched
-    assert tmp_path / "binary.dat" not in searched
-    assert tmp_path / "linked.txt" not in searched
+    assert problem(excluded)["code"] == "filesystem.path_ignored"
+    opened = [item.args[0] for item in open_file.call_args_list]
+    assert opened.count(visible) == 1
+    assert opened.count(binary) == 1
+    assert not {ignored, linked, outside}.intersection(opened)
 
 
 def test_search_text_rejects_files_inside_an_ignored_nested_checkout(tmp_path):

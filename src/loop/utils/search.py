@@ -13,9 +13,11 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from itertools import groupby
+from io import TextIOWrapper
+from itertools import chain, groupby
 from operator import itemgetter
 from pathlib import Path
+from typing import BinaryIO
 
 import regex as re
 
@@ -26,8 +28,11 @@ from .process import ProcessCapture, ProcessCaptureStatus
 
 _MAX_QUERY_CHARS = 1000
 _MAX_LINE_CHARS = 1000
+_NATIVE_BATCH_SIZE = 200
 _SEARCH_SECONDS = 30
 _CONTEXT_FIELD_BYTES = len(', "context": []')
+
+type _RevalidateRead = Callable[[Path, int], None]
 
 
 @dataclass(slots=True)
@@ -187,6 +192,7 @@ def search_text_paths(
     opener: Callable[[Path], int] | None = None,
     native_runner: Callable[[tuple[str, ...], tuple[int, ...], float], ProcessCapture | None]
     | None = None,
+    revalidate: _RevalidateRead | None = None,
 ) -> tuple[list[TextSearchMatch], bool]:
     """Search explicit files without granting an external executable host authority.
 
@@ -201,8 +207,11 @@ def search_text_paths(
         max_bytes (int): Maximum JSON bytes budgeted for the matches and their context.
         opener (Callable[[Path], int] | None): Policy-bound descriptor opener for direct tools,
             or None for a trusted caller using selected file identities.
-        native_runner (Callable | None): Trusted read-only argv executor for ripgrep searches,
-            or None to use the bounded in-process matcher.
+        native_runner (Callable | None): Trusted read-only argv executor for searches that need
+            ripgrep. It borrows the descriptors and returns None when native execution is
+            unavailable. None uses the bounded in-process matcher for every search.
+        revalidate (Callable[[Path, int], None] | None): Recheck current read policy
+            before reusing a descriptor. Trusted callers may omit policy revalidation.
 
     Returns:
         tuple[list[TextSearchMatch], bool]: Sorted matches and whether further matches were omitted.
@@ -216,8 +225,9 @@ def search_text_paths(
     candidates = sorted({path.resolve(strict=True) for path in paths})
     if any(not path.is_relative_to(root) for path in candidates):
         raise RuntimeError("Selected search file escaped its authorized root.")
+    deadline = time.monotonic() + _SEARCH_SECONDS
     if native_runner is not None and candidates:
-        native = _search_native(
+        return _search_native(
             candidates,
             query,
             opener=opener,
@@ -227,32 +237,69 @@ def search_text_paths(
             context_lines=context_lines,
             max_results=max_results,
             max_bytes=max_bytes,
-            deadline=time.monotonic() + _SEARCH_SECONDS,
+            deadline=deadline,
             runner=native_runner,
+            revalidate=revalidate,
         )
-        if native is not None:
-            return native
-    # The bounded fallback uses Python regex syntax only when ripgrep cannot launch.
+    return _search_in_process(
+        candidates,
+        query,
+        root=root,
+        regex=regex,
+        case=case,
+        context_lines=context_lines,
+        max_results=max_results,
+        max_bytes=max_bytes,
+        opener=opener,
+        deadline=deadline,
+    )
+
+
+def _search_pattern(query: str, *, regex: bool, case: TextSearchCase) -> re.Pattern[str]:
+    """Compile an in-process pattern with the public search diagnostic."""
     flags = re.IGNORECASE if case == "insensitive" or (case == "smart" and query.islower()) else 0
     try:
-        pattern = re.compile(query if regex else re.escape(query), flags)
+        return re.compile(query if regex else re.escape(query), flags)
     except re.error as exc:
         raise RuntimeError(f"regex parse error: {exc}") from exc
+
+
+def _search_in_process(
+    candidates: Iterable[Path],
+    query: str,
+    *,
+    root: Path,
+    regex: bool,
+    case: TextSearchCase,
+    context_lines: int,
+    max_results: int,
+    max_bytes: int,
+    deadline: float,
+    opener: Callable[[Path], int] | None = None,
+    opened: dict[Path, BinaryIO] | None = None,
+    revalidate: _RevalidateRead | None = None,
+) -> tuple[list[TextSearchMatch], bool]:
+    """Search authorized inputs in file order, reusing pending descriptors."""
+    pattern = _search_pattern(query, regex=regex, case=case)
     results = _SearchResults(max_results, max_bytes)
     result_limit_reached = False
-    deadline = time.monotonic() + _SEARCH_SECONDS
     for path in candidates:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Search exceeded its time limit.")
         relative = str(path.relative_to(root))
         previous: deque[tuple[int, str]] = deque(maxlen=context_lines)
         trailing = 0
         try:
-            selected = path.stat()
-            descriptor = (
-                opener(path)
-                if opener is not None
-                else open_selected_file(root, path, (selected.st_dev, selected.st_ino))
-            )
-            with os.fdopen(descriptor, "r", encoding="utf-8", errors="replace") as stream:
+            source = opened.get(path) if opened is not None else None
+            if source is not None:
+                if revalidate is not None:
+                    revalidate(path, source.fileno())
+                source.seek(0)
+                stream = TextIOWrapper(source, encoding="utf-8", errors="replace")
+            else:
+                descriptor = _open_search_file(path, root, opener)
+                stream = os.fdopen(descriptor, "r", encoding="utf-8", errors="replace")
+            with stream:
                 if "\0" in stream.read(constants.DEFAULT_STREAM_CHUNK_SIZE):
                     continue
                 stream.seek(0)
@@ -301,6 +348,14 @@ def search_text_paths(
     return results.finish(context_lines)
 
 
+def _open_search_file(path: Path, root: Path, opener: Callable[[Path], int] | None) -> int:
+    """Open a selected file through the caller's policy or a bound regular-file identity."""
+    if opener is not None:
+        return opener(path)
+    selected = path.stat()
+    return open_selected_file(root, path, (selected.st_dev, selected.st_ino))
+
+
 def _search_native(
     candidates: list[Path],
     query: str,
@@ -314,36 +369,43 @@ def _search_native(
     max_bytes: int,
     deadline: float,
     runner: Callable[[tuple[str, ...], tuple[int, ...], float], ProcessCapture | None],
-) -> tuple[list[TextSearchMatch], bool] | None:
-    """Search selected descriptors through a read-only, bounded ripgrep launch."""
+    revalidate: _RevalidateRead | None,
+) -> tuple[list[TextSearchMatch], bool]:
+    """Search selected descriptors through the bounded helper."""
     results = _SearchResults(max_results, max_bytes)
-    for offset in range(0, len(candidates), 200):
+    completed_paths: list[Path] = []
+    for offset in range(0, len(candidates), _NATIVE_BATCH_SIZE):
+        end = offset + _NATIVE_BATCH_SIZE
         with ExitStack() as stack:
-            selected: dict[int, str] = {}
-            for path in candidates[offset : offset + 200]:
+            selected: dict[Path, BinaryIO] = {}
+            for path in candidates[offset:end]:
                 try:
-                    details = path.stat()
-                    descriptor = (
-                        opener(path)
-                        if opener is not None
-                        else open_selected_file(root, path, (details.st_dev, details.st_ino))
-                    )
+                    descriptor = _open_search_file(path, root, opener)
+                    source = stack.enter_context(os.fdopen(descriptor, "rb", buffering=0))
+                    head = os.read(descriptor, constants.DEFAULT_STREAM_CHUNK_SIZE)
+                    if b"\0" in head:
+                        source.close()
+                        continue
                 except OSError as exc:
                     raise RuntimeError(f"Could not search selected file: {path}") from exc
-                stack.callback(os.close, descriptor)
-                if b"\0" in os.read(descriptor, constants.DEFAULT_STREAM_CHUNK_SIZE):
-                    continue
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                selected[descriptor] = str(path.relative_to(root))
+                selected[path] = source
             if not selected:
                 continue
+            names = {}
+            for path, source in selected.items():
+                try:
+                    descriptor = source.fileno()
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                except OSError as exc:
+                    raise RuntimeError(f"Could not search selected file: {path}") from exc
+                names[descriptor] = str(path.relative_to(root))
             arguments = [
                 "--json",
                 "--no-config",
                 "--no-ignore",
                 "--hidden",
                 "--color=never",
-                "--max-columns=1000",
+                f"--max-columns={_MAX_LINE_CHARS}",
                 "--max-columns-preview",
             ]
             if not regex:
@@ -357,10 +419,23 @@ def _search_native(
             )
             if context_lines:
                 arguments.extend(("--context", str(context_lines)))
-            arguments.extend(("--regexp", query, "--", *(f"/dev/fd/{fd}" for fd in selected)))
-            capture = runner(tuple(arguments), tuple(selected), deadline)
+            arguments.extend(("--regexp", query, "--", *(f"/dev/fd/{fd}" for fd in names)))
+            capture = runner(tuple(arguments), tuple(names), deadline)
             if capture is None:
-                return None
+                return _search_in_process(
+                    chain(completed_paths, selected, candidates[end:]),
+                    query,
+                    root=root,
+                    regex=regex,
+                    case=case,
+                    context_lines=context_lines,
+                    max_results=max_results,
+                    max_bytes=max_bytes,
+                    deadline=deadline,
+                    opener=opener,
+                    opened=selected,
+                    revalidate=revalidate,
+                )
             if capture.status is not ProcessCaptureStatus.COMPLETED:
                 raise RuntimeError("Native search exceeded its time limit or was cancelled.")
             if capture.exit_code not in (0, 1):
@@ -368,6 +443,7 @@ def _search_native(
                     capture.stderr.strip() or f"ripgrep exited with status {capture.exit_code}."
                 )
                 raise RuntimeError(f"regex parse error: {detail}" if regex else detail)
+            completed_paths.extend(selected)
             results.truncated = capture.stdout_discarded != 0
             for raw in capture.stdout.splitlines():
                 try:
@@ -383,7 +459,7 @@ def _search_native(
                     continue
                 data = event["data"]
                 path_value = _rg_text(data["path"])
-                relative = selected.get(int(path_value.rsplit("/", 1)[-1]))
+                relative = names.get(int(path_value.rsplit("/", 1)[-1]))
                 if relative is None:
                     raise RuntimeError("Native search returned an unselected path.")
                 line = _rg_text(data["lines"])
@@ -400,9 +476,12 @@ def _search_native(
                     "column": column,
                     "text": line,
                 }
-                if not results.add_match(match, _result_item_bytes(match)):
+                size = _result_item_bytes(match)
+                if not results.add_match(match, size):
                     break
             if results.truncated:
                 break
+    if regex and not completed_paths:
+        _search_pattern(query, regex=True, case=case)
     results.matches.sort(key=lambda item: (item["path"], item["line"], item["column"]))
     return results.finish(context_lines)

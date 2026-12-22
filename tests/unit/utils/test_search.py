@@ -27,6 +27,18 @@ def test_search_skips_binary_content_from_bound_descriptors(tmp_path, native):
     runner.assert_not_called()
 
 
+def test_search_validates_regex_when_all_selected_content_is_binary(tmp_path):
+    """An invalid expression still fails when binary filtering leaves no searchable files."""
+    source = tmp_path / "binary"
+    source.write_bytes(b"match\0content")
+    runner = Mock(side_effect=AssertionError("Binary input must not start ripgrep."))
+
+    with pytest.raises(RuntimeError, match="regex parse error"):
+        search_text_paths([source], "(", root=tmp_path, regex=True, native_runner=runner)
+
+    runner.assert_not_called()
+
+
 def test_ripgrep_path_uses_host_lookup_order(tmp_path, monkeypatch):
     """The locator preserves shell lookup order without launching the result."""
     hostile = tmp_path / "hostile"
@@ -126,10 +138,52 @@ def test_search_text_paths_observes_total_deadline(tmp_path, monkeypatch):
     source.write_text("needle\n", encoding="utf-8")
     monkeypatch.setattr(
         "loop.utils.search.time",
-        SimpleNamespace(monotonic=Mock(side_effect=[0, 31])),
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 31])),
     )
     with pytest.raises(RuntimeError, match="Search exceeded its time limit"):
         search_text_paths([source], "needle", root=tmp_path)
+
+
+@pytest.mark.parametrize("expiry", ["first-batch", "late-fallback"])
+def test_search_text_paths_shares_the_deadline_with_fallback(
+    tmp_path,
+    monkeypatch,
+    expiry,
+):
+    """The fallback spends the native search's remaining budget."""
+    completed_batch = expiry != "first-batch"
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"unchanged\n" if completed_batch else b"needle\r\n")
+    candidates = [source]
+    if completed_batch:
+        monkeypatch.setattr("loop.utils.search._NATIVE_BATCH_SIZE", 1)
+        next_file = tmp_path / "subsequent.txt"
+        next_file.write_bytes(b"needle\r\n")
+        candidates.append(next_file)
+    opener = Mock(side_effect=lambda path: os.open(path, os.O_RDONLY))
+    now = 0.0
+    native_calls = 0
+    monkeypatch.setattr("loop.utils.search.time", SimpleNamespace(monotonic=lambda: now))
+
+    def decline(_arguments, _descriptors, native_deadline):
+        """Report unavailability when the clock reaches the configured stage."""
+        nonlocal now, native_calls
+        native_calls += 1
+        if completed_batch and native_calls == 1:
+            return ProcessCapture(ProcessCaptureStatus.COMPLETED, exit_code=1)
+        now = native_deadline
+        return None
+
+    with pytest.raises(RuntimeError, match="Search exceeded its time limit"):
+        search_text_paths(
+            candidates,
+            "needle",
+            root=tmp_path,
+            opener=opener,
+            native_runner=decline,
+        )
+
+    assert [item.args[0] for item in opener.call_args_list] == candidates
 
 
 def test_search_text_paths_bounds_drain_of_oversized_line(tmp_path, monkeypatch):
@@ -138,7 +192,7 @@ def test_search_text_paths_bounds_drain_of_oversized_line(tmp_path, monkeypatch)
     source.write_text("x" * 2000, encoding="utf-8")
     monkeypatch.setattr(
         "loop.utils.search.time",
-        SimpleNamespace(monotonic=Mock(side_effect=[0, 31])),
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 31])),
     )
     with pytest.raises(RuntimeError, match="Search exceeded its time limit"):
         search_text_paths([source], "needle", root=tmp_path)
@@ -226,6 +280,20 @@ def test_search_context_omits_lines_already_returned_as_matches(tmp_path):
     assert [match["context"] for match in matches] == [expected_context, expected_context]
 
 
+def test_native_search_refuses_a_descriptor_that_cannot_be_rewound(tmp_path, monkeypatch):
+    """A failed rewind is reported before invoking the native helper."""
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"needle\r\n")
+    rewind = Mock(side_effect=OSError("Cannot rewind"))
+    monkeypatch.setattr("loop.utils.search.os.lseek", rewind)
+    runner = Mock()
+
+    with pytest.raises(RuntimeError, match="Could not search selected file"):
+        search_text_paths([source], "needle", root=tmp_path, native_runner=runner)
+
+    runner.assert_not_called()
+
+
 def test_native_literal_search_binds_selected_fds_unicode_context_and_case(tmp_path):
     """Native JSON events retain selected paths, Unicode columns, context, and literal flags."""
     source = tmp_path / "source.txt"
@@ -235,6 +303,7 @@ def test_native_literal_search_binds_selected_fds_unicode_context_and_case(tmp_p
     def run(arguments, descriptors, deadline):
         """Return ripgrep-shaped events for the selected live descriptor."""
         invocations.append((arguments, descriptors, deadline))
+        assert os.lseek(descriptors[0], 0, os.SEEK_CUR) == 0
         selected = f"/dev/fd/{descriptors[0]}"
         events = [
             {"type": "begin", "data": {"path": {"text": selected}}},
@@ -641,7 +710,7 @@ def test_search_context_counts_json_escaping(tmp_path, native):
 def test_native_literal_search_falls_back_and_reports_output_limits(tmp_path):
     """Unavailable native execution falls back, while bounded native output reports omissions."""
     source = tmp_path / "source.txt"
-    source.write_text("needle\n", encoding="utf-8")
+    source.write_bytes(b"needle\r\n")
     assert (
         search_text_paths([source], "needle", root=tmp_path, native_runner=lambda *_: None)[0][0][
             "path"
@@ -680,10 +749,57 @@ def test_native_literal_search_falls_back_and_reports_output_limits(tmp_path):
     assert matches == [] and truncated
 
 
+@pytest.mark.parametrize("completed_batch", [False, True])
+def test_native_fallback_only_reopens_files_that_need_to_be_replayed(
+    tmp_path,
+    monkeypatch,
+    completed_batch,
+):
+    """Keep the pending descriptors and use the in-process matcher for the whole search."""
+    monkeypatch.setattr("loop.utils.search._NATIVE_BATCH_SIZE", 2)
+    binary = tmp_path / "a.bin"
+    first = tmp_path / "b.txt"
+    last = tmp_path / "c.txt"
+    binary.write_bytes(b"needle\0binary")
+    first.write_bytes(b"needle first\r\n")
+    last.write_bytes(b"needle last\r\n")
+    opener = Mock(side_effect=lambda path: os.open(path, os.O_RDONLY))
+    borrowed = []
+
+    def run(_arguments, descriptors, _deadline):
+        """Consume the selected descriptor before declining a batch."""
+        [descriptor] = descriptors
+        assert b"needle" in os.read(descriptor, 100)
+        borrowed.append(descriptor)
+        if completed_batch and len(borrowed) == 1:
+            return ProcessCapture(ProcessCaptureStatus.COMPLETED, exit_code=1)
+        return None
+
+    matches, truncated = search_text_paths(
+        [binary, first, last],
+        "needle",
+        root=tmp_path,
+        opener=opener,
+        native_runner=run,
+    )
+
+    assert not truncated
+    assert [(match["path"], match["text"]) for match in matches] == [
+        (first.name, "needle first"),
+        (last.name, "needle last"),
+    ]
+    expected = [binary, first, last, first] if completed_batch else [binary, first, last]
+    assert [item.args[0] for item in opener.call_args_list] == expected
+    assert len(borrowed) == (2 if completed_batch else 1)
+    for descriptor in borrowed:
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(descriptor)
+
+
 def test_native_literal_search_omits_empty_context_and_bounds_result_count(tmp_path):
     """Context is included only when emitted, and a result cap stops native parsing."""
     source = tmp_path / "source.txt"
-    source.write_text("needle\nneedle\n", encoding="utf-8")
+    source.write_bytes(b"needle\r\nneedle\r\n")
 
     def run(_arguments, descriptors, _deadline):
         """Return two selected-file matches without neighboring context events."""
@@ -725,7 +841,7 @@ def test_native_literal_search_omits_empty_context_and_bounds_result_count(tmp_p
 def test_native_literal_search_fails_safe_on_unusable_results(tmp_path, outcome):
     """Launcher errors, timeouts, and malformed events never become trusted matches."""
     source = tmp_path / "source.txt"
-    source.write_text("needle\n", encoding="utf-8")
+    source.write_bytes(b"needle\r\n")
 
     def run(_arguments, descriptors, _deadline):
         """Supply one native failure mode through the public search boundary."""
