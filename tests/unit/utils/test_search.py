@@ -144,13 +144,13 @@ def test_search_text_paths_observes_total_deadline(tmp_path, monkeypatch):
         search_text_paths([source], "needle", root=tmp_path)
 
 
-@pytest.mark.parametrize("expiry", ["first-batch", "late-fallback"])
+@pytest.mark.parametrize("expiry", ["first-batch", "late-fallback", "literal-revalidation"])
 def test_search_text_paths_shares_the_deadline_with_fallback(
     tmp_path,
     monkeypatch,
     expiry,
 ):
-    """The fallback spends the native search's remaining budget."""
+    """The fallback spends the native search's remaining budget, including revalidation."""
     completed_batch = expiry != "first-batch"
     source = tmp_path / "source.txt"
     source.write_bytes(b"unchanged\n" if completed_batch else b"needle\r\n")
@@ -162,18 +162,27 @@ def test_search_text_paths_shares_the_deadline_with_fallback(
         candidates.append(next_file)
     opener = Mock(side_effect=lambda path: os.open(path, os.O_RDONLY))
     now = 0.0
+    deadline = 0.0
     native_calls = 0
     monkeypatch.setattr("loop.utils.search.time", SimpleNamespace(monotonic=lambda: now))
 
     def decline(_arguments, _descriptors, native_deadline):
         """Report unavailability when the clock reaches the configured stage."""
-        nonlocal now, native_calls
+        nonlocal now, deadline, native_calls
+        deadline = native_deadline
         native_calls += 1
         if completed_batch and native_calls == 1:
             return ProcessCapture(ProcessCaptureStatus.COMPLETED, exit_code=1)
-        now = native_deadline
+        if expiry != "literal-revalidation":
+            now = deadline
         return None
 
+    def expire_during_revalidation(_path, _descriptor):
+        """Spend the rest of the budget checking the completed file's authority."""
+        nonlocal now
+        now = deadline
+
+    revalidate = Mock(side_effect=expire_during_revalidation)
     with pytest.raises(RuntimeError, match="Search exceeded its time limit"):
         search_text_paths(
             candidates,
@@ -181,9 +190,14 @@ def test_search_text_paths_shares_the_deadline_with_fallback(
             root=tmp_path,
             opener=opener,
             native_runner=decline,
+            revalidate=revalidate,
         )
 
     assert [item.args[0] for item in opener.call_args_list] == candidates
+    if expiry == "literal-revalidation":
+        revalidate.assert_called_once_with(source, None)
+    else:
+        revalidate.assert_not_called()
 
 
 def test_search_text_paths_bounds_drain_of_oversized_line(tmp_path, monkeypatch):
@@ -794,6 +808,170 @@ def test_native_fallback_only_reopens_files_that_need_to_be_replayed(
     for descriptor in borrowed:
         with pytest.raises(OSError, match="Bad file descriptor"):
             os.fstat(descriptor)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["literal", "regex", "changed", "changed-during-native", "removed", "result-limit", "mixed"],
+)
+def test_late_native_fallback_retains_equivalent_literal_results(tmp_path, monkeypatch, mode):
+    """Keep stable literal results within the same result and context budget as fallback."""
+    monkeypatch.setattr("loop.utils.search._NATIVE_BATCH_SIZE", 1)
+    first = tmp_path / "first.txt"
+    later = tmp_path / "later.txt"
+    first.write_text("before\nNEEDLE first\nafter\n", encoding="ascii")
+    later.write_bytes(b"needle later\r\n")
+    middle = tmp_path / "incompatible.txt"
+    candidates = [first, later]
+    if mode == "mixed":
+        middle.write_bytes(b"nothing to match\r\n")
+        candidates.insert(1, middle)
+    opener = Mock(side_effect=lambda path: os.open(path, os.O_RDONLY))
+    call_count = 0
+
+    def run(_arguments, descriptors, _deadline):
+        """Return the complete first file and decline native matching for the second."""
+        nonlocal call_count
+        call_count += 1
+        if mode == "mixed" and call_count == 2:
+            return ProcessCapture(ProcessCaptureStatus.COMPLETED, exit_code=1)
+        if call_count > 1:
+            if mode == "changed":
+                first.write_text("before\nNEEDLE changed\nafter\n", encoding="ascii")
+            if mode == "removed":
+                first.unlink()
+            return None
+        if mode == "changed-during-native":
+            first.write_text("before\nNEEDLE changed\nafter\n", encoding="ascii")
+        [descriptor] = descriptors
+        events = [
+            {
+                "type": "context" if index != 2 else "match",
+                "data": {
+                    "path": {"text": f"/dev/fd/{descriptor}"},
+                    "lines": {"text": line},
+                    "line_number": index,
+                    "submatches": [{"start": 0}],
+                },
+            }
+            for index, line in enumerate(("before\n", "NEEDLE first\n", "after\n"), 1)
+        ]
+        return ProcessCapture(
+            ProcessCaptureStatus.COMPLETED,
+            exit_code=0,
+            stdout="\n".join(json.dumps(event) for event in events),
+        )
+
+    options = {
+        "root": tmp_path,
+        "regex": mode == "regex",
+        "context_lines": 1,
+        "max_results": 1 if mode == "result-limit" else 100,
+    }
+    if mode == "removed":
+        with pytest.raises(RuntimeError, match="Could not search selected file"):
+            search_text_paths(candidates, "needle", opener=opener, native_runner=run, **options)
+        return
+    result = search_text_paths(candidates, "needle", opener=opener, native_runner=run, **options)
+
+    assert result == search_text_paths(candidates, "needle", **options)
+    expected = candidates.copy()
+    if mode in {"regex", "changed", "changed-during-native"}:
+        expected.append(first)
+    if mode == "mixed":
+        expected.append(middle)
+    assert [item.args[0] for item in opener.call_args_list] == expected
+
+
+@pytest.mark.parametrize("limits", [{}, {"max_results": 3}, {"max_bytes": 260}])
+def test_late_fallback_reuses_literal_results_after_an_incompatible_batch(
+    tmp_path,
+    monkeypatch,
+    limits,
+):
+    """Keep later literal results in order and charge their measured sizes during fallback."""
+    monkeypatch.setattr("loop.utils.search._NATIVE_BATCH_SIZE", 1)
+    first = tmp_path / "a" / "first.txt"
+    compatible = tmp_path / "a.txt"
+    binary = tmp_path / "binary.dat"
+    pending = tmp_path / "later.txt"
+    first.parent.mkdir()
+    first.write_bytes(b"head\nneedle a\rneedle b\n")
+    compatible.write_text("before\nneedle third\nbetween\nneedle fourth\nafter\n", encoding="ascii")
+    binary.write_bytes(b"needle hidden\0")
+    pending.write_bytes(b"needle later\r\n")
+    opener = Mock(side_effect=lambda path: os.open(path, os.O_RDONLY))
+    revalidate = Mock()
+    batches = iter(
+        [
+            [(1, "head\n", False), (2, "needle a\rneedle b\n", True)],
+            [
+                (1, "before\n", False),
+                (2, "needle third\n", True),
+                (3, "between\n", False),
+                (4, "needle fourth\n", True),
+                (5, "after\n", False),
+            ],
+        ],
+    )
+
+    def run(_arguments, descriptors, _deadline):
+        """Return both completed batches, then report native search unavailable."""
+        lines = next(batches, None)
+        if lines is None:
+            return None
+        [descriptor] = descriptors
+        events = [
+            {
+                "type": "match" if matched else "context",
+                "data": {
+                    "path": {"text": f"/dev/fd/{descriptor}"},
+                    "lines": {"text": line},
+                    "line_number": number,
+                    "submatches": [{"start": 0}] if matched else [],
+                },
+            }
+            for number, line, matched in lines
+        ]
+        return ProcessCapture(
+            ProcessCaptureStatus.COMPLETED,
+            exit_code=0,
+            stdout="\n".join(json.dumps(event) for event in events),
+        )
+
+    candidates = [pending, compatible, binary, first]
+    options = {"root": tmp_path, "context_lines": 3, **limits}
+    expected = search_text_paths(candidates, "needle", **options)
+    serialize = Mock(wraps=json.dumps)
+    monkeypatch.setattr(
+        "loop.utils.search.json", SimpleNamespace(loads=json.loads, dumps=serialize)
+    )
+    result = search_text_paths(
+        candidates,
+        "needle",
+        opener=opener,
+        native_runner=run,
+        revalidate=revalidate,
+        **options,
+    )
+
+    assert result == expected
+    assert [
+        item["line"]
+        for (item,) in (call.args for call in serialize.call_args_list)
+        if item.get("path") == compatible.name
+    ] == [2, 4]
+    assert [item.args[0] for item in opener.call_args_list] == [
+        first,
+        compatible,
+        binary,
+        pending,
+        first,
+    ]
+    checks = [
+        (path, descriptor is None) for path, descriptor in (c.args for c in revalidate.mock_calls)
+    ]
+    assert checks == ([(compatible, True)] if limits else [(compatible, True), (pending, False)])
 
 
 def test_native_literal_search_omits_empty_context_and_bounds_result_count(tmp_path):

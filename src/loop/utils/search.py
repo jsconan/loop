@@ -28,11 +28,23 @@ from .process import ProcessCapture, ProcessCaptureStatus
 
 _MAX_QUERY_CHARS = 1000
 _MAX_LINE_CHARS = 1000
+_ASCII_LITERAL_MAX_BYTES = 1000
 _NATIVE_BATCH_SIZE = 200
 _SEARCH_SECONDS = 30
 _CONTEXT_FIELD_BYTES = len(', "context": []')
 
-type _RevalidateRead = Callable[[Path, int], None]
+type _FileState = tuple[int, int, int, int, int, int, int]
+type _RevalidateRead = Callable[[Path, int | None], None]
+type _MeasuredMatch = tuple[TextSearchMatch, int]
+
+
+@dataclass(slots=True)
+class _CompletedLiteral:
+    """Hold complete native results for one file with equivalent literal semantics."""
+
+    state: _FileState
+    matches: list[_MeasuredMatch] = field(default_factory=list, init=False)
+    contexts: dict[int, str] = field(default_factory=dict, init=False)
 
 
 @dataclass(slots=True)
@@ -57,6 +69,26 @@ class _SearchResults:
         self._retained_bytes += size
         self.matches.append(match)
         return True
+
+    def add_completed_literal(self, relative: str, completed: _CompletedLiteral) -> bool:
+        """Keep a completed file's results through the same cutoff as in-process search."""
+        cutoff = None
+        for match, size in sorted(
+            completed.matches,
+            key=lambda item: (item[0]["line"], item[0]["column"]),
+        ):
+            if not self.add_match(match, size):
+                cutoff = match["line"]
+                break
+        if completed.contexts:
+            self.contexts[relative] = (
+                completed.contexts
+                if cutoff is None
+                else {
+                    number: line for number, line in completed.contexts.items() if number < cutoff
+                }
+            )
+        return cutoff is None
 
     def finish(self, context_lines: int) -> tuple[list[TextSearchMatch], bool]:
         """Use any remaining bytes for context in match order."""
@@ -210,14 +242,16 @@ def search_text_paths(
         native_runner (Callable | None): Trusted read-only argv executor for searches that need
             ripgrep. It borrows the descriptors and returns None when native execution is
             unavailable. None uses the bounded in-process matcher for every search.
-        revalidate (Callable[[Path, int], None] | None): Recheck current read policy
-            before reusing a descriptor. Trusted callers may omit policy revalidation.
+        revalidate (Callable[[Path, int | None], None] | None): Recheck current read policy
+            before reusing a descriptor or, with None, a completed literal result. Trusted
+            callers may omit policy revalidation.
 
     Returns:
         tuple[list[TextSearchMatch], bool]: Sorted matches and whether further matches were omitted.
 
     Raises:
         RuntimeError: If a pattern, selected file, or bounded search cannot be handled safely.
+        PermissionError: If current policy denies reuse of a completed result.
     """
     if len(query) > _MAX_QUERY_CHARS:
         raise RuntimeError("Search pattern exceeds the length limit.")
@@ -278,8 +312,9 @@ def _search_in_process(
     opener: Callable[[Path], int] | None = None,
     opened: dict[Path, BinaryIO] | None = None,
     revalidate: _RevalidateRead | None = None,
+    completed_literals: dict[str, _CompletedLiteral] | None = None,
 ) -> tuple[list[TextSearchMatch], bool]:
-    """Search authorized inputs in file order, reusing pending descriptors."""
+    """Search authorized inputs and reuse current literal results in file order."""
     pattern = _search_pattern(query, regex=regex, case=case)
     results = _SearchResults(max_results, max_bytes)
     result_limit_reached = False
@@ -287,6 +322,17 @@ def _search_in_process(
         if time.monotonic() >= deadline:
             raise RuntimeError("Search exceeded its time limit.")
         relative = str(path.relative_to(root))
+        completed = completed_literals.get(relative) if completed_literals is not None else None
+        if completed is not None:
+            if revalidate is not None:
+                revalidate(path, None)
+            current = _file_is_current(path, completed.state)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Search exceeded its time limit.")
+            if current:
+                if not results.add_completed_literal(relative, completed):
+                    break
+                continue
         previous: deque[tuple[int, str]] = deque(maxlen=context_lines)
         trailing = 0
         try:
@@ -356,6 +402,36 @@ def _open_search_file(path: Path, root: Path, opener: Callable[[Path], int] | No
     return open_selected_file(root, path, (selected.st_dev, selected.st_ino))
 
 
+def _small_ascii_text(data: bytes) -> bool:
+    """Check the shared input bounds for equivalent ASCII literal matching."""
+    return (
+        len(data) <= min(_ASCII_LITERAL_MAX_BYTES, _MAX_LINE_CHARS)
+        and data.isascii()
+        and b"\r" not in data
+    )
+
+
+def _file_state(details: os.stat_result) -> _FileState:
+    """Compare a selected file's identity and content state independently of access time."""
+    return (
+        details.st_dev,
+        details.st_ino,
+        details.st_mode,
+        details.st_nlink,
+        details.st_size,
+        details.st_ctime_ns,
+        details.st_mtime_ns,
+    )
+
+
+def _file_is_current(path: Path, state: _FileState) -> bool:
+    """Confirm a completed literal input still names the same unchanged file."""
+    try:
+        return _file_state(path.lstat()) == state and path.resolve(strict=True) == path
+    except OSError:
+        return False
+
+
 def _search_native(
     candidates: list[Path],
     query: str,
@@ -374,18 +450,30 @@ def _search_native(
     """Search selected descriptors through the bounded helper."""
     results = _SearchResults(max_results, max_bytes)
     completed_paths: list[Path] = []
+    literal = not regex and query.isascii() and "\0" not in query and "\n" not in query
+    reusable_files: dict[str, _FileState] = {}
+    measured_matches: list[_MeasuredMatch] = []
     for offset in range(0, len(candidates), _NATIVE_BATCH_SIZE):
         end = offset + _NATIVE_BATCH_SIZE
+        check_literal = literal and end < len(candidates)
+        batch_states: dict[int, _FileState] = {}
         with ExitStack() as stack:
             selected: dict[Path, BinaryIO] = {}
             for path in candidates[offset:end]:
                 try:
                     descriptor = _open_search_file(path, root, opener)
                     source = stack.enter_context(os.fdopen(descriptor, "rb", buffering=0))
+                    before = os.fstat(descriptor) if check_literal else None
                     head = os.read(descriptor, constants.DEFAULT_STREAM_CHUNK_SIZE)
                     if b"\0" in head:
                         source.close()
                         continue
+                    if (
+                        before is not None
+                        and len(head) == before.st_size
+                        and _small_ascii_text(head)
+                    ):
+                        batch_states[descriptor] = _file_state(before)
                 except OSError as exc:
                     raise RuntimeError(f"Could not search selected file: {path}") from exc
                 selected[path] = source
@@ -422,6 +510,16 @@ def _search_native(
             arguments.extend(("--regexp", query, "--", *(f"/dev/fd/{fd}" for fd in names)))
             capture = runner(tuple(arguments), tuple(names), deadline)
             if capture is None:
+                completed_literals = {
+                    relative: _CompletedLiteral(state) for relative, state in reusable_files.items()
+                }
+                if completed_literals:
+                    for entry in measured_matches:
+                        if (completed := completed_literals.get(entry[0]["path"])) is not None:
+                            completed.matches.append(entry)
+                    for relative, lines in results.contexts.items():
+                        if (completed := completed_literals.get(relative)) is not None:
+                            completed.contexts = lines
                 return _search_in_process(
                     chain(completed_paths, selected, candidates[end:]),
                     query,
@@ -435,6 +533,7 @@ def _search_native(
                     opener=opener,
                     opened=selected,
                     revalidate=revalidate,
+                    completed_literals=completed_literals,
                 )
             if capture.status is not ProcessCaptureStatus.COMPLETED:
                 raise RuntimeError("Native search exceeded its time limit or was cancelled.")
@@ -479,8 +578,13 @@ def _search_native(
                 size = _result_item_bytes(match)
                 if not results.add_match(match, size):
                     break
+                if check_literal:
+                    measured_matches.append((match, size))
             if results.truncated:
                 break
+            for descriptor, state in batch_states.items():
+                if _file_state(os.fstat(descriptor)) == state:
+                    reusable_files[names[descriptor]] = state
     if regex and not completed_paths:
         _search_pattern(query, regex=True, case=case)
     results.matches.sort(key=lambda item: (item["path"], item["line"], item["column"]))

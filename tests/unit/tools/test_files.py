@@ -1675,26 +1675,63 @@ def test_public_regex_search_uses_python_fallback_without_qualified_ripgrep(
     backend.run_read_only_argv.assert_not_called()
 
 
-def test_public_search_fallback_rechecks_child_policy_without_reopening(tmp_path, monkeypatch):
-    """Withhold revoked child results and keep the original descriptor through fallback."""
-    source = tmp_path / "source.txt"
-    source.write_bytes(b"entry retained in the file\r\n")
+@pytest.mark.parametrize(
+    ("completed_batch", "revoke"), [(False, True), (True, True), (True, False)]
+)
+def test_public_search_fallback_rechecks_child_policy_without_reopening(
+    tmp_path,
+    monkeypatch,
+    completed_batch,
+    revoke,
+):
+    """Fallback publishes authorized results and withholds results from a revoked child."""
+    source = tmp_path / "first.txt"
+    source.write_bytes(
+        b"entry retained in the file\n" if completed_batch else b"entry retained in the file\r\n",
+    )
+    candidates = [source]
+    if completed_batch:
+        monkeypatch.setattr("loop.utils.search._NATIVE_BATCH_SIZE", 1)
+        later = tmp_path / "later.txt"
+        later.write_bytes(b"entry elsewhere\r\n")
+        candidates.append(later)
     manager = PermissionManager(tmp_path)
     execution = MagicMock(spec=CommandExecutionService)
     registry = ToolRegistry(BUILTIN_TOOLS, permission_manager=manager, execution_service=execution)
     opened = MagicMock(wraps=manager.open_read_file)
     monkeypatch.setattr(manager, "open_read_file", opened)
+    native_calls = 0
 
-    def decline(_arguments, _descriptors, _deadline):
-        """Revoke the selected child and decline native execution."""
-        manager.add_rule(
-            PermissionRule(
-                decision=Decision.DENY,
-                action=Action.FILESYSTEM_READ,
-                resource=str(source),
-            ),
-            scope=PolicyScope.SESSION,
-        )
+    def decline(_arguments, descriptors, _deadline):
+        """Change the child decision when requested, then decline native execution."""
+        nonlocal native_calls
+        native_calls += 1
+        if completed_batch and native_calls == 1:
+            return ProcessCapture(
+                ProcessCaptureStatus.COMPLETED,
+                exit_code=0,
+                stdout=json.dumps(
+                    {
+                        "type": "match",
+                        "data": {
+                            "path": {"text": f"/dev/fd/{descriptors[0]}"},
+                            "lines": {"text": "entry retained in the file\n"},
+                            "line_number": 1,
+                            "submatches": [{"start": 0}],
+                        },
+                    },
+                ),
+            )
+        if revoke:
+            manager.add_rule(
+                PermissionRule(
+                    decision=Decision.DENY,
+                    action=Action.FILESYSTEM_READ,
+                    resource=str(source),
+                ),
+                scope=PolicyScope.SESSION,
+            )
+        return None
 
     execution.run_trusted_search.side_effect = decline
     try:
@@ -1702,10 +1739,17 @@ def test_public_search_fallback_rechecks_child_policy_without_reopening(tmp_path
     finally:
         registry.close()
 
-    assert problem(result)["code"] == "filesystem.search_failed"
-    assert "entry retained" not in result
-    assert [item.args[0] for item in opened.call_args_list] == [source]
-    execution.run_trusted_search.assert_called_once()
+    if revoke:
+        assert problem(result)["code"] == "filesystem.search_failed"
+        assert "entry retained" not in result
+    else:
+        matches = json.loads(result)["result"]["matches"]
+        assert [(match["path"], match["text"]) for match in matches] == [
+            (source.name, "entry retained in the file"),
+            (later.name, "entry elsewhere"),
+        ]
+    assert [item.args[0] for item in opened.call_args_list] == candidates
+    assert execution.run_trusted_search.call_count == len(candidates)
 
 
 def test_public_regex_search_uses_qualified_native_runner(tmp_path, monkeypatch):

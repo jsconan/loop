@@ -241,8 +241,12 @@ def _open_read(context: ToolContext, path: Path, *, supporting: bool = False) ->
     return descriptor
 
 
-def _revalidate_search_read(context: ToolContext, path: Path, descriptor: int) -> None:
+def _revalidate_search_read(context: ToolContext, path: Path, descriptor: int | None) -> None:
     """Recheck policy before reusing authorized search data."""
+    if descriptor is None:
+        if not _readable(context, path):
+            raise PermissionError("File policy no longer permits searching this path.")
+        return
     _file_authority(context).revalidate_read_file(
         path,
         descriptor,
