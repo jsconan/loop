@@ -7,6 +7,7 @@ import stat
 import threading
 import weakref
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -800,7 +801,8 @@ def test_deferred_regular_metadata_restarts_for_linked_files(tmp_path, linked, r
         assert not observed and not groups
 
 
-def test_directory_opening_rechecks_external_hardlink_changes(tmp_path):
+@pytest.mark.parametrize("recreated", [False, True])
+def test_directory_opening_rechecks_external_hardlink_changes(tmp_path, recreated):
     """A reused opening still finds a new alias whose other name is in the workspace."""
     runtime = tmp_path / "runtime"
     workspace = tmp_path / "workspace"
@@ -811,6 +813,12 @@ def test_directory_opening_rechecks_external_hardlink_changes(tmp_path):
     with HardlinkInventory.open(float("inf")) as initial:
         initial.scan((runtime,))
         opening = initial.directory_opening(runtime)
+    assert opening is not None
+    if recreated:
+        opening = replace(
+            opening,
+            records=tuple(replace(record, recheck=False) for record in opening.records),
+        )
     alias = workspace / "library"
     alias.hardlink_to(installed)
     scans = []

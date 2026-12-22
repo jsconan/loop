@@ -312,12 +312,18 @@ class DirectoryOpening:
     Args:
         root (Path): Canonical root scanned under the same name guard as the next attempt.
         state (tuple[int, ...]): Directory authority at the opening traversal's root.
-        records (tuple[_DirectoryCheckpoint, ...]): Complete directory checkpoints.
+        records (tuple[_DirectoryCheckpoint, ...]): Complete directory checkpoints to recheck
+            on each admission.
     """
 
     root: Path
     state: tuple[int, ...]
     records: tuple[_DirectoryCheckpoint, ...]
+
+    def __post_init__(self) -> None:
+        """Require fresh membership checks whenever this opening is reused."""
+        records = tuple(replace(checkpoint, recheck=True) for checkpoint in self.records)
+        object.__setattr__(self, "records", records)
 
 
 class _DirectoryJournal:
@@ -1063,7 +1069,7 @@ class HardlinkInventory:
             return False
         self._roots[root] = opening.state
         for checkpoint in opening.records:
-            self._directories.save(replace(checkpoint, recheck=True))
+            self._directories.save(checkpoint)
         self._reused_roots.add(root)
         return True
 
