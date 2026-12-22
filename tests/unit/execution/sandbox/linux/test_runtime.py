@@ -2354,7 +2354,7 @@ def test_execute_installed_request_returns_typed_path_preparation_refusal(execut
     @contextmanager
     def executor(*, max_workers):
         """Run the deferred preparation only once the receiver attempts to join it."""
-        assert max_workers == 1
+        assert max_workers == 2
         pending = Mock()
         yield pending
         compile_policy, request = pending.submit.call_args.args
@@ -2420,5 +2420,52 @@ def test_policy_preparation_refusal_is_authenticated_without_payload_effects(
     assert result.detail == "Policy bound exceeded"
     assert result.failure_context == "Native sandbox policy preparation was refused."
     assert not result.possible_effects
+    execution.launch.assert_not_called()
+    execution.supervisor.assert_not_called()
+
+
+def test_generation_revalidation_overlaps_compilation_and_blocks_stale_launch(
+    execution,
+    monkeypatch,
+):
+    """Read-only preparation can overlap, with current generation proof required for launch."""
+    checking, compiled = Event(), Event()
+
+    def revalidate(*_args):
+        """Keep the authority check pending while the compiler prepares policy."""
+        checking.set()
+        assert compiled.wait(5)
+        raise ValueError("Admitted generation changed.")
+
+    def compile_policy(*_args, **_kwargs):
+        """Finish compiling while generation revalidation is still pending."""
+        assert checking.wait(5)
+        compiled.set()
+        return b"compiled"
+
+    def bind_paths(*_args, settle_preparation, **_kwargs):
+        """Join preparation before returning the mount plan as the native path would."""
+        settle_preparation()
+        assert compiled.is_set()
+        return linux_runtime.namespace_arguments.return_value
+
+    monkeypatch.setattr(linux_runtime, "revalidate_admitted_generation", revalidate)
+    monkeypatch.setattr(linux_runtime, "compile_payload", compile_policy)
+    linux_runtime.namespace_arguments.side_effect = bind_paths
+    wait_for_preparation = Mock(wraps=linux_runtime.wait)
+    monkeypatch.setattr(linux_runtime, "wait", wait_for_preparation)
+
+    result = linux_runtime.execute_installed_request(
+        execution.generation,
+        execution.request,
+        b"snapshot",
+        execution.connection,
+    )
+
+    assert result.outcome is SandboxOutcome.INVALID
+    assert result.detail == "Admitted generation changed."
+    assert result.failure_context == "Native sandbox policy preparation was refused."
+    assert not result.possible_effects
+    assert len(wait_for_preparation.call_args.args[0]) == 3
     execution.launch.assert_not_called()
     execution.supervisor.assert_not_called()

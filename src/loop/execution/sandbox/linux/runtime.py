@@ -18,7 +18,7 @@ import tempfile
 import termios
 import time
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import lru_cache
@@ -862,7 +862,6 @@ def execute_installed_request(
                 )
 
             # The compiler operates on bound request authority and creates no live policy.
-            # Recheck the admitted generation alongside the inventory before launch.
             original_request = request
             mounted_guards: OutputIgnoreGuards | None = None
 
@@ -878,10 +877,7 @@ def execute_installed_request(
                 bytes | None,
                 OutputIgnoreGuards | None,
             ]:
-                """Revalidate and prepare the original request's process and network policy."""
-                revalidate_admitted_generation(installed, authority, selected.deadline)
-                # Preview only the shallow scope to overlap compilation with the full census.
-                # The native profile may enter use only after the mount owner verifies it.
+                """Preview the shallow scope while mount preparation verifies the full census."""
                 try:
                     guards = output_ignore_guards(selected)
                 except OSError:
@@ -900,13 +896,25 @@ def execute_installed_request(
                     )
                 return policies, network_filter, guards
 
-            compiler = prepared_paths.enter_context(ThreadPoolExecutor(max_workers=1))
-            descriptor_preparation = compiler.submit(
+            workers = prepared_paths.enter_context(ThreadPoolExecutor(max_workers=2))
+            descriptor_preparation = workers.submit(
                 descriptor_filter,
                 deadline=original_request.deadline,
                 **({"ingress_worker": True} if original_request.ingress_port is not None else {}),
             )
-            preparation = compiler.submit(prepare_policy, original_request)
+            # The bounded compiler verifies its own inputs independently of generation authority.
+            generation_check = workers.submit(
+                revalidate_admitted_generation,
+                installed,
+                authority,
+                original_request.deadline,
+            )
+            preparation = workers.submit(prepare_policy, original_request)
+
+            def settle_preparation() -> None:
+                """Drain both workers' transient descriptors before mount budgeting."""
+                wait((descriptor_preparation, generation_check, preparation))
+
             try:
                 closing_links = prepared_paths.enter_context(
                     link_batch_verifier(
@@ -927,7 +935,7 @@ def execute_installed_request(
                             environment=environment,
                             transient_descriptors=PAYLOAD_COMPILER_DESCRIPTOR_HEADROOM,
                             descriptor_program=descriptor_preparation.result,
-                            settle_preparation=preparation.exception,
+                            settle_preparation=settle_preparation,
                             observe_ignore_guards=record_ignore_guards,
                             projected_workspace=guarded,
                             closing_links=closing_links,
@@ -951,6 +959,7 @@ def execute_installed_request(
                 stop_preparation.set()
                 raise
             try:
+                generation_check.result()
                 policies, network_filter, preview_guards = preparation.result()
                 if request is not original_request or preview_guards != mounted_guards:
                     for role, (prepared_profile, _) in policies.items():
