@@ -255,7 +255,7 @@ def _copy_entry(source: int, target: int, path: Path, device: int) -> None:
         directory = stat.S_ISDIR(before.st_mode)
         if not directory and (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1):
             raise ValueError(
-                f"Scratch recovery cannot copy a hard link or special file at {str(path)!r}."
+                f"Scratch recovery cannot copy a hard link or special file at {str(path)!r}.",
             )
         flags = _NOFOLLOW | os.O_RDONLY | (os.O_DIRECTORY if directory else os.O_NONBLOCK)
         with ExitStack() as opened:

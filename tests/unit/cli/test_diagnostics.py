@@ -219,7 +219,9 @@ def test_doctor_reports_policy_disclosure_safely(application_cli, policy, monkey
         path.write_text("invalid: [POLICY_PAYLOAD_MARKER")
     elif policy == "unreadable":
         monkeypatch.setattr(
-            diagnostics.PermissionManager, "verify_saved_policy", Mock(side_effect=OSError)
+            diagnostics.PermissionManager,
+            "verify_saved_policy",
+            Mock(side_effect=OSError),
         )
     monkeypatch.setattr(diagnostics, "ManagedPolicyStore", Mock(return_value=manager))
 

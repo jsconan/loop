@@ -1051,7 +1051,7 @@ class ConfigurationManager:
                 candidate
                 for candidate in path.parent.glob(".*.tmp")
                 if name_pattern.fullmatch(candidate.name)
-            )
+            ),
         )
 
     @staticmethod
@@ -1117,7 +1117,10 @@ class ConfigurationManager:
         raise ValueError(f"{dotted_path} requires true or false.")
 
     def _verify_trusted_execution_source(
-        self, raw: bytes, *, require_disjoint: bool = True
+        self,
+        raw: bytes,
+        *,
+        require_disjoint: bool = True,
     ) -> None:
         """Reject saved authority whose owner or inode cannot be verified."""
         path = self.path

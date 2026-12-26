@@ -157,7 +157,8 @@ class SQLiteTelemetryAdapter:
                 (workspace_id,),
             ).fetchall()
             connection.execute(
-                "DELETE FROM telemetry_records WHERE workspace_id = ?", (workspace_id,)
+                "DELETE FROM telemetry_records WHERE workspace_id = ?",
+                (workspace_id,),
             )
             connection.executemany(
                 "DELETE FROM telemetry_payloads WHERE payload_id = ? AND NOT EXISTS ("

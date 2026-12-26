@@ -181,7 +181,7 @@ class SQLiteSessionStore:
                 session_id = row[0]
                 if not isinstance(session_id, str):
                     raise sqlite3.DatabaseError(
-                        "Scratch storage has an invalid session identifier."
+                        "Scratch storage has an invalid session identifier.",
                     )
                 bindings.append((session_id, _working_directory_binding(row[1:])))
             return tuple(bindings)

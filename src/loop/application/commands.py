@@ -274,7 +274,7 @@ class ApplicationCommands:
         cli_action = "clean" if action == "cleanup" else action
         if not self._main_app or context.interaction.supports_fresh_host_approval is not True:
             context.interaction.warning(
-                f"Run loop {cli_action} from a host terminal after closing other Loop sessions."
+                f"Run loop {cli_action} from a host terminal after closing other Loop sessions.",
             )
             return
         if (

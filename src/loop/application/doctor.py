@@ -54,7 +54,7 @@ def permission_diagnostic(status: PermissionPolicyStatus) -> Diagnostic:
         scopes = " and ".join(status.temporary_default_scopes)
         details.append(
             f"Using temporary defaults for {scopes} permissions. "
-            "Repair the saved policy, then run /permissions reload."
+            "Repair the saved policy, then run /permissions reload.",
         )
     if status.sandbox_option_blocks:
         details.append("Some saved sandbox capabilities are blocked. Inspect /permissions show.")

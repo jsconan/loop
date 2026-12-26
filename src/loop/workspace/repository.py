@@ -443,7 +443,7 @@ class WorkspaceRepository:
                 location is not None and not isinstance(location, str)
             ):
                 raise sqlite3.DatabaseError(
-                    "Registry contains an invalid workspace identity or path."
+                    "Registry contains an invalid workspace identity or path.",
                 )
             if selected_root is not None and state == "inactive" and workspace_id in active:
                 continue

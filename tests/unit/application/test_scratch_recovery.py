@@ -74,7 +74,9 @@ def _discover(fixture, *, scope="workspace", session_id=None, root=None):
 
 
 def test_reviewed_copy_preserves_history_data_and_inert_links(
-    legacy_scratch, tmp_path, monkeypatch
+    legacy_scratch,
+    tmp_path,
+    monkeypatch,
 ):
     """A legacy schema is read-only until approval, then binds only the fresh copy."""
     fixture = legacy_scratch
@@ -113,7 +115,8 @@ def test_reviewed_copy_preserves_history_data_and_inert_links(
     with closing(sqlite3.connect(fixture.store.path)) as connection:
         assert connection.execute("SELECT session, revision FROM sessions").fetchall() == before
     audit.assert_called_once_with(
-        "session.working_directory.recovered", session_id=fixture.session.id
+        "session.working_directory.recovered",
+        session_id=fixture.session.id,
     )
 
 
@@ -131,7 +134,8 @@ def test_recovery_selection_requires_a_registered_workspace_database(legacy_scra
 
 
 def test_workspace_recovery_cannot_select_an_identity_reattached_elsewhere(
-    legacy_scratch, tmp_path
+    legacy_scratch,
+    tmp_path,
 ):
     """Only the current attachment can select the session's scratch by workspace path."""
     fixture = legacy_scratch

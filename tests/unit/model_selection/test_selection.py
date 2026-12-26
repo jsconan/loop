@@ -68,7 +68,8 @@ def test_deferred_startup_restores_provider_metadata_once(asynchronous, has_save
     remembered_model = "previous"
     preference = ModelPreference(model=remembered_model, reasoning_effort="high")
     saved = Session(
-        model=remembered_model, model_preference=preference if has_saved_preference else None
+        model=remembered_model,
+        model_preference=preference if has_saved_preference else None,
     )
     sessions = SessionManager(session=saved)
     info = ModelInfo(id=remembered_model, reasoning_efforts=())

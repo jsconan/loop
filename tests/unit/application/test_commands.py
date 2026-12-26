@@ -36,7 +36,12 @@ def application(tmp_path):
     doctor = Mock(spec=Doctor, show_async=AsyncMock())
     health = Mock(return_value=SandboxHealth("ready", "Built-in sandbox."))
     return ApplicationCommands(
-        paths, workspace_paths, workspace, doctor, health, main_app=True
+        paths,
+        workspace_paths,
+        workspace,
+        doctor,
+        health,
+        main_app=True,
     ), paths
 
 
@@ -45,7 +50,7 @@ def _call_app(commands, context, *tokens, **options):
     registration = commands.get_commands()[0]
     command = Command(registration.function).registered(name=registration.name)
     arguments = shlex.join(
-        [*map(str, tokens), *(f"{key}={value}" for key, value in options.items())]
+        [*map(str, tokens), *(f"{key}={value}" for key, value in options.items())],
     )
     asyncio.run(command.call_async(arguments, context))
 
@@ -151,7 +156,11 @@ def test_audit_export_drains_queued_usage_and_preserves_saved_records(
     set_telemetry(telemetry)
     try:
         _call_app(
-            commands, CommandContext("app", interaction), "audit", str(target), session_id="s"
+            commands,
+            CommandContext("app", interaction),
+            "audit",
+            str(target),
+            session_id="s",
         )
     finally:
         set_telemetry(previous)
@@ -169,7 +178,11 @@ def test_audit_export_cannot_replace_the_live_telemetry_database(application):
 
     with pytest.raises(CommandArgumentError, match="must not be the telemetry database"):
         _call_app(
-            commands, CommandContext("app", Mock()), "audit", str(paths.telemetry), force=True
+            commands,
+            CommandContext("app", Mock()),
+            "audit",
+            str(paths.telemetry),
+            force=True,
         )
 
     assert paths.telemetry.read_bytes() == b"telemetry"
@@ -300,7 +313,8 @@ def test_app_requests_maintenance_with_validated_options(application, action, op
     """Capture only the active profile and validated options after explicit consent to exit."""
     commands, paths = application
     interaction = Mock(
-        supports_fresh_host_approval=True, confirm_host_async=AsyncMock(return_value=True)
+        supports_fresh_host_approval=True,
+        confirm_host_async=AsyncMock(return_value=True),
     )
 
     with pytest.raises(ApplicationMaintenanceRequested) as result:
@@ -426,7 +440,11 @@ def test_log_export_filters_iso_timestamps_and_rejects_source_overwrite(applicat
     assert json.loads(target.read_text())["timestamp_ns"] == 1_000_000_000
     with pytest.raises(CommandArgumentError, match="must not be"):
         _call_app(
-            commands, CommandContext("app", Mock()), "logs", str(paths.operational_log), force=True
+            commands,
+            CommandContext("app", Mock()),
+            "logs",
+            str(paths.operational_log),
+            force=True,
         )
 
 
@@ -472,7 +490,11 @@ def test_audit_export_supports_all_filters_and_force(application, tmp_path):
     _call_app(commands, CommandContext("app", Mock()), "audit", str(target), force=True)
     with pytest.raises(CommandArgumentError, match="severity"):
         _call_app(
-            commands, CommandContext("app", Mock()), "audit", str(tmp_path / "bad"), severity="info"
+            commands,
+            CommandContext("app", Mock()),
+            "audit",
+            str(tmp_path / "bad"),
+            severity="info",
         )
     with pytest.raises(CommandArgumentError, match="does not accept arguments"):
         _call_app(commands, CommandContext("app", Mock()), "dirs", force=True)

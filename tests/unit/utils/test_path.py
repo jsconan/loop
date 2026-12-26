@@ -90,7 +90,9 @@ def test_posix_mount_inspection_checks_device_identity_of_files(tmp_path, monkey
     lstat = Path.lstat
     different_device = SimpleNamespace(st_dev=lstat(tmp_path).st_dev + 1)
     monkeypatch.setattr(
-        Path, "lstat", lambda path: different_device if path == file else lstat(path)
+        Path,
+        "lstat",
+        lambda path: different_device if path == file else lstat(path),
     )
 
     assert find_posix_mount_within(tmp_path) == file

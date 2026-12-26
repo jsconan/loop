@@ -90,7 +90,9 @@ def test_maintenance_requires_full_names_for_approval_and_purge(application_cli,
 
 @pytest.mark.parametrize(("extra", "returncode"), [(["--dry-run"], 0), ([], 2), (["--yes"], 0)])
 def test_workspace_cleanup_needs_review_and_never_opens_a_session(
-    application_cli, extra, returncode
+    application_cli,
+    extra,
+    returncode,
 ):
     """Only confirmed headless cleanup removes settings and reports progress to stderr."""
     _root, sandbox, _terminal, _interaction, output = application_cli
@@ -253,7 +255,10 @@ def test_scratch_recovery_needs_direct_review(application_cli, monkeypatch, mode
     interaction.confirm.return_value = mode != "declined"
     first = SimpleNamespace(session_id="first", workspace=root, source=root / "first", apply=Mock())
     second = SimpleNamespace(
-        session_id="second", workspace=root, source=root / "second", apply=Mock()
+        session_id="second",
+        workspace=root,
+        source=root / "second",
+        apply=Mock(),
     )
     if mode == "partial":
         first.apply.side_effect = OSError("copy interrupted")
@@ -314,7 +319,8 @@ def test_user_cleanup_checks_native_removal_before_state(
     interaction.confirm.return_value = confirmed
 
     result = run_maintenance(
-        ["clean", "--scope", "user", *([] if interactive else ["--yes"])], frozenset
+        ["clean", "--scope", "user", *([] if interactive else ["--yes"])],
+        frozenset,
     )
 
     assert result == expected

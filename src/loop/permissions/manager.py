@@ -7345,7 +7345,8 @@ class PermissionManager:
                         with open_selected_parent(path) as parent:
                             if path_entry_exists(Path(path.name), dir_fd=parent):
                                 raise PermissionNamespaceError(
-                                    path, "Policy appeared during reset."
+                                    path,
+                                    "Policy appeared during reset.",
                                 )
                     except FileNotFoundError:
                         continue
@@ -7401,7 +7402,8 @@ class PermissionManager:
         if row is None:
             if generation is not None:
                 raise PermissionNamespaceError(
-                    path, "Policy marker has no independent registry anchor."
+                    path,
+                    "Policy marker has no independent registry anchor.",
                 )
         elif row[1] not in {"initialized", "reserved_new", "reserved_legacy"}:
             raise PermissionNamespaceError(path, "Policy namespace reservation is invalid.")
@@ -7412,7 +7414,8 @@ class PermissionManager:
             generation is None and row[1] == "reserved_legacy" and sha256_digest(revision) == row[2]
         ):
             raise PermissionNamespaceError(
-                path, "Saved policy generation does not match the registry."
+                path,
+                "Saved policy generation does not match the registry.",
             )
         return configuration is not None
 

@@ -116,7 +116,9 @@ def test_doctor_reports_settings_saved_recovery_state_until_reload(doctor_fixtur
 
 @pytest.mark.parametrize(("offline", "invalid"), [(True, False), (False, True)])
 def test_doctor_skips_network_when_offline_or_settings_are_invalid(
-    doctor_fixture, offline, invalid
+    doctor_fixture,
+    offline,
+    invalid,
 ):
     """Local diagnostics remain available without a usable provider configuration."""
     config, sandbox, backend, permissions, _interaction = doctor_fixture
@@ -171,7 +173,10 @@ def test_doctor_reports_untrusted_routing_without_contacting_it(doctor_fixture, 
     ],
 )
 def test_doctor_reports_typed_backend_failures_without_raw_payload(
-    doctor_fixture, error, state, signal
+    doctor_fixture,
+    error,
+    state,
+    signal,
 ):
     """Backend failure guidance handles transport, authentication and route outcomes safely."""
     config, sandbox, backend, permissions, interaction = doctor_fixture

@@ -56,17 +56,23 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--scope", choices=("workspace", "user"), default="workspace")
     for command in (reset, uninstall):
         command.add_argument(
-            "--purge", action="store_true", help="Also delete saved application data."
+            "--purge",
+            action="store_true",
+            help="Also delete saved application data.",
         )
     for command in (clean, uninstall):
         command.add_argument(
-            "--keep-sandbox", action="store_true", help="Keep native setup installed."
+            "--keep-sandbox",
+            action="store_true",
+            help="Keep native setup installed.",
         )
     for command in (clean, reset, uninstall, recovery):
         command.add_argument("--dry-run", action="store_true", help="Preview the selected changes.")
     for command in (clean, reset, uninstall):
         command.add_argument(
-            "--yes", action="store_true", help="Confirm the selected local changes."
+            "--yes",
+            action="store_true",
+            help="Confirm the selected local changes.",
         )
     return parser
 
@@ -151,7 +157,9 @@ def run_maintenance(
         sqlite3.Error,
     ) as error:
         _report_failure(
-            command.action, error, "Review the storage and installation state, then retry."
+            command.action,
+            error,
+            "Review the storage and installation state, then retry.",
         )
     return 1
 
@@ -269,7 +277,8 @@ def _remove(
             or interaction.confirm("Apply these changes?", default=False) is not True
         ):
             print(
-                "Maintenance cancelled. Use --dry-run to preview or --yes to confirm local changes."
+                "Maintenance cancelled. "
+                "Use --dry-run to preview or --yes to confirm local changes.",
             )
             return 2
     if native is not None and native.removable:
@@ -288,7 +297,8 @@ def _remove(
             plan.remove(progress)
     if uninstall:
         print(
-            "Loop-managed uninstall steps completed. Remove the package with its original installer."
+            "Loop-managed uninstall steps completed. "
+            "Remove the package with its original installer.",
         )
     else:
         print("Loop maintenance completed.")
@@ -304,7 +314,7 @@ def _recover_scratch(command: argparse.Namespace, paths: ApplicationPaths, root:
         print("No eligible legacy macOS scratch bindings in this scope.")
         return 0
     print(
-        "The original volume was never recorded. Confirm these are the files you want to recover."
+        "The original volume was never recorded. Confirm these are the files you want to recover.",
     )
     for item in candidates:
         print(f"  Session {item.session_id!r} in {str(item.workspace)!r}")

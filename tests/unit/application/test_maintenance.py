@@ -182,7 +182,7 @@ def test_factory_reset_refuses_to_clear_registration_for_a_returning_policy(stor
             namespace_catalog_path=paths.workspace_catalog,
             user_namespace_identity=str(paths.data_root),
             bootstrap_pristine_policy=True,
-        )
+        ),
     ) as manager:
         manager.require_policy_ready()
     original = owned.permissions.read_bytes()
@@ -646,7 +646,9 @@ def test_maintenance_rejects_unverified_storage_aliases(storage, tmp_path, kind)
 
 
 def test_storage_report_does_not_enumerate_an_aliased_settings_directory(
-    storage, tmp_path, monkeypatch
+    storage,
+    tmp_path,
+    monkeypatch,
 ):
     """An unverified parent prevents enumeration of settings and their companion files."""
     root, paths, _repository = storage
@@ -942,7 +944,10 @@ def test_usage_bounds_inaccessible_and_multiply_linked_tree_entries(storage, mon
 
 @pytest.mark.parametrize(("budget", "expected"), [(3, False), (4, True)])
 def test_usage_budget_counts_hard_link_names_without_counting_their_bytes_twice(
-    storage, monkeypatch, budget, expected
+    storage,
+    monkeypatch,
+    budget,
+    expected,
 ):
     """Repeated inode identities count toward the amount of work performed."""
     root, paths, repository = storage

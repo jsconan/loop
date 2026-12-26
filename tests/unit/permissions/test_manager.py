@@ -13721,7 +13721,9 @@ def test_offline_permission_inspection_verifies_storage_without_reconciling(
         policy_path.chmod(mode)
     if document == "legacy-exposed":
         monkeypatch.setattr(
-            manager_module, "ensure_private_directory", Mock(side_effect=ValueError)
+            manager_module,
+            "ensure_private_directory",
+            Mock(side_effect=ValueError),
         )
     if document == "pending":
         policy_path.with_name("permissions.yaml.reset-pending").touch()

@@ -116,7 +116,9 @@ def test_app_handoff_releases_the_runtime_and_profile_lease_before_maintenance(
     monkeypatch.setattr(application, "ConsoleInteraction", Mock())
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
     monkeypatch.setattr(
-        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+        application,
+        "ApplicationRuntime",
+        runtime_factory(Mock(return_value=runtime)),
     )
     monkeypatch.setattr(application, "run_maintenance", maintain)
 
@@ -149,7 +151,9 @@ def test_dotenv_routes_are_identified_without_replacing_exported_values(monkeypa
     runtime = Mock(run_async=run, close_async=AsyncMock())
     monkeypatch.setattr(application, "ConsoleInteraction", Mock())
     monkeypatch.setattr(
-        application, "ApplicationRuntime", runtime_factory(Mock(return_value=runtime))
+        application,
+        "ApplicationRuntime",
+        runtime_factory(Mock(return_value=runtime)),
     )
     monkeypatch.setattr(application, "register_shutdown_signals", Mock())
 

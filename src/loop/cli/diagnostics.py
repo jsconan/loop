@@ -61,7 +61,7 @@ def diagnose(
         else:
             ready = doctor.repair(health, interaction)
     return int(
-        not ready or any(item.state == "error" for item in findings if item.check != "Sandbox")
+        not ready or any(item.state == "error" for item in findings if item.check != "Sandbox"),
     )
 
 
@@ -113,7 +113,9 @@ def _permission_storage(paths: ApplicationPaths, root: Path) -> Diagnostic:
                 )
     except ManagedPolicyError:
         return Diagnostic(
-            "Permissions", "error", "Administrator policy needs administrator review."
+            "Permissions",
+            "error",
+            "Administrator policy needs administrator review.",
         )
     except PermissionNamespaceError as error:
         return Diagnostic(

@@ -225,7 +225,9 @@ def _scratch(
                         directory.identity != (details.st_dev, details.st_ino)
                         or directory.parent_identity != generation.identity
                         or not binding.matches(
-                            details.st_dev, details.st_ino, filesystem_uuid(descriptor)
+                            details.st_dev,
+                            details.st_ino,
+                            filesystem_uuid(descriptor),
                         )
                     ):
                         raise ValueError(f"Session storage identity changed at {str(path)!r}.")
@@ -274,11 +276,12 @@ def _report_unregistered_scratch(
             qualifier = "at least " if limited else ""
             warnings.append(
                 f"Excluded {qualifier}{count:,} scratch generation(s) without a binding in the "
-                f"selected profile at {str(root)!r}."
+                f"selected profile at {str(root)!r}.",
             )
         if limited:
             warnings.append(
-                f"Scratch inventory stopped after {_MAX_STATUS_ENTRIES:,} entries at {str(root)!r}."
+                f"Scratch inventory stopped after {_MAX_STATUS_ENTRIES:,} "
+                f"entries at {str(root)!r}.",
             )
 
 
@@ -391,7 +394,7 @@ class StoragePlan:
             if warnings is None:
                 raise
             warnings.append(
-                f"Could not inspect workspace registrations in {str(paths.workspace_catalog)!r}."
+                f"Could not inspect workspace registrations in {str(paths.workspace_catalog)!r}.",
             )
             locations = ()
         protected = {root, *(location for _, location in locations if location is not None)}
@@ -420,13 +423,13 @@ class StoragePlan:
                         store = SQLiteSessionStore(sessions, workspace_id=identity)
                         try:
                             candidates.extend(
-                                _scratch(store, scratch_roots, warnings, known_scratch)
+                                _scratch(store, scratch_roots, warnings, known_scratch),
                             )
                         except sqlite3.Error:
                             if warnings is None:
                                 raise
                             warnings.append(
-                                f"Could not inspect session bindings in {str(sessions)!r}."
+                                f"Could not inspect session bindings in {str(sessions)!r}.",
                             )
                     candidates.append(target)
             else:
@@ -460,7 +463,7 @@ class StoragePlan:
                 for staging in sorted(
                     paths.state_root.glob(
                         constants.TEMPORARY_DIRECTORY_PREFIX + "artifacts-*",
-                    )
+                    ),
                 ):
                     candidates.append(capture(staging, directory=True))
                 if warnings is None:
@@ -591,7 +594,9 @@ def _protect_checkouts(
 
 
 def _legacy_data(
-    root: Path, paths: ApplicationPaths, capture: _Capture
+    root: Path,
+    paths: ApplicationPaths,
+    capture: _Capture,
 ) -> Generator[_Entry | None]:
     """Select legacy workspace files while leaving current profile data to its owners."""
     sessions = root / constants.SESSION_DATABASE_FILENAME
