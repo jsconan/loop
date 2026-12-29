@@ -1,0 +1,3 @@
+depot: north-quay
+legacy-transfer-key: QUAY-SNOW
+retirement-approved: yes

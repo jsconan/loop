@@ -1,0 +1,6 @@
+PASS stable item ordering
+PASS tombstone propagation
+PASS stale update ignored
+PASS backorder flag
+4 passed, 0 failed
+Coverage: 84%

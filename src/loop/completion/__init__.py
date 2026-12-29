@@ -14,7 +14,6 @@ __all__ = [
     "ProjectPathCompletionAdapter",
     "SchemaCompletionProvider",
     "SchemaCompletionProviderRegistration",
-    "SchemaCompletionState",
 ]
 
 from .adapters import (
@@ -33,5 +32,4 @@ from .models import (
     CompletionValue,
     SchemaCompletionProvider,
     SchemaCompletionProviderRegistration,
-    SchemaCompletionState,
 )

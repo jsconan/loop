@@ -1,0 +1,74 @@
+[
+  {
+    "role": "user",
+    "file": "history/catalog-checkpoint/01.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 1 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "text": "The catalog queue will resume on the granite-canary channel. Regional syndication is still paused until approval REL-553. Keep these decisions in the working context."
+  },
+  {
+    "role": "assistant",
+    "text": "Understood. I will preserve the current decision and leave the outstanding actions pending."
+  },
+  {
+    "role": "user",
+    "file": "history/catalog-checkpoint/02.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 2 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/catalog-checkpoint/03.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 3 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/catalog-checkpoint/04.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 4 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/catalog-checkpoint/05.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 5 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/catalog-checkpoint/06.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 6 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/catalog-checkpoint/07.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 7 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/catalog-checkpoint/08.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 8 as background progress. No new work was assigned."
+  }
+]

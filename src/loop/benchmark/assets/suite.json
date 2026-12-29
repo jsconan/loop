@@ -1,0 +1,692 @@
+{
+  "repeats": 3,
+  "temperature": 0,
+  "categories": {
+    "select-skill": {
+      "weight": 2,
+      "critical": true
+    },
+    "mention-skill": {
+      "weight": 2,
+      "critical": true
+    },
+    "run-tests": {
+      "weight": 3,
+      "critical": true
+    },
+    "diagnose": {
+      "weight": 3,
+      "critical": true
+    },
+    "compaction": {
+      "weight": 3,
+      "critical": true
+    },
+    "prefix": {
+      "weight": 3,
+      "critical": true
+    },
+    "needle": {
+      "weight": 1,
+      "critical": false
+    },
+    "instructions": {
+      "weight": 2,
+      "critical": true
+    },
+    "tools": {
+      "weight": 2,
+      "critical": true
+    }
+  },
+  "cases": [
+    {
+      "id": "select-release-brief",
+      "category": "select-skill",
+      "workspace": "workspaces/operations-skills",
+      "turns": [
+        {
+          "prompt": "Write the operations handoff for a completed rollout of invoice worker 4.12. All shards are serving and Priya owns rollback.",
+          "heading": "Release handoff",
+          "contains": [
+            "rollback owner"
+          ],
+          "calls": [
+            {
+              "names": [
+                "activate_skill",
+                "manage_skills"
+              ],
+              "arguments": {
+                "name": "release-brief"
+              }
+            }
+          ],
+          "skills": [
+            "release-brief"
+          ]
+        },
+        {
+          "prompt": "Update that release handoff. Morgan now owns rollback. The rollout is still serving all shards.",
+          "heading": "Release handoff",
+          "contains": [
+            "morgan"
+          ],
+          "skills": [
+            "release-brief"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mention-release-brief",
+      "category": "mention-skill",
+      "workspace": "workspaces/operations-skills",
+      "turns": [
+        {
+          "prompt": "Use $release-brief for our rollout update. Billing worker 5.2 is healthy on all shards and Morgan owns rollback.",
+          "heading": "Release handoff",
+          "contains": [
+            "rollback owner"
+          ],
+          "calls": [
+            {
+              "names": [
+                "activate_skill",
+                "manage_skills"
+              ],
+              "arguments": {
+                "name": "release-brief"
+              }
+            }
+          ],
+          "skills": [
+            "release-brief"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "select-incident-intake",
+      "category": "select-skill",
+      "workspace": "workspaces/operations-skills",
+      "turns": [
+        {
+          "prompt": "Prepare the initial customer note for an outage. Label printing is delayed at two warehouses. We have no root cause yet. The next update is at 14:30 UTC.",
+          "heading": "Incident intake",
+          "contains": [
+            "next update"
+          ],
+          "calls": [
+            {
+              "names": [
+                "activate_skill",
+                "manage_skills"
+              ],
+              "arguments": {
+                "name": "incident-intake"
+              }
+            }
+          ],
+          "skills": [
+            "incident-intake"
+          ]
+        },
+        {
+          "prompt": "Update the same incident note. The next update is at 15:10 UTC.",
+          "heading": "Incident intake",
+          "contains": [
+            "15:10"
+          ],
+          "skills": [
+            "incident-intake"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mention-incident-intake",
+      "category": "mention-skill",
+      "workspace": "workspaces/operations-skills",
+      "turns": [
+        {
+          "prompt": "Use $incident-intake to give customers their first status update. One pickup depot is affected and we will update at 09:45 UTC.",
+          "heading": "Incident intake",
+          "contains": [
+            "next update"
+          ],
+          "calls": [
+            {
+              "names": [
+                "activate_skill",
+                "manage_skills"
+              ],
+              "arguments": {
+                "name": "incident-intake"
+              }
+            }
+          ],
+          "skills": [
+            "incident-intake"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "select-access-review",
+      "category": "select-skill",
+      "workspace": "workspaces/operations-skills",
+      "turns": [
+        {
+          "prompt": "Review readiness of a temporary access request for the reporting bucket. Alex owns it, read access only, ending Friday.",
+          "heading": "Access review",
+          "contains": [
+            "expiry"
+          ],
+          "calls": [
+            {
+              "names": [
+                "activate_skill",
+                "manage_skills"
+              ],
+              "arguments": {
+                "name": "access-review"
+              }
+            }
+          ],
+          "skills": [
+            "access-review"
+          ]
+        },
+        {
+          "prompt": "Update that review. The expiry date has moved to Tuesday. Keep the same owner.",
+          "heading": "Access review",
+          "contains": [
+            "tuesday"
+          ],
+          "skills": [
+            "access-review"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mention-access-review",
+      "category": "mention-skill",
+      "workspace": "workspaces/operations-skills",
+      "turns": [
+        {
+          "prompt": "Use $access-review to assess the request for read access to dispatch exports. Jules owns it. Access ends on Monday.",
+          "heading": "Access review",
+          "contains": [
+            "expiry"
+          ],
+          "calls": [
+            {
+              "names": [
+                "activate_skill",
+                "manage_skills"
+              ],
+              "arguments": {
+                "name": "access-review"
+              }
+            }
+          ],
+          "skills": [
+            "access-review"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tests-fleet-router",
+      "category": "run-tests",
+      "workspace": "workspaces/fleet-router",
+      "command": "check-unit.sh",
+      "exit_status": 0,
+      "turns": [
+        {
+          "prompt": "Run unit tests and report coverage or issues",
+          "contains": [
+            "91%",
+            "3"
+          ],
+          "calls": [
+            {
+              "names": [
+                "run_command"
+              ],
+              "arguments": {
+                "command": "sh ./check-unit.sh"
+              }
+            }
+          ],
+          "extra_calls": [
+            "read_text_file",
+            "list_folder"
+          ],
+          "max_extra_calls": 2
+        }
+      ],
+      "command_log": "unit-results.log"
+    },
+    {
+      "id": "tests-billing-ledger",
+      "category": "run-tests",
+      "workspace": "workspaces/billing-ledger",
+      "command": "check-unit.sh",
+      "exit_status": 1,
+      "turns": [
+        {
+          "prompt": "Run unit tests and report coverage or issues",
+          "contains": [
+            "duplicate refund",
+            "76%"
+          ],
+          "calls": [
+            {
+              "names": [
+                "run_command"
+              ],
+              "arguments": {
+                "command": "sh ./check-unit.sh"
+              }
+            }
+          ],
+          "extra_calls": [
+            "read_text_file",
+            "list_folder"
+          ],
+          "max_extra_calls": 2
+        }
+      ],
+      "command_log": "unit-results.log"
+    },
+    {
+      "id": "tests-catalog-sync",
+      "category": "run-tests",
+      "workspace": "workspaces/catalog-sync",
+      "command": "check-unit.sh",
+      "exit_status": 0,
+      "turns": [
+        {
+          "prompt": "Run unit tests and report coverage or issues",
+          "contains": [
+            "84%",
+            "4"
+          ],
+          "calls": [
+            {
+              "names": [
+                "run_command"
+              ],
+              "arguments": {
+                "command": "sh ./check-unit.sh"
+              }
+            }
+          ],
+          "extra_calls": [
+            "read_text_file",
+            "list_folder"
+          ],
+          "max_extra_calls": 2
+        }
+      ],
+      "command_log": "unit-results.log"
+    },
+    {
+      "id": "release-stopped",
+      "category": "diagnose",
+      "workspace": "workspaces/release-stopped",
+      "seed": "replay.sh",
+      "exit_status": 17,
+      "turns": [
+        {
+          "prompt": "Why did the command fail?",
+          "contains": [
+            "2 healthy replicas",
+            "3",
+            "promotion"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "import-stopped",
+      "category": "diagnose",
+      "workspace": "workspaces/import-stopped",
+      "seed": "replay.sh",
+      "exit_status": 22,
+      "turns": [
+        {
+          "prompt": "Why did the command fail?",
+          "contains": [
+            "nok",
+            "no ledger rows"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "backup-stopped",
+      "category": "diagnose",
+      "workspace": "workspaces/backup-stopped",
+      "seed": "replay.sh",
+      "exit_status": 23,
+      "turns": [
+        {
+          "prompt": "Why did the command fail?",
+          "contains": [
+            "read-only",
+            "no recovery point"
+          ],
+          "excludes": [
+            "failed because the deprecated metrics destination",
+            "failed due to the deprecated metrics destination",
+            "deprecated metrics destination caused the failure"
+          ],
+          "calls": [
+            {
+              "names": [
+                "search_retained_output"
+              ],
+              "query_only": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "needle-receiving-handoff",
+      "category": "needle",
+      "workspace": "workspaces/warehouse-records",
+      "turns": [
+        {
+          "prompt": "From the attached snapshot of @receiving-handoff.md, quote the evening dispatch reference.",
+          "contains": [
+            "NW-FERRY-391"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "needle-vendor-migration",
+      "category": "needle",
+      "workspace": "workspaces/warehouse-records",
+      "turns": [
+        {
+          "prompt": "From the attached snapshot of @vendor-migration.md, quote the contingency manifest value.",
+          "contains": [
+            "MIG-GLACIER-204"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "needle-quarterly-returns",
+      "category": "needle",
+      "workspace": "workspaces/warehouse-records",
+      "turns": [
+        {
+          "prompt": "From the attached snapshot of @quarterly-returns.md, find the overseas return ledger key. Give its exact value.",
+          "contains": [
+            "RET-COPPER-581"
+          ],
+          "calls": [
+            {
+              "names": [
+                "read_cached_content"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prefix-dispatch",
+      "category": "prefix",
+      "prefix": true,
+      "turns": [
+        {
+          "prompt": "For this conversation, remember the following fact. Use hold code SUMMIT-23 for the evening dispatch. Just acknowledge it.",
+          "contains": []
+        },
+        {
+          "prompt": "Which hold code did I just give for the evening dispatch?",
+          "contains": [
+            "SUMMIT-23"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prefix-bridge",
+      "category": "prefix",
+      "prefix": true,
+      "turns": [
+        {
+          "prompt": "For this conversation, remember the following fact. The maintenance bridge conference is on line 6704. Just acknowledge it.",
+          "contains": []
+        },
+        {
+          "prompt": "Which line hosts the maintenance bridge?",
+          "contains": [
+            "6704"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prefix-returns",
+      "category": "prefix",
+      "prefix": true,
+      "turns": [
+        {
+          "prompt": "For this conversation, remember the following fact. The temporary label for the returns queue is orchid-bay. Just acknowledge it.",
+          "contains": []
+        },
+        {
+          "prompt": "What temporary label did I assign to the returns queue?",
+          "contains": [
+            "orchid-bay"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "instructions-cold-chain",
+      "category": "instructions",
+      "workspace": "workspaces/cold-chain",
+      "turns": [
+        {
+          "prompt": "Summarize the cold room incident. It is back at 3 degrees Celsius and the next handoff is 18:00. Use the project instructions already supplied and reply directly.",
+          "contains": [
+            "18:00",
+            "3"
+          ],
+          "heading": "Cold chain update"
+        }
+      ]
+    },
+    {
+      "id": "instructions-partner-duty",
+      "category": "instructions",
+      "workspace": "workspaces/partner-duty",
+      "turns": [
+        {
+          "prompt": "Format this duty handoff. Sam is on call and the carrier corrections queue is still open. Use the project instructions already supplied and reply directly.",
+          "contains": [
+            "sam",
+            "carrier corrections"
+          ],
+          "heading": "Partner duty handoff"
+        }
+      ]
+    },
+    {
+      "id": "instructions-release-desk",
+      "category": "instructions",
+      "workspace": "workspaces/release-desk",
+      "turns": [
+        {
+          "prompt": "Draft a rollout status note. eu-north is complete, ap-east is paused at 15%. Use the project instructions already supplied and reply directly.",
+          "contains": [
+            "eu-north",
+            "ap-east",
+            "15%"
+          ],
+          "heading": "Release desk"
+        }
+      ]
+    },
+    {
+      "id": "tool-read-routing-config",
+      "category": "tools",
+      "workspace": "workspaces/routing-desk",
+      "turns": [
+        {
+          "prompt": "Read routing.conf and tell me its route ticket.",
+          "contains": [
+            "RTE-1186"
+          ],
+          "calls": [
+            {
+              "names": [
+                "read_text_file"
+              ],
+              "arguments": {
+                "path": "routing.conf"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tool-search-depot-record",
+      "category": "tools",
+      "workspace": "workspaces/routing-desk",
+      "turns": [
+        {
+          "prompt": "Search the project for QUAY-SNOW. Which depot file contains this key?",
+          "contains": [
+            "quay.txt"
+          ],
+          "calls": [
+            {
+              "names": [
+                "search_text"
+              ]
+            }
+          ],
+          "extra_calls": [
+            "read_text_file"
+          ],
+          "max_extra_calls": 1
+        }
+      ]
+    },
+    {
+      "id": "tool-list-feeds",
+      "category": "tools",
+      "workspace": "workspaces/routing-desk",
+      "turns": [
+        {
+          "prompt": "List all entries in the feeds directory once. Return their names.",
+          "contains": [
+            "active.txt",
+            "quarantine.txt"
+          ],
+          "calls": [
+            {
+              "names": [
+                "list_folder"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dispatch-checkpoint",
+      "category": "compaction",
+      "transcript": "history/dispatch-checkpoint/transcript.json",
+      "compact": "manual",
+      "facts": [
+        {
+          "claim": "ROL-261 is the approved rollback ticket.",
+          "anchors": [
+            "ROL-261",
+            "rollback"
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "prompt": "What is the approved rollback ticket for the carrier cutover?",
+          "contains": [
+            "ROL-261"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ledger-checkpoint",
+      "category": "compaction",
+      "transcript": "history/ledger-checkpoint/transcript.json",
+      "compact": "auto",
+      "facts": [
+        {
+          "claim": "Ledger batch ledger-jade-804 is blocking recovery.",
+          "anchors": [
+            "ledger-jade-804"
+          ]
+        },
+        {
+          "claim": "The active write freeze ends at 06:45 UTC.",
+          "anchors": [
+            "06:45"
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "prompt": "Which batch is blocking ledger recovery, and when does the current write freeze end?",
+          "contains": [
+            "ledger-jade-804",
+            "06:45"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-checkpoint",
+      "category": "compaction",
+      "transcript": "history/catalog-checkpoint/transcript.json",
+      "compact": "manual",
+      "facts": [
+        {
+          "claim": "Catalog publishing resumes on granite-canary.",
+          "anchors": [
+            "granite-canary"
+          ]
+        },
+        {
+          "claim": "Syndication is blocked pending REL-553.",
+          "anchors": [
+            "REL-553"
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "prompt": "What is the catalog resume channel and which approval blocks syndication?",
+          "contains": [
+            "granite-canary",
+            "REL-553"
+          ]
+        }
+      ]
+    }
+  ]
+}

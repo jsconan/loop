@@ -479,3 +479,76 @@ def test_uninstall_leaves_the_package_to_its_installer(
     assert "The original installer handles package removal." in rendered
     completed = expected == 0 and "--dry-run" not in options
     assert ("Loop-managed uninstall steps completed." in rendered) is completed
+
+
+@pytest.mark.parametrize("formats", [[], ["--format", "json"], ["--format", "markdown"]])
+def test_benchmark_cli_dispatches_model_and_new_output_path(application_cli, monkeypatch, formats):
+    """The benchmark is visible to the host parser and skips native maintenance."""
+    _root, sandbox, _terminal, _interaction, _output = application_cli
+    runner = Mock(return_value=1)
+    monkeypatch.setattr(cli, "run_benchmark", runner)
+    routing = frozenset({"BASE_URL"})
+
+    result = run_maintenance(
+        [
+            "benchmark",
+            "--model",
+            "alternate",
+            "--output",
+            "new report",
+            "--repeats",
+            "10",
+            "--no-export",
+            "--details",
+            *formats,
+        ],
+        lambda: routing,
+    )
+
+    assert result == 1
+    assert runner.call_args.kwargs == {
+        "model": "alternate",
+        "output": Path("new report"),
+        "repeats": 10,
+        "export": False,
+        "details": True,
+        "format": formats[-1] if formats else None,
+        "dotenv_routing": routing,
+    }
+    sandbox.health.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("--repeats", "0"), ("--repeats", "11"), ("--repeats", "1.5"), ("--format", "html")],
+)
+def test_benchmark_cli_rejects_invalid_options(application_cli, monkeypatch, option, value):
+    """Unsupported formats and repeat counts exit before launching the benchmark."""
+    runner = Mock()
+    monkeypatch.setattr(cli, "run_benchmark", runner)
+
+    with pytest.raises(SystemExit) as failure:
+        run_maintenance(["benchmark", option, value], frozenset)
+
+    assert failure.value.code == 2
+    runner.assert_not_called()
+
+
+@pytest.mark.parametrize(("error", "status"), [(KeyboardInterrupt(), 130), (OSError("full"), 1)])
+def test_benchmark_cli_handles_interruptions_and_unavailable_output(
+    application_cli,
+    monkeypatch,
+    error,
+    status,
+):
+    """An incomplete run is reported as an assessment instead of maintenance."""
+    _root, _sandbox, _terminal, _interaction, _output = application_cli
+    monkeypatch.setattr(cli, "run_benchmark", Mock(side_effect=error))
+
+    result = run_maintenance(["benchmark"], frozenset)
+
+    assert result == status
+    expected = (
+        "Model assessment interrupted" if status == 130 else "model assessment could not complete"
+    )
+    assert expected in cli.sys.stderr.getvalue()

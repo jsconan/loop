@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, Self
 
+from prompt_toolkit.completion import PathCompleter
+
 from ..models import CommandCapability
 
 if TYPE_CHECKING:
@@ -34,7 +36,7 @@ class CompletionValue:
     required_capabilities: frozenset[CommandCapability] = frozenset()
 
 
-type CompletionProvider = Callable[[], Iterable[CompletionValue]]
+type CompletionProvider = Callable[[], Iterable[CompletionValue]] | PathCompleter
 type SchemaCompletionProvider = Callable[[tuple[str, ...]], type[BaseModel] | None]
 
 
@@ -44,7 +46,7 @@ class CompletionProviderRegistration:
 
     Args:
         name (str): Name referenced by command completion grammars.
-        provider (CompletionProvider): Lazy source of completion candidates.
+        provider (CompletionProvider): Lazy source of values or a fragment-aware path completer.
     """
 
     name: str
@@ -142,16 +144,3 @@ class CommandCompletion:
             CommandCompletion | None: Completion grammar attached to the target, or None if not set.
         """
         return getattr(target, _COMPLETION_ATTRIBUTE, None)
-
-
-@dataclass(frozen=True)
-class SchemaCompletionState:
-    """Describe schema-derived completion state for one command field.
-
-    Args:
-        grammar (CommandCompletion): Completion grammar for the active field.
-        prefix (str): Named-argument prefix prepended to completed values.
-    """
-
-    grammar: CommandCompletion
-    prefix: str = ""

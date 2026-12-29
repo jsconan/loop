@@ -9,7 +9,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import TracebackType
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from ..backend import OpenAIBackend
 from ..configuration import ApplicationSettings, ConfigurationCommands, ConfigurationManager
@@ -42,10 +42,14 @@ from ..tooling import ToolRuntimeSettings
 from ..tools import create_default_tool_registry
 from ..utils import run_in_worker_async
 from ..workspace import Workspace, WorkspaceCommands, WorkspaceRepository
+from .benchmark import BenchmarkCommands
 from .commands import ApplicationCommands
 from .doctor import Doctor, permission_diagnostic
 from .paths import ApplicationPaths, WorkspacePaths
 from .verification import VerificationCommands
+
+if TYPE_CHECKING:
+    import httpx
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -181,6 +185,8 @@ class ApplicationRuntime:
         main_app: bool = False,
         accepted_preset_failures: tuple[PermissionLoadFailure, ...] = (),
         recovery_defaults: dict[Path, str] | None = None,
+        instructions: InstructionsManager | None = None,
+        async_client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> ApplicationRuntime:
         """Build a runtime from initialized workspace and application-owned references.
 
@@ -197,6 +203,10 @@ class ApplicationRuntime:
             recovery_defaults (dict[Path, str] | None): Explicit startup recovery choices.
             accepted_preset_failures (tuple[PermissionLoadFailure, ...]): Preset failures
                 explicitly acknowledged for this startup attempt.
+            instructions (InstructionsManager | None): A caller-owned instruction scope. Defaults
+                to normal project and user discovery.
+            async_client_factory (Callable[[], httpx.AsyncClient] | None): Optional backend HTTP
+                client factory for callers that observe or replay the wire exchange.
 
         Returns:
             ApplicationRuntime: Fully composed active runtime.
@@ -236,7 +246,7 @@ class ApplicationRuntime:
                         installed_level=installed_logging_level,
                     ),
                 )
-            backend = cls._create_backend(settings)
+            backend = cls._create_backend(settings, async_client_factory=async_client_factory)
             cls._track_close(backend, cleanup_callbacks)
             audit = SQLitePermissionAudit(paths.permissions_audit)
 
@@ -394,7 +404,8 @@ class ApplicationRuntime:
                 interaction=active_interaction,
                 tool_registry=tool_registry,
                 working_directory=workspace.working_directory,
-                instructions_manager=InstructionsManager.discover(
+                instructions_manager=instructions
+                or InstructionsManager.discover(
                     workspace.working_directory.resolve(),
                     workspace_id=workspace.id,
                     workspace_root=workspace.root,
@@ -445,6 +456,13 @@ class ApplicationRuntime:
                 model_selection=loop.model_selection,
             )
             loop.register_command_provider(configuration_commands)
+            loop.register_command_provider(
+                BenchmarkCommands(
+                    configuration,
+                    loop.model_selection.active_preference,
+                    lambda: loop.working_directory,
+                ),
+            )
             sandbox = SandboxCommands(main_app=main_app, refresh_backend=refresh_native)
             doctor = Doctor(
                 configuration,
@@ -487,6 +505,15 @@ class ApplicationRuntime:
 
     def __enter__(self) -> Self:
         return self
+
+    @property
+    def loop(self) -> Loop:
+        """Return the owned conversation for programmatic session setup.
+
+        Returns:
+            Loop: The composed conversation and its application services.
+        """
+        return self._loop
 
     def __exit__(
         self,
@@ -654,7 +681,11 @@ class ApplicationRuntime:
         self._loop.configure_context(settings)
 
     @staticmethod
-    def _create_backend(settings: ApplicationSettings) -> OpenAIBackend:
+    def _create_backend(
+        settings: ApplicationSettings,
+        *,
+        async_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+    ) -> OpenAIBackend:
         """Construct the backend described by one effective settings snapshot."""
         return OpenAIBackend(
             base_url=settings.backend.base_url,
@@ -676,6 +707,7 @@ class ApplicationRuntime:
             repetition_min_count=settings.backend.repetition_min_count,
             hyperparameter_policy=settings.backend.hyperparameter_policy,
             retention_policy=settings.backend.retention_policy,
+            async_client_factory=async_client_factory,
         )
 
     def stop(self) -> None:

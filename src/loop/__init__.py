@@ -167,7 +167,6 @@ __all__ = [
     "RuntimeEnvironment",
     "SQLiteSessionStore",
     "SchemaCompletionProviderRegistration",
-    "SchemaCompletionState",
     "SerializedMessage",
     "SerializedSession",
     "Session",
@@ -314,7 +313,6 @@ from .completion import (
     MarkerCompletionAdapter,
     ProjectPathCompletionAdapter,
     SchemaCompletionProviderRegistration,
-    SchemaCompletionState,
 )
 from .configuration import ConfigurationManager
 from .constants import OMIT, Omit

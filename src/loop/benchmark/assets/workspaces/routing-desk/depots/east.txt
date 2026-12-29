@@ -1,0 +1,2 @@
+depot: cedar-east
+delivery cutoff: 18:40 UTC

@@ -8,6 +8,7 @@ from enum import Enum
 from types import NoneType, UnionType
 from typing import TYPE_CHECKING, Literal, Union, get_args, get_origin
 
+from prompt_toolkit.completion import CompleteEvent, PathCompleter
 from prompt_toolkit.document import Document
 
 from ...constants import DEFAULT_COMMAND_MARKER
@@ -20,7 +21,6 @@ from ..models import (
     CompletionValue,
     SchemaCompletionProvider,
     SchemaCompletionProviderRegistration,
-    SchemaCompletionState,
 )
 from .adapter import CompletionAdapter
 
@@ -155,7 +155,7 @@ class CommandCompletionAdapter(CompletionAdapter):
             return None
         arguments = parts[1] if len(parts) == 2 else ""
         if command.completion is None:
-            return self._match_model_arguments(command.arguments_model, arguments, before)
+            return self._match_model_arguments(command.arguments_model, arguments)
         grammar = command.completion
         try:
             tokens = shlex.split(arguments)
@@ -178,7 +178,7 @@ class CommandCompletionAdapter(CompletionAdapter):
                     return None
                 parts = arguments.split(maxsplit=len(consumed))
                 remaining = parts[len(consumed)] if len(parts) > len(consumed) else ""
-                return self._match_model_arguments(model, remaining, before)
+                return self._match_model_arguments(model, remaining)
         return CompletionMatch(fragment, fragment, state=node, limit_results=node.limit_results)
 
     def complete(self, match: CompletionMatch) -> Iterable[CompletionValue]:
@@ -195,35 +195,42 @@ class CommandCompletionAdapter(CompletionAdapter):
         """
         if isinstance(match.state, tuple):
             return match.state
-        if isinstance(match.state, SchemaCompletionState):
-            return tuple(
-                CompletionValue(f"{match.state.prefix}{value.value}", value.description)
-                for value in self._grammar_values(match.state.grammar)
-            )
         if not isinstance(match.state, CommandCompletion):
             return ()
-        return self._grammar_values(match.state)
+        return self._grammar_values(match.state, match.fragment)
 
-    def _grammar_values(self, grammar: CommandCompletion) -> tuple[CompletionValue, ...]:
+    def _grammar_values(
+        self,
+        grammar: CommandCompletion,
+        fragment: str,
+    ) -> tuple[CompletionValue, ...]:
         """Resolve static and dynamic values for one grammar node."""
         values = [*grammar.values]
         provider = grammar.provider
         if isinstance(provider, str):
             provider = self._providers[provider]
-        if provider is not None:
+        if isinstance(provider, PathCompleter):
+            for candidate in provider.get_completions(Document(fragment), CompleteEvent()):
+                path = fragment + candidate.text
+                if candidate.display_text.endswith("/"):
+                    path += "/"
+                name, separator, _ = path.partition("=")
+                # Preserve a positional path that would otherwise bind as a named argument.
+                literal = f"./{path}" if separator and name.isidentifier() else path
+                values.append(CompletionValue(shlex.quote(literal), "path", display=path))
+        elif provider is not None:
             values.extend(provider())
         capabilities = self._capabilities() if self._capabilities is not None else None
         if capabilities is None:
             return tuple(values)
         return tuple(value for value in values if value.required_capabilities <= capabilities)
 
-    def _match_model_arguments(self, model, arguments: str, before: str) -> CompletionMatch | None:
+    def _match_model_arguments(self, model, arguments: str) -> CompletionMatch | None:
         """Match positional or named input against a Pydantic model schema."""
-        try:
-            tokens = shlex.split(arguments)
-        except ValueError:
+        parsed = _schema_cursor(arguments)
+        if parsed is None:
             return None
-        fragment = "" if before[-1].isspace() else (tokens.pop() if tokens else "")
+        tokens, fragment, replaced = parsed
         fields = model.model_fields
         assigned = set()
         for token in tokens:
@@ -246,8 +253,9 @@ class CommandCompletionAdapter(CompletionAdapter):
                 return None
             return CompletionMatch(
                 value_fragment,
-                fragment,
-                state=SchemaCompletionState(grammar, f"{name}="),
+                replaced,
+                prefix=f"{name}=",
+                state=grammar,
                 limit_results=grammar.limit_results,
             )
 
@@ -255,16 +263,18 @@ class CommandCompletionAdapter(CompletionAdapter):
         if not remaining:
             return None
         grammar = self._field_completion(fields[remaining[0]])
-        positional_values = self._grammar_values(grammar) if grammar is not None else ()
+        positional_values = self._grammar_values(grammar, fragment) if grammar is not None else ()
         values = [
             CompletionValue(f"{field_name}=", fields[field_name].description or "parameter")
             for index, field_name in enumerate(remaining)
-            if index != 0 or not positional_values
+            if index != 0
+            or not positional_values
+            or (fragment and field_name.startswith(fragment.casefold()))
         ]
         values.extend(positional_values)
         return CompletionMatch(
             fragment,
-            fragment,
+            replaced,
             state=tuple(values),
             limit_results=grammar is None or grammar.limit_results,
         )
@@ -299,3 +309,26 @@ class CommandCompletionAdapter(CompletionAdapter):
         if annotation is bool:
             return (CompletionValue("true"), CompletionValue("false"))
         return ()
+
+
+def _schema_cursor(arguments: str) -> tuple[list[str], str, str] | None:
+    """Keep the original span of the active shell word, including its quoting."""
+    lexer = shlex.shlex(arguments, posix=True)
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    tokens = []
+    while True:
+        start = lexer.instream.tell()
+        try:
+            token = lexer.get_token()
+        except ValueError:
+            if lexer.state not in lexer.quotes or not lexer.token:
+                return None
+            token = lexer.token
+        else:
+            if token is None:
+                return tokens, "", ""
+            if lexer.state is not None:
+                tokens.append(token)
+                continue
+        return tokens, token, arguments[start:].lstrip(lexer.whitespace)

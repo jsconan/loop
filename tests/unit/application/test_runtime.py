@@ -16,6 +16,7 @@ import pytest
 import loop.application.runtime as runtime_module
 from loop import ConsoleInteraction
 from loop.application import ApplicationPaths
+from loop.application.benchmark import BenchmarkCommands
 from loop.application.commands import ApplicationCommands
 from loop.application.runtime import ApplicationRuntime
 from loop.application.verification import VerificationCommands
@@ -105,6 +106,7 @@ def test_create_composes_runtime_from_bound_references(dependencies, assembled):
         type(item.args[0]) for item in active_loop.register_command_provider.call_args_list
     ] == [
         ConfigurationCommands,
+        BenchmarkCommands,
         ApplicationCommands,
         WorkspaceCommands,
         VerificationCommands,
@@ -879,7 +881,7 @@ def test_publication_follows_complete_command_registration(dependencies, assembl
         Mock(),
     )
 
-    assert [name for name, _value in events] == ["register"] * 4 + ["publish"]
+    assert [name for name, _value in events] == ["register"] * 5 + ["publish"]
     runtime.close()
 
 
@@ -1496,3 +1498,29 @@ def test_mixed_reload_refreshes_the_client_and_defers_the_file_projection(depend
     active_loop.replace_backend.reset_mock()
     assert runtime.apply_configuration("backend.file_input_mode", saved).startswith("pending")
     active_loop.replace_backend.assert_not_called()
+
+
+def test_create_accepts_a_bound_instruction_scope_and_observed_backend(dependencies, assembled):
+    """A disposable caller can bind its own instruction manager and SDK boundary."""
+    workspace, paths, workspace_paths, settings = assembled
+    instructions = Mock()
+    factory = Mock()
+
+    runtime = ApplicationRuntime.create(
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
+        instructions=instructions,
+        async_client_factory=factory,
+    )
+
+    assert runtime.loop is dependencies["Loop"].create_default.return_value
+    assert (
+        dependencies["Loop"].create_default.call_args.kwargs["instructions_manager"] is instructions
+    )
+    assert dependencies["OpenAIBackend"].call_args.kwargs["async_client_factory"] is factory
+    runtime.close()

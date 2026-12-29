@@ -1,0 +1,74 @@
+[
+  {
+    "role": "user",
+    "file": "history/ledger-checkpoint/01.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 1 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "text": "The ledger recovery is paused until batch ledger-jade-804 is reconciled. The current write freeze ends at 06:45 UTC. Keep both active values in the working context."
+  },
+  {
+    "role": "assistant",
+    "text": "Understood. I will preserve the current decision and leave the outstanding actions pending."
+  },
+  {
+    "role": "user",
+    "file": "history/ledger-checkpoint/02.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 2 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/ledger-checkpoint/03.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 3 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/ledger-checkpoint/04.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 4 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/ledger-checkpoint/05.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 5 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/ledger-checkpoint/06.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 6 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/ledger-checkpoint/07.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 7 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/ledger-checkpoint/08.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 8 as background progress. No new work was assigned."
+  }
+]

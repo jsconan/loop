@@ -141,6 +141,7 @@ def test_schema_completion_omits_current_field_name_when_values_exist():
 
     assert [item.text for item in complete(completer, "/text ")] == ["value="]
     assert [item.text for item in complete(completer, "/pair ")] == ["a", "second="]
+    assert [item.text for item in complete(completer, "/pair fir")] == ["first="]
     assert [item.text for item in complete(completer, "/pair a ")] == ["b"]
     assert [item.text for item in complete(completer, "/pair second=b ")] == ["a"]
     assert [item.text for item in complete(completer, "/pair second=")] == ["second=b"]
@@ -148,6 +149,7 @@ def test_schema_completion_omits_current_field_name_when_values_exist():
     assert complete(completer, "/pair first=a first=") == []
     assert complete(completer, "/pair a b ") == []
     assert complete(completer, '/pair "') == []
+    assert complete(completer, "/pair first=\\") == []
     assert complete(completer, "/pair a b extra ") == []
     assert complete(completer, "/text value=") == []
 

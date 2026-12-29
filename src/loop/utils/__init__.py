@@ -25,6 +25,7 @@ __all__ = [
     "ShutdownRequested",
     "StrValueHolder",
     "StreamSearchBudget",
+    "TerminalInterrupted",
     "TextSearchCase",
     "TextSearchContext",
     "TextSearchExcerpt",
@@ -80,6 +81,7 @@ __all__ = [
     "has_running_event_loop",
     "interaction_operation",
     "interaction_run",
+    "interrupt_task_on_sigint",
     "is_async_callable",
     "is_binary_file",
     "is_path_ignored",
@@ -254,7 +256,12 @@ from .search import (
     search_text_paths,
     search_text_stream,
 )
-from .signals import ShutdownRequested, register_shutdown_signals
+from .signals import (
+    ShutdownRequested,
+    TerminalInterrupted,
+    interrupt_task_on_sigint,
+    register_shutdown_signals,
+)
 from .text import (
     choice_items,
     format_content_diff,

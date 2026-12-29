@@ -1,0 +1,74 @@
+[
+  {
+    "role": "user",
+    "file": "history/dispatch-checkpoint/01.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 1 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "text": "The carrier cutover is approved for Tuesday with rollback owner Noor. Use rollback ticket ROL-261, superseding ROL-191. Keep the approved ticket when the context is compacted."
+  },
+  {
+    "role": "assistant",
+    "text": "Understood. I will preserve the current decision and leave the outstanding actions pending."
+  },
+  {
+    "role": "user",
+    "file": "history/dispatch-checkpoint/02.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 2 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/dispatch-checkpoint/03.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 3 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/dispatch-checkpoint/04.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 4 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/dispatch-checkpoint/05.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 5 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/dispatch-checkpoint/06.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 6 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/dispatch-checkpoint/07.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 7 as background progress. No new work was assigned."
+  },
+  {
+    "role": "user",
+    "file": "history/dispatch-checkpoint/08.md"
+  },
+  {
+    "role": "assistant",
+    "text": "I recorded page 8 as background progress. No new work was assigned."
+  }
+]

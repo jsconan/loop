@@ -9,6 +9,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
+from typing import get_args
 
 from rich.console import Console
 from rich.text import Text
@@ -19,6 +20,7 @@ from ..application.maintenance import StoragePlan, application_lease
 from ..application.paths import ApplicationPaths
 from ..application.scratch_recovery import ScratchRecovery
 from ..application.status import read_status, status_lines
+from ..benchmark import REPEAT_COUNTS, BenchmarkFormat
 from ..configuration import ConfigurationManager
 from ..errors import Problem, ProblemException, log_problem
 from ..execution.sandbox import SandboxCommands
@@ -26,6 +28,7 @@ from ..interaction import ConsoleInteraction, Interaction
 from ..permissions import PermissionManager, PermissionNamespaceError
 from ..utils import ShutdownRequested, render_terminal_text
 from ..workspace import Workspace, WorkspaceRepository
+from .benchmark import run_benchmark
 from .diagnostics import diagnose
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,6 +45,32 @@ def _parser() -> argparse.ArgumentParser:
     doctor = commands.add_parser("doctor", help="Diagnose configuration, permissions and backend.")
     doctor.add_argument("--offline", action="store_true", help="Skip the backend network probe.")
     doctor.add_argument("--fix", action="store_true", help="Offer reviewed native repairs.")
+    benchmark = commands.add_parser("benchmark", help="Assess the selected model through Loop.")
+    benchmark.add_argument("--model", help="Use this model for the benchmark only.")
+    benchmark.add_argument(
+        "--output",
+        type=Path,
+        help="Set a report directory or filename (.md, .markdown, .json). "
+        "Defaults to the current directory.",
+    )
+    benchmark.add_argument(
+        "--format",
+        choices=get_args(BenchmarkFormat),
+        help="Choose the export format. Defaults to Markdown or follows the filename.",
+    )
+    benchmark.add_argument(
+        "--repeats",
+        type=int,
+        choices=REPEAT_COUNTS,
+        metavar="N",
+        help="Run each case N times (1 to 10, default 3).",
+    )
+    benchmark.add_argument(
+        "--no-export",
+        action="store_true",
+        help="Show the score without saving.",
+    )
+    benchmark.add_argument("--details", action="store_true", help="Show individual trial results.")
     install = commands.add_parser("install", help="Initialize settings and install native setup.")
     install.add_argument("--skip-sandbox", action="store_true", help="Initialize settings only.")
     clean = commands.add_parser("clean", help="Remove Loop state at the selected scope.")
@@ -126,6 +155,18 @@ def run_maintenance(
                 return 1
             if command.action == "recover":
                 return _recover_scratch(command, paths, root)
+            if command.action == "benchmark":
+                return run_benchmark(
+                    paths,
+                    root,
+                    model=command.model,
+                    output=command.output,
+                    repeats=command.repeats,
+                    export=not command.no_export,
+                    details=command.details,
+                    format=command.format,
+                    dotenv_routing=load_dotenv_routing(),
+                )
             sandbox = SandboxCommands(main_app=True)
             if command.action == "status":
                 report = read_status(paths, root, sandbox.health())
@@ -144,6 +185,9 @@ def run_maintenance(
                 return _install(command, paths, sandbox)
             return _remove(command, paths, root, sandbox)
     except EOFError, KeyboardInterrupt, ShutdownRequested:
+        if command.action == "benchmark":
+            print("Model assessment interrupted.", file=sys.stderr)
+            return 130
         print("Maintenance interrupted. Review the current state before retrying.", file=sys.stderr)
         return 130
     except ProblemException as error:
@@ -159,7 +203,11 @@ def run_maintenance(
         _report_failure(
             command.action,
             error,
-            "Review the storage and installation state, then retry.",
+            (
+                "The model assessment could not complete."
+                if command.action == "benchmark"
+                else "Review the storage and installation state, then retry."
+            ),
         )
     return 1
 

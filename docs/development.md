@@ -16,6 +16,16 @@ make test-native
 
 `make test` runs architecture checks and the portable unit suite. `make test-unit` runs the unit suite on its own. Both require 100% unit statement and branch coverage. Ordinary integration skips cases when their platform or optional prerequisites are unavailable. `make test-native` requires the selected native workflows to run and pass on a prepared host. `make test-all` runs the strict portable checks and ordinary integration. Use the isolated launcher for focused runs and pass pytest options as command-line arguments. See [test organization, execution and isolation](../tests/README.md#running-tests).
 
+## Assess a model
+
+Run the opt-in evidence assessment on a host with a working native command backend. It exercises Loop outside the test suites using editable project snapshots, prompts, and transcripts in the [benchmark assets](../src/loop/benchmark/assets/README.md). See [running the model benchmark](using-loop.md#model-benchmark) for both entry points.
+
+```sh
+uv run loop benchmark --repeats 1 --format json --output /tmp/loop-model-assessment.json
+```
+
+The default Markdown report summarizes case results and metrics across repeats. The JSON export includes a trace for every trial. Traces associate exact generation request and response bodies with the proposed and dispatched calls. The generated inputs and retained output are stored by digest. The prefix comparison includes cache-relevant request fields and ordered history. It measures common bytes of the earlier eligible prefix and separately records cached input tokens reported by the provider.
+
 ## Formatting and linting
 
 Use the prepared test environment to format and check the checkout:
