@@ -208,9 +208,9 @@ def format_tool_call_arguments(
     try:
         value = json.loads(arguments)
     except json.JSONDecodeError:
-        return _truncate_middle(arguments, max_chars)
+        return truncate_middle(arguments, max_chars)
     if not isinstance(value, dict):
-        return _truncate_middle(arguments, max_chars)
+        return truncate_middle(arguments, max_chars)
 
     return ", ".join(f"{key}={_truncate_json(item, max_chars)}" for key, item in value.items())
 
@@ -227,7 +227,7 @@ def _truncate_json(value: Any, max_chars: int) -> str:
 def _truncate_json_strings(value: Any, max_chars: int) -> Any:
     """Return JSON-compatible values with bounded string leaves."""
     if isinstance(value, str):
-        return _truncate_middle(value, max_chars)
+        return truncate_middle(value, max_chars)
     if isinstance(value, list):
         return [_truncate_json_strings(item, max_chars) for item in value]
     if isinstance(value, dict):
@@ -235,8 +235,21 @@ def _truncate_json_strings(value: Any, max_chars: int) -> Any:
     return value
 
 
-def _truncate_middle(value: str, max_chars: int) -> str:
-    """Truncate text at its middle while retaining its start and end."""
+def truncate_middle(value: str, max_chars: int) -> str:
+    """Truncate text at its middle while retaining its start and end.
+
+    Args:
+        value (str): Text to bound.
+        max_chars (int): Maximum length including the ellipsis.
+
+    Returns:
+        str: Original text or an excerpt with the middle replaced by an ellipsis.
+
+    Raises:
+        ValueError: If ``max_chars`` cannot fit a start, ellipsis, and end.
+    """
+    if max_chars < 3:
+        raise ValueError("max_chars must be at least 3 to retain a prefix, suffix, and ellipsis.")
     if len(value) <= max_chars:
         return value
     prefix_length = (max_chars - 1 + 1) // 2

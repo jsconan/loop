@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock
 
 from loop.backend import Backend, CompactionHeadroom, estimate_context
+from loop.utils import truncate_middle
 
 
 async def _unavailable_async(*args, **kwargs):
@@ -35,6 +36,7 @@ def model_backend(backend=None, **properties):
         "compaction_headroom": Mock(return_value=CompactionHeadroom(1)),
         "compaction_headroom_async": AsyncMock(return_value=CompactionHeadroom(1)),
         "prepare_context": list,
+        "model_input_excerpt": truncate_middle,
         "estimate_generation": lambda items, instructions, tools, model: estimate_context(
             items,
             instructions=instructions,

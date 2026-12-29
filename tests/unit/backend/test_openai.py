@@ -7464,6 +7464,20 @@ def test_context_preparation_redacts_json_escaped_credentials(secret):
     assert json.loads(result.output)["result"]["content"] == secret
 
 
+def test_model_input_excerpt_redacts_before_cutting_through_credentials():
+    """Filter full credentials that would otherwise be split at the excerpt boundaries."""
+    credential = "synthetic-registered-token-with-distinct-beginning-and-end"
+    backend = OpenAIBackend(api_key=credential)
+    value = f"Start: {credential} " + ("detail " * 100) + f"{credential} End."
+
+    excerpt = backend.model_input_excerpt(value, 64)
+
+    assert len(excerpt) == 64
+    assert excerpt.startswith("Start: <redacted:secret>")
+    assert excerpt.endswith("<redacted:secret> End.")
+    assert "…" in excerpt
+
+
 def test_model_input_redacts_credentials_in_search_context():
     """Filter adjacent search lines before transmission under the ordinary input policy."""
     secret = "registered-credential-123"

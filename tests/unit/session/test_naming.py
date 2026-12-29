@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +16,7 @@ from loop import (
     validate_session_source,
 )
 from loop.session import GeneratedSessionName, LocalSessionNameGenerator
+from tests.backend_doubles import model_backend
 
 
 def test_initial_name_normalizes_whitespace_and_bounds_complete_words():
@@ -32,7 +32,6 @@ def test_initial_name_normalizes_whitespace_and_bounds_complete_words():
 @pytest.mark.parametrize("automatic", [False, True])
 def test_backend_generator_requests_and_reads_structured_output(automatic):
     """Isolate transcript data and apply a short generation budget only for automatic names."""
-    backend = SimpleNamespace()
     request = {}
 
     def get_response(**kwargs):
@@ -42,8 +41,7 @@ def test_backend_generator_requests_and_reads_structured_output(automatic):
         generated = output_format.model(title="SQLite Session Retrieval")
         yield ResponseCompleted(structured_output=generated)
 
-    backend.get_response = get_response
-    generator = BackendSessionNameGenerator(backend)
+    generator = BackendSessionNameGenerator(model_backend(get_response=get_response))
 
     name = generator.generate(
         "Find my session",
@@ -72,8 +70,8 @@ def test_backend_generator_requests_and_reads_structured_output(automatic):
 
 def test_backend_generator_uses_its_replacement_backend():
     """Replacing the backend routes every subsequent title request to the replacement."""
-    original = SimpleNamespace(get_response=Mock())
-    replacement = SimpleNamespace(
+    original = model_backend(get_response=Mock())
+    replacement = model_backend(
         get_response=Mock(
             return_value=[
                 ResponseCompleted(
@@ -91,9 +89,48 @@ def test_backend_generator_uses_its_replacement_backend():
     original.get_response.assert_not_called()
 
 
+def test_backend_replacement_during_excerpt_keeps_its_request_on_the_same_backend():
+    """Keep the request on the backend whose disclosure policy prepared its excerpts."""
+    get_response = Mock(
+        return_value=[ResponseCompleted(structured_output=GeneratedSessionName(title="Title"))],
+    )
+    replacement = model_backend(get_response=Mock())
+
+    def excerpt(value, _max_chars):
+        """Replace the configured client while it prepares an excerpt."""
+        generator.backend = replacement
+        return value
+
+    original = model_backend(model_input_excerpt=excerpt, get_response=get_response)
+    generator = BackendSessionNameGenerator(original)
+
+    name = generator.generate("Question", "Answer", None)
+
+    assert name == "Title"
+    get_response.assert_called_once()
+    replacement.get_response.assert_not_called()
+
+
+def test_title_prompt_keeps_the_request_after_a_long_preamble():
+    """Bound each title excerpt while preserving the start and the final words."""
+    get_response = Mock(return_value=[ResponseCompleted()])
+    generator = BackendSessionNameGenerator(model_backend(get_response=get_response))
+    user = "Initial context: " + ("background notes. " * 100) + "Explain seed dormancy."
+    assistant = "Research notes: " + ("background facts. " * 100) + "Cold triggers germination."
+
+    generator.generate(user, assistant, "model-a", automatic=True)
+
+    prompt = json.loads(get_response.call_args.kwargs["input"])
+    assert len(prompt["user_message"]) == len(prompt["assistant_message"]) == 500
+    assert prompt["user_message"].startswith("Initial context:")
+    assert prompt["user_message"].endswith("Explain seed dormancy.")
+    assert prompt["assistant_message"].startswith("Research notes:")
+    assert prompt["assistant_message"].endswith("Cold triggers germination.")
+
+
 def test_backend_generator_returns_none_without_structured_output():
     """A missing structured title leaves the provisional name unchanged."""
-    backend = SimpleNamespace(get_response=lambda **_kwargs: [ResponseCompleted()])
+    backend = model_backend(get_response=lambda **_kwargs: [ResponseCompleted()])
 
     assert BackendSessionNameGenerator(backend).generate("question", "answer", None) is None
 
@@ -108,13 +145,12 @@ def test_initial_name_length_must_be_positive():
 
 def test_backend_generator_ignores_nonterminal_events_and_empty_names():
     """Only completed structured output can replace a provisional name."""
-    backend = SimpleNamespace()
 
     def get_response(**kwargs):
         yield AnswerCompleted(text="ignored")
         yield ResponseCompleted(structured_output=kwargs["output_format"].model(title="  "))
 
-    backend.get_response = get_response
+    backend = model_backend(get_response=get_response)
 
     assert BackendSessionNameGenerator(backend).generate("question", "answer", None) is None
 
@@ -122,7 +158,6 @@ def test_backend_generator_ignores_nonterminal_events_and_empty_names():
 @pytest.mark.parametrize("automatic", [False, True])
 def test_backend_generator_uses_async_response_stream(automatic):
     """Async naming preserves the structured contract and the selected generation budget."""
-    backend = SimpleNamespace()
     request = {}
 
     async def get_response_async(**kwargs):
@@ -133,8 +168,7 @@ def test_backend_generator_uses_async_response_stream(automatic):
             structured_output=kwargs["output_format"].model(title="Async session title"),
         )
 
-    backend.get_response_async = get_response_async
-    generator = BackendSessionNameGenerator(backend)
+    generator = BackendSessionNameGenerator(model_backend(get_response_async=get_response_async))
 
     name = asyncio.run(
         generator.generate_async("Question", "Answer", "model-b", automatic=automatic),
@@ -157,7 +191,6 @@ def test_backend_generator_uses_async_response_stream(automatic):
 
 def test_async_backend_generator_closes_a_cancelled_response_stream():
     """Cancelling title generation closes the owned backend stream."""
-    backend = SimpleNamespace()
     started = asyncio.Event()
     closed = asyncio.Event()
 
@@ -169,8 +202,7 @@ def test_async_backend_generator_closes_a_cancelled_response_stream():
         finally:
             closed.set()
 
-    backend.get_response_async = get_response_async
-    generator = BackendSessionNameGenerator(backend)
+    generator = BackendSessionNameGenerator(model_backend(get_response_async=get_response_async))
 
     async def scenario():
         """Cancel the naming operation after its stream begins."""
@@ -192,7 +224,7 @@ def test_async_backend_generator_returns_none_without_structured_output():
         """Return a completed response without a generated title."""
         yield ResponseCompleted()
 
-    backend = SimpleNamespace(get_response_async=get_response_async)
+    backend = model_backend(get_response_async=get_response_async)
 
     assert (
         asyncio.run(BackendSessionNameGenerator(backend).generate_async("Question", "Answer", None))

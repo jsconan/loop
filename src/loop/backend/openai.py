@@ -4123,6 +4123,22 @@ class OpenAIBackend(Backend):
             prepared.append(item)
         return prepared
 
+    def model_input_excerpt(self, value: str, max_chars: int) -> str:
+        """Apply credential filtering before removing the middle of model input.
+
+        Args:
+            value (str): Complete text, including context needed to identify protected values.
+            max_chars (int): Maximum length including the ellipsis.
+
+        Returns:
+            str: Bounded text with recognized credentials removed or replaced.
+
+        Raises:
+            ValueError: If ``max_chars`` is less than three.
+        """
+        safe = cast(str, self._model_input_policy.apply(value))
+        return super().model_input_excerpt(safe, max_chars)
+
     def _prepared_tool_text(
         self,
         value: str,

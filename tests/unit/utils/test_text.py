@@ -14,6 +14,7 @@ from loop.utils.text import (
     format_tool_call_arguments,
     list_terms,
     snippet,
+    truncate_middle,
     validate_term,
 )
 
@@ -263,6 +264,12 @@ def test_format_tool_call_arguments_bounds_non_object_json_as_raw_text():
     arguments = '"0123456789abcdefghijklmnop"'
 
     assert format_tool_call_arguments(arguments) == '"012345678…ijklmnop"'
+
+
+def test_truncate_middle_rejects_an_insufficient_limit():
+    """Require room for both ends and an ellipsis when bounding text."""
+    with pytest.raises(ValueError, match="at least 3"):
+        truncate_middle("unchanged", 2)
 
 
 def test_format_content_preview_returns_formatted_lines():

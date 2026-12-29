@@ -29,7 +29,7 @@ from ..models import (
     ToolDefinition,
 )
 from ..telemetry import telemetry_activity
-from ..utils import load_unique_json, run_in_worker_async, snippet
+from ..utils import load_unique_json, run_in_worker_async, snippet, truncate_middle
 from .errors import (
     BackendCompactionInputLimitError,
     BackendCompactionRefusedError,
@@ -959,6 +959,21 @@ class Backend(ABC):
             list[ModelContextItem]: Prepared items without modifying the supplied history.
         """
         return list(context)
+
+    def model_input_excerpt(self, value: str, max_chars: int) -> str:
+        """Bound standalone model input after applying any backend text filters.
+
+        Args:
+            value (str): Complete text, including context needed to identify protected values.
+            max_chars (int): Maximum length including the ellipsis.
+
+        Returns:
+            str: Bounded text retaining both ends when shortened.
+
+        Raises:
+            ValueError: If ``max_chars`` is less than three.
+        """
+        return truncate_middle(value, max_chars)
 
     @property
     @abstractmethod
