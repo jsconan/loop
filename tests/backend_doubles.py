@@ -1,6 +1,6 @@
 """Provide recording test doubles for the model transport contract."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest.mock import AsyncMock, Mock
 
 from loop.backend import Backend, CompactionHeadroom, estimate_context
@@ -9,6 +9,13 @@ from loop.utils import truncate_middle
 
 async def _unavailable_async(*args, **kwargs):
     """Simulate a deployment without a token-count endpoint."""
+
+
+@contextmanager
+def _generation_dispatch(started):
+    """Signal at the model double's logical generation boundary."""
+    started()
+    yield
 
 
 def model_backend(backend=None, **properties):
@@ -21,6 +28,7 @@ def model_backend(backend=None, **properties):
         "resolve_file_input_mode": lambda mode: mode,
         "file_projection": lambda mode: nullcontext(),
         "request_validation": lambda validate: nullcontext(),
+        "generation_dispatch": _generation_dispatch,
         "generation_warnings": lambda report: nullcontext(),
         "instruction_layout": lambda model: "leading",
         "supports_trailing_guidance": lambda model: False,

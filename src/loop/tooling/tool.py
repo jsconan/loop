@@ -15,6 +15,7 @@ from pydantic import BaseModel, ValidationError
 
 from ..constants import OMIT, Omit
 from ..errors import Problem, ProblemException, log_problem
+from ..interaction import notify_activity
 from ..models import (
     RAW_TOOL_RESULT_PRESENTATION,
     ModelContextItem,
@@ -24,6 +25,7 @@ from ..models import (
     ToolResultPresentationSpec,
 )
 from ..permissions import Action, OperationPlan, OperationPlanner, Operations
+from ..telemetry import telemetry_audit
 from ..utils import (
     await_value_async,
     callable_name,
@@ -322,6 +324,14 @@ def _close_unstarted_coroutine(value: Any) -> None:
 def _coroutine_is_borrowed(value: Any) -> bool:
     """Identify a native coroutine that has already entered or finished."""
     return inspect.iscoroutine(value) and inspect.getcoroutinestate(value) != inspect.CORO_CREATED
+
+
+async def _enter_coroutine_tool_async(invoke: Callable[[], Any]) -> Any:
+    """Admit and enter a coroutine on its owning task, leaving borrowed work to dispatch."""
+    value = invoke()
+    if inspect.iscoroutine(value) and not _coroutine_is_borrowed(value):
+        return await value
+    return value
 
 
 def _unhosted_result_is_borrowed(value: Any) -> bool:
@@ -990,19 +1000,23 @@ class Tool:
         if has_running_event_loop() or (is_async_callable(self.function) and runner is None):
             return self._async_required_result()
         started = perf_counter()
+        finish_activity = None
+        failure = "failed"
         try:
             invocation = object()
-            if is_async_callable(self.function) and execution_admission is not None:
 
-                async def invoke_admitted_async() -> Any:
-                    """Admit an async callable on the loop that starts its body."""
-                    _require_execution_admission(execution_admission)
-                    return await self._call_function(arguments, context)
-
-                result = invoke_admitted_async()
-            else:
+            def invoke() -> Any:
+                """Admit the invocation immediately before starting the tool callable."""
+                nonlocal finish_activity
                 _require_execution_admission(execution_admission)
-                result = self._call_function(arguments, context)
+                finish_activity = self._start_activity(context)
+                return self._call_function(arguments, context)
+
+            result = (
+                _enter_coroutine_tool_async(invoke)
+                if is_async_callable(self.function)
+                else invoke()
+            )
             seen_awaitables = []
             while isinstance(result, OwnedToolTask) or inspect.isawaitable(result):
                 if any(result is seen for seen in seen_awaitables):
@@ -1032,15 +1046,18 @@ class Tool:
                         )
                     return self._async_required_result()
                 result = self.resolve_awaitable(result, runner, invocation=invocation)
-            return ToolExecutionResult(
+            execution_result = ToolExecutionResult(
                 serialize_tool_result(result),
                 self._presentation_for(arguments, result),
             )
+            failure = "failed" if isinstance(result, Problem) else None
+            return execution_result
         except ToolFinalInterruption as interruption:
             try:
                 if interruption.error is not None:
                     raise interruption.error
                 output = serialize_tool_result(interruption.result)
+                failure = "failed" if isinstance(interruption.result, Problem) else None
             except ProblemException as error:
                 output = serialize_tool_problem(error.problem)
             except Exception as error:  # noqa: BLE001  # pylint: disable=broad-except
@@ -1057,7 +1074,13 @@ class Tool:
             for note in getattr(interruption, "__notes__", ()):
                 normalized.add_note(note)
             raise normalized from interruption
-        except ToolExecutionAdmissionRejected, ToolExecutionOutcomeUnknown:
+        except ToolExecutionOutcomeUnknown:
+            failure = "stopped (outcome unknown)"
+            raise
+        except ToolExecutionAdmissionRejected:
+            raise
+        except KeyboardInterrupt, asyncio.CancelledError:
+            failure = "interrupted"
             raise
         except ProblemException as exc:
             return ToolExecutionResult(serialize_tool_problem(exc.problem))
@@ -1071,6 +1094,9 @@ class Tool:
             )
             log_problem(_LOGGER, problem, exc)
             return ToolExecutionResult(serialize_tool_problem(problem))
+        finally:
+            if finish_activity is not None:
+                finish_activity(failure)
 
     def _async_required_result(self) -> ToolExecutionResult:
         """Return the standard error for async callables without a safe blocking host."""
@@ -1151,6 +1177,8 @@ class Tool:
         prior_cancellations = caller.cancelling() if caller is not None else 0
         invocation = object()
         context_token = _TOOL_INVOCATION.set(invocation)
+        finish_activity = None
+        failure = "failed"
 
         def finish(value: ToolExecutionResult) -> ToolExecutionResult:
             """Propagate interruption with the receipt when no registry owns it."""
@@ -1166,7 +1194,9 @@ class Tool:
 
             def invoke() -> Any:
                 """Admit the invocation immediately before starting the tool callable."""
+                nonlocal finish_activity
                 _require_execution_admission(execution_admission)
+                finish_activity = self._start_activity(context)
                 value = self._call_function(arguments, context)
                 invoked.append(value)
                 return value
@@ -1196,7 +1226,7 @@ class Tool:
                         ),
                     )
             else:
-                result = invoke()
+                result = _enter_coroutine_tool_async(invoke)
             seen_awaitables = []
             while isinstance(result, OwnedToolTask) or inspect.isawaitable(result):
                 if settled_interruption is None and pending_cancellation is not None:
@@ -1311,13 +1341,19 @@ class Tool:
                         raise RuntimeError(
                             "Final tool work failed after it was admitted.",
                         ) from error
-            return finish(
-                ToolExecutionResult(
-                    serialize_tool_result(result),
-                    self._presentation_for(arguments, result),
-                ),
+            execution_result = ToolExecutionResult(
+                serialize_tool_result(result),
+                self._presentation_for(arguments, result),
             )
-        except ToolExecutionAdmissionRejected, ToolExecutionOutcomeUnknown:
+            failure = "failed" if isinstance(result, Problem) else None
+            return finish(execution_result)
+        except ToolExecutionOutcomeUnknown:
+            failure = "stopped (outcome unknown)"
+            raise
+        except ToolExecutionAdmissionRejected, ToolExecutionCancelled:
+            raise
+        except KeyboardInterrupt, asyncio.CancelledError:
+            failure = "interrupted"
             raise
         except ProblemException as exc:
             return finish(ToolExecutionResult(serialize_tool_problem(exc.problem)))
@@ -1333,6 +1369,8 @@ class Tool:
             return finish(ToolExecutionResult(serialize_tool_problem(problem)))
         finally:
             _TOOL_INVOCATION.reset(context_token)
+            if finish_activity is not None:
+                finish_activity(failure)
 
     def validate_arguments(self, arguments: str) -> tuple[dict[str, Any] | None, str | None]:
         """Return validated keyword arguments or a model-readable error.
@@ -1473,6 +1511,28 @@ class Tool:
                 raise ValueError(f"Tool '{self._name_for_error()}' requires a ToolContext.")
             return self.function(context, **arguments)
         return self.function(**arguments)
+
+    def _start_activity(self, context: ToolContext | None) -> Callable[[str | None], None] | None:
+        """Observe callable entry when the tool owns its execution boundary."""
+        if context is None or self.execution_authorization or self.requires_fresh_host_approval:
+            return None
+        audit_fields = {"call_id": context.call_id, "tool_name": context.tool_name}
+        telemetry_audit("usage.tool_execution_started", **audit_fields)
+        complete = notify_activity(context.start_activity)
+        started = perf_counter()
+
+        def finish_activity(failure: str | None) -> None:
+            """Record local settlement independently of publishing the tool result."""
+            duration = perf_counter() - started
+            telemetry_audit(
+                "usage.tool_execution_finished",
+                duration_seconds=duration,
+                failure=failure,
+                **audit_fields,
+            )
+            notify_activity(complete, duration, failure)
+
+        return finish_activity
 
     @staticmethod
     def get_declaration(function: Callable[..., Any]) -> Tool | None:

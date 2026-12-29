@@ -16,7 +16,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread, get_ident
 from types import SimpleNamespace
 from typing import Annotated
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 from pydantic import AfterValidator
@@ -4954,18 +4954,21 @@ def test_cancelled_native_async_tool_retains_settled_receipt():
 
 
 def test_async_dispatch_keeps_event_loop_responsive_during_approval():
-    """Async tool dispatch yields while native approval is pending and runs only after it."""
+    """Keep the editor responsive during approval and indicate activity only during execution."""
     approval_started = asyncio.Event()
     continue_approval = asyncio.Event()
     executed = []
 
     async def approve(_message, **_kwargs):
+        """Hold the authorization open until the caller observes the waiting state."""
         approval_started.set()
         await continue_approval.wait()
         return ApprovalChoice.SESSION
 
     interaction = ConsoleInteraction(console=Console(file=io.StringIO()), markdown=False)
     interaction.prompt_async = AsyncMock(side_effect=approve)
+    release = Mock()
+    interaction.start_activity = Mock(return_value=release)
     permissions = PermissionManager(interaction=interaction)
 
     @declare_tool(
@@ -4974,17 +4977,21 @@ def test_async_dispatch_keeps_event_loop_responsive_during_approval():
     )
     async def calculate(number: int) -> int:
         """Record execution after the approval boundary."""
+        interaction.start_activity.assert_called_once_with(tool_name="calculate")
+        release.assert_not_called()
         executed.append(number)
         return number
 
     registry = ToolRegistry([calculate], interaction=interaction, permission_manager=permissions)
 
     async def dispatch():
+        """Confirm the tool has no activity handle while waiting for permission."""
         task = asyncio.create_task(registry.call_with_timing_async("calculate", '{"number": 3}'))
         await approval_started.wait()
         await deliver_callbacks()
         assert not task.done()
         assert executed == []
+        interaction.start_activity.assert_not_called()
         continue_approval.set()
         return await task
 
@@ -4993,6 +5000,8 @@ def test_async_dispatch_keeps_event_loop_responsive_during_approval():
     assert result_value(output) == 3
     assert duration >= 0
     assert executed == [3]
+    release.assert_called_once_with(ANY, None)
+    assert release.call_args.args[0] >= 0
     interaction.prompt_async.assert_awaited_once()
 
 

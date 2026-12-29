@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import ExitStack, aclosing, closing, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
+from contextlib import ExitStack, aclosing, closing, contextmanager, nullcontext
 from datetime import datetime
 from functools import partial
 from time import perf_counter, sleep
@@ -20,6 +20,7 @@ from ..backend import (
     BackendOutputLimitError,
     BackendRepetitionError,
     BackendRequestFormatChangedError,
+    BackendTimeoutError,
     GenerationHyperparameters,
     estimate_text_tokens,
 )
@@ -31,7 +32,7 @@ from ..instructions import (
     InstructionBudgetExceededError,
     InstructionsManager,
 )
-from ..interaction import Interaction, require_async_interaction
+from ..interaction import Interaction, notify_activity, require_async_interaction
 from ..model_selection import ModelSelection, ModelSelectionError
 from ..models import (
     AgentRunStopReason,
@@ -62,6 +63,7 @@ from ..telemetry import (
     measure_run,
     measure_stage,
     telemetry_activity,
+    telemetry_audit,
     telemetry_span,
     telemetry_trace_event,
 )
@@ -1128,10 +1130,11 @@ class AgentRunner:
             for tool_call in tool_calls:
                 if self._steering_pending():
                     break
+                session_id = self._session_manager.session.id
                 with (
-                    interaction_run(self._session_manager.session.id),
+                    interaction_run(session_id),
                     interaction_operation(tool_call.call_id),
-                    telemetry_span(),
+                    telemetry_span(session_id=session_id),
                     measure_stage(RunStage.TOOLS),
                 ):
                     executions.append(
@@ -1167,10 +1170,11 @@ class AgentRunner:
             for tool_call in tool_calls:
                 if self._steering_pending():
                     break
+                session_id = self._session_manager.session.id
                 with (
-                    interaction_run(self._session_manager.session.id),
+                    interaction_run(session_id),
                     interaction_operation(tool_call.call_id),
-                    telemetry_span(),
+                    telemetry_span(session_id=session_id),
                     measure_stage(RunStage.TOOLS),
                 ):
                     executions.append(
@@ -1720,6 +1724,53 @@ class AgentRunner:
                 exhausted = error
                 formats.clear()
 
+    @contextmanager
+    def _generation_activity(self, request: AgentRequest) -> Generator[None]:
+        """Observe an admitted model request independently of its output and retries."""
+        started_at = None
+        complete = None
+        interrupted = None
+        failure = None
+        audit_fields: dict[str, str | bool | None] = {
+            "model": request.window.model,
+            "session_id": request.session_id,
+        }
+
+        def dispatched() -> None:
+            """Record the first actual submission for this generation scope."""
+            nonlocal started_at, complete
+            if started_at is None:
+                started_at = perf_counter()
+                complete = notify_activity(self._interaction.start_activity)
+                telemetry_audit("usage.model_request_started", **audit_fields)
+
+        try:
+            with request.backend.generation_dispatch(dispatched):
+                yield
+        except BaseException as error:
+            interrupted = isinstance(
+                error,
+                (KeyboardInterrupt, asyncio.CancelledError, RunStopRequested),
+            )
+            if interrupted:
+                failure = "interrupted"
+            elif isinstance(error, BackendTimeoutError):
+                failure = "timed out"
+            else:
+                failure = "failed"
+            raise
+        finally:
+            if started_at is not None:
+                duration = perf_counter() - started_at
+                if interrupted is not None:
+                    audit_fields["interrupted"] = interrupted
+                telemetry_audit(
+                    "usage.model_request_aborted" if failure else "usage.model_request_finished",
+                    duration_seconds=duration,
+                    **audit_fields,
+                )
+                notify_activity(complete, duration, failure)
+
     def _query_once(
         self,
         recovery: str | None,
@@ -1807,6 +1858,7 @@ class AgentRunner:
             request.backend.file_projection(request.window.settings.file_input_mode),
             request.backend.request_validation(verify_submission),
             request.backend.generation_warnings(self._interaction.warning),
+            self._generation_activity(request),
             ExitStack() as resources,
         ):
             events = request.backend.get_response(
@@ -1948,6 +2000,7 @@ class AgentRunner:
             request.backend.file_projection(request.window.settings.file_input_mode),
             request.backend.request_validation(verify_submission),
             request.backend.generation_warnings(self._interaction.warning),
+            self._generation_activity(request),
         ):
             events = request.backend.get_response_async(
                 input=model_context,

@@ -42,6 +42,14 @@ def test_backend_observation_is_optional():
     assert Backend.start_generation_trace(OpenAIBackend()) is None
 
 
+def test_default_generation_dispatch_notifies_before_backend_work():
+    """The portable adapter boundary reports activity before entering generation."""
+    started = Mock()
+
+    with Backend.generation_dispatch(Mock(spec=Backend), started):
+        started.assert_called_once_with()
+
+
 def test_default_effort_discovery_uses_the_backend_catalog():
     """Backends without a native discovery operation expose their catalog's effort choices."""
     backend = OpenAIBackend()

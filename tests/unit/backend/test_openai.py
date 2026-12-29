@@ -6044,6 +6044,51 @@ def test_prompt_counting_gracefully_handles_unavailable_counts(payload):
         )
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("admitted", [False, True])
+def test_generation_activity_begins_at_admitted_sdk_submission(asynchronous, admitted):
+    """Report generation after local validation and before the SDK gets the request."""
+    observed = []
+    backend = OpenAIBackend(default_model="model")
+    sdk = Mock()
+
+    def validate():
+        """Reject the operation at the transport admission boundary when requested."""
+        observed.append("validate")
+        if not admitted:
+            raise ValueError("request preparation failed")
+
+    def submit(**_kwargs):
+        """Observe the SDK submission and supply its terminal event."""
+        observed.append("submit")
+        events = [sdk_completion_event()]
+        return AsyncEvents(events) if asynchronous else events
+
+    def generate():
+        """Drive the public request through the selected adapter mode."""
+        if asynchronous:
+            return asyncio.run(collect_events(backend.get_response_async("hello", stream=True)))
+        return list(backend.get_response("hello", stream=True))
+
+    sdk.responses.create = (
+        AsyncMock(side_effect=submit) if asynchronous else Mock(side_effect=submit)
+    )
+    constructor = "AsyncOpenAI" if asynchronous else "OpenAI"
+    with (
+        patch(f"loop.backend.openai.{constructor}", return_value=sdk),
+        backend.request_validation(validate),
+        backend.generation_dispatch(lambda: observed.append("activity")),
+    ):
+        if admitted:
+            result = generate()
+            assert isinstance(result[-1], ResponseCompleted)
+        else:
+            with pytest.raises(ValueError, match="request preparation failed"):
+                generate()
+
+    assert observed == (["validate", "activity", "submit"] if admitted else ["validate"])
+
+
 def test_sync_response_forwards_schema_streaming_and_model_selection():
     """Synchronous requests include tool schemas and honor a model override."""
     definition = SimpleNamespace(

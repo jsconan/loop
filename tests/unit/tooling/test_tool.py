@@ -9,7 +9,7 @@ import warnings
 from contextvars import ContextVar
 from dataclasses import FrozenInstanceError
 from threading import Event, get_ident
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 from pydantic import BaseModel
@@ -27,6 +27,7 @@ from loop import (
     ToolResultPresentationSpec,
     tool,
 )
+from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
 from loop.tooling import (
     OwnedToolTask,
     OwnedToolTaskCancelled,
@@ -1246,6 +1247,27 @@ def test_sync_execution_admits_at_callable_start(allowed, async_function):
             assert effects == []
 
 
+def test_coroutine_tool_stays_inactive_when_sync_runner_cannot_start(caplog):
+    """Keep the activity off if the runner fails before entering a coroutine tool."""
+    invoked = Mock()
+    start_activity = Mock()
+    context = ToolContext(interaction=None, tool_name="calculate", start_activity=start_activity)
+
+    async def calculate(number: int) -> int:
+        """Record actual entry into the coroutine."""
+        invoked(number)
+        return number
+
+    with asyncio.Runner() as runner:
+        runner.get_loop()
+    result = make_tool(calculate).execute({"number": 3}, context, async_runner=runner)
+
+    assert json.loads(result.output)["problem"]["code"] == "tool.execution_failed"
+    assert caplog.records[0].__dict__["error.type"] == "tool.execution_failed"
+    invoked.assert_not_called()
+    start_activity.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("exception", "cancelled"),
     [
@@ -2020,6 +2042,57 @@ def test_async_worker_rechecks_admission_after_queuing():
     asyncio.run(exercise())
 
 
+def test_coroutine_tool_checks_admission_at_body_entry():
+    """Keep queued coroutine work inactive if admission changes before its task starts."""
+    invoked = Mock()
+    start_activity = Mock()
+    context = ToolContext(interaction=None, tool_name="calculate", start_activity=start_activity)
+
+    async def calculate(number: int) -> int:
+        """Record actual entry into the coroutine."""
+        invoked(number)
+        return number
+
+    async def exercise():
+        """Settle a pending admission change before the coroutine task can enter."""
+        admit = Mock(return_value=True)
+        asyncio.get_running_loop().call_soon(setattr, admit, "return_value", False)
+        with pytest.raises(ToolExecutionAdmissionRejected):
+            await make_tool(calculate).execute_async(
+                {"number": 3},
+                context,
+                execution_admission=admit,
+            )
+        admit.assert_called_once_with()
+
+    asyncio.run(exercise())
+    invoked.assert_not_called()
+    start_activity.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_marked_coroutine_tool_leaves_foreign_work_with_its_owner(asynchronous):
+    """Coroutine routing preserves ownership when a marked callable returns a foreign future."""
+    with asyncio.Runner() as owner:
+        result = owner.get_loop().create_future()
+        result.set_result(3)
+
+        @inspect.markcoroutinefunction
+        def calculate(number: int):
+            """Return work belonging to a different dispatcher."""
+            return result
+
+        selected = make_tool(calculate)
+        with pytest.raises(ToolExecutionOutcomeUnknown, match="(?:another|different) event loop"):
+            if asynchronous:
+                asyncio.run(selected.execute_async({"number": 3}))
+            else:
+                with asyncio.Runner() as runner:
+                    selected.execute({"number": 3}, async_runner=runner)
+
+        assert result.result() == 3
+
+
 @pytest.mark.parametrize("async_mode", [False, True])
 def test_admission_check_failure_is_not_reported_as_tool_failure(async_mode, caplog):
     """An admission failure remains separate from the unstarted tool's result."""
@@ -2042,19 +2115,94 @@ def test_admission_check_failure_is_not_reported_as_tool_failure(async_mode, cap
 
 
 def test_call_injects_required_context(monkeypatch):
-    """Inject context during dispatch and report missing context as an execution error."""
+    """Supply the context and release its live activity when the callable settles."""
     function = Mock(return_value="done")
     monkeypatch.setattr(tool_module, "takes_tool_context", Mock(return_value=True))
     monkeypatch.setattr(tool_module, "serialize_tool_result", lambda result: result)
-    context = Mock(spec=ToolContext)
+    release = Mock()
+    start_activity = Mock(return_value=release)
+    context = ToolContext(interaction=None, tool_name="calculate", start_activity=start_activity)
     tool = make_tool(function)
 
     assert tool.call({"number": 3}, context) == "done"
     function.assert_called_once_with(context, number=3)
+    start_activity.assert_called_once_with()
+    release.assert_called_once_with(ANY, None)
+    assert release.call_args.args[0] >= 0
     failure = json.loads(tool.call({"number": 3}))
     assert failure["ok"] is False
     assert failure["problem"]["code"] == "tool.execution_failed"
     assert failure["problem"]["detail"] == "Tool 'calculate' failed."
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("outcome", ["success", "problem", "exception"])
+def test_tool_audits_settlement_without_a_result_writer(asynchronous, outcome, caplog):
+    """Report the actual tool outcome and safe duration even without a result writer."""
+    complete = Mock()
+    context = ToolContext(
+        interaction=None,
+        tool_name="calculate",
+        call_id="call",
+        start_activity=Mock(return_value=complete),
+    )
+
+    def calculate(number: int) -> str | Problem:
+        """Produce a result, a reported problem, or an unexpected failure."""
+        if outcome == "exception":
+            raise RuntimeError("private result")
+        if outcome == "problem":
+            return Problem(code="tool.failure", title="Failure", detail="private result")
+        return "private result"
+
+    async def calculate_async(number: int) -> str | Problem:
+        """Return the same private content through coroutine dispatch."""
+        return calculate(number)
+
+    selected = make_tool(calculate_async if asynchronous else calculate)
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
+    set_telemetry(telemetry)
+    try:
+        if asynchronous:
+            result = asyncio.run(selected.execute_async({"number": 3}, context))
+        else:
+            result = selected.execute({"number": 3}, context)
+    finally:
+        set_telemetry(None)
+        assert telemetry.close(1)
+
+    payload = json.loads(result.output)
+    assert payload["ok"] is (outcome == "success")
+    if outcome == "success":
+        assert payload["result"] == "private result"
+    elif outcome == "exception":
+        assert payload["problem"]["code"] == "tool.execution_failed"
+        assert [record.__dict__["error.type"] for record in caplog.records] == [
+            "tool.execution_failed",
+        ]
+    else:
+        assert payload["problem"]["code"] == "tool.failure"
+    expected_events = [
+        "usage.tool_execution_started",
+        "usage.tool_execution_finished",
+    ]
+    if outcome == "exception":
+        expected_events.insert(1, "problem.reported")
+    assert [record.event_name for record in adapter.records] == expected_events
+    started, *_, finished = adapter.records
+    assert started.timestamp_ns <= finished.timestamp_ns
+    assert finished.attributes["duration_seconds"] >= 0
+    expected_failure = None if outcome == "success" else "failed"
+    assert finished.attributes["failure"] == expected_failure
+    complete.assert_called_once_with(
+        finished.attributes["duration_seconds"],
+        expected_failure,
+    )
+    for record in (started, finished):
+        assert record.attributes["tool_name"] == "calculate"
+        assert record.attributes["call_id"] == "call"
+    assert "private result" not in repr(adapter.records)
 
 
 def test_validate_arguments_returns_errors_without_invoking(monkeypatch):

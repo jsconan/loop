@@ -23,6 +23,7 @@ from loop import (
     BackendModelNotFoundError,
     BackendOutputLimitError,
     BackendRepetitionError,
+    BackendTimeoutError,
     ConsoleInteraction,
     ContextReference,
     Decision,
@@ -75,7 +76,7 @@ from loop.execution.sandbox import CommandProcessResult, SandboxOutcome
 from loop.execution.sandbox.linux.backend import LinuxNativeBackend
 from loop.models import CompactionResult
 from loop.session.models import RunCompletedEvent, RunStartedEvent
-from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
+from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry, telemetry_audit
 from loop.tooling import (
     FileObservations,
     Tool,
@@ -3975,7 +3976,7 @@ def test_stopped_runner_does_not_query_or_begin_recovery():
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_runner_queries_backend_asynchronously(tmp_path, streaming):
-    """Async queries collect completed backend events and preserve response timing semantics."""
+    """Adapter retries share one indicator while preserving response timing semantics."""
     backend = Mock()
     runner = file_runner(tmp_path, backend)
     runner.stream = streaming
@@ -3983,9 +3984,22 @@ def test_runner_queries_backend_asynchronously(tmp_path, streaming):
     runner.compaction.generation_output_budget.return_value = 2048
     sessions = runner.session_manager
     sessions.context_window = 32768
+    release = Mock()
+    runner.interaction.start_activity.return_value = release
+
+    @contextmanager
+    def dispatch(started):
+        """Report two transport submissions for the same logical generation."""
+        started()
+        started()
+        yield
+
+    backend.generation_dispatch = dispatch
 
     async def events():
         """Yield normalized response events in backend order."""
+        runner.interaction.start_activity.assert_called_once_with()
+        release.assert_not_called()
         yield AnswerDelta(text="final")
         yield ResponseCompleted(answer="final")
 
@@ -4004,6 +4018,109 @@ def test_runner_queries_backend_asynchronously(tmp_path, streaming):
     backend.get_response_async.assert_called_once()
     backend.get_response.assert_not_called()
     runner.compaction.compact_if_needed_async.assert_awaited_once()
+    release.assert_called_once_with(ANY, None)
+    assert release.call_args.args[0] >= 0
+
+
+def test_backend_preflight_failure_keeps_model_activity_off(tmp_path):
+    """Keep the indicator off when a transport rejects preparation before submission."""
+    backend = Mock()
+    runner = file_runner(tmp_path, backend)
+    backend.generation_dispatch = lambda _started: nullcontext()
+    backend.get_response.side_effect = ValueError("provider validation failed")
+
+    with pytest.raises(ValueError, match="provider validation failed"):
+        runner.query()
+
+    runner.interaction.start_activity.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("error", "failure"),
+    [
+        (ValueError("private provider diagnostic"), "failed"),
+        (
+            BackendTimeoutError(
+                "private provider diagnostic",
+                provider="test",
+                operation="generate",
+            ),
+            "timed out",
+        ),
+    ],
+    ids=["error", "timeout"],
+)
+def test_model_dispatch_reports_a_safe_failure_on_settlement(tmp_path, error, failure):
+    """Report a failure and duration after dispatch without exposing provider diagnostics."""
+    backend = Mock()
+    backend.get_response.side_effect = error
+    runner = file_runner(tmp_path, backend)
+    complete = Mock()
+    runner.interaction.start_activity.return_value = complete
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
+    set_telemetry(telemetry)
+    try:
+        with pytest.raises(type(error), match="private provider diagnostic"):
+            runner.query()
+    finally:
+        set_telemetry(None)
+        assert telemetry.close(1)
+
+    started, aborted = [
+        record for record in adapter.records if record.event_name.startswith("usage.model_request_")
+    ]
+    assert started.event_name == "usage.model_request_started"
+    assert aborted.event_name == "usage.model_request_aborted"
+    assert aborted.attributes["interrupted"] is False
+    assert aborted.attributes["duration_seconds"] >= 0
+    complete.assert_called_once_with(aborted.attributes["duration_seconds"], failure)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_model_dispatch_finishes_in_audit_even_when_response_cannot_commit(tmp_path, asynchronous):
+    """Keep dispatch and settlement visible when saving the completed reply fails."""
+    completed = ResponseCompleted(answer="Private response")
+
+    async def events():
+        """Return a successful provider response before the storage failure."""
+        yield completed
+
+    backend = Mock()
+    backend.get_response.return_value = iter((completed,))
+    backend.get_response_async.return_value = events() if asynchronous else None
+    runner = file_runner(tmp_path, backend)
+    if asynchronous:
+        runner.session_manager.add_response_async = AsyncMock(side_effect=OSError("storage failed"))
+    else:
+        runner.session_manager.add_response = Mock(side_effect=OSError("storage failed"))
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
+    set_telemetry(telemetry)
+    try:
+        with pytest.raises(OSError, match="storage failed"):
+            if asynchronous:
+                asyncio.run(runner.run_async())
+            else:
+                runner.run()
+    finally:
+        set_telemetry(None)
+        assert telemetry.close(1)
+
+    records = [
+        record for record in adapter.records if record.event_name.startswith("usage.model_request_")
+    ]
+    assert [record.event_name for record in records] == [
+        "usage.model_request_started",
+        "usage.model_request_finished",
+    ]
+    started, finished = records
+    assert started.timestamp_ns <= finished.timestamp_ns
+    assert finished.attributes["duration_seconds"] >= 0
+    assert all(
+        record.attributes["session_id"] == runner.session_manager.session.id for record in records
+    )
+    assert "Private response" not in repr(records)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -4908,8 +5025,8 @@ def test_agent_run_interactions_include_the_owned_session_and_run(async_mode):
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
-def test_tool_interactions_include_the_model_call_operation_id(async_mode):
-    """Tool UI requests preserve the model call identity alongside session and run IDs."""
+def test_tool_interactions_and_audit_keep_the_session_and_call_identity(async_mode):
+    """Tool UI and audit records retain their owning session in either dispatch mode."""
     runner, sessions, _interaction = agent_runner()
     source = MagicMock(spec=Interaction)
     requests = []
@@ -4923,22 +5040,36 @@ def test_tool_interactions_include_the_model_call_operation_id(async_mode):
     interaction.bind(dispatch)
     runner._interaction = interaction
     tool_call = ToolCall(call_id="call-identity", name="echo", arguments="{}")
-    runner.agent.tools.call_with_timing.return_value = ('{"ok":true}', 0.01)
-    runner.agent.tools.call_with_timing_async = AsyncMock(return_value=('{"ok":true}', 0.01))
 
-    if async_mode:
-        asyncio.run(
-            runner.handle_tool_calls_async(
-                Response(answer="", reasoning="", tool_calls=(tool_call,)),
-            ),
-        )
-    else:
-        runner.handle_tool_calls(Response(answer="", reasoning="", tool_calls=(tool_call,)))
+    def run_tool(*_args, **_kwargs):
+        """Emit execution evidence from the tool's dispatch scope."""
+        telemetry_audit("usage.tool_execution_started", call_id=tool_call.call_id)
+        return '{"ok":true}', 0.01
+
+    runner.agent.tools.call_with_timing.side_effect = run_tool
+    runner.agent.tools.call_with_timing_async = AsyncMock(side_effect=run_tool)
+    response = Response(answer="", reasoning="", tool_calls=(tool_call,))
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
+    set_telemetry(telemetry)
+    try:
+        if async_mode:
+            asyncio.run(runner.handle_tool_calls_async(response))
+        else:
+            runner.handle_tool_calls(response)
+    finally:
+        set_telemetry(None)
+        assert telemetry.close(1)
 
     tool_request = next(request for request in requests if request.function == source.tool_call)
     assert tool_request.session_id == sessions.session.id
     assert tool_request.run_id
     assert tool_request.operation_id == tool_call.call_id
+    (record,) = [
+        record for record in adapter.records if record.event_name == "usage.tool_execution_started"
+    ]
+    assert record.session_id == sessions.session.id
+    assert record.attributes["call_id"] == tool_call.call_id
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
@@ -5797,13 +5928,20 @@ def test_runner_async_query_closes_backend_stream_when_cancelled(
     monkeypatch,
     storage_failure,
 ):
-    """Close cancelled streams and propagate setup errors without waiting for stream startup."""
+    """Clear activity after stream cancellation and leave it off for setup failures."""
     backend = Mock()
     runner = file_runner(tmp_path, backend)
     runner.compaction.compact_if_needed_async = AsyncMock(return_value=False)
     sessions = runner.session_manager
     waiting = asyncio.Event()
     closed = asyncio.Event()
+
+    def remove_indicator(_duration, _failure):
+        """Report settlement after the owned stream has closed."""
+        assert closed.is_set()
+
+    release = Mock(side_effect=remove_indicator)
+    runner.interaction.start_activity.return_value = release
 
     async def events():
         """Pause after partial output and signal when cancellation closes the stream."""
@@ -5834,10 +5972,14 @@ def test_runner_async_query_closes_backend_stream_when_cancelled(
         assert not waiting.is_set()
         assert not closed.is_set()
         runner.interaction.answer_delta.assert_not_called()
+        runner.interaction.start_activity.assert_not_called()
+        release.assert_not_called()
     else:
         asyncio.run(query())
         assert closed.is_set()
         runner.interaction.answer_delta.assert_called_once_with("partial")
+        release.assert_called_once_with(ANY, "interrupted")
+        assert release.call_args.args[0] >= 0
     assert sessions.messages == []
 
 

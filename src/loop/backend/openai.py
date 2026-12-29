@@ -305,6 +305,7 @@ class OpenAIBackend(Backend):
     _file_input_mode: FileInputMode
     _file_projection: ContextVar[FileInputMode | None]
     _request_validators: ContextVar[tuple[Callable[[], None], ...]]
+    _generation_dispatched: ContextVar[Callable[[], None] | None]
     _state_namespace: str | None
     _structured_output_mode: StructuredOutputMode
     _structured_output_max_retries: int
@@ -385,6 +386,7 @@ class OpenAIBackend(Backend):
         self._file_input_mode = self.resolve_file_input_mode(file_input_mode)
         self._file_projection = ContextVar("loop_file_projection", default=None)
         self._request_validators = ContextVar("loop_request_validators", default=())
+        self._generation_dispatched = ContextVar("loop_generation_dispatched", default=None)
         namespace = (os.environ.get("OPENAI_ORG_ID"), os.environ.get("OPENAI_PROJECT_ID"))
         self._state_namespace = sha256_digest(json.dumps(namespace)) if any(namespace) else None
         self._context_windows = {}
@@ -501,6 +503,22 @@ class OpenAIBackend(Backend):
             validator()
         if validate_target is not None:
             validate_target()
+
+    @contextmanager
+    def generation_dispatch(self, started: Callable[[], None]) -> Generator[None]:
+        """Notify the caller at SDK submission after route discovery and validation.
+
+        Args:
+            started (Callable[[], None]): Notification immediately before each SDK submission.
+
+        Yields:
+            None: Request scope, isolated from other tasks sharing the backend.
+        """
+        token = self._generation_dispatched.set(started)
+        try:
+            yield
+        finally:
+            self._generation_dispatched.reset(token)
 
     def instruction_layout(self, model: str) -> InstructionLayout:
         """Select the application instruction placement supported by this route.
@@ -1858,6 +1876,8 @@ class OpenAIBackend(Backend):
                 self._check_chat_retention(route.chat)
                 self._validate_input_submission()
                 prepared = self._prepared_request(chat=route.chat, **effective)
+                if (dispatched := self._generation_dispatched.get()) is not None:
+                    dispatched()
                 if route.chat:
                     response = self._chat_reply(
                         client.chat.completions.create(**prepared),
@@ -1901,6 +1921,8 @@ class OpenAIBackend(Backend):
                 self._check_chat_retention(route.chat)
                 self._validate_input_submission()
                 prepared = self._prepared_request(chat=route.chat, **effective)
+                if (dispatched := self._generation_dispatched.get()) is not None:
+                    dispatched()
                 if route.chat:
                     response = await client.chat.completions.create(**prepared)
                     response = self._chat_reply(

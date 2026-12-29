@@ -562,6 +562,20 @@ class Backend(ABC):
         yield
 
     @contextmanager
+    def generation_dispatch(self, started: Callable[[], None]) -> Generator[None]:
+        """Notify the caller when a generation is handed to the adapter for execution.
+
+        Args:
+            started (Callable[[], None]): Notification before generation begins. Adapters with
+                transport admission can defer it to that boundary.
+
+        Yields:
+            None: Active generation scope.
+        """
+        started()
+        yield
+
+    @contextmanager
     def generation_warnings(self, report: Callable[[str], None]) -> Generator[None]:
         """Report adapter warnings within one generation.
 

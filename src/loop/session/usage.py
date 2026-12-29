@@ -376,8 +376,10 @@ def audit_usage(session: Session, start: int) -> None:
             call = event.metrics
             fields.update(
                 run_id=event.run_id,
+                model=call.model,
                 duration_seconds=call.duration_seconds,
                 time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
+                uncached_input_tokens=call.usage.uncached_input_tokens,
                 estimated_output_tokens=call.estimated_output_tokens,
                 **call.usage.model_dump(),
             )
@@ -425,6 +427,7 @@ def audit_usage(session: Session, start: int) -> None:
         elif isinstance(event, ToolExecutionCompletedEvent):
             fields.update(
                 run_id=session.active_run_id,
+                call_id=event.call_id,
                 duration_seconds=event.duration_seconds,
                 succeeded=event.succeeded,
             )
