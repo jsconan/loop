@@ -15,6 +15,8 @@ from loop import (
     SkillManager,
     ToolRegistry,
 )
+from loop.tooling import Tool, ToolRegistration
+from loop.tools import activate_skill, manage_skills, skill_activation_tools
 
 tool_registry: ToolRegistry
 
@@ -39,8 +41,31 @@ def fresh_tool_registry():
     tool_registry = ToolRegistry(BUILTIN_TOOLS)
 
 
+def test_skill_activation_names_use_registered_builtin_identity():
+    """Find aliased activators while excluding unnamed declarations and custom namesakes."""
+
+    def custom() -> str:
+        """Return a placeholder result for a user-defined tool."""
+        return "Ready."
+
+    registry = ToolRegistry(
+        [
+            ToolRegistration(activate_skill, name="load_procedure"),
+            ToolRegistration(manage_skills, name="manage_procedures"),
+            ToolRegistration(custom, name="activate_skill"),
+        ],
+    )
+
+    result = skill_activation_tools([*registry.tools, Tool(function=activate_skill)])
+
+    assert {name: tool.function for name, tool in result.items()} == {
+        "load_procedure": activate_skill,
+        "manage_procedures": manage_skills,
+    }
+
+
 def test_activate_skill_loads_matching_instructions_with_a_single_argument(tmp_path):
-    """The model-facing activation tool exposes only the matching skill name."""
+    """Expose the skill name and describe how activation supplies its instructions."""
     location = tmp_path / "example" / "SKILL.md"
     location.parent.mkdir()
     location.write_text(
@@ -62,15 +87,16 @@ def test_activate_skill_loads_matching_instructions_with_a_single_argument(tmp_p
     )
     definition = next(tool for tool in tool_registry.definitions() if tool.name == "activate_skill")
 
+    assert "complete skill body" in result.pop("guidance")
     assert result == {
         "name": "example",
         "status": "activated",
         "instructions_updated": True,
-        "skill_root": "/skills/example",
+        "instructions_in_context": True,
     }
     assert (
         definition.description
-        == "Load a skill; its /skills root is for file tools, not a shell pathname."
+        == "Load an applicable skill before task work. Send activation calls alone without a preamble."
     )
     assert set(definition.parameters["properties"]) == {"name"}
     assert definition.parameters["required"] == ["name"]
@@ -116,12 +142,15 @@ def test_activate_skill_sanitizes_loading_failures(tmp_path):
 
 
 def test_manage_skills_schema_describes_all_actions_and_nullable_fields():
-    """The model sees the full action set and the null mode for action-specific arguments."""
+    """Guide the model to reuse visible skill information and expose action-specific arguments."""
     definition = next(tool for tool in tool_registry.definitions() if tool.name == "manage_skills")
     fields = definition.parameters["properties"]
+    action = fields["action"]["description"]
 
-    assert "list_resources" in fields["action"]["description"]
-    assert "read_resource" in fields["action"]["description"]
+    assert "list_resources" in action
+    assert "read_resource" in action
+    assert "when the catalog reports omissions and no visible skill applies" in action
+    assert "A successful activation confirms the skill is active" in action
     assert "list and deactivate_all" in fields["name"]["description"]
     assert "for other actions" in fields["path"]["description"]
 
@@ -223,11 +252,12 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
     assert listed == {
         "skills": [{"name": "example", "description": "Example workflow.", "activated": False}],
     }
+    assert "open only additional resources" in activated.pop("guidance")
     assert activated == {
         "name": "example",
         "status": "activated",
         "instructions_updated": True,
-        "skill_root": "/skills/example",
+        "instructions_in_context": True,
     }
     assert resources == {
         "name": "example",
@@ -265,6 +295,44 @@ def test_manage_skills_lists_activates_and_deactivates_through_one_tool(tmp_path
     )
     assert "skill_root" not in resource
     assert "Do the work." not in instructions_manager.instructions
+
+
+def test_manage_skills_previews_text_and_replays_its_backward_page(tmp_path):
+    """Skill resources use the same bounded range semantics through their own tool."""
+    location = tmp_path / "example" / "SKILL.md"
+    assets = location.parent / "assets"
+    assets.mkdir(parents=True)
+    location.write_text("---\nname: example\ndescription: Example.\n---\nWork.")
+    data = "begin\n" + "x" * 25000 + "\nfinish\n"
+    (assets / "report.txt").write_text(data)
+    (assets / "binary.bin").write_bytes(b"\0" * 256)
+    manager = InstructionsManager(
+        skill_manager=SkillManager([Skill("example", "Example.", location)]),
+    )
+    manager.activate_skill("example")
+
+    def read(arguments):
+        return decoded(
+            tool_registry.call(
+                "manage_skills",
+                json.dumps(arguments),
+                instructions_manager=manager,
+            ),
+        )
+
+    args = {"action": "read_resource", "name": "example", "path": "assets/report.txt"}
+    preview = read(args)
+    assert preview["content"].startswith("begin\n")
+    tail = preview["tail"]
+    earlier = read(tail["next_tool_call"]["arguments"])
+    assert earlier["end_byte"] == tail["start_byte"]
+    assert earlier["content"] + tail["content"] == data[earlier["start_byte"] :]
+    binary = read({**args, "path": "assets/binary.bin", "max_bytes": 4})
+    assert binary["encoding"] == "base64"
+    assert binary["next_tool_call"]["arguments"]["start_byte"] == 4
+    assert read({**args, "path": "assets/binary.bin", "end_byte": "end"})["code"] == (
+        "skill.operation_failed"
+    )
 
 
 def test_manage_skills_preserves_literal_resource_names_with_optional_nulls(tmp_path):
@@ -446,6 +514,7 @@ def test_manage_skills_returns_only_public_error_details(tmp_path):
     assert unknown["code"] == "skill.unknown"
     assert unknown["detail"] == "Skill 'missing' is not available."
     assert oversized["size_bytes"] == 64 * 1024 + 1
-    assert oversized["included_bytes"] == 16 * 1024
-    assert oversized["next_start_byte"] == 16 * 1024
+    assert oversized["included_bytes"] == 6 * 1024
+    assert oversized["tail"]["content"] == "x" * (2 * 1024)
+    assert oversized["next_start_byte"] == oversized["included_bytes"]
     assert oversized["truncated"] is True

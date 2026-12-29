@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock
 from urllib.parse import quote
@@ -170,6 +170,47 @@ def test_list_folder_filters_and_sorts_immediate_entries(tmp_path):
         {"path": "zebra.txt", "type": "file"},
     ]
     assert list_folder(str(tmp_path), "folders") == [{"path": "nested", "type": "folder"}]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_cached_listing_honors_a_new_denial_at_the_original_target(tmp_path, asynchronous):
+    """An oversized listing retains the listing authority of each disclosed source."""
+    folder = tmp_path / "inventory"
+    folder.mkdir()
+    source = tmp_path / "target.txt"
+    source.write_text("fixture source", encoding="utf-8")
+    alias = folder / "fixture-alias"
+    alias.symlink_to(source)
+    for index in range(130):
+        (folder / f"fixture-{index:03d}-{'x' * 170}").touch()
+    manager = PermissionManager(tmp_path)
+    arguments = json.dumps({"path": str(folder)})
+
+    with closing(ToolRegistry(BUILTIN_TOOLS, permission_manager=manager)) as registry:
+        initial = (
+            asyncio.run(registry.call_async("list_folder", arguments))
+            if asynchronous
+            else registry.call("list_folder", arguments)
+        )
+        handle = json.loads(initial)["handle"]
+        assert {str(alias), str(source)} <= set(cached_metadata(handle)["listing_sources"])
+        manager.add_rule(
+            PermissionRule(
+                decision=Decision.DENY,
+                action=Action.FILESYSTEM_LIST,
+                resource=str(source),
+            ),
+            scope=PolicyScope.SESSION,
+        )
+        lookup = registry.call(
+            "read_cached_content",
+            json.dumps({"handle": handle, "query": alias.name}),
+        )
+        direct = registry.call("read_text_file", json.dumps({"path": str(source)}))
+
+    assert problem(lookup)["code"] == "tool.denied"
+    assert alias.name not in lookup
+    assert json.loads(direct)["result"]["content"] == "fixture source"
 
 
 def test_list_folder_recursively_returns_relative_paths(tmp_path):
@@ -747,6 +788,51 @@ def test_read_text_file_returns_content_and_reports_empty_binary_or_failed_reads
     )
 
 
+def test_read_text_file_previews_both_ends_and_replays_section_ranges(tmp_path):
+    """Versioned previews offer byte-exact access to each end of the selected section."""
+    guide = tmp_path / "guide.md"
+    section = "## Selected\r\n" + "é" * 25000 + "\r\nlast row\r\n\r\n"
+    source = ("# Intro\r\n" + section + "## Outside\r\n").encode()
+    guide.write_bytes(source)
+
+    preview = json.loads(read_text_file(f"{guide}#selected"))
+    assert preview["content"].startswith("## Selected\r\n")
+    tail = preview["tail"]
+    assert tail["content"].endswith("last row\r\n\r\n")
+    assert tail["end_byte"] == source.index(b"## Outside")
+    assert tail["content"].encode() == source[tail["start_byte"] : tail["end_byte"]]
+    forward = json.loads(read_text_file(**preview["next_tool_call"]["arguments"]))
+    reverse = json.loads(read_text_file(**tail["next_tool_call"]["arguments"]))
+    assert forward["start_byte"] == preview["end_byte"]
+    assert reverse["end_byte"] == tail["start_byte"]
+    assert forward["version"] == reverse["version"] == preview["version"]
+    assert "outside the selected content" in read_text_file(f"{guide}#selected", end_byte=1)
+    assert "without a starting position" in read_text_file(guide, end_byte="end", start_line=2)
+
+
+def test_read_text_file_keeps_backward_continuation_when_escaping_limits_the_result(tmp_path):
+    """A shortened last page preserves both the source version and its true inward boundary."""
+    path = tmp_path / "source.txt"
+    content = "start " + "\x01" * 25000 + "\nfinish"
+    path.write_text(content)
+
+    tail = json.loads(read_text_file(path, end_byte="end"))
+    earlier = json.loads(read_text_file(**tail["next_tool_call"]["arguments"]))
+    assert tail["truncation_reason"] == "result_limit"
+    assert earlier["end_byte"] == tail["start_byte"]
+    assert earlier["content"] + tail["content"] == content[earlier["start_byte"] :]
+    assert earlier["version"] == tail["version"] == content_digest(content)
+
+
+def test_read_text_file_rejects_an_invalid_utf8_suffix(tmp_path):
+    """An incomplete source character at EOF cannot produce a lossy preview or receipt."""
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"ordinary" + b"x" * 20000 + b"\xe2")
+    assert "Selected range is not valid UTF-8" in read_text_file(path, end_byte="end")
+    path.write_bytes(b"ordinary" + b"x" * 20000 + b"\0")
+    assert problem(read_text_file(path, end_byte="end"))["code"] == "filesystem.binary_file"
+
+
 @pytest.mark.parametrize("heading", ["Setup", "None", "Null"])
 def test_read_text_file_returns_versioned_section_pages(tmp_path, heading):
     """A link destination selects a versioned source range with confined continuation."""
@@ -1186,6 +1272,39 @@ def test_read_text_file_allows_scoped_reads_by_default(tmp_path, monkeypatch):
 
     assert json.loads(read_text_file(visible))["content"] == "hello"
     confirm.assert_not_called()
+
+
+def test_read_text_file_reads_a_named_workspace_path_with_a_line_limit(tmp_path):
+    """A concrete relative path and line range need only an exact file grant."""
+    target = tmp_path / "notes" / "report.txt"
+    target.parent.mkdir()
+    target.write_text("first\nsecond\nthird\n", encoding="utf-8")
+    limits = PolicyLimits(readable_roots=(str(target),))
+    manager = PermissionManager(tmp_path, configuration=PermissionConfiguration(limits=limits))
+    manager.set_default(Action.FILESYSTEM_READ, Decision.DENY, scope=PolicyScope.SESSION)
+    manager.add_rule(
+        PermissionRule(
+            decision=Decision.ALLOW,
+            action=Action.FILESYSTEM_READ,
+            target=FileTarget(path=str(target)),
+        ),
+        scope=PolicyScope.SESSION,
+    )
+    registry = ToolRegistry((files_module.read_text_file,), permission_manager=manager)
+    instructions = InstructionsManager(runtime_environment=RuntimeEnvironment(tmp_path, None))
+    arguments = {"path": "notes/report.txt", "start_line": 2, "max_lines": 1}
+
+    output = registry.call(
+        "read_text_file",
+        json.dumps(arguments),
+        instructions_manager=instructions,
+    )
+
+    result = json.loads(output)["result"]
+    assert result["content"] == "second\n"
+    assert result["start_line"] == result["end_line"] == 2
+    assert result["start_byte"] == len("first\n")
+    assert result["next_start_line"] == 3
 
 
 def test_read_text_file_supports_line_pages_and_line_continuations(tmp_path):
@@ -1677,7 +1796,8 @@ def test_public_regex_search_uses_python_fallback_without_qualified_ripgrep(
 
 
 @pytest.mark.parametrize(
-    ("completed_batch", "revoke"), [(False, True), (True, True), (True, False)]
+    ("completed_batch", "revoke"),
+    [(False, True), (True, True), (True, False)],
 )
 def test_public_search_fallback_rechecks_child_policy_without_reopening(
     tmp_path,

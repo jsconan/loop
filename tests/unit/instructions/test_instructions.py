@@ -351,7 +351,7 @@ def write_skill(directory: Path, name: str, body: str = "Follow the workflow.") 
 
 
 def test_manager_combines_project_catalog_and_active_skills_in_stable_order(tmp_path):
-    """Dynamic instructions preserve the static prefix and discovery-order skill bodies."""
+    """Loaded skills keep their descriptions and bodies outside the activation catalog."""
     first = write_skill(tmp_path / "first", "first", "First instructions.")
     second = write_skill(tmp_path / "second", "second", "Second instructions.")
     manager = configured_manager(
@@ -361,6 +361,7 @@ def test_manager_combines_project_catalog_and_active_skills_in_stable_order(tmp_
     initial = prepared(manager)
 
     second_result = manager.activate_skill("second")
+    partially_active = prepared(manager)
     first_result = manager.activate_skill("first")
 
     assert isinstance(initial, str)
@@ -371,18 +372,46 @@ def test_manager_combines_project_catalog_and_active_skills_in_stable_order(tmp_
     assert "First instructions." not in initial
     assert second_result["instructions_updated"] is True
     assert "instructions" not in second_result
+    assert "<name>first</name>" in partially_active
+    assert "<name>second</name>" not in partially_active
+    assert "<description>Use the second workflow.</description>" in partially_active
     assert first_result["instructions_updated"] is True
     current = prepared(manager)
-    assert current.startswith(initial)
+    assert current.startswith(initial.partition("<available_skills>")[0])
+    assert "<available_skills>" not in current
     assert current.index("First instructions.") < current.index("Second instructions.")
     context = manager.list_skills()["instruction_context"]
     assert [section["kind"] for section in context["sections"]] == [
         "agents",
-        "skill_catalog",
         "active_skill",
         "active_skill",
     ]
     assert len(context["digest"]) == 64
+
+
+@pytest.mark.parametrize("size", [7900, 16 * 1024])
+def test_activation_does_not_expand_a_description_omitted_by_the_catalog_budget(tmp_path, size):
+    """Keep a usable skill body when its description exceeds either metadata or context limits."""
+    description = "x" * size
+    path = tmp_path / "SKILL.md"
+    path.write_text(
+        f"---\nname: example\ndescription: {description}\n---\n\nExample instructions.\n",
+        encoding="utf-8",
+    )
+    manager = configured_manager(
+        skill_manager=SkillManager([Skill("example", description, path)]),
+        max_bytes=1024,
+    )
+    assert description not in prepared(manager)
+
+    result = manager.activate_skill("example")
+    instructions = prepared(manager)
+
+    assert not isinstance(result, SkillOperationError), result
+    assert result["instructions_updated"] is True
+    assert "Example instructions." in instructions
+    assert description not in instructions
+    assert "<available_skills>" not in instructions
 
 
 def test_manager_prioritizes_referenced_skill_metadata_without_activation(tmp_path):
@@ -915,7 +944,7 @@ def test_reactivate_skills_restores_only_matching_current_identities(tmp_path):
 
 def test_reactivation_preserves_idempotence_and_aggregate_budget(tmp_path):
     """Session restoration reports unchanged skills and rejects oversized aggregate instructions."""
-    skill = write_skill(tmp_path / "skills" / "large", "large", "x" * 100)
+    skill = write_skill(tmp_path / "skills" / "large", "large", "x" * 500)
     skill_manager = SkillManager([skill])
     baseline = configured_manager(skill_manager=skill_manager).instructions
     manager = configured_manager(skill_manager=skill_manager, max_bytes=len(baseline) + 10)
@@ -1066,7 +1095,7 @@ def test_activation_is_idempotent_and_unknown_skills_remain_errors(tmp_path):
     assert manager.instructions == instructions
     assert missing.code == "skill.unknown"
     assert str(tmp_path) not in instructions
-    assert '<skill name="example">' in instructions
+    assert '<active_skill name="example">' in instructions
     assert " root=" not in instructions
 
 
@@ -1090,7 +1119,7 @@ def test_command_skill_admission_uses_current_activation_identity(tmp_path):
 
 def test_activation_rolls_back_when_complete_instructions_exceed_budget(tmp_path):
     """An oversized skill is rejected atomically without partially changing instructions."""
-    skill = write_skill(tmp_path / "large", "large", "x" * 100)
+    skill = write_skill(tmp_path / "large", "large", "x" * 500)
     skill_manager = SkillManager([skill])
     baseline = configured_manager(skill_manager=skill_manager).instructions
     manager = configured_manager(skill_manager=skill_manager, max_bytes=len(baseline) + 10)

@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
 from ..errors import Problem
-from ..utils import PathReference, VirtualPath, sha256_digest
+from ..utils import BoundedTextContent, PathReference, VirtualPath, sha256_digest
+
+SKILL_ACTION_DEFERRED = "skill.action_deferred"
 
 
 @dataclass(frozen=True)
@@ -213,7 +215,7 @@ class InstructionSection:
             str: Model-facing section content.
         """
         if self.name is not None:
-            return f'<skill name="{escape(self.name)}">\n{self.content}\n</skill>'
+            return f'<active_skill name="{escape(self.name)}">\n{self.content}\n</active_skill>'
         return self.content
 
     @property
@@ -291,11 +293,9 @@ class RuntimeEnvironment:
             "<runtime_environment>\n"
             f"working_directory: {VirtualPath.WORKSPACE}\n"
             f"temporary_directory: {temporary}\n"
-            f"In file tools, use {VirtualPath.WORKSPACE}/... for workspace files "
-            f"and {VirtualPath.TEMPORARY}/... for session working files. "
+            "Relative file paths start at the working directory. "
             "Physical host paths within these roots are also accepted with the same permissions. "
-            "In shell commands and saved scripts, quote these same variables: "
-            f'cd "{VirtualPath.WORKSPACE}"; cat "{VirtualPath.TEMPORARY}/report.txt". '
+            "Quote the path variables in shell commands and saved scripts. "
             "Programs and subprocesses inherit the corresponding environment variables; "
             "read them from the environment when constructing paths. "
             "Command source and saved file content are passed unchanged. "
@@ -424,26 +424,13 @@ class SkillResourceListResult(TypedDict):
     resources: list[SkillResource]
 
 
-class SkillResourceContentResult(TypedDict):
+class SkillResourceContentResult(BoundedTextContent):
     """Describe loaded content from one skill resource."""
 
     name: str
     path: str
-    size_bytes: int
     encoding: Literal["utf-8", "base64"]
-    content: str
-    start_byte: int
-    end_byte: int
-    included_bytes: int
-    truncated: bool
-    section: NotRequired[str]
-    truncation_reason: NotRequired[Literal["bytes", "lines"]]
-    requested_max_bytes: NotRequired[int]
-    effective_max_bytes: NotRequired[int]
-    start_line: NotRequired[int]
-    end_line: NotRequired[int]
-    next_start_byte: NotRequired[int]
-    next_start_line: NotRequired[int]
+    next_tool_call: NotRequired[dict]
 
 
 type SkillActivationResponse = SkillActivationResult | SkillOperationError
@@ -520,6 +507,8 @@ class PublicSkillStateResult(TypedDict):
     name: str
     status: Literal["activated", "deactivated"]
     instructions_updated: bool
+    instructions_in_context: NotRequired[bool]
+    guidance: NotRequired[str]
 
 
 class PublicSkillResourceListResult(TypedDict):

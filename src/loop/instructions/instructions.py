@@ -8,7 +8,7 @@ from dataclasses import replace
 from html import escape
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from .. import constants
 from ..utils import (
@@ -764,13 +764,8 @@ class InstructionsManager:
         pinned: PreparedInstructions | None,
     ) -> PreparedInstructions:
         """Render one canonical document and separately capture transient presentation."""
-        sections = self._instruction_sections(agent)
-        if pinned is not None:
-            agent_kinds = {"agent_identity", "agent_instructions"}
-            sections = (
-                *(part for part in pinned.sections if part.kind in agent_kinds),
-                *(part for part in sections if part.kind not in agent_kinds),
-            )
+        suffix = self.request_suffix(recovery)
+        sections = self._instruction_sections(agent, pinned=pinned, suffix=suffix)
         content = self._render_sections(sections)
         return PreparedInstructions(
             content=content,
@@ -779,7 +774,7 @@ class InstructionsManager:
             active_skills=tuple(self._skill_manager.active_identities),
             sections=sections,
             digest=sha256_digest(content),
-            suffix=self.request_suffix(recovery),
+            suffix=suffix,
         )
 
     def request_suffix(self, recovery: str | None = None) -> str | None:
@@ -969,6 +964,7 @@ class InstructionsManager:
         *,
         start_byte: int | None = None,
         start_line: int | None = 1,
+        end_byte: int | Literal["end"] | None = None,
         max_lines: int | None = None,
         max_bytes: int = constants.MAX_TOOL_CONTENT_BYTES,
         section: str | None = None,
@@ -982,6 +978,8 @@ class InstructionsManager:
             start_byte (int | None): Zero-based byte offset, mutually exclusive with a non-default
                 ``start_line``. At the shared origin, ``max_lines`` selects line mode.
             start_line (int | None): One-based starting line for text resources.
+            end_byte (int | Literal["end"] | None): Exclusive backward boundary or selected end
+                for text resources.
             max_lines (int | None): Optional maximum text lines returned from either starting mode.
                 Defaults to no line limit; the first reached line or byte ceiling wins.
             max_bytes (int): Maximum raw content bytes returned.
@@ -1004,6 +1002,7 @@ class InstructionsManager:
                 resource_path,
                 start_byte=start_byte,
                 start_line=start_line,
+                end_byte=end_byte,
                 max_lines=max_lines,
                 max_bytes=max_bytes,
                 section=section,
@@ -1196,13 +1195,21 @@ class InstructionsManager:
         *,
         loaded: LoadedAgentInstructions | None = None,
         skills: SkillManager | None = None,
+        pinned: PreparedInstructions | None = None,
+        suffix: str | None = None,
     ) -> tuple[InstructionSection, ...]:
         """Capture the ordered, canonical sources from current or candidate state."""
         project_sources = self._project_sources if loaded is None else loaded.sources
         project_content = self._project_instructions if loaded is None else loaded.content
         skills = self._skill_manager if skills is None else skills
         sections = []
-        if agent is not None:
+        if pinned is not None:
+            sections.extend(
+                part
+                for part in pinned.sections
+                if part.kind in {"agent_identity", "agent_instructions"}
+            )
+        elif agent is not None:
             sections.extend(
                 (
                     InstructionSection("agent_identity", agent.identity.render(), "agent"),
@@ -1228,12 +1235,31 @@ class InstructionsManager:
                     "runtime",
                 ),
             )
-        if catalog := skills.catalog():
+        catalog = skills.catalog()
+        if catalog:
             sections.append(InstructionSection("skill_catalog", catalog, "skill_discovery"))
+        active = skills.activated_instructions
+        if not active:
+            return tuple(sections)
+        first_active = len(sections)
         sections.extend(
             self._file_section("active_skill", skill.location, content, name=skill.name)
-            for skill, content in skills.activated_instructions
+            for skill, content in active
         )
+        required = build_instructions(self._render_sections(tuple(sections)), suffix) or ""
+        required_bytes = (
+            self._with_agent_size(required) if agent is None else self._encoded_size(required)
+        )
+        remaining_bytes = self._max_bytes - required_bytes
+        remaining_chars = constants.MAX_CATALOG_CHARS - len(catalog or "")
+        for index, (skill, _) in enumerate(active, start=first_active):
+            description = f"<description>{escape(skill.description)}</description>\n"
+            description_bytes = self._encoded_size(description)
+            if len(description) <= remaining_chars and description_bytes <= remaining_bytes:
+                remaining_chars -= len(description)
+                remaining_bytes -= description_bytes
+                section = sections[index]
+                sections[index] = replace(section, content=description + section.content)
         return tuple(sections)
 
     def _file_section(

@@ -88,10 +88,12 @@ from loop.session.store import WorkingDirectoryBinding
 from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
 from loop.utils import (
     cached_metadata,
+    cached_owner_allows,
     cached_path,
     content_identity,
     encode_content_cursor,
     ensure_private_directory,
+    register_cached_metadata,
     sha256_digest,
     store_content,
     utc_now,
@@ -1209,7 +1211,11 @@ def test_manager_constructs_and_persists_complete_user_messages():
             content="Review @app.py",
             context=(
                 reference.model_copy(
-                    update={"handle": manager.messages[0].context[0].handle, "version": version},
+                    update={
+                        "file_sources": (),
+                        "handle": manager.messages[0].context[0].handle,
+                        "version": version,
+                    },
                 ),
             ),
         ),
@@ -3386,28 +3392,51 @@ def test_manager_caches_oversized_tool_results_before_persistence():
             handle=result["handle"],
             source="tool result large-call",
             reloadable=False,
+            file_sources=(),
         ),
     )
     interaction.info.assert_called_once()
     store.save.assert_called_once_with(session, validate=None, preserve_updated_at=False)
 
 
-def test_manager_restores_artifact_metadata_from_a_loaded_session():
-    """Loading a session restores reload sources persisted on prior tool results."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_manager_keeps_oversized_tool_artifacts_within_the_active_lease(tmp_path, asynchronous):
+    """Both result publication paths honor a bound scratch directory."""
+    manager = SessionManager()
+    directory = Path(manager.temporary_directory)
+    args = ("large-call", "x" * (MAX_TOOL_RESULT_BYTES + 1), str(tmp_path), [])
+
+    if asynchronous:
+        asyncio.run(manager.add_tool_call_async(*args))
+    else:
+        manager.add_tool_call(*args)
+
+    handle = manager.messages[0].artifacts[0].handle
+    assert cached_owner_allows(handle, directory)
+    assert not cached_owner_allows(handle, tmp_path)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+def test_manager_restores_artifact_metadata_from_a_loaded_session(tmp_path, listing):
+    """Loading a session restores the reload or listing authority of prior results."""
     handle = uuid4().hex
+    source = "tool result list_folder" if listing else "https://my-host.local/source.txt"
+    listing_sources = (str(tmp_path),) if listing else ()
     artifact = ContentArtifact(
         handle=handle,
-        source="https://my-host.local/source.txt",
-        reloadable=True,
+        source=source,
+        reloadable=not listing,
+        file_sources=() if listing else None,
+        listing_sources=listing_sources,
     )
     session = Session(messages=[ToolResult(call_id="call", output="result", artifacts=(artifact,))])
 
     SessionManager(session=session)
 
-    assert cached_metadata(handle) == {
-        "source": "https://my-host.local/source.txt",
-        "reloadable": True,
-    }
+    expected = {"source": source, "reloadable": not listing}
+    if listing:
+        expected["listing_sources"] = listing_sources
+    assert cached_metadata(handle) == expected
 
 
 def test_manager_restores_digest_backed_mention_content_from_its_store():
@@ -3419,6 +3448,61 @@ def test_manager_restores_digest_backed_mention_content_from_its_store():
     SessionManager(session=session, session_store=store).load_session(session)
 
     assert cached_path(handle)[0].read_text(encoding="utf-8") == "snapshot"
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_manager_restores_the_original_sources_of_a_mention(tmp_path, cached, kind):
+    """Saved provenance is restored with either existing or newly hydrated bytes."""
+    store = MemorySessionStore()
+    manager = SessionManager(session_store=store)
+    reference = ContextReference(
+        kind=kind,
+        path="source.txt",
+        file_sources=(str(tmp_path / "source.txt"),),
+        content="snapshot",
+        size_bytes=8,
+        included_bytes=4,
+        truncated=True,
+    )
+    manager.add_user_message("Review @source.txt", context=(reference,))
+    [attached] = manager.messages[0].context
+    field = "listing_sources" if kind == "directory" else "file_sources"
+    assert cached_metadata(attached.handle)[field] == reference.file_sources
+    if cached:
+        register_cached_metadata(attached.handle, "snapshot", False)
+    else:
+        cached_path(attached.handle)[0].unlink()
+
+    manager.load_session(manager.session.id)
+
+    assert cached_metadata(attached.handle)[field] == reference.file_sources
+    assert cached_path(attached.handle)[0].read_bytes() == b"snapshot"
+
+
+def test_manager_restores_legacy_snapshot_bytes_with_unknown_source_authority():
+    """Existing session previews can hydrate without granting new access to their remainder."""
+    store = MemorySessionStore()
+    content = b"snapshot"
+    handle, version = content_identity(content)
+    reference = ContextReference(
+        kind="file",
+        path="source.txt",
+        size_bytes=len(content),
+        included_bytes=4,
+        truncated=True,
+        handle=handle,
+        version=version,
+    )
+    session = Session(
+        messages=[Message(role="user", content="Review @source.txt", context=(reference,))],
+    )
+    store.store_reference(content, handle=handle, digest=version)
+
+    manager = SessionManager(session=session, session_store=store)
+
+    assert manager.model_context[0].context[0].content == "snap"
+    assert cached_metadata(handle)["file_sources"] is None
 
 
 def test_manager_repairs_tampered_cached_mention_content_from_its_store():
@@ -3674,6 +3758,64 @@ def test_manager_hydrates_only_the_unseen_suffix_of_an_overlapping_reference():
     assert second_reference.included_bytes == len(content)
     assert second_reference.payload_start_bytes == 4
     assert second_reference.reused is False
+
+
+@pytest.mark.parametrize("earlier_full", [False, True])
+def test_manager_hydrates_and_deduplicates_an_immutable_suffix(earlier_full):
+    """A resumed later occurrence reuses the already supplied suffix of the same version."""
+    store = MemorySessionStore()
+    manager = SessionManager(session_store=store)
+    content = "αab..cd💡"
+    size = len(content.encode())
+    prefix_size, tail_start = 4, 6
+    small = ContextReference(
+        kind="file",
+        path="report.txt",
+        content=content,
+        size_bytes=size,
+        included_bytes=prefix_size,
+        tail_start_byte=tail_start,
+        truncated=True,
+    )
+    earlier = (
+        small.model_copy(
+            update={"included_bytes": size, "tail_start_byte": None, "truncated": False},
+        )
+        if earlier_full
+        else small
+    )
+    manager.add_user_message("First", context=(earlier,))
+    manager.add_user_message("Again", context=(small,))
+    first, second = manager.model_context
+    assert first.context[0].tail_content == (None if earlier_full else "cd💡")
+    assert second.context[0].tail_content == ""
+    saved = json.loads(manager.session.serialize())["messages"][1]["data"]["context"][0]
+    assert saved["tail_start_byte"] == tail_start
+    assert "tail_content" not in saved
+    assert store.load_reference(second.context[0].version) == content.encode()
+
+
+def test_manager_rejects_binary_or_invalid_reference_suffixes():
+    """Suffix previews only describe disjoint ranges of UTF-8 text snapshots."""
+    manager = SessionManager(session_store=MemorySessionStore())
+    base = ContextReference(
+        kind="file",
+        path="report.txt",
+        content="prefix💡end",
+        size_bytes=13,
+        included_bytes=6,
+        tail_start_byte=7,
+        truncated=True,
+    )
+    for invalid in (
+        base.model_copy(update={"tail_start_byte": 6}),
+        base.model_copy(update={"content": base.content.encode()}),
+    ):
+        with pytest.raises(ValueError, match="invalid tail range"):
+            manager.add_user_message("Review", context=(invalid,))
+    manager.add_user_message("Review", context=(base,))
+    with pytest.raises(ValueError, match="UTF-8 boundary"):
+        _ = manager.model_context
 
 
 def test_manager_normalizes_occurrence_cursors_and_rejects_invalid_metadata():

@@ -4,6 +4,8 @@ import base64
 import json
 from copy import deepcopy
 from hashlib import file_digest
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -16,9 +18,11 @@ from loop.utils.content import (
     base64_encode,
     bound_tool_result,
     cached_metadata,
+    cached_owner_allows,
     cached_path,
     content_digest,
     content_identity,
+    content_owner,
     data_url,
     decode_content_cursor,
     encode_content_cursor,
@@ -112,6 +116,26 @@ def test_content_cache_round_trips_bytes_and_strings():
     assert cached_metadata("missing") is None
 
 
+def test_content_cache_allocates_once_on_first_retention(tmp_path, monkeypatch):
+    """A read-only process creates no cache and retained files share one private directory."""
+    cleanup = Mock()
+    directory = Mock(return_value=SimpleNamespace(name=str(tmp_path), cleanup=cleanup))
+    register = Mock()
+    monkeypatch.setattr(content_module, "_CACHE", None)
+    monkeypatch.setattr(content_module, "TemporaryDirectory", directory)
+    monkeypatch.setattr(content_module, "register", register)
+
+    assert cached_path("missing") is None
+    directory.assert_not_called()
+    first = store_content("first", "source")
+    second = store_content("second", "source")
+
+    directory.assert_called_once_with(prefix=constants.TEMPORARY_CONTENT_DIRECTORY_PREFIX)
+    register.assert_called_once_with(cleanup)
+    assert cached_path(first) == (tmp_path / first, "source")
+    assert cached_path(second) == (tmp_path / second, "source")
+
+
 def test_content_identity_separates_random_capabilities_from_stable_digests():
     """Each reference gets an unguessable handle while equal bytes retain one identity."""
     first_handle, first_digest = content_identity("same")
@@ -132,6 +156,25 @@ def test_cached_metadata_rejects_noncanonical_handles_and_invalid_values():
         register_cached_metadata(handle, 1, "yes")
     with pytest.raises(ValueError, match="Invalid cached content metadata"):
         register_cached_metadata(handle, "source", False, allow_nul="yes")
+
+
+def test_scoped_artifact_requires_the_original_scratch_identity(tmp_path):
+    """Keep retained output bound to its live scratch across replacement or loss."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    spool = _ContentSpool("command stdout", owner=content_owner(scratch))
+
+    owned = cached_owner_allows(spool.handle, scratch)
+    scratch.rename(tmp_path / "prior")
+    missing = cached_owner_allows(spool.handle, scratch)
+    scratch.mkdir()
+    replaced = cached_owner_allows(spool.handle, scratch)
+    spool.discard()
+
+    assert owned is True
+    assert missing is False
+    assert replaced is False
+    assert cached_owner_allows(spool.handle, scratch)
 
 
 def test_content_budget_reserves_serialization_space_with_one_policy_limit():
@@ -158,23 +201,26 @@ def test_tool_results_remain_unchanged_or_become_bounded_artifacts():
     """Tool-result bounding preserves small values and safely escapes large previews."""
     assert bound_tool_result("small", "tool") == ("small", None)
 
-    bounded, handle = bound_tool_result("\0" * (constants.MAX_TOOL_RESULT_BYTES + 1), "tool")
+    output = "début" + "\0" * (constants.MAX_TOOL_RESULT_BYTES + 1) + "résumé"
+    bounded, handle = bound_tool_result(output, "tool")
     payload = json.loads(bounded)
 
     assert handle == payload["handle"]
     assert len(bounded.encode()) <= constants.MAX_TOOL_RESULT_BYTES
     assert payload["truncated"] is True
+    data = output.encode()
+    head, tail = payload["content"], payload["tail"]
+    assert data[: payload["included_bytes"]].decode() == head
+    assert data[tail["start_byte"] : tail["end_byte"]].decode() == tail["content"]
+    assert tail["content"].endswith("résumé")
+    assert payload["omitted_bytes"] == tail["start_byte"] - payload["included_bytes"] > 0
+    assert cached_path(handle)[0].read_bytes() == data
+    assert cached_metadata(handle)["allow_nul"] is True
     assert decode_content_cursor(payload["next_cursor"], handle) == payload["included_bytes"]
     continuation = payload["next_tool_call"]
     assert continuation == {
         "name": "read_cached_content",
-        "arguments": {
-            "handle": handle,
-            "cursor": payload["next_cursor"],
-            "start_line": None,
-            "max_lines": None,
-            "max_bytes": constants.MAX_TOOL_CONTENT_BYTES,
-        },
+        "arguments": {"cursor": payload["next_cursor"]},
     }
 
 
@@ -254,27 +300,38 @@ def test_oversized_file_result_keeps_a_direct_resumable_page_and_cached_snapshot
 
 
 @pytest.mark.parametrize("failed", [False, True])
-@pytest.mark.parametrize("existing_stream_cache", [False, True])
+@pytest.mark.parametrize("cache_mode", [None, "unread", "incomplete"])
 @pytest.mark.parametrize("large_metadata", [False, True])
+@pytest.mark.parametrize("user_only", [False, True])
 def test_oversized_command_result_keeps_status_and_resumable_streams(
+    tmp_path,
     failed,
-    existing_stream_cache,
+    cache_mode,
     large_metadata,
+    user_only,
 ):
-    """Keep both streams resumable even when the first preview must start empty."""
+    """Keep both streams resumable within the original scratch and visibility scope."""
+    owner = content_owner(tmp_path)
     text = '"' * (constants.MAX_TOOL_CONTENT_BYTES // 2)
     stream = {
         "content": text,
         "captured_bytes": len(text),
         "included_bytes": len(text),
+        "start_byte": 0,
+        "end_byte": len(text),
         "truncated": False,
         "capture_complete": True,
         "discarded_characters": 0,
         "decoding_loss": "none",
     }
-    if existing_stream_cache:
+    if cache_mode == "unread":
         cached = text + "tail"
-        stream["handle"] = store_content(cached, "synthetic stream")
+        stream["handle"] = store_content(
+            cached,
+            "synthetic stream",
+            owner=owner,
+            user_only=user_only,
+        )
         stream["next_cursor"] = encode_content_cursor(stream["handle"], len(text))
         stream["continuation"] = "Use read_cached_content with this handle and cursor."
         stream["next_tool_call"] = {
@@ -283,6 +340,14 @@ def test_oversized_command_result_keeps_status_and_resumable_streams(
         }
         stream["captured_bytes"] = len(cached)
         stream["truncated"] = True
+    elif cache_mode == "incomplete":
+        stream.update(
+            handle=store_content(text, "synthetic stream", owner=owner, user_only=user_only),
+            truncated=True,
+            capture_complete=False,
+            discarded_characters=None,
+            decoding_loss="unknown",
+        )
     body = {
         "boundary": "sandbox",
         "exit_code": 7 if failed else 0,
@@ -299,24 +364,37 @@ def test_oversized_command_result_keeps_status_and_resumable_streams(
     output = json.dumps(payload, ensure_ascii=False)
     assert len(output.encode()) > constants.MAX_TOOL_RESULT_BYTES
 
-    bounded, handle = bound_tool_result(output, "synthetic command")
+    bounded, handle = bound_tool_result(
+        output,
+        "synthetic command",
+        directory=tmp_path,
+        user_only=user_only,
+    )
     delivered = json.loads(bounded)
     actual = delivered["problem"]["metadata"] if failed else delivered["result"]
     assert len(bounded.encode()) <= constants.MAX_TOOL_RESULT_BYTES
-    assert cached_path(handle)[0].read_text(encoding="utf-8") == output
+    assert cached_path(handle, user_command=user_only)[0].read_text(encoding="utf-8") == output
+    assert cached_owner_allows(handle, tmp_path)
+    assert not cached_owner_allows(handle, tmp_path.parent)
+    assert (cached_path(handle) is None) is user_only
     assert actual["boundary"] == body["boundary"] and actual["exit_code"] == body["exit_code"]
     for name in ("stdout", "stderr"):
         item = actual[name]
         assert text.startswith(item["content"])
-        assert item["capture_complete"] is True and item["discarded_characters"] == 0
+        assert item["end_byte"] == item["included_bytes"] == len(item["content"].encode())
+        assert item["capture_complete"] is stream["capture_complete"]
+        assert item["discarded_characters"] == stream["discarded_characters"]
         if len(item["content"]) < len(text):
             assert item["truncated"] is True
             assert (
                 decode_content_cursor(item["next_cursor"], item["handle"]) == item["included_bytes"]
             )
-            assert item["next_tool_call"]["arguments"]["cursor"] == item["next_cursor"]
-            assert item["next_tool_call"]["arguments"]["handle"] == item["handle"]
-            assert cached_path(item["handle"])[0].read_text(encoding="utf-8").startswith(text)
+            assert item["next_tool_call"]["arguments"] == {"cursor": item["next_cursor"]}
+            path, _ = cached_path(item["handle"], user_command=user_only)
+            assert path.read_text(encoding="utf-8").startswith(text)
+            assert cached_owner_allows(item["handle"], tmp_path)
+            assert not cached_owner_allows(item["handle"], tmp_path.parent)
+            assert (cached_path(item["handle"]) is None) is user_only
     if large_metadata:
         assert actual["stdout"]["content"] == "" and actual["stdout"]["included_bytes"] == 0
         assert 0 < len(actual["stderr"]["content"]) < len(text)
@@ -334,6 +412,8 @@ def test_oversized_command_result_keeps_status_and_resumable_streams(
         "unsafe_unicode",
         "bad_captured",
         "bad_included",
+        "not_a_prefix",
+        "bad_end",
         "bad_truncated",
         "bad_complete",
         "bad_discarded",
@@ -345,6 +425,7 @@ def test_oversized_command_result_keeps_status_and_resumable_streams(
         "missing_cache_file",
         "wrong_cache_size",
         "wrong_cache_content",
+        "wrong_owner",
         "wrong_cursor",
         "invalid_cursor",
         "unsafe_metadata_unicode",
@@ -352,7 +433,7 @@ def test_oversized_command_result_keeps_status_and_resumable_streams(
         "no_room_empty_stream",
     ],
 )
-def test_oversized_unverified_command_results_keep_cache_fallback(change):
+def test_oversized_unverified_command_results_keep_cache_fallback(change, tmp_path):
     """Malformed stream metadata never becomes an invented command continuation."""
     text = '"' * (constants.MAX_TOOL_CONTENT_BYTES // 2)
     stream = {
@@ -392,6 +473,10 @@ def test_oversized_unverified_command_results_keep_cache_fallback(change):
         body["stdout"]["captured_bytes"] = True
     elif change == "bad_included":
         body["stdout"]["included_bytes"] -= 1
+    elif change == "not_a_prefix":
+        body["stdout"].update(start_byte=1, end_byte=len(text) + 1)
+    elif change == "bad_end":
+        body["stdout"]["end_byte"] = len(text) - 1
     elif change == "bad_truncated":
         body["stdout"]["truncated"] = None
     elif change == "bad_complete":
@@ -412,6 +497,7 @@ def test_oversized_unverified_command_results_keep_cache_fallback(change):
         "missing_cache_file",
         "wrong_cache_size",
         "wrong_cache_content",
+        "wrong_owner",
         "wrong_cursor",
         "invalid_cursor",
     }:
@@ -421,6 +507,7 @@ def test_oversized_unverified_command_results_keep_cache_fallback(change):
             else store_content(
                 "x" * len(text) if change == "wrong_cache_content" else text,
                 "fixture",
+                owner=content_owner(tmp_path.parent) if change == "wrong_owner" else None,
             )
         )
         body["stdout"]["handle"] = handle
@@ -444,9 +531,11 @@ def test_oversized_unverified_command_results_keep_cache_fallback(change):
 
     output = json.dumps(payload)
     assert len(output.encode()) > constants.MAX_TOOL_RESULT_BYTES
-    bounded, handle = bound_tool_result(output, "synthetic")
+    bounded, handle = bound_tool_result(output, "synthetic", directory=tmp_path)
     assert json.loads(bounded)["truncation_reason"] == "tool_result_limit"
     assert cached_path(handle)[0].read_text(encoding="utf-8") == output
+    assert cached_owner_allows(handle, tmp_path)
+    assert not cached_owner_allows(handle, tmp_path.parent)
 
 
 @pytest.mark.parametrize(
@@ -560,9 +649,13 @@ def test_content_cursors_are_opaque_handle_bound_offsets():
         decode_content_cursor("invalid", handle)
 
 
-def test_content_cursor_rejects_an_embedded_non_string_handle():
-    """Only a canonical capability can be recovered from a standalone cursor."""
-    cursor = base64.urlsafe_b64encode(b"[1,null,42]").decode().rstrip("=")
+@pytest.mark.parametrize(
+    "fields",
+    [[1, None, 42], [True, "b" * 32, 42], [1, "b" * 32, False]],
+)
+def test_content_cursor_rejects_invalid_fields(fields):
+    """A cursor requires a canonical handle and integer version and offset fields."""
+    cursor = base64.urlsafe_b64encode(json.dumps(fields).encode()).decode().rstrip("=")
     with pytest.raises(ValueError, match="Invalid cached content cursor"):
         content_module.parse_content_cursor(cursor)
 
@@ -627,31 +720,299 @@ def test_content_spool_reports_failure_when_write_cannot_be_rolled_back(monkeypa
 
 
 def test_content_spool_tail_and_incomplete_capture_metadata(monkeypatch):
-    """Complete previews direct readers to the exact tail, with paging available for detail."""
+    """Large completed streams show disjoint ends with continuation at the first unread byte."""
     import loop.utils.content as content_module
 
-    monkeypatch.setattr(content_module, "_COMMAND_PREVIEW_BYTES", 4)
-    monkeypatch.setattr(content_module, "_COMMAND_TAIL_BYTES", 10)
+    monkeypatch.setattr(content_module, "_COMMAND_STREAM_PREVIEW_BYTES", 12)
+    monkeypatch.setattr(content_module, "_TEXT_TAIL_BYTES", 5)
     spool = _ContentSpool("command stdout")
-    spool.append("12345678")
+    spool.append("begin--omitted detail--end")
     result = spool.stream_result(capture_complete=True)
-    assert result["tail"] == {"content": "12345678", "start_byte": 0, "end_byte": 8}
-    assert list(result).index("tail") < list(result).index("content")
-    assert "Read the final output in tail" in result["continuation"]
+    tail = result["tail"]
+    assert (tail["content"], tail["start_byte"], tail["end_byte"]) == ("--end", 21, 26)
+    assert content_module.parse_content_cursor(tail["next_cursor"]) == (result["handle"], 21, True)
+    with pytest.raises(ValueError, match="Invalid cached content cursor"):
+        decode_content_cursor(tail["next_cursor"], result["handle"])
+    assert result["content"] == "begin--"
+    assert decode_content_cursor(result["next_cursor"], result["handle"]) == 7
+    assert list(result).index("content") < list(result).index("tail")
+    assert "For needed text outside the preview" in result["continuation"]
     assert result["next_tool_call"] == {
         "name": "read_cached_content",
-        "arguments": {
-            "handle": result["handle"],
-            "cursor": result["next_cursor"],
-            "start_line": None,
-            "max_lines": None,
-            "max_bytes": constants.MAX_TOOL_CONTENT_BYTES,
-        },
+        "arguments": {"cursor": result["next_cursor"]},
     }
     incomplete = spool.stream_result(capture_complete=False)
     assert incomplete["capture_complete"] is False
     assert incomplete["decoding_loss"] == "unknown"
     assert "tail" not in incomplete
+
+
+def test_content_spool_inlines_a_complete_stream_within_the_preview_budget(monkeypatch):
+    """A stream that fits is included once and offers no redundant page."""
+    import loop.utils.content as content_module
+
+    monkeypatch.setattr(content_module, "_COMMAND_STREAM_PREVIEW_BYTES", 12)
+    monkeypatch.setattr(content_module, "_TEXT_TAIL_BYTES", 5)
+    spool = _ContentSpool("command stdout")
+    spool.append("0123456789")
+
+    result = spool.stream_result(capture_complete=True)
+
+    assert result["content"] == "0123456789"
+    assert result["truncated"] is False
+    assert "tail" not in result
+    assert "next_tool_call" not in result
+
+
+def test_incomplete_capture_can_be_searched_without_offering_an_empty_continuation():
+    """Even when all captured text fits, interrupted output retains a search handle."""
+    spool = _ContentSpool("command stderr")
+    spool.append("last observed status\n")
+
+    result = spool.stream_result(capture_complete=False)
+
+    assert result["truncated"] and not result["capture_complete"]
+    assert "next_tool_call" not in result
+    assert cached_path(result["handle"])[0].read_text() == result["content"]
+
+
+@pytest.mark.parametrize("ending", ["tail!", "a fuller last line\n", "a fuller last line"])
+def test_content_spool_previews_distinct_middle_lines_without_repeating_the_edges(
+    ending,
+    monkeypatch,
+):
+    """Repetitive output can show additional exact ranges without expanding its text budget."""
+    monkeypatch.setattr(content_module, "_TEXT_TAIL_BYTES", 5)
+    repeated = "regular progress with café ☕\rsettled\n"
+    middle = "different input\ncondition changed\n"
+    data = (repeated * 500 + middle + repeated * 400 + middle + repeated * 500 + ending).encode()
+    if ending == "tail!":
+        monkeypatch.setattr(content_module, "_MIDDLE_SCAN_LINES", data.count(b"\n"))
+    spool = _ContentSpool("command stderr")
+    spool.append(data.decode())
+
+    standard = spool.stream_result(capture_complete=True)
+    preview = spool.stream_result(capture_complete=True, include_middle=True)
+
+    start = data.index(middle.encode())
+    expected = [
+        {"content": middle, "start_byte": start, "end_byte": start + len(middle.encode())},
+    ]
+    assert preview["middle_excerpts"] == expected
+    assert preview["included_bytes"] < standard["included_bytes"]
+    assert preview["tail"] == standard["tail"]
+    assert decode_content_cursor(preview["next_cursor"], spool.handle) == preview["included_bytes"]
+    assert (
+        spool.read_page(encode_content_cursor(spool.handle, start), len(middle.encode()))["content"]
+        == middle
+    )
+
+
+def test_middle_preview_does_not_duplicate_a_partially_visible_line(monkeypatch):
+    """Use the ordinary preview when an excerpt would overlap a displayed edge."""
+    monkeypatch.setattr(content_module, "_MIDDLE_EDGE_BYTES", 100)
+    head = "x\n" * 33
+    boundary = "required input is missing\n"
+    spool = _ContentSpool("command stderr")
+    spool.append(head + boundary + "x\n" * 5000)
+
+    preview = spool.stream_result(capture_complete=True, include_middle=True)
+
+    assert preview["content"] == head + "r"
+    assert "middle_excerpts" not in preview
+
+
+@pytest.mark.parametrize(
+    ("progress", "distinct"),
+    [
+        (
+            "checkpoint [{number:08x}] accepted after validating inputs\n",
+            "checkpoint [0283fe28] blocked after detecting an incompatible input\n",
+        ),
+        (
+            "2024-01-02T03:04:05.{number:06d}Z worker checkpoint completed normally\n",
+            "2024-01-02T03:04:05.000601Z worker checkpoint blocked by the input limit\n",
+        ),
+        (
+            "dispatcher marker=ref{number} continued after the update\n",
+            "dispatcher reason=guardrail continued after the update\n",
+        ),
+    ],
+)
+def test_content_spool_groups_lines_with_observed_field_variations(progress, distinct):
+    """A learned changing field leaves different wording and field labels visible verbatim."""
+    lines = [progress.format(number=number) for number in range(1200)]
+    head, tail = "".join(lines[:600]), "".join(lines[600:])
+    spool = _ContentSpool("command stderr")
+    spool.append(head + distinct + tail)
+
+    preview = spool.stream_result(capture_complete=True, include_middle=True)
+
+    start = len(head.encode())
+    assert preview["middle_excerpts"] == [
+        {"content": distinct, "start_byte": start, "end_byte": start + len(distinct.encode())},
+    ]
+    assert cached_path(preview["handle"])[0].read_bytes() == (head + distinct + tail).encode()
+
+
+def test_content_spool_learns_multiple_variable_fields_and_keeps_categorical_values():
+    """Several recurring fields can vary without folding an unseen status into a template."""
+
+    def row(number, status):
+        """Build a line with independently changing structured fields and a status."""
+        return (
+            f"2030-07-14T06:00:00.{number:06d}Z checkpoint state={status} "
+            f"[trace{number * 15485863:09x}] seq={number:012x} recorded\n"
+        )
+
+    lines = [row(number, "open" if number % 2 else "idle") for number in range(1200)]
+    head, tail = "".join(lines[:600]), "".join(lines[600:])
+    evidence = row(642, "held")
+    data = (head + evidence + tail).encode()
+    spool = _ContentSpool("command stderr")
+    spool.append(data.decode())
+
+    preview = spool.stream_result(capture_complete=True, include_middle=True)
+
+    start = len(head.encode())
+    assert preview["middle_excerpts"] == [
+        {"content": evidence, "start_byte": start, "end_byte": start + len(evidence.encode())},
+    ]
+    assert cached_path(preview["handle"])[0].read_bytes() == data
+
+
+def test_content_spool_learns_mixed_layouts_and_shows_unrepresented_examples(monkeypatch):
+    """The edge display can stay short when recurring formats need more examples to learn."""
+    monkeypatch.setattr(content_module, "_MIDDLE_EDGE_BYTES", 96)
+
+    def row(number, layout=0):
+        """Vary the structure of two fields independently within the same message."""
+        first = (f"[key{number:010x}]", f"key={number:010x}")[layout // 2]
+        second = (f"ref-{number:012x}", f"ref/{number:012x}")[layout % 2]
+        return f"{first} worker checkpoint completed {second}\n"
+
+    leading = "".join(row(number) for number in range(24))
+    rows = [row(number, number % 4) for number in range(24, 1224)]
+    trailing = "".join(row(number) for number in range(1224, 1248))
+    evidence = "configured capacity could not satisfy the request\n"
+    head = leading + "".join(rows[:600])
+    data = (head + evidence + "".join(rows[600:]) + trailing).encode()
+    spool = _ContentSpool("command stderr")
+    spool.append(data.decode())
+
+    preview = spool.stream_result(capture_complete=True, include_middle=True)
+
+    examples = "".join(rows[1:4])
+    first = len(leading + rows[0])
+    assert preview["middle_excerpts"] == [
+        {"content": examples, "start_byte": first, "end_byte": first + len(examples)},
+        {"content": evidence, "start_byte": len(head), "end_byte": len(head + evidence)},
+    ]
+    assert 0 < preview["included_bytes"] <= 96
+    assert preview["content"].encode() == data[: preview["included_bytes"]]
+    assert cached_path(preview["handle"])[0].read_bytes() == data
+
+
+def test_content_spool_does_not_group_lines_with_insufficient_fixed_context():
+    """Multiple changing fields need fixed text to establish a recurring layout."""
+    data = "".join(f"entry R-{number:08x} K-{number * 7919:09x}\n" for number in range(1200))
+    spool = _ContentSpool("command stderr")
+    spool.append(data)
+
+    preview = spool.stream_result(capture_complete=True, include_middle=True)
+
+    assert "middle_excerpts" not in preview
+    assert data.startswith(preview["content"])
+    assert data.endswith(preview["tail"]["content"])
+
+
+def test_content_spool_keeps_word_and_short_number_changes_as_distinct_evidence():
+    """Recurring line layouts cannot mask variable words or short numeric outcomes."""
+    updates = "".join(
+        f"central worker phase {word} with limit {number}\n"
+        for word, number in zip(("preparing", "accepting", "executing", "finishing"), range(2, 6))
+    )
+    word_change = "central worker phase rejecting with limit 4\n"
+    number_change = "central worker phase accepting with limit 7\n"
+    head = updates * 100
+    spool = _ContentSpool("command stderr")
+    spool.append(head + word_change + number_change + head)
+
+    preview = spool.stream_result(capture_complete=True, include_middle=True)
+
+    evidence = word_change + number_change
+    assert preview["middle_excerpts"] == [
+        {"content": evidence, "start_byte": len(head), "end_byte": len(head) + len(evidence)},
+    ]
+
+
+def test_content_spool_keeps_variations_when_the_preview_has_too_few_examples():
+    """Two distinct values in the edges do not establish a recurring field."""
+    updates = "worker selected [ref-1234A]\nworker selected [ref-9876Z]\n"
+    evidence = "worker selected [ref-0042K]\n"
+    head = updates * 200
+    spool = _ContentSpool("command stderr")
+    spool.append(head + evidence + head)
+
+    preview = spool.stream_result(capture_complete=True, include_middle=True)
+
+    assert preview["middle_excerpts"] == [
+        {"content": evidence, "start_byte": len(head), "end_byte": len(head) + len(evidence)},
+    ]
+
+
+@pytest.mark.parametrize("limit", ["bytes", "lines", "long_line", "distinct", "incomplete"])
+def test_content_spool_keeps_edges_when_distinct_middle_cannot_fit(limit, monkeypatch):
+    """Keep the original edges when an optional middle scan exceeds its limits."""
+    noise = "task progress\n" * 2000
+    middle = "different context\n"
+    complete = limit != "incomplete"
+    if limit == "bytes":
+        monkeypatch.setattr(content_module, "_MIDDLE_SCAN_BYTES", 8192)
+    elif limit == "lines":
+        monkeypatch.setattr(content_module, "_MIDDLE_SCAN_LINES", 500)
+    elif limit == "long_line":
+        middle = "x" * 4000 + "\n"
+    elif limit == "distinct":
+        middle = "".join(f"entry {index}\n" for index in range(400))
+    spool = _ContentSpool("command stderr")
+    spool.append(noise + middle + noise)
+
+    preview = spool.stream_result(complete, include_middle=True)
+
+    assert "middle_excerpts" not in preview
+    assert noise.startswith(preview["content"])
+    if complete:
+        assert noise.endswith(preview["tail"]["content"])
+    else:
+        assert "tail" not in preview
+
+
+@pytest.mark.parametrize("capture", [b"", b"short capture", None])
+def test_middle_preview_is_optional_when_the_extra_read_cannot_complete(monkeypatch, capture):
+    """An unavailable or incomplete optional scan does not change the captured result."""
+    from io import BytesIO
+    from pathlib import Path
+
+    spool = _ContentSpool("command stderr")
+    spool.append("checkpoint\n" * 3000)
+    standard = spool.stream_result(capture_complete=True, include_middle=True)
+    original_open = Path.open
+    calls = 0
+
+    def open_preview(path, *args, **kwargs):
+        nonlocal calls
+        if path == spool.path:
+            calls += 1
+            if calls == 3:
+                if capture is not None:
+                    return BytesIO(capture)
+                raise OSError("Preview read failed")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_preview)
+
+    assert spool.stream_result(capture_complete=True, include_middle=True) == standard
 
 
 def test_read_bounded_text_requires_boolean_nul_policy(tmp_path):
@@ -692,6 +1053,35 @@ def test_bounded_text_defaults_when_both_start_positions_are_null(tmp_path):
 
     assert result["start_line"] == 1
     assert result["content"] == "line"
+
+
+@pytest.mark.parametrize(
+    ("text", "budget", "has_tail"),
+    [
+        ("start of the file\n" + "middle\n" * 24 + "end of the file\n", 32, True),
+        ("😀text in the middle with an ordinary ending", 4, False),
+        ("start of the file with a unicode ending 😀", 32, False),
+    ],
+)
+def test_text_preview_shares_an_explicit_byte_ceiling(tmp_path, text, budget, has_tail):
+    """Keep both excerpts within one limit and omit a suffix that cannot fit."""
+    source = tmp_path / "source.txt"
+    data = text.encode("utf-8")
+    source.write_bytes(data)
+
+    page = read_bounded_text(source, preview=True, max_bytes=budget)
+
+    assert page["content"].encode() == data[: page["end_byte"]]
+    assert page["next_start_byte"] == page["end_byte"]
+    assert "requested_max_bytes" not in page
+    assert ("tail" in page) is has_tail
+    displayed = page["included_bytes"]
+    if has_tail:
+        tail = page["tail"]
+        assert page["end_byte"] < tail["start_byte"] < tail["end_byte"] == len(data)
+        assert tail["content"].encode() == data[tail["start_byte"] :]
+        displayed += len(tail["content"].encode())
+    assert displayed <= budget
 
 
 def test_bounded_text_accepts_equivalent_byte_and_line_origins(tmp_path):

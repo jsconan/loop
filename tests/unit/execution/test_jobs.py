@@ -101,6 +101,91 @@ def test_command_job_output_pages_resume_while_the_process_is_running():
     assert next_page["job_complete"] is False
 
 
+def test_command_output_pages_fit_the_serialized_result_and_keep_the_next_job_call():
+    """Escaped live output stays within budget without interrupting the byte-cursor chain."""
+    data = "é\0\x01" * 7000
+    job = jobs.CommandJob("session", 3600.0)
+    job.admitted()
+    job.publish("stdout", data)
+    encoded = data.encode()
+    offset = 0
+    cursor = None
+
+    while offset < len(encoded):
+        page = job.read_output("stdout", cursor, jobs.constants.MAX_TOOL_CONTENT_BYTES)
+        end = page["end_byte"]
+        assert len(json.dumps({"ok": True, "result": page})) <= jobs.constants.MAX_TOOL_RESULT_BYTES
+        assert page["start_byte"] == offset < end
+        assert page["content"] == encoded[offset:end].decode()
+        assert page["job_complete"] is False
+        cursor = page["next_cursor"]
+        if end < len(encoded):
+            follow = page["next_tool_call"]
+            assert follow["name"] == "read_command_output"
+            assert follow["arguments"]["handle"] == job.handle
+            assert follow["arguments"]["cursor"] == cursor
+        else:
+            assert "next_tool_call" not in page
+        offset = end
+
+    assert job.read_output("stdout", cursor, 100)["content"] == ""
+
+
+def test_job_poll_displays_an_escaped_tail_without_overlapping_the_page():
+    """The final character fits the tail even when its JSON form is longer than the unread gap."""
+    head = "x" * jobs.constants.MAX_TOOL_CONTENT_BYTES
+    job = jobs.CommandJob("session", 3600.0)
+    job.admitted()
+    job.publish("stdout", head + "𐍈")
+    job.complete({"stdout": job.stream_result("stdout", 0), "exit_code": 0})
+
+    page = job.poll(0)["stdout"]
+    result = job.read_output("stdout", page["next_cursor"], 4)
+
+    assert page["content"] == head
+    assert page["tail"]["content"] == "𐍈"
+    assert page["tail"]["start_byte"] == page["end_byte"]
+    assert result["content"] == "𐍈"
+    assert result["start_byte"] == page["end_byte"]
+
+
+@pytest.mark.parametrize("following_lines", [20, 1200])
+def test_job_poll_surfaces_failed_output_excerpts_outside_its_current_page(following_lines):
+    """Completion keeps middle excerpts disjoint from the page and tail."""
+    from loop.utils import encode_content_cursor
+
+    noise = "ongoing work with no input changes\n"
+    evidence = "required input count exceeds the available input count\n"
+    job = jobs.CommandJob("session", 3600.0)
+    job.admitted()
+    job.publish("stderr", noise * 620 + evidence + noise * following_lines + "finished\n")
+    stream = job.stream_result("stderr", 0, include_middle=True)
+    job.complete(
+        Problem(
+            code="process.nonzero_exit",
+            title="Command failed",
+            detail="Command exited with code 4.",
+            metadata={"exit_code": 4, "stderr": stream},
+        ),
+    )
+
+    excerpt = stream["middle_excerpts"][0]
+    first = job.poll(0)["stderr"]
+    handle = job.output_handles()["stderr"]
+    cursor = encode_content_cursor(handle, excerpt["start_byte"] + 1)
+    resumed = job.poll(0, stderr_cursor=cursor)["stderr"]
+
+    assert "middle_excerpts" not in str(job.inspect())
+    assert excerpt["content"] == evidence
+    assert resumed["content"].startswith(evidence[1:])
+    assert "middle_excerpts" not in resumed
+    if following_lines == 20:
+        assert evidence in first["tail"]["content"]
+        assert "middle_excerpts" not in first
+    else:
+        assert first["middle_excerpts"] == [excerpt]
+
+
 def test_command_job_rejects_future_output_cursor():
     """A future byte offset cannot hide output that arrives later."""
     from loop.utils.content import encode_content_cursor
@@ -360,17 +445,17 @@ def test_job_poll_pages_fit_the_tool_result_budget(complete, stream_bytes):
         assert "handle" not in page
 
 
-@pytest.mark.parametrize("with_tail", [False, True])
+@pytest.mark.parametrize("tail", [None, "x", "𐍈"])
 def test_job_poll_reduces_page_to_zero_when_the_envelope_budget_is_too_small(
     monkeypatch,
-    with_tail,
+    tail,
 ):
     """A zero-byte poll page keeps its cursor when no content fits the result envelope."""
     job = jobs.CommandJob("session", 3600.0)
     job.admitted()
-    job.publish("stdout", "x" * (10_000 if with_tail else 1))
+    job.publish("stdout", "x" * 10_000 + tail if tail is not None else "x")
     result = {"exit_code": 0}
-    if with_tail:
+    if tail is not None:
         result["stdout"] = job.stream_result("stdout", 0)
     job.complete(result)
     monkeypatch.setattr(jobs.constants, "MAX_TOOL_RESULT_BYTES", 128)

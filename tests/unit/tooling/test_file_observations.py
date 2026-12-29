@@ -339,6 +339,87 @@ def test_cached_continuations_keep_the_original_immutable_reference_version(tmp_
     )
 
 
+@pytest.mark.parametrize("redacted", [False, True])
+@pytest.mark.parametrize("attachment", [False, True])
+def test_edge_previews_observe_only_the_delivered_source_ranges(tmp_path, redacted, attachment):
+    """A suffix can anchor an exact edit while the omitted gap still requires another read."""
+    text = "begin hidden end"
+    version = content_digest(text)
+    tail = {"content": "end", "start_byte": len(text) - 3, "end_byte": len(text)}
+    if attachment:
+        message = observed_message(text, visible="begin")
+        reference = message.context[0].model_copy(
+            update={
+                "tail_start_byte": tail["start_byte"],
+                "tail_content": tail["content"],
+                "payload_redacted": redacted,
+            },
+        )
+        context = [message.model_copy(update={"context": (reference,)})]
+    else:
+        call = ToolCall(call_id="call", name="read_text_file", arguments='{"path":"file.txt"}')
+        output = json.dumps(
+            {
+                "ok": True,
+                "read_versions": {"file.txt": version},
+                "result": {
+                    "path": "file.txt",
+                    "content": "begin",
+                    "start_byte": 0,
+                    "version": version,
+                    "size_bytes": len(text),
+                    "tail": {**tail, "payload_redacted": redacted},
+                },
+            },
+        )
+        context = [call, ToolResult(call_id=call.call_id, output=output)]
+    observations = FileObservations(context, VirtualPath(tmp_path))
+    operation = replacement(tmp_path, text)
+    result = observations.check(operation, {"old_content": "end"})
+    assert (result is None) is not redacted
+    assert observations.check(operation, {"old_content": "hidden"}) is not None
+    assert observations.check(replacement(tmp_path, text + " "), {"old_content": "end"}).code == (
+        "filesystem.unread_file" if redacted and attachment else "filesystem.stale_context"
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefix_end", "tail_start", "tail_end"),
+    [(5, 11, 16), (14, 13, 16), ("5", 13, 16), (True, 13, 16), (5, True, 16), (5, 13, True)],
+)
+def test_read_receipt_requires_a_disjoint_suffix_even_when_the_prefix_is_redacted(
+    tmp_path,
+    prefix_end,
+    tail_start,
+    tail_end,
+):
+    """Malformed byte bounds and overlaps with the original prefix stay unobserved."""
+    data = "begin hidden end"
+    version = content_digest(data)
+    call = ToolCall(call_id="call", name="read_text_file", arguments='{"path":"file.txt"}')
+    output = json.dumps(
+        {
+            "ok": True,
+            "read_versions": {"file.txt": version},
+            "result": {
+                "path": "file.txt",
+                "content": "redacted prefix",
+                "payload_redacted": True,
+                "start_byte": 0,
+                "end_byte": prefix_end,
+                "version": version,
+                "size_bytes": len(data),
+                "tail": {"content": "end", "start_byte": tail_start, "end_byte": tail_end},
+            },
+        },
+    )
+    observations = FileObservations(
+        [call, ToolResult(call_id=call.call_id, output=output)],
+        VirtualPath(tmp_path),
+    )
+    assert observations.check(replacement(tmp_path, data), {"old_content": "end"}) is not None
+
+
 @pytest.mark.parametrize("path", ["file.txt", "$UNAVAILABLE/file.txt"])
 def test_section_attachment_does_not_establish_a_file_mutation_view(tmp_path, path):
     """The digest of a standalone section snapshot cannot authorize a whole-file edit."""

@@ -5129,7 +5129,9 @@ def test_virtual_file_paths_resolve_before_authorization_and_return_virtual_meta
     path.write_text("useful content", encoding="utf-8")
     permissions = _permission_manager_mock()
     permissions.check_boundaries.return_value = None
-    permissions.open_read_file.side_effect = PermissionManager(tmp_path).open_read_file
+    file_authority = PermissionManager(tmp_path)
+    permissions.open_read_file.side_effect = file_authority.open_read_file
+    permissions.authorized_inspection_paths.side_effect = file_authority.authorized_inspection_paths
     permissions.authorize.return_value = SimpleNamespace(decision=Decision.ALLOW)
     permissions.authorize_async.return_value = SimpleNamespace(decision=Decision.ALLOW)
     registry = ToolRegistry([read_text_file], permission_manager=permissions)

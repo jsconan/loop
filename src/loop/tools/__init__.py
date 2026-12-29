@@ -22,7 +22,9 @@ __all__ = [
     "request_host_command",
     "resolve_executable",
     "run_command",
+    "search_retained_output",
     "search_text",
+    "skill_activation_tools",
     "write_text_file",
 ]
 
@@ -48,7 +50,9 @@ from .catalog import (
     request_host_command,
     resolve_executable,
     run_command,
+    search_retained_output,
     search_text,
     write_text_file,
 )
 from .dates import CurrentDatetime
+from .skills import skill_activation_tools

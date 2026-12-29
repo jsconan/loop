@@ -33,6 +33,7 @@ def test_builtin_manifest_has_every_tool_in_deterministic_order():
     """The manifest exposes the complete standard capability set in stable order."""
     assert [function.__name__ for function in BUILTIN_TOOLS] == [
         "get_current_datetime",
+        "search_retained_output",
         "list_folder",
         "read_text_file",
         "search_text",
@@ -55,8 +56,8 @@ def test_builtin_manifest_has_every_tool_in_deterministic_order():
     ]
 
 
-def test_builtin_nullable_arguments_explain_strict_schema_values():
-    """Every nullable model field describes JSON null after its purpose, without omission advice."""
+def test_builtin_nullable_arguments_explain_schema_values():
+    """Nullable model fields describe JSON null, and strict tools require every field."""
     service = MagicMock(backend_capabilities=frozenset(SandboxCapability))
     registry = ToolRegistry(BUILTIN_TOOLS, execution_service=service)
 
@@ -65,7 +66,8 @@ def test_builtin_nullable_arguments_explain_strict_schema_values():
             if {"type": "null"} not in field.get("anyOf", []):
                 continue
             description = field["description"]
-            assert name in definition.parameters["required"]
+            if definition.strict:
+                assert name in definition.parameters["required"]
             assert "JSON null (unquoted)" in description, f"{definition.name}.{name}"
             assert not description.startswith("Use JSON null"), f"{definition.name}.{name}"
             assert "omit" not in description.lower(), f"{definition.name}.{name}"
@@ -78,10 +80,41 @@ def test_built_in_tool_definitions_explain_how_to_follow_document_links():
     skills = definitions["manage_skills"].parameters["properties"]
 
     assert "guide.md#setup" in files["path"]["description"]
+    assert "$WORKSPACE_ROOT" in files["path"]["description"]
     assert "literal filename containing #" in files["path"]["description"]
     assert "path already includes a link fragment" in files["section"]["description"]
+    assert "For a line range" in definitions["read_text_file"].description
+    assert definitions["read_text_file"].parameters["required"] == ["path"]
+    assert definitions["read_text_file"].strict is False
     assert "references/, scripts/, or assets/" in skills["path"]["description"]
     assert "#heading" in skills["path"]["description"]
+
+
+def test_cached_reader_advertises_handle_or_cursor_as_alternative_references():
+    """The provider can continue by cursor or choose a position through a handle."""
+    definition = next(
+        item
+        for item in ToolRegistry(BUILTIN_TOOLS).definitions()
+        if item.name == "read_cached_content"
+    )
+
+    assert definition.strict is False
+    assert not definition.parameters.get("required")
+    assert definition.parameters["anyOf"] == [
+        {
+            "required": ["cursor"],
+            "properties": {
+                "cursor": {"type": "string"},
+                "start_line": {"type": "null"},
+                "start_byte": {"type": "null"},
+                "end_byte": {"type": "null"},
+            },
+        },
+        {
+            "required": ["handle"],
+            "properties": {"handle": {"type": "string"}, "cursor": {"type": "null"}},
+        },
+    ]
 
 
 def test_default_registry_factory_returns_isolated_configured_registries(monkeypatch):

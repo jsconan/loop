@@ -116,8 +116,8 @@ def test_runtime_environment_uses_shared_prefixes_without_exposing_host_paths(
     rendered = RuntimeEnvironment(tmp_path, tmp_path / "files").render()
     assert "working_directory: $TEST_WORKSPACE" in rendered
     assert "temporary_directory: $TEST_SCRATCH" in rendered
-    assert 'cd "$TEST_WORKSPACE"' in rendered
-    assert 'cat "$TEST_SCRATCH/report.txt"' in rendered
+    assert "Relative file paths start at the working directory." in rendered
+    assert "Quote the path variables in shell commands and saved scripts." in rendered
     assert (
         "Physical host paths within these roots are also accepted with the same permissions"
         in rendered

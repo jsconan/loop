@@ -19,7 +19,7 @@ from loop.backend import (
 )
 from loop.configuration import ApplicationSettings, ContextSettings
 from loop.errors import ProblemException
-from loop.instructions import InstructionsManager
+from loop.instructions import InstructionsManager, SkillManager
 from loop.loop import Loop
 from loop.models import (
     CompactionContextItem,
@@ -40,9 +40,16 @@ from loop.session import (
     SQLiteSessionStore,
 )
 from loop.tooling import ToolRuntimeSettings
-from loop.tools import BUILTIN_TOOLS, activate_skill, manage_skills
+from loop.tools import (
+    BUILTIN_TOOLS,
+    activate_skill,
+    manage_skills,
+    read_cached_content,
+    read_text_file,
+    search_retained_output,
+)
 from loop.tools.system import poll_command_job, run_command
-from loop.utils import sha256_digest, utc_now
+from loop.utils import retained_output_search_call, sha256_digest, utc_now
 from tests.backend_doubles import model_backend
 
 
@@ -109,8 +116,8 @@ def test_main_app_resolves_model_capacity_before_its_first_request(tmp_path, asy
         backend.get_response.assert_called_once()
 
 
-def test_inline_layout_keeps_environment_out_of_input_replay(tmp_path):
-    """Keep non-time facts in a separate field and apply disclosure edits on the next turn."""
+def test_inline_layout_keeps_environment_out_of_persisted_history(tmp_path):
+    """Keep request-local environment at the end and apply disclosure edits without prefix churn."""
     backend = _backend(layout="inline")
     loop = Loop.create_default(
         backend,
@@ -119,9 +126,11 @@ def test_inline_layout_keeps_environment_out_of_input_replay(tmp_path):
     )
     _turn(loop, "First")
     first = backend.get_response.call_args.kwargs
-    assert "country: LU" in first["instructions"]
-    assert "current_date:" not in first["instructions"]
-    assert all("<environment_context>" not in item.content for item in first["input"])
+    assert first["instructions"] is None
+    assert isinstance(first["input"][-1], DeveloperInput)
+    assert "country: LU" in first["input"][-1].content
+    assert "current_date:" not in first["input"][-1].content
+    assert all("<environment_context>" not in item.content for item in first["input"][:-1])
 
     loop.configure_context(
         ApplicationSettings(
@@ -131,13 +140,15 @@ def test_inline_layout_keeps_environment_out_of_input_replay(tmp_path):
     _turn(loop, "Use the new time zone")
     second = backend.get_response.call_args.kwargs
     assert second["instructions"] == first["instructions"]
-    assert second["input"][: len(first["input"])] == first["input"]
+    assert second["input"][: len(first["input"]) - 1] == first["input"][:-1]
+    assert second["input"][-1] == first["input"][-1]
 
     loop.configure_context(ApplicationSettings(context=ContextSettings(timezone="Asia/Tokyo")))
     _turn(loop, "Limit disclosure")
     third = backend.get_response.call_args.kwargs
-    assert "country:" not in third["instructions"]
-    assert third["input"][: len(second["input"])] == second["input"]
+    assert third["instructions"] == first["instructions"]
+    assert "country:" not in third["input"][-1].content
+    assert third["input"][: len(second["input"]) - 1] == second["input"][:-1]
     assert "<environment_context>" not in loop.session.serialize()
 
 
@@ -153,12 +164,14 @@ def test_inline_environment_is_omitted_when_it_exceeds_the_budget(tmp_path):
         instructions_manager=manager,
     )
     _turn(loop, "Start")
-    assert "<environment_context>" in backend.get_response.call_args.kwargs["instructions"]
+    assert "<environment_context>" in backend.get_response.call_args.kwargs["input"][-1].content
 
     (tmp_path / "AGENTS.md").write_text("x" * 450, encoding="utf-8")
     _turn(loop, "Continue")
 
-    assert backend.get_response.call_args.kwargs["instructions"] is None
+    sent = backend.get_response.call_args.kwargs
+    assert sent["instructions"] is None
+    assert all("<environment_context>" not in item.content for item in sent["input"])
 
 
 @pytest.mark.parametrize(
@@ -1805,7 +1818,7 @@ def test_automatic_summary_uses_the_rebuild_instruction_budget(tmp_path, asynchr
     longer = "Preserve approved release records for every synthetic test item. " * 140
     policy.write_text(shorter if grows else longer, encoding="utf-8")
     backend = _backend(layout="leading")
-    backend.get_context_window.return_value = backend.get_context_window_async.return_value = 8192
+    backend.get_context_window.return_value = backend.get_context_window_async.return_value = 8400
     backend.count_generation = Mock(return_value=1000)
     backend.count_generation_async = AsyncMock(return_value=1000)
     backend.compact.return_value = backend.compact_async.return_value = _portable("Saved release.")
@@ -1997,7 +2010,7 @@ def test_leading_rewrite_reestimates_the_replay_when_counting_is_unavailable(tmp
     for index in range(7):
         _turn(loop, f"Turn {index}.")
     assert loop.session.tokens == observed
-    loop.agent_runner.compaction.reserve_tokens = capacity - 3100
+    loop.agent_runner.compaction.reserve_tokens = capacity - 3300
     policy.write_text(long if grows else short, encoding="utf-8")
 
     _turn(loop, "Continue.")
@@ -2067,7 +2080,7 @@ def test_compaction_uses_the_same_route_and_replay_checks_as_generation(tmp_path
         ("leading", ContextSettings(mode="off"), True),
         ("leading", ContextSettings(), False),
         ("inline", ContextSettings(mode="off"), True),
-        ("inline", ContextSettings(), False),
+        ("inline", ContextSettings(), True),
         ("suffix", ContextSettings(show_country=True, country="LU"), True),
         ("leading", ContextSettings(show_country=True, country="LU"), False),
         ("leading", ContextSettings(show_workspace_path=True), False),
@@ -2109,7 +2122,9 @@ def test_compaction_projects_only_the_generation_prefix_without_request_guidance
             assert replay.instructions is None
         else:
             assert replay.instructions == sent["instructions"]
-        assert replay.items == sent["input"][:-1]
+        request_end = -2 if layout == "inline" and settings.mode != "off" else -1
+        assert replay.items == sent["input"][:request_end]
+        assert all("<environment_context>" not in item.content for item in replay.items)
         assert all(
             not isinstance(item, Message) or item.content != "Retained request"
             for item in replay.items
@@ -2585,6 +2600,13 @@ def test_slash_skill_state_persists_before_next_revision(tmp_path):
     assert (
         "Follow the demo procedure." in backend.get_response.call_args.kwargs["input"][-1].content
     )
+    _turn(loop, "Continue with the recorded result")
+    followup = backend.get_response.call_args.kwargs["input"]
+    assert any(
+        isinstance(item, DeveloperInput) and "Follow the demo procedure." in item.content
+        for item in followup
+    )
+    assert Session.deserialize(loop.session.serialize()).active_skills[0][0] == "demo"
     assert loop.command_manager.handle_user_command("/skills deactivate demo")
     assert Session.deserialize(loop.session.serialize()).active_skills == []
     assert loop.command_manager.handle_user_command("/skills activate demo")
@@ -2595,6 +2617,37 @@ def test_slash_skill_state_persists_before_next_revision(tmp_path):
         '"deactivate": ["active_skill:'
         in backend.get_response.call_args.kwargs["input"][-1].content
     )
+
+
+def test_skill_tools_follow_discovered_capabilities(tmp_path):
+    """Offer skill operations only when a catalog exists, including after discovery."""
+    backend = _backend()
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        tool_registry=ToolRegistry([read_text_file, activate_skill, manage_skills]),
+    )
+    _turn(loop, "Inspect the project")
+    context = loop.agent_runner.request_context
+    original = loop.session.window
+    assert original is not None
+    assert {tool.name for tool in original.tools} == {"read_text_file"}
+
+    skill = tmp_path / ".agents" / "skills" / "inspection"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: inspection\ndescription: Inspect project files.\n---\nRead the target.\n",
+        encoding="utf-8",
+    )
+    loop.agent_runner.session_manager.add_user_message("Use the inspection skill")
+    request = context.prepare(None)
+    assert request.window.id != original.id
+    assert {tool.name for tool in request.window.tools} == {
+        "read_text_file",
+        "activate_skill",
+        "manage_skills",
+    }
+    context.verify(request)
 
 
 def test_retries_reuse_the_same_ephemeral_environment_sample(tmp_path, monkeypatch):
@@ -3079,3 +3132,209 @@ def test_failed_bound_instruction_refresh_preserves_the_committed_snapshot(tmp_p
     assert loop.session.window == current
     assert "Short rules." in manager.instructions
     backend.get_response.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("with_skill", "prompt", "suggests_skill"),
+    [
+        (True, "Inspect the captured process.", True),
+        (True, "Why did it stop?", False),
+        (False, "Why did it stop?", False),
+    ],
+)
+def test_recent_retained_result_brings_skill_descriptions_into_request_guidance(
+    tmp_path,
+    with_skill,
+    prompt,
+    suggests_skill,
+):
+    """Match applicable skills before reviewing evidence without changing earlier history."""
+    root = tmp_path / "skills"
+    skill = root / "inspection"
+    if with_skill:
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: inspection\ndescription: Inspect captured processes.\n---\n"
+            "Use the inspection report format.\n",
+        )
+    instructions = InstructionsManager.discover(
+        tmp_path,
+        skill_manager=SkillManager.discover(tmp_path, [root]),
+    )
+    command = ToolCall(call_id="call_loop_1", name="run_command", arguments="{}")
+    handle = "0123456789abcdef0123456789abcdef"
+    recorded = ToolResult(
+        call_id=command.call_id,
+        output=json.dumps({"output_search": {"stdout": retained_output_search_call(handle)}}),
+    )
+    user = Message(role="user", content=prompt)
+    earlier = [Message(role="user", content="I ran a check."), command, recorded, user]
+    loop = Loop.create_default(
+        _backend(),
+        working_directory=tmp_path,
+        instructions_manager=instructions,
+        session=Session(messages=earlier),
+        tool_registry=ToolRegistry([activate_skill, search_retained_output]),
+        context_settings=ContextSettings(mode="off"),
+    )
+
+    request = loop.agent_runner.request_context.prepare(None)
+
+    assert request.input[-len(earlier) :] == earlier
+    assert ("<skill_selection>" in request.separate_guidance) is with_skill
+    assert ("Inspect captured processes." in request.separate_guidance) is with_skill
+    assert (
+        "<suggested_skill>inspection</suggested_skill>" in request.separate_guidance
+    ) is suggests_skill
+    assert ("read the shown tail and middle excerpts" in request.separate_guidance) is (
+        not suggests_skill
+    )
+    assert "Use the inspection report format." not in request.separate_guidance
+    assert loop.session.active_skills == []
+
+
+def test_loaded_skill_guidance_composes_without_activation_tools(tmp_path):
+    """A follow-up keeps the active skill's response format without requiring a tool."""
+    root = tmp_path / "skills"
+    skill = root / "inspection"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: inspection\ndescription: Inspect captured processes.\n---\n"
+        "Use the inspection report format.\n",
+        encoding="utf-8",
+    )
+    instructions = InstructionsManager.discover(
+        tmp_path,
+        skill_manager=SkillManager.discover(tmp_path, [root]),
+    )
+    loop = Loop.create_default(
+        _backend(layout="inline"),
+        working_directory=tmp_path,
+        instructions_manager=instructions,
+        tool_registry=ToolRegistry([]),
+        context_settings=ContextSettings(mode="off"),
+    )
+    assert instructions.activate_skill("inspection")["status"] == "activated"
+    _turn(loop, "Summarize the inspection.")
+    loop.agent_runner.session_manager.add_user_message("Update the same report.")
+
+    request = loop.agent_runner.request_context.prepare(None)
+
+    assert any("Use the inspection report format." in str(item) for item in request.input)
+    [guidance] = request.trailing_guidance
+    assert "Active skills remain loaded." in guidance.content
+    assert request.window.tools == ()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_split_attachment_guidance_treats_the_snapshot_as_supplied_evidence(tmp_path, cached):
+    """Keep instructions about the visible snapshot separate from the attached source text."""
+    head = "fixture opening marker\n"
+    omitted = "private middle\n"
+    tail = "fixture closing marker\n"
+    reference = ContextReference(
+        kind="file",
+        path="notes.txt",
+        content=head + omitted + tail,
+        size_bytes=len((head + omitted + tail).encode()),
+        included_bytes=len(head.encode()),
+        tail_start_byte=len((head + omitted).encode()),
+        truncated=True,
+    )
+    loop = Loop.create_default(
+        _backend(layout="inline"),
+        tool_registry=ToolRegistry(
+            [read_text_file, read_cached_content] if cached else [read_text_file],
+        ),
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+    )
+    loop.agent_runner.session_manager.add_user_message("Quote the excerpt.", (reference,))
+
+    request = loop.agent_runner.request_context.prepare(None)
+
+    assert request.input[-2 if cached else -1].content == "Quote the excerpt."
+    [snapshot] = request.input[-2 if cached else -1].context
+    assert snapshot.included_bytes == reference.included_bytes
+    assert snapshot.tail_start_byte == reference.tail_start_byte
+    if cached:
+        [guidance] = request.trailing_guidance
+        assert (
+            "call read_cached_content with its handle and a distinctive literal query"
+            in guidance.content
+        )
+        assert "search starts at byte zero" in guidance.content
+        assert "A live file tool sees the current workspace version" in guidance.content
+        assert head.strip() not in guidance.content
+    else:
+        assert not request.trailing_guidance
+    read = next(tool for tool in request.window.tools if tool.name == "read_text_file")
+    assert "Use attached excerpts directly" in read.instructions
+    assert head.strip() not in read.instructions
+    assert tail.strip() not in read.instructions
+
+
+def test_followup_file_read_guidance_uses_current_scope_with_earlier_command_history(tmp_path):
+    """Keep earlier command locations in the prefix and preserve the current path's meaning."""
+    handle = "0123456789abcdef0123456789abcdef"
+    earlier = [
+        Message(role="user", content="Run the report."),
+        ToolCall(name="run_command", call_id="call_loop_1", arguments="{}"),
+        ToolResult(
+            call_id="call_loop_1",
+            output=json.dumps(
+                {
+                    "scratch": "$TMPDIR/report",
+                    "stdout": {"handle": handle},
+                    "output_search": {
+                        "stdout": retained_output_search_call(
+                            handle,
+                            reference="stdout",
+                            default=True,
+                        ),
+                    },
+                },
+            ),
+        ),
+        Message(role="assistant", content="The report completed."),
+    ]
+    loop = Loop.create_default(
+        _backend(layout="inline"),
+        tool_registry=ToolRegistry([read_text_file]),
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        session=Session(messages=list(earlier)),
+    )
+    loop.agent_runner.session_manager.add_user_message("Read status.txt.")
+
+    request = loop.agent_runner.request_context.prepare(None)
+
+    assert request.input[-6:-2] == earlier
+    assert request.input[-2].content == "Read status.txt."
+    [guidance] = request.trailing_guidance
+    assert request.input[-1] == guidance
+    assert "use the exact path the user supplied" in guidance.content
+    assert "$TMPDIR/report" not in guidance.content
+    read = next(tool for tool in request.window.tools if tool.name == "read_text_file")
+    assert "pass the supplied path verbatim" in read.instructions
+
+
+def test_summary_only_handoff_needs_no_previous_tool_location_guidance(tmp_path):
+    """A retained summary and reply do not imply earlier file tool output."""
+    earlier = [
+        Message(role="assistant", content="Earlier work was summarized."),
+        Message(role="assistant", content="There is one follow-up to review."),
+    ]
+    loop = Loop.create_default(
+        _backend(layout="inline"),
+        tool_registry=ToolRegistry([read_text_file]),
+        working_directory=tmp_path,
+        context_settings=ContextSettings(mode="off"),
+        session=Session(messages=earlier),
+    )
+    loop.agent_runner.session_manager.add_user_message("Read status.txt.")
+
+    request = loop.agent_runner.request_context.prepare(None)
+
+    assert request.input[-1].content == "Read status.txt."
+    assert not request.trailing_guidance

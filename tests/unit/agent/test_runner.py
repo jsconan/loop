@@ -84,6 +84,7 @@ from loop.tooling import (
     ToolRuntimeSettings,
 )
 from loop.tooling.models import ToolExecutionInterrupted, ToolExecutionNotStarted
+from loop.tools.skills import activate_skill, manage_skills
 from loop.tools.system import control_command_terminal, run_command
 from loop.utils import PathHolder, VirtualPath, await_value_async, content_digest, utc_now
 from tests.backend_doubles import model_backend
@@ -102,6 +103,7 @@ def automatic_process_policy(root, *, allow_direct_host_execution=False):
 def mock_agent_tools():
     """Isolate tool behavior while supplying window schema and timing settings."""
     tools = Mock()
+    tools.tools = []
     tools.registry.settings = ToolRuntimeSettings()
     tools.definitions.return_value = []
     tools.registry.definitions.side_effect = lambda **kwargs: tools.definitions()
@@ -304,6 +306,7 @@ def file_runner(
     *,
     registry=None,
     sessions=None,
+    instructions=None,
     run_control=None,
     answer_delta=None,
 ):
@@ -317,7 +320,7 @@ def file_runner(
         key for key, index in kwargs["index"].items() if index == "Y"
     )
     sessions = sessions or SessionManager(interaction=interaction)
-    instructions = InstructionsManager()
+    instructions = instructions or InstructionsManager()
     instructions.set_runtime_environment(
         RuntimeEnvironment(
             working_directory=tmp_path,
@@ -364,6 +367,166 @@ def file_runner(
 def model_calls(*calls):
     """Emit one complete deterministic model response containing the requested calls."""
     return [*(ToolCallCompleted(call=call) for call in calls), ResponseCompleted(items=calls)]
+
+
+@pytest.fixture
+def document_review_instructions(tmp_path):
+    """Discover a workspace skill that applies to document review."""
+    skill = tmp_path / ".agents" / "skills" / "review" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        "---\nname: review\ndescription: Review documents.\n---\n"
+        "Report the review heading before any findings.\n",
+        encoding="utf-8",
+    )
+    return InstructionsManager.discover(tmp_path)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("management_alias", [False, True])
+def test_runner_applies_new_skill_before_calls_proposed_in_same_reply(
+    tmp_path,
+    document_review_instructions,
+    asynchronous,
+    management_alias,
+):
+    """Defer a premature read and require the model to choose it with the skill loaded."""
+    marker = "Report the review heading before any findings."
+    (tmp_path / "document.txt").write_text("Ready to review.", encoding="utf-8")
+    action = "skills" if management_alias else "activate_skill"
+    activation = ToolCall(
+        call_id="activation",
+        name=action,
+        arguments=json.dumps(
+            {"name": "review", **({"action": "activate"} if management_alias else {})},
+        ),
+    )
+    read = ToolCall(call_id="read", name="read_text_file", arguments='{"path":"document.txt"}')
+    premature = read.model_copy(update={"call_id": "premature"})
+    registry = ToolRegistry(
+        [
+            ToolRegistration(manage_skills, name=action) if management_alias else activate_skill,
+            read_text_file,
+        ],
+    )
+    rounds = []
+    initial_usage = Usage(input_tokens=1024, output_tokens=9)
+    initial = model_calls(premature, activation)
+    initial[-1] = initial[-1].model_copy(update={"usage": initial_usage})
+
+    def generate(**request):
+        """Inspect the durable boundary and the instructions sent after activation."""
+        rounds.append(request)
+        if len(rounds) == 1:
+            return initial
+        if len(rounds) == 2:
+            session = runner.session_manager.session
+            assert session.tokens == initial_usage.context_tokens
+            assert session.usage_boundary is None
+            assert marker in str(request["input"]) or marker in (request["instructions"] or "")
+            outcomes = {
+                item.call_id: json.loads(item.output)
+                for item in request["input"]
+                if isinstance(item, ToolResult)
+            }
+            assert outcomes["premature"]["problem"]["code"] == "skill.action_deferred"
+            assert outcomes["activation"]["result"]["instructions_in_context"]
+            return model_calls(read)
+        return [ResponseCompleted(answer="Reviewed.")]
+
+    async def generate_async(**request):
+        """Use the same model boundaries through asynchronous dispatch."""
+        for event in generate(**request):
+            yield event
+
+    backend = Mock(
+        get_response=Mock(side_effect=generate),
+        get_response_async=Mock(side_effect=generate_async),
+    )
+    runner = file_runner(
+        tmp_path,
+        backend,
+        registry=registry,
+        instructions=document_review_instructions,
+    )
+    runner.permission_manager.set_default(Action.SESSION_MUTATE, Decision.ALLOW)
+    runner.session_manager.add_user_message("Review document.txt.")
+    result = asyncio.run(runner.run_async()) if asynchronous else runner.run()
+
+    assert result.turns == len(rounds) == 3
+    assert [entry.name for entry in result.metrics.tools] == [action, "read_text_file"]
+    assert all(entry.succeeded for entry in result.metrics.tools)
+    output = next(
+        json.loads(item.output)
+        for item in runner.session_manager.messages
+        if isinstance(item, ToolResult) and item.call_id == "read"
+    )
+    assert output["result"]["content"] == "Ready to review."
+
+
+def test_runner_persists_deferrals_before_any_later_tool_can_recover(
+    tmp_path,
+    document_review_instructions,
+):
+    """An interruption after saving a reply leaves only its activation pending."""
+    activation = ToolCall(
+        call_id="activation",
+        name="activate_skill",
+        arguments='{"name":"review"}',
+    )
+    premature = ToolCall(
+        call_id="premature",
+        name="read_text_file",
+        arguments='{"path":"document.txt"}',
+    )
+    backend = Mock(get_response=Mock(return_value=model_calls(activation, premature)))
+    runner = file_runner(tmp_path, backend, instructions=document_review_instructions)
+    runner.session_manager.add_user_message("Review document.txt.")
+    response = runner.query()
+
+    executable = runner._persist_response(response)
+    saved = Session.deserialize(runner.session_manager.session.serialize())
+    recovery = saved.recovery_state()
+
+    assert executable.tool_calls == (activation,)
+    assert response.tool_calls == (activation, premature)
+    assert recovery.action == "execute_tools"
+    assert [(pending.call.call_id, pending.status) for pending in recovery.pending_calls] == [
+        ("activation", "not_started"),
+        ("premature", "result_available"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "with_read"),
+    [
+        ("activate_skill", '{"name":"review"}', False),
+        ("activate_skill", '{"name":"unknown"}', True),
+        ("activate_skill", "{}", True),
+        ("manage_skills", '{"action":"list"}', True),
+    ],
+)
+def test_runner_keeps_batches_without_an_instruction_dependency(
+    tmp_path,
+    document_review_instructions,
+    name,
+    arguments,
+    with_read,
+):
+    """An independent batch keeps its calls and receives no synthetic results."""
+    first = ToolCall(call_id="first", name=name, arguments=arguments)
+    second = (
+        ToolCall(call_id="second", name="read_text_file", arguments='{"path":"document.txt"}')
+        if with_read
+        else first.model_copy(update={"call_id": "second"})
+    )
+    runner = file_runner(tmp_path, Mock(), instructions=document_review_instructions)
+    calls = (first, second)
+    response = Response(answer="", reasoning="", tool_calls=calls, items=calls)
+
+    stored, executable = runner._prepare_response_tools(response)
+
+    assert stored is executable is response
 
 
 @pytest.mark.parametrize("interrupted", [False, True])

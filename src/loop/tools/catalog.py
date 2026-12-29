@@ -24,10 +24,11 @@ from .system import (
     resolve_executable,
     run_command,
 )
-from .web import fetch_content, fetch_file, read_cached_content
+from .web import fetch_content, fetch_file, read_cached_content, search_retained_output
 
 BUILTIN_TOOLS = (
     get_current_datetime,
+    search_retained_output,
     list_folder,
     read_text_file,
     search_text,

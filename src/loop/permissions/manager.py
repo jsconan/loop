@@ -8568,15 +8568,15 @@ class PermissionManager:
             return path.resolve()
         return (self._workspace_root / path).resolve() if self._workspace_root is not None else None
 
-    def can_inspect_file(
+    def authorized_inspection_paths(
         self,
         path: Path,
         *,
         tool_id: str,
         action: Action,
         approved_root: FileTarget | None,
-    ) -> bool:
-        """Check whether a file tool may discover one path without further approval.
+    ) -> tuple[Path, ...]:
+        """Identify the paths an inspection may disclose without further approval.
 
         Args:
             path (Path): Absolute candidate path.
@@ -8586,17 +8586,21 @@ class PermissionManager:
                 or None for an independent supporting read.
 
         Returns:
-            bool: Whether current policy permits inspecting the name and its resolved target.
+            tuple[Path, ...]: The permitted name and resolved target in that order, with duplicate
+                paths removed. An empty tuple indicates a denial.
 
         Raises:
             PermissionNamespaceError: Trusted policy requires recovery before access.
         """
         with self._policy_lock:
             self.require_policy_ready()
-            return all(
-                self._file_read_denial(candidate, tool_id, action, approved_root) is None
-                for candidate in dict.fromkeys((path, path.resolve()))
-            )
+            paths = tuple(dict.fromkeys((path, path.resolve())))
+            if any(
+                self._file_read_denial(candidate, tool_id, action, approved_root)
+                for candidate in paths
+            ):
+                return ()
+            return paths
 
     def _file_read_denial(
         self,
@@ -8902,6 +8906,18 @@ class PermissionManager:
                 raise ValueError("Session scratch changed before the download was published.")
             self._require_authorized_effects(operations)
             publish()
+
+    def require_authorized_effects(self, operations: Operations) -> None:
+        """Recheck already approved operations against current denials.
+
+        Args:
+            operations (Operations): Exact operations authorized for this invocation.
+
+        Raises:
+            ProblemException: Policy requires recovery or currently denies an operation.
+        """
+        with self._policy_lock:
+            self._require_authorized_effects(operations)
 
     def _require_authorized_effects(self, operations: Operations) -> None:
         """Keep the original review while honoring recovery requirements and current denials."""

@@ -250,6 +250,7 @@ __all__ = [
     "request_host_command",
     "resolve_executable",
     "run_command",
+    "search_retained_output",
     "search_text",
     "tool",
     "validate_session_source",
@@ -515,6 +516,7 @@ from .tools import (
     request_host_command,
     resolve_executable,
     run_command,
+    search_retained_output,
     search_text,
     write_text_file,
 )

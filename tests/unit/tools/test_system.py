@@ -1510,14 +1510,18 @@ def test_run_command_explains_external_tool_read_authority(registry):
 
 
 def test_run_command_explains_tool_temporary_directory_settings(registry):
-    """The public schema explains session scratch without assuming a particular tool."""
+    """The public schema explains scratch and successful command evidence."""
     definition = next(item for item in registry.definitions() if item.name == "run_command")
 
     description = definition.parameters["properties"]["command"]["description"]
     assert f'"{VirtualPath.TEMPORARY}/..."' in description
     assert "Use '.' to source a POSIX script" in description
     assert "Preserve the exit status when running checks" in description
-    assert "Use output pagination for long output" in description
+    assert "Long output is retained for search" in description
+    assert "use the offered search_retained_output arguments" in definition.instructions
+    assert "observations_may_be_incomplete concerns denial-log collection" in (
+        definition.instructions
+    )
     assert "can hide its failing exit status" in description
     assert "The result includes the shell's exit code" in description
     assert "can reflect only the final stage" in definition.instructions

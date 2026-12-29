@@ -826,7 +826,7 @@ class Backend(ABC):
         history = tuple(items)
         prompt = [self._compaction_prompt(history, checkpoint_items)]
         if any(
-            reference.included_bytes and not reference.content and not reference.reused
+            reference.needs_hydration
             for item in history
             if isinstance(item, Message)
             for reference in item.context

@@ -141,7 +141,7 @@ def test_native_enrolled_workspace_runs_ordinary_commands_without_unneeded_appro
 
 
 def test_native_user_command_output_stays_on_the_direct_user_surface(application_command):
-    """Keep direct user output private while retaining ordinary agent and user continuations."""
+    """Keep direct user output private across job inspection, cached reads, and search."""
     _, manager, _, call = application_command
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     private = call(
@@ -172,6 +172,13 @@ def test_native_user_command_output_stays_on_the_direct_user_surface(application
     assert (
         call("read_cached_content", handle=artifact)["problem"]["code"] == "content.handle_expired"
     )
+    for tool_name in ("read_cached_content", "search_retained_output"):
+        match = call(tool_name, handle=artifact, query="fixture", user_command=True)
+        assert match["result"]["matches"][0]["text"] == "user fixture"
+        assert (
+            call(tool_name, handle=artifact, query="fixture")["problem"]["code"]
+            == "content.handle_expired"
+        )
 
 
 def test_native_session_scratch_is_writable_but_control_state_is_not(application_command):

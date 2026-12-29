@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import builtins
+import re
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 from threading import RLock
-from typing import Self
+from typing import Literal, Self
 from urllib.parse import unquote
 from uuid import uuid4
 
@@ -88,6 +89,16 @@ def _read_skill_instructions(location: Path) -> str:
         location.read_text(encoding="utf-8"),
         location.name,
         require_frontmatter=True,
+    )
+
+
+def _catalog_entry(skill: Skill) -> str:
+    """Render the visible metadata for one unloaded skill."""
+    return (
+        "<skill>\n"
+        f"<name>{escape(skill.name)}</name>\n"
+        f"<description>{escape(skill.description)}</description>\n"
+        "</skill>\n"
     )
 
 
@@ -732,6 +743,7 @@ class SkillManager:
         *,
         start_byte: int | None = None,
         start_line: int | None = 1,
+        end_byte: int | Literal["end"] | None = None,
         max_lines: int | None = None,
         max_bytes: int = constants.MAX_TOOL_CONTENT_BYTES,
         section: str | None = None,
@@ -745,6 +757,8 @@ class SkillManager:
             start_byte (int | None): Zero-based byte offset, mutually exclusive with a non-default
                 ``start_line``. At the shared origin, ``max_lines`` selects line mode.
             start_line (int | None): One-based starting line for text resources.
+            end_byte (int | Literal["end"] | None): Exclusive backward boundary or selected end
+                for text resources.
             max_lines (int | None): Optional maximum text lines returned from either starting mode.
                 Defaults to no line limit; the first reached line or byte ceiling wins.
             max_bytes (int): Maximum raw bytes returned, subject to the hard content ceiling.
@@ -791,6 +805,8 @@ class SkillManager:
                 section=section,
                 start_byte=start_byte,
                 start_line=start_line,
+                end_byte=end_byte,
+                preview=max_bytes == constants.MAX_TOOL_CONTENT_BYTES,
                 max_lines=max_lines,
                 max_bytes=max_bytes,
             )
@@ -803,6 +819,8 @@ class SkillManager:
         except ValueError as exc:
             if section is not None or "binary" not in str(exc):
                 raise
+            if end_byte is not None:
+                raise ValueError("Backward pages are available for text skill resources.") from exc
             if start_byte is None:
                 start_byte = 0
             if start_line not in (None, 1) or start_byte < 0:
@@ -831,25 +849,98 @@ class SkillManager:
                 )
             return result
 
+    def suggest_catalog_skill(self, request: str, catalog: str) -> str | None:
+        """Find a single likely skill among the descriptions already shown to the model.
+
+        Args:
+            request (str): Current user request.
+            catalog (str): Catalog in the prepared instruction snapshot.
+
+        Returns:
+            str | None: A unique suggestion based on shared word prefixes, or None without
+                a clear lead. The model still decides applicability from the full description.
+        """
+
+        def terms(text: str) -> set[str]:
+            """Match ordinary inflections without promoting short function words."""
+            return {word[:4] for word in re.findall(r"[^\W\d_]{4,}", text.casefold())}
+
+        requested = terms(request)
+        scores = {
+            skill.name: len(requested & terms(skill.description))
+            for skill in self._skills
+            if _catalog_entry(skill) in catalog
+        }
+        best = max(scores.values(), default=0)
+        candidates = [name for name, score in scores.items() if score == best and score >= 2]
+        return candidates[0] if len(candidates) == 1 else None
+
+    def selection_guidance(
+        self,
+        request: str,
+        catalog: str | None,
+        *,
+        active: bool,
+        focus_catalog: bool,
+    ) -> tuple[str | None, bool]:
+        """Guide skill selection without loading any skill or interpreting the task's data.
+
+        Args:
+            request (str): The current user request.
+            catalog (str | None): Unloaded skills visible with activation available.
+            active (bool): Whether the request already includes active skill instructions.
+            focus_catalog (bool): Repeat the catalog when a competing tool action is offered.
+
+        Returns:
+            tuple[str | None, bool]: Request-local guidance and whether it suggests an activation.
+        """
+        reuse = (
+            "Active skills remain loaded. Follow any applicable skill and its exact response "
+            "format on this request.\n"
+            if active
+            else ""
+        )
+        suggested = self.suggest_catalog_skill(request, catalog) if catalog else None
+        if not catalog or (suggested is None and not focus_catalog):
+            return reuse.rstrip() or None, False
+        suggestion = (
+            f"Check <suggested_skill>{escape(suggested)}</suggested_skill> first. "
+            "If its description covers the request, use its exact name in the activation call.\n"
+            if suggested is not None
+            else ""
+        )
+        return (
+            (
+                f"<skill_selection>\n{reuse}Check skill applicability before starting the task. "
+                "A description can match even when the user gives no skill name.\n"
+                f"{catalog}\n{suggestion}"
+                "If an unloaded skill applies, request its activation first and use its "
+                "instructions on the following turn.\n</skill_selection>"
+            ),
+            suggested is not None,
+        )
+
     def catalog(
         self,
         max_chars: int = constants.MAX_CATALOG_CHARS,
         preferred_names: Iterable[str] = (),
     ) -> str | None:
-        """Format a bounded metadata-only catalog for the model's initial instructions.
+        """Format bounded metadata for skills whose instructions are still unloaded.
 
         Args:
             max_chars (int): Maximum number of characters in the returned catalog.
-            preferred_names (Iterable[str]): Available skill names to include before the remaining
-                catalog entries. Unknown names are ignored. Defaults to no prioritization.
+            preferred_names (Iterable[str]): Inactive skill names to include before the remaining
+                catalog entries. Defaults to no prioritization.
 
         Returns:
-            str | None: The complete bounded catalog, or ``None`` when no skills were discovered
+            str | None: The bounded catalog, or ``None`` when no inactive skills are available
                 or its framing cannot fit within ``max_chars``.
         """
-        if not self._skills:
+        with self._lock:
+            inactive = [skill for skill in self._skills if skill.location not in self._activated]
+        if not inactive:
             return None
-        header = "<available_skills>\nActivate matching skills before beginning work.\n"
+        header = "<available_skills>\nActivate skills required by the current task.\n"
         footer = "</available_skills>"
         if max_chars < len(header) + len(footer):
             return None
@@ -859,19 +950,14 @@ class SkillManager:
         preferred_order = {name: index for index, name in enumerate(dict.fromkeys(preferred_names))}
         preferred = set(preferred_order)
         skills = sorted(
-            self._skills,
+            inactive,
             key=lambda skill: (
                 skill.name not in preferred_order,
                 preferred_order.get(skill.name, 0),
             ),
         )
         for skill in skills:
-            entry = (
-                "<skill>\n"
-                f"<name>{escape(skill.name)}</name>\n"
-                f"<description>{escape(skill.description)}</description>\n"
-                "</skill>\n"
-            )
+            entry = _catalog_entry(skill)
             if used + len(entry) > max_chars:
                 omitted += 1
                 continue

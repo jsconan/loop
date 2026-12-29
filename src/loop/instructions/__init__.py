@@ -1,6 +1,7 @@
 """Expose instruction composition and Agent Skill classes."""
 
 __all__ = [
+    "SKILL_ACTION_DEFERRED",
     "AgentInstructionsSource",
     "CapturedInstruction",
     "InstructionBudgetExceededError",
@@ -24,6 +25,7 @@ __all__ = [
 from .commands import SkillCommands
 from .instructions import InstructionsManager
 from .models import (
+    SKILL_ACTION_DEFERRED,
     AgentInstructionsSource,
     CapturedInstruction,
     InstructionBudgetExceededError,

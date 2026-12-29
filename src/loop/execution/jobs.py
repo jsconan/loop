@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from .. import constants
 from ..errors import Problem, log_problem
+from ..utils import BoundedTextContent, fit_tool_text_page
 from ..utils.content import _ContentSpool, decode_content_cursor, encode_content_cursor
 from ..utils.network import MAX_ORIGIN_REVIEWS
 from ..utils.process import render_terminal_text
@@ -173,7 +174,7 @@ class CommandJob:
         self.admitted_at = None
         self._condition = threading.Condition()
         self._outputs = {
-            stream: _ContentSpool(f"command {stream}", user_only=user_only)
+            stream: _ContentSpool(f"command {stream}", user_only=user_only, owner=owner)
             for stream in ("stdout", "stderr")
         }
         self._observed = {stream: False for stream in self._outputs}
@@ -332,24 +333,44 @@ class CommandJob:
             output = self._outputs[stream]
             if not output.retained:
                 raise ValueError("Command output is no longer retained.")
-            page = output.read_page(cursor, max_bytes)
-            end = page["end_byte"]
-            result = {
-                **page,
-                "job_complete": self.finished.is_set(),
-                "capture_complete": self._capture_complete[stream],
-                "capture_failed": self._capture_error is not None,
-            }
-            if end < output.size_bytes or not result["job_complete"]:
-                result["next_cursor"] = encode_content_cursor(output.handle, end)
-            return result
+            finished = self.finished.is_set()
 
-    def stream_result(self, stream: str, discarded: int | None) -> dict:
+            def render(page: BoundedTextContent) -> dict:
+                end = page["end_byte"]
+                unread = end < page["size_bytes"]
+                result = {
+                    "job_handle": self.handle,
+                    "stream": stream,
+                    **page,
+                    "job_complete": finished,
+                    "capture_complete": self._capture_complete[stream],
+                    "capture_failed": self._capture_error is not None,
+                }
+                if unread or not finished:
+                    result["next_cursor"] = encode_content_cursor(output.handle, end)
+                if unread:
+                    result["next_tool_call"] = self._output_read_call(
+                        stream,
+                        result["next_cursor"],
+                        max_bytes,
+                    )
+                return result
+
+            return fit_tool_text_page(output.read_page(cursor, max_bytes), render)
+
+    def stream_result(
+        self,
+        stream: str,
+        discarded: int | None,
+        *,
+        include_middle: bool = False,
+    ) -> dict:
         """Return a bounded result preview backed by the retained stream.
 
         Args:
             stream (str): Captured ``stdout`` or ``stderr`` stream name.
             discarded (int | None): Native capture overflow count, or None if draining stopped.
+            include_middle (bool): Show distinct lines omitted from a failed command's preview.
 
         Returns:
             dict: Bounded preview, loss metadata and cached-content continuation when needed.
@@ -362,7 +383,7 @@ class CommandJob:
         with self._condition:
             complete = discarded is not None and (discarded == 0 or self._observed[stream])
             self._capture_complete[stream] = complete
-            return self._outputs[stream].stream_result(complete)
+            return self._outputs[stream].stream_result(complete, include_middle=include_middle)
 
     def output_handles(self) -> dict[str, str]:
         """Return stable cached-content handles for both growing streams.
@@ -376,6 +397,18 @@ class CommandJob:
             }
             self._output_handles_exposed |= bool(handles)
             return handles
+
+    def _output_read_call(self, stream: str, cursor: str, max_bytes: int) -> dict:
+        """Address the next range on this job without confusing job and artifact handles."""
+        return {
+            "name": "read_command_output",
+            "arguments": {
+                "handle": self.handle,
+                "stream": stream,
+                "cursor": cursor,
+                "max_bytes": max_bytes,
+            },
+        }
 
     def _output_page(
         self,
@@ -421,17 +454,28 @@ class CommandJob:
         if "next_cursor" in page:
             result["next_cursor"] = page["next_cursor"]
         if end < size:
-            result["next_tool_call"] = {
-                "name": "read_command_output",
-                "arguments": {
-                    "handle": self.handle,
-                    "stream": stream,
-                    "cursor": page["next_cursor"],
-                    "max_bytes": constants.MAX_TOOL_CONTENT_BYTES,
-                },
-            }
+            result["next_tool_call"] = self._output_read_call(
+                stream,
+                page["next_cursor"],
+                constants.MAX_TOOL_CONTENT_BYTES,
+            )
             if tail_bytes and capture_complete:
-                result["tail"] = output.read_tail(min(tail_bytes, size - end))
+                tail = output.read_tail(tail_bytes, after=end)
+                if tail["content"]:
+                    result["tail"] = tail
+        if isinstance(self._result, Problem):
+            final_stream = self._result.metadata.get(stream)
+            if isinstance(final_stream, dict) and (excerpts := final_stream.get("middle_excerpts")):
+                tail_start = result.get("tail", {}).get("start_byte", size)
+                omitted = [
+                    excerpt
+                    for excerpt in excerpts
+                    if excerpt["end_byte"] <= page["start_byte"]
+                    or end <= excerpt["start_byte"]
+                    and excerpt["end_byte"] <= tail_start
+                ]
+                if omitted:
+                    result = {"middle_excerpts": omitted, **result}
         return result
 
     def status_with_output(

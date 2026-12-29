@@ -1581,7 +1581,7 @@ class ToolRegistry:
             if worker_context is not None:
                 context.file_versions.update(worker_context.file_versions)
                 context.read_versions.update(worker_context.read_versions)
-                context.file_read_paths.update(worker_context.file_read_paths)
+                context.file_accesses.update(worker_context.file_accesses)
         output = result.output
         output = self._model_result(
             output,
@@ -1712,8 +1712,8 @@ class ToolRegistry:
             """Retain source authority when caching an oversized file-tool result."""
             if context is None:
                 return value
-            sources = context.file_read_paths | {
-                operation.target.path
+            sources = context.file_accesses | {
+                (operation.action, operation.target.path)
                 for operation in context.operations + context.prerequisite_operations
                 if isinstance(operation.target, FileTarget)
                 and operation.action in {Action.FILESYSTEM_READ, Action.FILESYSTEM_LIST}
@@ -1723,7 +1723,18 @@ class ToolRegistry:
             return bound_tool_result(
                 value,
                 f"tool result {context.call_id or context.tool_name}",
-                file_sources=tuple(sorted(sources)),
+                file_sources=tuple(
+                    sorted(path for action, path in sources if action is Action.FILESYSTEM_READ),
+                ),
+                listing_sources=tuple(
+                    sorted(path for action, path in sources if action is Action.FILESYSTEM_LIST),
+                ),
+                directory=(
+                    context.permission_manager.temporary_directory
+                    if context.permission_manager is not None
+                    else None
+                ),
+                user_only=context.user_command,
             )[0]
 
         if instructions_manager is None:

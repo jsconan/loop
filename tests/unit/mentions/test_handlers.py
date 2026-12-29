@@ -202,6 +202,7 @@ def test_project_paths_complete_after_cache_expiry_and_resolve_unique_snapshots(
     assert resolved[0].model_dump(exclude={"handle"}) == ContextReference(
         kind="file",
         path="code.py",
+        file_sources=(str((tmp_path / "code.py").resolve()),),
         content="print('ok')\n",
         size_bytes=12,
         included_bytes=12,
@@ -226,6 +227,9 @@ def test_directory_paths_attach_only_a_visible_bounded_listing(tmp_path):
     context = project_paths(tmp_path).resolve(("src/",))
 
     assert set(context[0].content.splitlines()) == {"main.py", "nested/"}
+    assert set(context[0].file_sources) == {
+        str(path.resolve()) for path in (folder, folder / "main.py", folder / "nested")
+    }
 
 
 def test_directory_attachment_inherits_workspace_ignores_inside_nested_checkout(tmp_path):
@@ -264,8 +268,13 @@ def test_project_path_attachments_refuse_a_private_directory(tmp_path):
 
 def test_project_path_attachments_refuse_a_revoked_directory_listing(tmp_path, monkeypatch):
     """An attachment cannot publish a listing when the directory grant changes."""
-    (tmp_path / "folder").mkdir()
-    monkeypatch.setattr(PermissionManager, "can_inspect_file", Mock(side_effect=(True, False)))
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    monkeypatch.setattr(
+        PermissionManager,
+        "authorized_inspection_paths",
+        Mock(side_effect=((folder.resolve(),), ())),
+    )
 
     with pytest.raises(PermissionError, match="Cannot attach directory"):
         project_paths(tmp_path).resolve(("folder/",))
@@ -315,7 +324,7 @@ def test_project_path_attachments_refuse_a_revoked_file_read(tmp_path, monkeypat
     """A file read that loses permission contributes no attachment."""
     source = tmp_path / "source.txt"
     source.touch()
-    monkeypatch.setattr(PermissionManager, "can_inspect_file", Mock(return_value=False))
+    monkeypatch.setattr(PermissionManager, "authorized_inspection_paths", Mock(return_value=()))
 
     with pytest.raises(PermissionError, match="Cannot attach file"):
         project_paths(tmp_path).resolve((source.name,))
@@ -345,6 +354,7 @@ def test_project_paths_deduplicate_aliases_by_resolved_resource(tmp_path):
 
     assert len(context) == 1
     assert context[0].path == "alias.txt"
+    assert context[0].file_sources == (str(tmp_path / "alias.txt"), str(source.resolve()))
 
 
 def test_project_paths_preserve_binary_changed_escaping_and_special_files(tmp_path, monkeypatch):
@@ -389,8 +399,8 @@ def test_project_paths_preserve_binary_changed_escaping_and_special_files(tmp_pa
         handler.resolve(("pipe",))
 
 
-def test_project_paths_keep_large_snapshots_local_until_read(tmp_path):
-    """Large mentions expose capabilities without inserting content into model context."""
+def test_project_paths_preview_both_ends_of_large_text_snapshots(tmp_path):
+    """Large mentions allocate one bounded preview between the two snapshot edges."""
     size = constants.MAX_REFERENCE_PREVIEW_BYTES + 1
     (tmp_path / "first.txt").write_text("a" * size, encoding="utf-8")
     (tmp_path / "second.txt").write_text("b" * size, encoding="utf-8")
@@ -398,10 +408,11 @@ def test_project_paths_keep_large_snapshots_local_until_read(tmp_path):
 
     first, second = handler.resolve(("first.txt", "second.txt"))
 
-    assert first.included_bytes == second.included_bytes == 0
+    assert first.included_bytes == second.included_bytes == 3072
+    assert first.tail_start_byte == second.tail_start_byte == size - 1024
     assert first.truncated is second.truncated is True
     assert first.handle and first.next_cursor
-    assert decode_content_cursor(first.next_cursor, first.handle) == 0
+    assert decode_content_cursor(first.next_cursor, first.handle) == first.included_bytes
     assert cached_path(first.handle) is None
     assert first.content == "a" * size
     assert first.version
@@ -426,8 +437,8 @@ def test_optional_project_paths_skip_binary_snapshots_that_cannot_be_eagerly_att
     assert [reference.path for reference in references] == ["guide.txt"]
 
 
-def test_project_paths_inline_only_complete_small_files(tmp_path):
-    """Small files remain eager while a large neighbor stays entirely local."""
+def test_project_paths_inline_small_files_with_a_large_neighbor(tmp_path):
+    """A large neighbor's preview coexists with the complete small file."""
     size = constants.MAX_REFERENCE_PREVIEW_BYTES + 1
     (tmp_path / "small.txt").write_text("small", encoding="utf-8")
     (tmp_path / "large.txt").write_text("x" * size, encoding="utf-8")
@@ -436,19 +447,33 @@ def test_project_paths_inline_only_complete_small_files(tmp_path):
 
     assert small.content == "small"
     assert small.handle and small.handle != content_identity("small")[0]
-    assert large.included_bytes == 0
+    assert (
+        large.included_bytes + size - large.tail_start_byte == constants.MAX_REFERENCE_PREVIEW_BYTES
+    )
     assert large.truncated is True
 
 
-def test_project_paths_keep_many_small_files_lazy(tmp_path):
-    """Mentioning many small files does not multiply eager context payloads."""
+def test_project_paths_inline_small_files_within_the_total_budget(tmp_path):
+    """Multiple small files fit in the aggregate attachment allowance."""
     for name in ("one.txt", "two.txt", "three.txt"):
         (tmp_path / name).write_text(name, encoding="utf-8")
 
     references = project_paths(tmp_path).resolve(("one.txt", "two.txt", "three.txt"))
 
-    assert all(reference.included_bytes == 0 for reference in references)
-    assert all(reference.handle and reference.next_cursor for reference in references)
+    assert all(reference.included_bytes == reference.size_bytes for reference in references)
+    assert all(reference.handle and reference.next_cursor is None for reference in references)
+
+
+def test_project_text_previews_share_budget_at_character_boundaries(monkeypatch, tmp_path):
+    """A small remaining share can omit a suffix whose final character is too wide."""
+    monkeypatch.setattr(constants, "MAX_REFERENCE_TOTAL_PREVIEW_BYTES", 12)
+    names = ("one.txt", "two.txt", "three.txt")
+    for name in names:
+        (tmp_path / name).write_text("a" * 10 + "💡")
+    references = project_paths(tmp_path).resolve(names)
+
+    assert [ref.included_bytes for ref in references] == [4, 4, 4]
+    assert all(ref.tail_start_byte is None and ref.truncated for ref in references)
 
 
 def test_project_paths_bound_aggregate_directory_overviews(monkeypatch, tmp_path):
@@ -497,9 +522,17 @@ def test_project_paths_reject_snapshots_above_the_hard_source_limit(monkeypatch,
     child = Mock()
     child.relative_to.return_value.as_posix.return_value = "x" * (constants.MAX_FETCH_BYTES + 1)
     child.is_dir.return_value = False
+
+    def list_child(_folder, *, allowed, **_options):
+        """Present an oversized entry through the standard inspection callback."""
+        if allowed(child):
+            yield child
+
+    monkeypatch.setattr("loop.mentions.handlers.iter_visible_paths", list_child)
     monkeypatch.setattr(
-        "loop.mentions.handlers.iter_visible_paths",
-        lambda _folder, **_options: (child,),
+        PermissionManager,
+        "authorized_inspection_paths",
+        lambda _manager, path, **_options: (folder / "child",) if path is child else (path,),
     )
     with pytest.raises(ValueError, match="snapshot limit"):
         project_paths(tmp_path).resolve(("folder",))

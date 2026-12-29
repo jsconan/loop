@@ -60,6 +60,11 @@ def project_context(item: ModelContextItem) -> dict:
                     "payload_start_bytes": ref.payload_start_bytes,
                     "reused": ref.reused,
                     "payload_redacted": ref.payload_redacted,
+                    **(
+                        {"tail_start_byte": ref.tail_start_byte, "tail_content": ref.tail_content}
+                        if ref.tail_start_byte is not None
+                        else {}
+                    ),
                 }
                 for ref in item.context
             ],
@@ -139,6 +144,11 @@ def estimate_context(
             references = projected.pop("context")
             for reference in references:
                 content = reference.pop("content")
+                tail = reference.pop("tail_content", None)
+                if tail is None and (start := reference.get("tail_start_byte")) is not None:
+                    tokens += (reference["size_bytes"] - start + 2) // 3
+                elif tail:
+                    tokens += estimate_text_tokens(tail)
                 media_type = reference["media_type"] or ""
                 if not reference["reused"] and reference["included_bytes"]:
                     if isinstance(content, bytes) or (

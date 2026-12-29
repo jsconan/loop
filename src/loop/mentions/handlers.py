@@ -4,6 +4,7 @@ import asyncio
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from functools import partial
 from mimetypes import guess_type
 from pathlib import Path
@@ -35,6 +36,18 @@ from ..utils import (
     path_entry_exists,
     run_in_worker_async,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _PathSnapshot:
+    """Carry referenced content and its original source authority out of the reader."""
+
+    kind: ContextReferenceKind
+    path: str
+    fragment: str | None
+    content: str | bytes
+    source_path: str | None
+    file_sources: tuple[str, ...]
 
 
 class MentionHandler(ABC):
@@ -367,7 +380,7 @@ class ProjectPathMentionHandler(MentionHandler):
         root: Path,
         values: tuple[str, ...],
         ignore_invalid: bool,
-    ) -> tuple[tuple[ContextReferenceKind, str, str | None, str | bytes, str | None], ...]:
+    ) -> tuple[_PathSnapshot, ...]:
         """Read bounded snapshots within the selected directory and current file policy."""
         root = root.resolve()
         scope = self._permission_manager.workspace_scope_for(root) or root
@@ -391,23 +404,12 @@ class ProjectPathMentionHandler(MentionHandler):
                 target = (path, fragment)
                 if target in resolved_paths:
                     continue
+                file_sources = [str(requested), str(path)]
                 if path.is_dir():
                     if fragment is not None:
                         raise ValueError(f"Mentioned path '{value}' needs a file for a section.")
-                    allowed = partial(self._can_inspect, action=Action.FILESYSTEM_LIST)
-                    if not allowed(requested):
-                        raise PermissionError(f"Cannot attach directory '{value}'.")
-                    content = "\n".join(
-                        child.relative_to(path).as_posix() + ("/" if child.is_dir() else "")
-                        for child in iter_visible_paths(
-                            path,
-                            root=scope,
-                            read_ignore=self._read_ignore,
-                            allowed=allowed,
-                        )
-                    )
-                    if not allowed(requested):
-                        raise PermissionError(f"Cannot attach directory '{value}'.")
+                    content, listing_sources = self._read_listing(requested, path, scope, value)
+                    file_sources.extend(listing_sources)
                     kind = "directory"
                 elif path.is_file():
                     limit = (
@@ -447,7 +449,16 @@ class ProjectPathMentionHandler(MentionHandler):
                 if fragment is not None
                 else None
             )
-            sources.append((kind, display, fragment, content, source_path))
+            sources.append(
+                _PathSnapshot(
+                    kind,
+                    display,
+                    fragment,
+                    content,
+                    source_path,
+                    tuple(dict.fromkeys(file_sources)),
+                ),
+            )
         return tuple(sources)
 
     @staticmethod
@@ -473,14 +484,50 @@ class ProjectPathMentionHandler(MentionHandler):
         except RuntimeError as error:
             raise PermissionError("The literal mention's parent changed while opening.") from error
 
-    def _can_inspect(self, path: Path, *, action: Action) -> bool:
+    def _inspection_paths(self, path: Path, *, action: Action) -> tuple[Path, ...]:
         """Apply the same read or listing policy as the matching file tool."""
-        return self._permission_manager.can_inspect_file(
+        return self._permission_manager.authorized_inspection_paths(
             path,
             tool_id="list_folder" if action is Action.FILESYSTEM_LIST else "read_text_file",
             action=action,
             approved_root=None,
         )
+
+    def _read_listing(
+        self,
+        requested: Path,
+        folder: Path,
+        scope: Path,
+        value: str,
+    ) -> tuple[str, tuple[str, ...]]:
+        """Capture visible entries with the physical paths admitted to inspect each name."""
+        inspect = partial(self._inspection_paths, action=Action.FILESYSTEM_LIST)
+        root_paths = inspect(requested)
+        if not root_paths or root_paths[-1] != folder:
+            raise PermissionError(f"Cannot attach directory '{value}'.")
+
+        inspected = {}
+
+        def allowed(candidate: Path) -> bool:
+            """Retain the exact source paths used to admit this directory entry."""
+            paths = inspect(candidate)
+            if paths:
+                inspected[candidate] = paths
+            return bool(paths)
+
+        entries = []
+        sources = []
+        for child in iter_visible_paths(
+            folder,
+            root=scope,
+            read_ignore=self._read_ignore,
+            allowed=allowed,
+        ):
+            entries.append(child.relative_to(folder).as_posix() + ("/" if child.is_dir() else ""))
+            sources.extend(map(str, inspected.pop(child)))
+        if inspect(requested) != root_paths:
+            raise PermissionError(f"Cannot attach directory '{value}'.")
+        return "\n".join(entries), tuple(sources)
 
     def _read_ignore(self, path: Path) -> str | None:
         """Open an existing supporting ignore file through the normal read authority."""
@@ -501,35 +548,31 @@ class ProjectPathMentionHandler(MentionHandler):
                     f"Mentioned path '{value}' exceeds the {limit}-byte snapshot limit.",
                 )
             content = stream.read(limit + 1)
-        if requested.resolve() != expected or not self._can_inspect(
-            requested,
-            action=Action.FILESYSTEM_READ,
-        ):
+        sources = self._inspection_paths(requested, action=Action.FILESYSTEM_READ)
+        if not sources or sources[-1] != expected:
             raise PermissionError(f"Cannot attach file '{value}'.")
         return content
 
     def _build_references(
         self,
-        sources: tuple[tuple[ContextReferenceKind, str, str | None, str | bytes, str | None], ...],
+        sources: Sequence[_PathSnapshot],
         *,
         ignore_invalid: bool,
     ) -> tuple[ContextReference, ...]:
         """Build attachment references from detached path snapshots."""
-        include_file_previews = len(sources) <= 2
         lazy_binary_sources = [
-            value
-            for kind, value, _, content, _ in sources
-            if kind == "file"
-            and isinstance(content, bytes)
-            and (not include_file_previews or len(content) > constants.MAX_REFERENCE_PREVIEW_BYTES)
+            snapshot.path
+            for snapshot in sources
+            if snapshot.kind == "file"
+            and isinstance(snapshot.content, bytes)
+            and (len(sources) > 2 or len(snapshot.content) > constants.MAX_REFERENCE_PREVIEW_BYTES)
         ]
         if lazy_binary_sources:
             if ignore_invalid:
                 lazy_binary_source_values = set(lazy_binary_sources)
                 sources = [
-                    source for source in sources if source[1] not in lazy_binary_source_values
+                    source for source in sources if source.path not in lazy_binary_source_values
                 ]
-                include_file_previews = len(sources) <= 2
             else:
                 raise ValueError(
                     "Mentioned binary paths must fit the eager attachment budget: "
@@ -538,57 +581,61 @@ class ProjectPathMentionHandler(MentionHandler):
                 )
         remaining_preview_bytes = constants.MAX_REFERENCE_TOTAL_PREVIEW_BYTES
         references = []
-        for kind, value, fragment, content, source_path in sources:
-            encoded_size = len(get_binary(content))
-            desired_preview_bytes = (
-                constants.MAX_REFERENCE_PREVIEW_BYTES
-                if kind == "directory"
-                else (
-                    encoded_size
-                    if include_file_previews
-                    and encoded_size <= constants.MAX_REFERENCE_PREVIEW_BYTES
-                    else 0
-                )
-            )
-            preview_bytes = min(desired_preview_bytes, remaining_preview_bytes)
-            reference = self._reference(kind, value, fragment, content, preview_bytes, source_path)
+        for index, snapshot in enumerate(sources):
+            budget = remaining_preview_bytes
+            if snapshot.kind == "file" and isinstance(snapshot.content, str):
+                budget //= len(sources) - index
+            preview_bytes = min(constants.MAX_REFERENCE_PREVIEW_BYTES, budget)
+            reference = self._reference(snapshot, preview_bytes)
             references.append(reference)
             remaining_preview_bytes -= reference.included_bytes
+            if reference.tail_start_byte is not None:
+                remaining_preview_bytes -= reference.size_bytes - reference.tail_start_byte
         return tuple(references)
 
     def _reference(
         self,
-        kind: ContextReferenceKind,
-        display_path: str,
-        fragment: str | None,
-        content: str | bytes,
+        snapshot: _PathSnapshot,
         max_preview_bytes: int,
-        source_path: str | None,
     ) -> ContextReference:
         """Build an eager binary attachment or a text preview with a lazy snapshot.
 
         Binary resources must be fully included because the available continuation tool reads
         UTF-8 text only. Callers enforce that policy before constructing this reference.
         """
+        content = snapshot.content
         encoded = get_binary(content)
+        tail_start = None
         if isinstance(content, str):
-            included = encoded[:max_preview_bytes].decode("utf-8", errors="ignore")
+            tail_bytes = (
+                max_preview_bytes // 4
+                if snapshot.kind == "file" and len(encoded) > max_preview_bytes
+                else 0
+            )
+            if tail_bytes:
+                tail = encoded[-tail_bytes:].decode("utf-8", errors="ignore")
+                if tail:
+                    tail_start = len(encoded) - len(tail.encode("utf-8"))
+            head_bytes = max_preview_bytes if tail_start is None else max_preview_bytes - tail_bytes
+            included = encoded[:head_bytes].decode("utf-8", errors="ignore")
             included_bytes = len(included.encode("utf-8"))
         else:
             included_bytes = min(max_preview_bytes, len(encoded))
         truncated = included_bytes < len(encoded)
         handle, version = content_identity(encoded)
-        media_type = guess_type(display_path)[0]
+        media_type = guess_type(snapshot.path)[0]
         if isinstance(content, bytes) and (media_type is None or media_type.startswith("text/")):
             media_type = "application/octet-stream"
         return ContextReference(
-            kind=kind,
-            path=display_path,
-            fragment=fragment,
-            source_path=source_path,
+            kind=snapshot.kind,
+            path=snapshot.path,
+            fragment=snapshot.fragment,
+            source_path=snapshot.source_path,
+            file_sources=snapshot.file_sources,
             content=content,
             size_bytes=len(encoded),
             included_bytes=included_bytes,
+            tail_start_byte=tail_start,
             truncated=truncated,
             handle=handle,
             next_cursor=(encode_content_cursor(handle, included_bytes) if truncated else None),

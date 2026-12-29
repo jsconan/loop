@@ -19,7 +19,13 @@ if TYPE_CHECKING:
     from ..execution import CommandExecutionService
     from ..execution.sandbox import SandboxRequest
     from ..instructions import InstructionsManager
-    from ..permissions import AuthorizationResult, OperationPlan, Operations, PermissionManager
+    from ..permissions import (
+        Action,
+        AuthorizationResult,
+        OperationPlan,
+        Operations,
+        PermissionManager,
+    )
     from ..permissions.manager import EgressRevocationLease
     from ..session import SessionManager
 
@@ -167,7 +173,8 @@ class ToolContext:
             complete inspected source versions, including the source of a committed edit, or
             ``None`` for observed absence; cache handles map to
             ``None`` and retain their existing immutable reference identity.
-        file_read_paths (set[str]): Physical sources retained privately for cached-result policy.
+        file_accesses (set[tuple[Action, str]]): Physical source paths and their read or listing
+            action, retained privately for cached-result policy.
         cancellation_event (Event | None): Run or async-dispatch signal set on interruption,
             or ``None`` when no signal is supplied to a synchronous dispatch.
         execution_mode (Literal["sync", "async"]): Callback mode selected by the owning registry.
@@ -212,7 +219,7 @@ class ToolContext:
     session_manager: SessionManager | None = None
     file_versions: dict[str, str | None] = field(default_factory=dict)
     read_versions: dict[str, str | None] = field(default_factory=dict)
-    file_read_paths: set[str] = field(default_factory=set)
+    file_accesses: set[tuple[Action, str]] = field(default_factory=set)
     cancellation_event: Event | None = None
     additional_authorizer_async: AdditionalAuthorizerAsync | None = None
     execution_mode: Literal["sync", "async"] = "sync"

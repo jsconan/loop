@@ -35,7 +35,7 @@ from loop.tools.system import (
     read_command_output,
     run_command,
 )
-from loop.tools.web import read_cached_content
+from loop.tools.web import read_cached_content, search_retained_output
 from loop.utils.content import encode_content_cursor
 
 pytestmark = [pytest.mark.integration, pytest.mark.e2e, pytest.mark.macos]
@@ -65,6 +65,7 @@ def _registry(
             poll_command_job,
             read_command_output,
             read_cached_content,
+            search_retained_output,
             cancel_command_job,
             control_command_terminal,
         ],
@@ -252,7 +253,7 @@ def test_native_command_continuation_retains_output_and_session_ownership(native
 
 
 def test_native_failed_command_exposes_a_callable_cached_output_continuation(native_workspace):
-    """A failed command's published tool call reads the rest of its completed output."""
+    """A failed command exposes a continuation and an exact handle for retained search."""
     registry, interaction, _sessions = _registry(native_workspace)
     count = macos_backend.constants.MAX_TOOL_CONTENT_BYTES
     expected = " " * count + "failure detail"
@@ -271,6 +272,17 @@ def test_native_failed_command_exposes_a_callable_cached_output_continuation(nat
         assert page["ok"], page
         assert output["content"] + page["result"]["content"] == expected
         assert "next_cursor" not in page["result"]
+        metadata = failed["problem"]["metadata"]
+        search = metadata["output_search"]["stdout"]
+        found = _call(
+            registry,
+            interaction,
+            search["name"],
+            handle=metadata["stdout"]["handle"],
+            query="failure detail",
+        )
+        assert found["ok"], found
+        assert found["result"]["matches"][0]["match_byte"] == count
     finally:
         registry.close()
 

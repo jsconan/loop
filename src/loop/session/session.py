@@ -324,7 +324,7 @@ class Session:
                     self._add_conversation_event(len(self.messages) - 1)
             if (occupied := message.usage.context_tokens) is not None:
                 self.tokens = occupied
-                self.usage_boundary = len(self.messages)
+                self.usage_boundary = len(self.messages) if message.replayable_input else None
             if message.assignment is not None:
                 self.assignment = message.assignment
             if message.metrics is not None:
@@ -1839,6 +1839,10 @@ class Session:
             for reference in message.context:
                 if not 0 <= reference.included_bytes <= reference.size_bytes:
                     raise TypeError("Invalid serialized reference included bytes.")
+                if reference.tail_start_byte is not None and not (
+                    reference.included_bytes < reference.tail_start_byte < reference.size_bytes
+                ):
+                    raise TypeError("Invalid serialized reference tail range.")
                 if reference.truncated != (reference.included_bytes < reference.size_bytes):
                     raise TypeError("Invalid serialized reference truncation metadata.")
                 if reference.handle is None or reference.version is None:

@@ -18,7 +18,7 @@ from loop import (
     ToolResult,
     Usage,
 )
-from loop.models import PrefillBaseline
+from loop.models import ContextReference, PrefillBaseline
 
 
 class Person(BaseModel):
@@ -93,6 +93,34 @@ def test_unmeasured_responses_omit_timing_metadata() -> None:
     response = Response(answer="done", reasoning="")
     assert response.metrics is None
     assert "metrics" not in response.model_dump()
+
+
+def test_unsplit_reference_has_no_split_preview_ranges():
+    """A complete attachment remains a single transport payload."""
+    snapshot = ContextReference(
+        kind="file",
+        path="manifest.txt",
+        content="dock-9",
+        size_bytes=6,
+        included_bytes=6,
+        truncated=False,
+    )
+
+    assert snapshot.preview_ranges() == ()
+
+
+@pytest.mark.parametrize("source", ["relative.txt", "/invalid\0name"])
+def test_reference_rejects_an_invalid_physical_source(source):
+    """Persisted source checks cannot resolve relative or invalid path spellings at replay."""
+    with pytest.raises(ValueError, match="File snapshot sources must be absolute paths"):
+        ContextReference(
+            kind="file",
+            path="source.txt",
+            file_sources=(source,),
+            size_bytes=0,
+            included_bytes=0,
+            truncated=False,
+        )
 
 
 @pytest.mark.parametrize(

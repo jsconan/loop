@@ -225,9 +225,11 @@ For compatible local models, `repetition_detection = "auto"` sends optional repe
 
 ### File mentions
 
-Compatible endpoints use portable `input_text` parts for referenced text files by default. The SDK's default OpenAI endpoint uses native `input_file` parts. Set `file_input_mode="text"` or `file_input_mode="native"` to choose explicitly.
+The selected backend chooses the default format for complete text references. Set `file_input_mode="text"` to send text or `file_input_mode="native"` to use the backend's attachment format. Split previews are sent as text ranges.
 
-Project-path mentions use immutable content snapshots so resumed conversations see the same file contents. Loop includes at most two small files directly. Larger files, additional files, and directory contents use bounded previews and `read_cached_content` handles for the remainder. Loop stores snapshot bytes once and loads them into model context when needed.
+Project-path mentions use immutable content snapshots so resumed conversations can read the original version. A mention snapshots up to 10 MiB per file, or up to 1 MiB for a Markdown section. Use `read_text_file` for larger text files. Text previews share a 64 KiB aggregate budget per group and use up to 4 KiB per reference. Large text files show both ends and provide inward continuations and search through `read_cached_content`. Directory previews show the beginning of their listings. Binary mentions still require an eager attachment of up to 4 KiB, in a group of at most two references.
+
+Cached reads and searches check the original project sources against current policy. For a saved snapshot without recorded source authority, retrieve omitted content through a fresh authorized read of the source.
 
 ## Environment variables
 

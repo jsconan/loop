@@ -96,7 +96,7 @@ class FileObservations:
                 reference.version,
                 reference.size_bytes,
             )
-        if reference.reused:
+        if reference.reused or reference.tail_content == "":
             for view in tuple(self._files.values()):
                 if view.version == reference.version:
                     for start, content in view.ranges:
@@ -119,6 +119,18 @@ class FileObservations:
             reference.payload_start_bytes,
             content,
         )
+        if (
+            reference.tail_start_byte is not None
+            and reference.tail_content
+            and not reference.payload_redacted
+        ):
+            self._record(
+                reference.path,
+                reference.version,
+                reference.size_bytes,
+                reference.tail_start_byte,
+                reference.tail_content,
+            )
 
     @classmethod
     def for_recovery(
@@ -319,9 +331,30 @@ class FileObservations:
             return
         if result.get("payload_redacted") is True:
             content = ""
-        if start < 0 or start + len(content.encode("utf-8")) > size:
+        visible_end = start + len(content.encode("utf-8"))
+        if start < 0 or visible_end > size:
             return
         self._record(path, version, size, start, content)
+        tail = result.get("tail")
+        if isinstance(tail, dict) and tail.get("payload_redacted") is not True:
+            prefix_end = result.get("end_byte", visible_end)
+            tail_text, tail_start, tail_end = (
+                tail.get("content"),
+                tail.get("start_byte"),
+                tail.get("end_byte"),
+            )
+            if (
+                isinstance(tail_text, str)
+                and isinstance(prefix_end, int)
+                and not isinstance(prefix_end, bool)
+                and isinstance(tail_start, int)
+                and not isinstance(tail_start, bool)
+                and isinstance(tail_end, int)
+                and not isinstance(tail_end, bool)
+                and visible_end <= prefix_end <= tail_start < tail_end <= size
+                and tail_end == tail_start + len(tail_text.encode("utf-8"))
+            ):
+                self._record(path, version, size, tail_start, tail_text)
 
     def _advance(
         self,

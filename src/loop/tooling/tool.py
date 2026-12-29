@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from time import perf_counter
@@ -17,6 +17,7 @@ from ..constants import OMIT, Omit
 from ..errors import Problem, ProblemException, log_problem
 from ..models import (
     RAW_TOOL_RESULT_PRESENTATION,
+    ModelContextItem,
     ToolDefinition,
     ToolExecutionResult,
     ToolResultPresentationDeclaration,
@@ -61,6 +62,7 @@ ToolDefinitionTransform = Callable[
     ToolDefinition,
 ]
 ToolWorkerContextTransform = Callable[[ToolContext, ToolContext], ToolContext]
+type ToolRequestGuidance = Callable[[Sequence[ModelContextItem], Sequence[Tool]], str | None]
 
 
 class ToolContinuation(Coroutine[Any, Any, Any]):
@@ -500,6 +502,8 @@ class Tool:
             Bare pairs are normalized to named records during registration.
         definition_transform (ToolDefinitionTransform | None): Customize the model-facing
             definition using current runtime settings and requestable sandbox services.
+        request_guidance (ToolRequestGuidance | None): Render request-local usage guidance
+            from conversation items without changing the pinned definition.
         worker_context_transform (ToolWorkerContextTransform | None): Add tool-owned context to a
             worker copy during asynchronous dispatch, or ``None`` to use the generic context.
     """
@@ -521,6 +525,7 @@ class Tool:
     platform_capability: str | None = None
     platform_argument_capabilities: tuple[PlatformArgumentCapability | tuple[str, str], ...] = ()
     definition_transform: ToolDefinitionTransform | None = None
+    request_guidance: ToolRequestGuidance | None = None
     worker_context_transform: ToolWorkerContextTransform | None = None
 
     def registered(
@@ -1541,6 +1546,7 @@ def tool[ToolFunction: Callable[..., Any]](
     platform_capability: str | None = None,
     platform_argument_capabilities: tuple[PlatformArgumentCapability | tuple[str, str], ...] = (),
     definition_transform: ToolDefinitionTransform | None = None,
+    request_guidance: ToolRequestGuidance | None = None,
     worker_context_transform: ToolWorkerContextTransform | None = None,
 ) -> Callable[[ToolFunction], ToolFunction]: ...
 
@@ -1564,6 +1570,7 @@ def tool[ToolFunction: Callable[..., Any]](
     platform_capability: str | None = None,
     platform_argument_capabilities: tuple[PlatformArgumentCapability | tuple[str, str], ...] = (),
     definition_transform: ToolDefinitionTransform | None = None,
+    request_guidance: ToolRequestGuidance | None = None,
     worker_context_transform: ToolWorkerContextTransform | None = None,
 ) -> ToolFunction | Callable[[ToolFunction], ToolFunction]:
     """Declare a function as an LLM-callable tool without registering it.
@@ -1594,6 +1601,7 @@ def tool[ToolFunction: Callable[..., Any]](
             Named records or bare argument and native capability pairs for model exposure.
         definition_transform (ToolDefinitionTransform | None): Customize the model-facing
             definition using current runtime settings and requestable sandbox services.
+        request_guidance (ToolRequestGuidance | None): Render request-local tool guidance.
         worker_context_transform (ToolWorkerContextTransform | None): Add tool-owned context to a
             worker copy during asynchronous dispatch, or ``None`` to use the generic context.
 
@@ -1624,6 +1632,7 @@ def tool[ToolFunction: Callable[..., Any]](
                 platform_capability=platform_capability,
                 platform_argument_capabilities=platform_argument_capabilities,
                 definition_transform=definition_transform,
+                request_guidance=request_guidance,
                 worker_context_transform=worker_context_transform,
             ),
         )

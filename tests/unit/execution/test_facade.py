@@ -944,9 +944,9 @@ def test_explicit_host_request_reports_results_and_invalidates_effects(
     created_spools = []
     create_spool = execution_facade._ContentSpool
 
-    def tracked_spool(source):
+    def tracked_spool(source, **options):
         """Keep references to artifacts so inline-output cleanup can be checked."""
-        spool = create_spool(source)
+        spool = create_spool(source, **options)
         created_spools.append(spool)
         return spool
 
@@ -6320,15 +6320,18 @@ def test_command_output_is_preserved_in_preview_and_continuation_storage(
         assert stream["decoding_loss"] == "none"
         cached = cached_path(stream["handle"])[0].read_bytes().decode("utf-8")
         assert cached == raw
-        misplaced = service.read_command_output(
-            context,
-            stream["handle"],
-            name,
-            stream["next_cursor"],
-        )
-        assert misplaced.metadata["next_tool_call"] == stream["next_tool_call"]
+        for preview in (stream, stream["tail"]):
+            misplaced = service.read_command_output(
+                context,
+                stream["handle"],
+                name,
+                preview["next_cursor"],
+            )
+            assert misplaced.metadata["next_tool_call"] == preview["next_tool_call"]
         wrong_cursor = service.read_command_output(context, stream["handle"], name, "invalid")
         assert not wrong_cursor.metadata
+        unrelated = result["stderr" if name == "stdout" else "stdout"]["next_cursor"]
+        assert not service.read_command_output(context, stream["handle"], name, unrelated).metadata
 
 
 def test_unmanaged_scratch_is_refused_before_command_launch(tmp_path):
@@ -6364,9 +6367,17 @@ def test_unmanaged_scratch_is_refused_before_command_launch(tmp_path):
 
 
 @pytest.mark.parametrize("discarded", [0, 1, None])
-def test_large_command_output_includes_a_truthful_final_excerpt(tmp_path, discarded):
-    """Complete long streams expose their ending without losing the original continuation."""
-    output = "prefix\n" + "é" * 50_000 + "\n72 passed\n"
+@pytest.mark.parametrize(("exit_code", "with_middle"), [(0, False), (17, False), (17, True)])
+def test_large_command_output_includes_a_truthful_final_excerpt(
+    tmp_path,
+    discarded,
+    exit_code,
+    with_middle,
+):
+    """Give richer previews priority and keep every truncated stream searchable."""
+    repeated = "ordinary row\n" * 1000
+    body = repeated + "detail from the middle\n" + repeated if with_middle else "é" * 50_000 + "\n"
+    output = "prefix\n" + body + "72 passed\n"
     backend = Mock()
 
     def run_with_observer(_request, **kwargs):
@@ -6375,7 +6386,7 @@ def test_large_command_output_includes_a_truthful_final_excerpt(tmp_path, discar
         kwargs["output_observer"]("stdout", observed)
         return CommandProcessResult(
             SandboxOutcome.COMPLETED,
-            exit_code=0,
+            exit_code=exit_code,
             stdout=output[: execution_facade.constants.MAX_OUTPUT_CHARS],
             stdout_discarded=discarded,
         )
@@ -6399,6 +6410,17 @@ def test_large_command_output_includes_a_truthful_final_excerpt(tmp_path, discar
         ),
         ":",
     )
+    if exit_code:
+        assert result.code == "process.nonzero_exit"
+        result = result.metadata
+    middle_visible = with_middle and discarded is not None
+    assert bool(result["stdout"].get("middle_excerpts")) is middle_visible
+    if exit_code:
+        assert set(result["output_search"]) == {"stdout"}
+        search = result["output_search"]["stdout"]
+        assert search == {"name": "search_retained_output", "arguments": {"query": None}}
+    else:
+        assert "output_search" not in result
     stream = result["stdout"]
     captured = output if discarded is not None else output[: len(output) // 2]
     encoded = captured.encode()
@@ -6411,6 +6433,100 @@ def test_large_command_output_includes_a_truthful_final_excerpt(tmp_path, discar
         assert tail["start_byte"] >= stream["included_bytes"]
     else:
         assert "tail" not in stream
+
+
+@pytest.mark.parametrize(
+    ("repeat_stdout", "repeat_stderr", "discarded", "context_kind", "distinct"),
+    [
+        (True, False, 0, "repeated", "stderr"),
+        (False, True, 0, "repeated", "stdout"),
+        (False, False, 0, "repeated", None),
+        (True, False, None, "repeated", None),
+        (True, False, 0, "middle", None),
+        (False, False, 0, "linked_middle", "stderr"),
+        (False, False, 0, "linked_middle_escaped", "stderr"),
+        (True, False, 0, "adjacent", "stderr"),
+        (True, False, 0, "clipped_adjacent", None),
+        (True, False, 0, "escaped", None),
+    ],
+)
+def test_failure_shows_a_small_distinct_closing_excerpt_without_other_context(
+    tmp_path,
+    repeat_stdout,
+    repeat_stderr,
+    discarded,
+    context_kind,
+    distinct,
+):
+    """Surface exact closing evidence while keeping both streams searchable and unchanged."""
+    row = "progress: checked next input\n"
+    linked_middle = context_kind in {"linked_middle", "linked_middle_escaped"}
+    closing = (
+        "phase=archive stopped before publication\n"
+        if linked_middle
+        else "action stopped before publication\n"
+    )
+    stdout = row * 500 + (row if repeat_stdout else closing)
+    stderr = row * 500 + (row if repeat_stderr else closing)
+    if context_kind == "middle":
+        stderr = row * 250 + "unusual observation\n" + row * 250 + closing
+    elif linked_middle:
+        detail = " " + "🌊" * 16 if context_kind == "linked_middle_escaped" else ""
+        stderr = row * 250 + f"phase=archive required input missed its deadline{detail}\n"
+        stderr += row * 250 + closing
+    elif context_kind == "adjacent":
+        stderr = row * 500 + "required input missed its deadline\n" + closing
+    elif context_kind == "clipped_adjacent":
+        stderr = row * 500 + "z" * 800 + "\n" + closing
+    elif context_kind == "escaped":
+        stderr = row * 500 + "action stopped " + "\x01" * 64 + "\n"
+    backend = Mock()
+    backend.run.return_value = CommandProcessResult(
+        SandboxOutcome.COMPLETED,
+        exit_code=17,
+        stdout=stdout,
+        stderr=stderr,
+        stderr_discarded=discarded,
+    )
+    operation = Operation(
+        tool_id="run_command",
+        action=Action.PROCESS_EXECUTE,
+        target=ProcessTarget(
+            argv=("/bin/sh", "-c", ":"),
+            cwd=str(tmp_path),
+            boundary=ProcessBoundary.SANDBOXED,
+        ),
+    )
+    service = CommandExecutionService(backend, Mock())
+    context = ToolContext(
+        None,
+        "run_command",
+        operations=(operation,),
+        permission_manager=automatic_process_policy(tmp_path),
+    )
+
+    result = service.run_command(context, ":")
+
+    assert result.code == "process.nonzero_exit"
+    expected = {"stream": distinct, "text": closing.strip()} if distinct else None
+    if context_kind == "adjacent":
+        expected["preceding_line"] = "required input missed its deadline"
+    if context_kind == "linked_middle":
+        expected["middle_excerpt"] = "phase=archive required input missed its deadline\n"
+    assert result.metadata.get("distinct_closing_line") == expected
+    assert result.metadata["output_search"]["streams"] == ["stdout", "stderr"]
+    if linked_middle:
+        assert list(result.metadata)[-3:] == [distinct, "distinct_closing_line", "output_search"]
+    elif expected:
+        assert list(result.metadata)[-2:] == ["distinct_closing_line", "output_search"]
+    guidance = result.metadata["output_search"].get("guidance")
+    if expected and "preceding_line" not in expected and not linked_middle:
+        assert "distinct_closing_line.text" in guidance
+    else:
+        assert guidance is None
+    for channel, data in (("stdout", stdout), ("stderr", stderr)):
+        preview = result.metadata[channel]
+        assert cached_path(preview["handle"])[0].read_bytes() == data.encode()
 
 
 @pytest.mark.parametrize("overflow", [False, True])
@@ -6876,6 +6992,48 @@ def test_command_job_service_binds_reads_and_cancellation_to_session(tmp_path):
     status = service.poll_command_job(first_context, job.handle, wait_seconds=0)
     assert status["status"] == "complete"
     assert status["result"]["metadata"]["exit_code"] == 0
+
+
+@pytest.mark.parametrize("operation", ["inspect", "poll", "read"])
+@pytest.mark.parametrize("scratch_available", [False, True])
+def test_command_job_disclosure_rechecks_the_current_scratch_owner(
+    tmp_path,
+    monkeypatch,
+    operation,
+    scratch_available,
+):
+    """Withhold job handles and output if the session changes while they are gathered."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    scratch = PathHolder(first)
+    with closing(PermissionManager(tmp_path)) as manager:
+        manager.bind_temporary_directory(scratch)
+        context = ToolContext(None, operation, permission_manager=manager)
+        with closing(CommandExecutionService(Mock(), Mock())) as service:
+            job = CommandJob(service._job_owner(context), 3600)
+            service._jobs._jobs[job.handle] = job
+            job.publish("stdout", "private output")
+            job.complete({"exit_code": 0})
+            target = service._jobs if operation == "inspect" else job
+            method = {"inspect": "inspect", "poll": "poll", "read": "read_output"}[operation]
+            original = getattr(target, method)
+
+            def switch_after_gather(*args, **kwargs):
+                """Transfer the scratch lease after obtaining the old job's result."""
+                result = original(*args, **kwargs)
+                scratch.set(second if scratch_available else tmp_path / "missing")
+                return result
+
+            monkeypatch.setattr(target, method, switch_after_gather)
+            result = {
+                "inspect": lambda: service.inspect_command_jobs(context),
+                "poll": lambda: service.poll_command_job(context, job.handle, wait_seconds=0),
+                "read": lambda: service.read_command_output(context, job.handle, "stdout"),
+            }[operation]()
+
+    assert result.code == "command_job.unavailable"
 
 
 def test_command_job_poll_wait_is_independent_of_initial_wait_and_uses_shared_cap(tmp_path):

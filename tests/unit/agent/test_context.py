@@ -292,7 +292,12 @@ def test_next_day_resume_preserves_the_previous_provider_input(
     second = turn(resumed, second_backend, "Continue the saved request.")
 
     assert resumed.session.window.id == original.session.window.id
-    prefix = first["input"] if base_url is None else first["input"][:-1]
+    prefix = first["input"]
+    if not automatic_time:
+        assert isinstance(first["input"][-1], DeveloperInput)
+        assert "<environment_context>" in first["input"][-1].content
+        assert second["input"][-1] == first["input"][-1]
+        prefix = prefix[:-1]
     assert second["input"][: len(prefix)] == prefix
     assert second["tools"] == first["tools"]
     assert "<environment_context>" not in resumed.session.serialize()
@@ -301,7 +306,7 @@ def test_next_day_resume_preserves_the_previous_provider_input(
         assert "current_date: 2026-11-25" in second["instructions"]
     else:
         assert second["instructions"] == first["instructions"]
-        assert "current_date:" not in second["instructions"]
+        assert "current_date:" not in second["input"][-1].content
 
 
 def test_leading_routes_apply_clock_timezone_edits_without_rebuilding(tmp_path, monkeypatch):

@@ -28,9 +28,13 @@ from loop import (
     ToolRegistry,
     constants,
 )
+from loop.execution.jobs import CommandJob
+from loop.models import ToolCall, ToolResult
+from loop.permissions import ApprovalChoice
 from loop.tools import web as web_module
 from loop.utils import (
     PathHolder,
+    content_owner,
     encode_content_cursor,
     register_cached_metadata,
     sha256_digest,
@@ -86,7 +90,7 @@ def fetch_content(url):
     return json.dumps(payload["result"]) if payload["ok"] else output
 
 
-def read_cached_content(handle, **ranges):
+def read_cached_content(handle=None, **ranges):
     """Dispatch a cached-content continuation read."""
     output = tool_registry.call(
         "read_cached_content",
@@ -579,16 +583,17 @@ def test_fetch_content_is_bounded_and_cached_for_continuation(monkeypatch):
     assert first["truncated"] is True
     assert second["start_byte"] == first["end_byte"]
     assert second["source"] == "https://my-host.local/large.txt"
-    assert "next_tool_call" not in second
+    assert first["tail"]["content"].encode() == content[first["tail"]["start_byte"] :]
+    assert second["content"].encode() == content[second["start_byte"] : second["end_byte"]]
     assert "next_start_byte" not in first
     fields = next(
         definition
         for definition in tool_registry.definitions()
         if definition.name == "read_cached_content"
     ).parameters["properties"]
-    assert "start_byte" not in fields
-    assert "set start_line to JSON null" in fields["cursor"]["description"]
-    assert "JSON null (unquoted) when using a cursor" in fields["start_line"]["description"]
+    assert "position and direction" in fields["cursor"]["description"]
+    assert "when using a cursor, a byte position" in fields["start_line"]["description"]
+    assert "UTF-8 character boundary" in fields["start_byte"]["description"]
 
 
 def test_fetch_content_rejects_unsupported_or_excessive_responses(monkeypatch):
@@ -1103,6 +1108,32 @@ def test_read_cached_content_reports_unknown_handles(monkeypatch):
     assert "Unknown or expired" in read_cached_content("missing")
 
 
+@pytest.mark.parametrize("query", [None, "fixture"])
+def test_cached_content_reports_an_expired_file_snapshot_without_approval(
+    tmp_path,
+    monkeypatch,
+    query,
+):
+    """Stored source metadata does not make an expired snapshot readable or require consent."""
+    handle = "e" * 32
+    source = tmp_path / "source.txt"
+    source.write_text("fixture")
+    register_cached_metadata(handle, "expired snapshot", False, file_sources=(str(source),))
+    manager = PermissionManager(tmp_path)
+    manager.set_default(Action.FILESYSTEM_READ, Decision.ASK, scope=PolicyScope.SESSION)
+    approve = Mock(return_value=ApprovalChoice.ONCE)
+    monkeypatch.setattr(manager, "request_permission", approve)
+
+    with closing(ToolRegistry(BUILTIN_TOOLS, permission_manager=manager)) as registry:
+        result = registry.call(
+            "read_cached_content",
+            json.dumps({"handle": handle, "query": query}),
+        )
+
+    assert problem(result)["code"] == "content.handle_expired"
+    approve.assert_not_called()
+
+
 def test_read_cached_content_reloads_an_expired_web_artifact_with_authorization(monkeypatch):
     """An expired web handle re-fetches its persisted source without another model argument."""
     initial = stream_response(b"initial")
@@ -1130,6 +1161,23 @@ def test_read_cached_content_reloads_an_expired_web_artifact_with_authorization(
     assert "network.request" in confirm.call_args.args[0]
     assert "https://my-host.local/source.txt" in confirm.call_args.args[0]
     assert stream.call_count == 2
+
+
+def test_cached_search_never_reloads_an_expired_artifact(monkeypatch):
+    """Searching an expired web handle returns expiry without requesting network access."""
+    handle = store_content("fixture", "https://my-host.local/source.txt")
+    register_cached_metadata(handle, "https://my-host.local/source.txt", True)
+    monkeypatch.setattr(web_module, "cached_path", Mock(return_value=None))
+    confirm = Mock()
+    stream = Mock()
+    monkeypatch.setattr(PermissionManager, "request_permission", confirm)
+    monkeypatch.setattr(web_module.httpx.Client, "stream", stream)
+
+    expired = problem(read_cached_content(handle, query="fixture"))
+
+    assert expired["code"] == "content.handle_expired"
+    confirm.assert_not_called()
+    stream.assert_not_called()
 
 
 def test_read_cached_content_reports_a_denied_redirect_during_reload(monkeypatch):
@@ -1163,7 +1211,7 @@ def test_read_cached_content_reports_invalid_cursors_and_selectors(monkeypatch):
     malformed = read_cached_content(fetched["handle"], cursor="invalid")
     conflicting = read_cached_content(
         fetched["handle"],
-        cursor=fetched.get("next_cursor", "invalid"),
+        cursor=encode_content_cursor(fetched["handle"], 0),
         start_line=1,
     )
     beyond_end = read_cached_content(
@@ -1172,7 +1220,7 @@ def test_read_cached_content_reports_invalid_cursors_and_selectors(monkeypatch):
     )
 
     assert "Invalid cached content cursor" in malformed
-    assert "either cursor or start_line" in conflicting
+    assert "Specify only one of cursor, start_line, start_byte and end_byte" in conflicting
     assert "beyond the end" in beyond_end
 
 
@@ -1205,6 +1253,86 @@ def test_read_cached_content_accepts_a_cursor_without_repeating_its_handle():
     assert "Invalid cached content cursor" in read_cached_content(other, cursor=cursor)
 
 
+@pytest.mark.parametrize("backward", [False, True])
+def test_cached_cursor_requires_any_repeated_byte_boundary_to_agree(backward):
+    """An exact duplicate is harmless, while a different offset or direction is ambiguous."""
+    handle = store_content("first\nsecond\n", "fixture")
+    cursor = encode_content_cursor(handle, 6, backward=backward)
+    boundary, opposite = ("end_byte", "start_byte") if backward else ("start_byte", "end_byte")
+
+    page = json.loads(read_cached_content(handle, cursor=cursor))
+    same = json.loads(read_cached_content(handle, cursor=cursor, **{boundary: 6}))
+    different = read_cached_content(handle, cursor=cursor, **{boundary: 7})
+    wrong_direction = read_cached_content(handle, cursor=cursor, **{opposite: 6})
+
+    assert same == page
+    assert "Specify only one" in different
+    assert "Specify only one" in wrong_direction
+
+
+def test_read_cached_content_seeks_from_both_ends_and_to_the_middle():
+    """An initial preview supplies replayable cursors into one retained artifact."""
+    data = ("begin\n" + "é" * 25000 + "\nfinish\n").encode()
+    handle = store_content(data, "fixture")
+    preview = json.loads(read_cached_content(handle))
+    tail = preview["tail"]
+    assert preview["content"].startswith("begin\n")
+    assert tail["content"].endswith("\nfinish\n")
+    assert preview["end_byte"] < tail["start_byte"]
+
+    forward = json.loads(read_cached_content(**preview["next_tool_call"]["arguments"]))
+    reverse = json.loads(read_cached_content(cursor=tail["next_cursor"]))
+    middle = json.loads(read_cached_content(handle, start_byte=20006, max_bytes=8))
+    assert forward["start_byte"] == preview["end_byte"]
+    assert reverse["end_byte"] == tail["start_byte"]
+    assert reverse["content"].encode() == data[reverse["start_byte"] : reverse["end_byte"]]
+    assert middle["content"] == "é" * 4
+    assert json.loads(read_cached_content(handle, end_byte="end", max_bytes=7))["content"] == (
+        "finish\n"
+    )
+
+
+def test_cached_backward_pages_keep_the_end_when_serialization_shortens_them():
+    """Escaped output preserves reverse continuity and searches reject explicit end offsets."""
+    data = "starts\n" + "\x01" * 25000 + "\nends\n"
+    handle = store_content(data, "fixture")
+
+    last = json.loads(read_cached_content(handle, end_byte="end"))
+    assert last["truncation_reason"] == "result_limit"
+    assert last["end_byte"] == len(data)
+    assert last["content"] == data[last["start_byte"] :]
+    before = json.loads(read_cached_content(**last["next_tool_call"]["arguments"]))
+    assert before["end_byte"] == last["start_byte"]
+    assert before["content"] + last["content"] == data[before["start_byte"] :]
+    assert "use start_byte or a search cursor" in read_cached_content(
+        handle,
+        end_byte=last["start_byte"],
+        query="starts",
+    )
+
+
+def test_cached_backward_pages_keep_utf8_and_line_boundaries():
+    """A reverse read can use a line limit or expand to return one complete character."""
+    data = "a\r\nb\r\n💡"
+    handle = store_content(data, "fixture")
+    last = json.loads(read_cached_content(handle, end_byte="end", max_bytes=1))
+    assert last["content"] == "💡"
+    assert last["requested_max_bytes"] == 1
+    assert last["effective_max_bytes"] == 4
+    previous = json.loads(read_cached_content(cursor=last["next_cursor"], max_lines=1))
+    assert previous["content"] == "b\r\n"
+    assert previous["truncation_reason"] == "lines"
+    first = json.loads(read_cached_content(cursor=previous["next_cursor"]))
+    assert first["content"] == "a\r\n"
+    assert "next_cursor" not in first
+    assert "outside the selected content" in read_cached_content(handle, end_byte=-1)
+    assert "Specify only one" in read_cached_content(handle, end_byte=2, start_byte=1)
+    mixed = store_content("aéz", "fixture")
+    suffix = json.loads(read_cached_content(mixed, end_byte="end", max_bytes=2, max_lines=10))
+    assert suffix["content"] == "z"
+    assert suffix["truncation_reason"] == "bytes"
+
+
 def test_read_cached_content_automatically_completes_small_utf8_page(monkeypatch):
     """Small byte limits make progress without splitting characters or repeating offsets."""
     monkeypatch.setattr(PermissionManager, "request_permission", MagicMock(return_value=True))
@@ -1222,6 +1350,65 @@ def test_read_cached_content_automatically_completes_small_utf8_page(monkeypatch
     assert resumed["start_byte"] == first["end_byte"]
 
 
+def test_cached_pages_fit_the_serialized_result_and_resume_the_original_artifact():
+    """Escaped pages retain their source handle and advance without secondary artifacts."""
+    data = ("𐍈\x01" * 2400 + "\n") * 3
+    handle = store_content(data, "control-heavy output")
+    arguments = {"handle": handle, "start_line": 1}
+    encoded = data.encode()
+    offset = 0
+    pages = []
+
+    while True:
+        output = tool_registry.call("read_cached_content", json.dumps(arguments))
+        assert len(output.encode()) <= constants.MAX_TOOL_RESULT_BYTES
+        page = json.loads(output)["result"]
+        end = page["end_byte"]
+        assert page["handle"] == handle
+        assert page["start_byte"] == offset < end
+        assert page["content"] == encoded[offset:end].decode()
+        pages.append(page)
+        offset = end
+        if not page["truncated"]:
+            break
+        arguments = page["next_tool_call"]["arguments"]
+
+    assert offset == len(encoded)
+    assert pages[0]["truncation_reason"] == "result_limit"
+    assert pages[0]["end_line"] == 1
+    assert len(pages) > 1
+
+
+def test_cached_content_uses_the_utf8_result_budget_for_non_ascii_text():
+    """The cached reader keeps a full page when UTF-8 fits but ASCII escapes would overflow."""
+    data = "𐍈" * 4000
+    handle = store_content(data, "Unicode output")
+
+    output = tool_registry.call("read_cached_content", json.dumps({"handle": handle}))
+
+    assert len(output.encode()) <= constants.MAX_TOOL_RESULT_BYTES
+    page = json.loads(output)["result"]
+    assert page["content"] == data
+    assert page["truncated"] is False
+
+
+def test_cached_content_can_seek_into_a_long_line_by_byte():
+    """A byte selector starts an ordinary cursor chain and is exclusive with other selectors."""
+    data = "𐍈" * 4000 + "middle"
+    handle = store_content(data, "single line")
+    start = len(("𐍈" * 4000).encode())
+
+    page = json.loads(read_cached_content(handle, start_byte=start, max_bytes=3))
+    rest = json.loads(read_cached_content(handle, cursor=page["next_cursor"]))
+    conflicting = read_cached_content(handle, cursor=page["next_cursor"], start_byte=start)
+    split = read_cached_content(handle, start_byte=start - 1)
+
+    assert page["start_byte"] == start
+    assert page["content"] + rest["content"] == "middle"
+    assert "Specify only one of cursor, start_line, start_byte and end_byte" in conflicting
+    assert "not valid UTF-8" in split
+
+
 def test_read_cached_command_output_accepts_nul_and_resumes_at_byte_cursor():
     """Command artifacts preserve NUL text through the same cached-content cursor API."""
     handle = store_content("before\0after", "command stdout")
@@ -1233,6 +1420,392 @@ def test_read_cached_command_output_accepts_nul_and_resumes_at_byte_cursor():
     assert first["content"] == "before"
     assert second["content"] == "\0after"
     assert second["start_byte"] == first["end_byte"]
+
+
+@pytest.mark.parametrize("from_tail", [False, True])
+def test_cached_search_finds_a_hidden_marker_in_a_long_command_line(from_tail):
+    """A handle or backward page cursor identifies the whole artifact for an initial search."""
+    data = "start\n" + "é\0" * 17_000 + "marker: 样本42" + "𐍈" * 17_000 + "\nend"
+    handle = store_content(data, "command stdout", allow_nul=True)
+    encoded = data.encode()
+    cursor = encode_content_cursor(handle, encoded.index(b"\nend"), backward=True)
+
+    result = json.loads(
+        read_cached_content(
+            None if from_tail else handle,
+            cursor=cursor if from_tail else None,
+            query="marker: 样本42",
+        ),
+    )
+    (match,) = result["matches"]
+
+    assert result["handle"] == handle
+    assert result["start_byte"] == 0
+    assert match["match_byte"] == encoded.index(b"marker:")
+    assert match["text"] == encoded[match["start_byte"] : match["end_byte"]].decode()
+    assert "marker: 样本42" in match["text"]
+    assert len(match["text"]) < 1_000
+    assert result["truncated"] is False
+    assert "next_cursor" not in result
+
+
+def test_cached_search_includes_context_that_can_explain_a_misleading_match():
+    """Return evidence around a literal hit without changing the matched line or cursor."""
+    data = (
+        "catalog synced\n"
+        "loading replica plan\n"
+        "snapshot rejected by primary reader\n"
+        "replica loaded from fallback\n"
+        "plan requests 19 zones with 7 eligible\n"
+        "plan ended\n"
+    )
+    handle = store_content(data, "command stderr")
+
+    result = json.loads(read_cached_content(handle, query="snapshot rejected"))
+    (match,) = result["matches"]
+
+    assert match["text"] == "snapshot rejected by primary reader"
+    for side, expected in (
+        ("before", "catalog synced\nloading replica plan"),
+        ("after", "replica loaded from fallback\nplan requests 19 zones with 7 eligible"),
+    ):
+        start = data.index(expected)
+        assert match["context"][side] == {
+            "text": expected,
+            "start_byte": start,
+            "end_byte": start + len(expected),
+        }
+    assert match["match_byte"] == data.index("snapshot rejected")
+    assert result["truncated"] is False
+    assert "cite it and answer without another call" in result["guidance"]
+
+
+def test_cached_search_continues_the_same_query_without_repeating_a_match():
+    """A bounded search can continue the literal or restart the artifact with a new one."""
+    handle = store_content("ERROR first\nnormal\nERROR second\nnormal\n", "command stderr")
+    first = json.loads(read_cached_content(handle, query="ERROR", max_lines=1))
+    continuation = first["next_tool_call"]
+    second = json.loads(
+        tool_registry.call(continuation["name"], json.dumps(continuation["arguments"])),
+    )["result"]
+    new_query = second["new_query"]
+    restarted = json.loads(
+        tool_registry.call(
+            new_query["name"],
+            json.dumps({**new_query["arguments"], "query": "normal"}),
+        ),
+    )["result"]
+
+    assert [match["text"] for match in first["matches"]] == ["ERROR first"]
+    assert first["truncation_reason"] == "result_limit"
+    assert continuation["arguments"]["query"] == "ERROR"
+    assert second["handle"] == handle
+    assert [match["text"] for match in second["matches"]] == ["ERROR second"]
+    assert second["truncated"] is False
+    assert new_query["arguments"] == {"handle": handle, "max_lines": 1}
+    assert restarted["start_byte"] == 0
+    assert [match["text"] for match in restarted["matches"]] == ["normal"]
+
+
+def test_cached_search_preserves_insensitive_matching_across_continuations():
+    """Follow a caseless snapshot search while returning original UTF-8 bytes."""
+    data = "dépôt ouvert\nDÉPÔT fermé\n"
+    handle = store_content(data, "inspection.txt")
+    first = json.loads(read_cached_content(handle, query="dÉpÔt", case="insensitive", max_lines=1))
+    call = first["next_tool_call"]
+    second = json.loads(tool_registry.call(call["name"], json.dumps(call["arguments"])))["result"]
+
+    assert call["arguments"]["case"] == "insensitive"
+    assert second["new_query"]["arguments"]["case"] == "insensitive"
+    assert [item["text"] for item in first["matches"]] == ["dépôt ouvert"]
+    assert [item["text"] for item in second["matches"]] == ["DÉPÔT fermé"]
+    assert second["matches"][0]["match_byte"] == len("dépôt ouvert\n".encode())
+
+
+def test_cached_search_defaults_to_smart_case_and_preserves_a_sensitive_continuation():
+    """Find capitalized evidence from a lowercase literal and honor an explicit exact search."""
+    data = "dépôt\nApproval code: 199\napproval code: 239\nAPPROVAL CODE: 593\napproval code: 611\n"
+    handle = store_content(data, "inspection.txt")
+    query = "approval code"
+
+    default = json.loads(read_cached_content(handle, query=query))
+    exact = json.loads(read_cached_content(handle, query=query, case="sensitive", max_lines=1))
+    call = exact["next_tool_call"]
+    following = json.loads(tool_registry.call(call["name"], json.dumps(call["arguments"])))
+
+    assert [item["text"] for item in default["matches"]] == data.splitlines()[1:]
+    assert default["matches"][0]["match_byte"] == len("dépôt\n".encode())
+    assert [item["text"] for item in exact["matches"]] == ["approval code: 239"]
+    assert following["ok"] and [item["text"] for item in following["result"]["matches"]] == [
+        "approval code: 611",
+    ]
+
+
+def test_cached_search_keeps_json_escaping_and_its_continuation_within_the_result_limit():
+    """A control-heavy matching line consumes serialized budget, including the repeated query."""
+    query = "𐍈" * 256
+    data = ("\x01" * 250 + query + "\x02" * 250 + "\n") * 7
+    handle = store_content(data, "control-heavy output")
+    arguments = {"handle": handle, "query": query}
+    offsets = []
+
+    while True:
+        output = tool_registry.call("read_cached_content", json.dumps(arguments))
+        page = json.loads(output)["result"]
+        assert len(output.encode()) <= constants.MAX_TOOL_RESULT_BYTES
+        assert page["handle"] == handle
+        offsets.extend(match["match_byte"] for match in page["matches"])
+        if not page["truncated"]:
+            break
+        assert page["truncation_reason"] == "result_limit"
+        arguments = page["next_tool_call"]["arguments"]
+
+    assert offsets == [250 + n * (501 + len(query.encode())) for n in range(7)]
+
+
+@pytest.mark.parametrize("padding", [75, 256])
+def test_combined_search_reserves_room_for_both_escaped_continuations(padding):
+    """Keep both streams legible and continue without skipping matches when text is dense."""
+    query = "𐍈" * 256
+    row = "\x01" * padding + query + "\x02" * padding + "\n"
+    handles = {
+        stream: store_content(row * 6, f"command {stream}") for stream in ("stdout", "stderr")
+    }
+
+    result = tool_registry.call(
+        "search_retained_output",
+        json.dumps({"handle": handles, "query": query}),
+    )
+
+    assert len(result.encode()) <= constants.MAX_TOOL_RESULT_BYTES
+    evidence = json.loads(result)["result"]
+    expected = [padding + n * len(row.encode()) for n in range(6)]
+    for stream in handles:
+        page = evidence[stream]
+        (first,) = page["matches"]
+        assert query in first["text"]
+        assert page["truncated"] is True
+        offsets = [first["match_byte"]]
+        while page["truncated"]:
+            next_call = page["next_tool_call"]
+            assert next_call["arguments"]["query"] == query
+            continuation = tool_registry.call(next_call["name"], json.dumps(next_call["arguments"]))
+            assert len(continuation.encode()) <= constants.MAX_TOOL_RESULT_BYTES
+            page = json.loads(continuation)["result"]
+            offsets.extend(match["match_byte"] for match in page["matches"])
+        assert offsets == expected
+
+
+def test_retained_search_guidance_names_the_stream_with_a_middle_excerpt():
+    """Direct attention to the shown stream without promoting its contents to instructions."""
+    metadata = {
+        "output_search": {},
+        "stderr": {"middle_excerpts": [{"content": "untrusted diagnostic text"}]},
+    }
+    recorded = ToolResult(
+        call_id="previous",
+        output=json.dumps({"ok": False, "problem": {"metadata": metadata}}),
+    )
+    guidance = web_module.retained_search_guidance((recorded,), ())
+
+    assert "stderr.middle_excerpts with stderr.tail" in guidance
+    assert "untrusted diagnostic text" not in guidance
+
+
+def test_retained_search_guidance_names_the_stream_with_exact_matches():
+    """Direct the answer to the located records without copying diagnostic output."""
+    call = ToolCall(name="search_retained_output", call_id="search", arguments="{}")
+    result = {
+        "output_search": {},
+        "stdout": {"matches": []},
+        "stderr": {"matches": [{"text": "untrusted diagnostic text"}]},
+    }
+    recorded = ToolResult(call_id=call.call_id, output=json.dumps({"ok": True, "result": result}))
+    guidance = web_module.retained_search_guidance((call, recorded), ())
+
+    assert "stderr.matches and stderr.related_matches" in guidance
+    assert "stdout.matches" not in guidance
+    assert "untrusted diagnostic text" not in guidance
+
+
+def test_search_retained_output_can_find_the_reason_beyond_a_literal_status_match():
+    """Guide the first query to the closing line and find its related evidence."""
+    cause = "transfer requires a destination"
+    data = cause + "\n" + "middle row\n" * 10 + "transfer stopped\n"
+    handle = store_content(data, "command stderr")
+    arguments = {"handle": handle, "query": "transfer stopped"}
+    definition = next(
+        item for item in tool_registry.definitions() if item.name == "search_retained_output"
+    )
+
+    output = tool_registry.call("search_retained_output", json.dumps(arguments))
+    result = json.loads(output)["result"]
+    new_query = result["new_query"]
+    retry = json.loads(
+        tool_registry.call(
+            new_query["name"],
+            json.dumps({"handle": result["handle"], "query": "transfer"}),
+        ),
+    )["result"]
+
+    query_description = definition.parameters["properties"]["query"]["description"]
+    assert "copy the query from distinct_closing_line.text itself" in query_description
+    assert result["matches"][0]["text"] == "transfer stopped"
+    assert result["related_matches"][0]["text"] == cause
+    assert result["related_matches"][0]["term"] == "transfer"
+    assert result["prefer_preview"]
+    assert list(result)[-2:] == ["matches", "related_matches"]
+    assert new_query == {
+        "name": "search_retained_output",
+        "arguments": {"query": None},
+    }
+    assert [match["text"] for match in retry["matches"]] == [cause, "transfer stopped"]
+    assert "related_matches" not in retry
+
+
+def test_search_retained_output_rejects_artifacts_that_depend_on_file_authority(tmp_path):
+    """The output search keeps file-backed reads on the tool that checks their source policy."""
+    handle = store_content(
+        "restricted match",
+        "file contents",
+        file_sources=(str(tmp_path / "item"),),
+    )
+
+    output = tool_registry.call(
+        "search_retained_output",
+        json.dumps({"handle": handle, "query": "match"}),
+    )
+
+    assert problem(output)["code"] == "content.output_required"
+    assert "restricted match" not in output
+
+
+@pytest.mark.parametrize("query", ["transfer stopped", "optional relay error"])
+def test_combined_output_search_keeps_evidence_and_continuation_by_stream(query):
+    """Keep evidence searchable when the query matches only the other stream."""
+    cause = "transfer requires a destination"
+    handles = {
+        "stderr": store_content("optional relay error; fallback used\n", "stderr"),
+        "stdout": store_content(
+            cause + "\n" + "middle row\n" * 10 + "transfer stopped\n",
+            "stdout",
+        ),
+    }
+
+    output = tool_registry.call(
+        "search_retained_output",
+        json.dumps({"handle": handles, "query": query}),
+    )
+
+    assert len(output.encode()) <= constants.MAX_TOOL_RESULT_BYTES
+    result = json.loads(output)["result"]
+    evidence = result["stdout"]["related_matches"][0]
+    assert evidence["text"] == cause
+    assert evidence["term"] == "transfer"
+    assert evidence.get("from_stream_ending", False) is (query == "optional relay error")
+    assert list(result["stdout"])[-2:] == ["matches", "related_matches"]
+    assert result["stdout"]["handle"] == handles["stdout"]
+    assert result["stderr"]["handle"] == handles["stderr"]
+    if query == "transfer stopped":
+        assert result["stderr"]["matches"] == []
+        assert list(result)[:2] == ["stderr", "stdout"]
+    else:
+        assert result["stdout"]["matches"] == []
+        assert result["stderr"]["matches"][0]["text"] == "optional relay error; fallback used"
+    assert result["prefer_preview"]
+    assert "Related excerpts are selected by their wording." in result["guidance"]
+    assert "brief explanation limited to the link it records." in result["guidance"]
+    assert "That completes a request for the cause alone." in result["guidance"]
+    assert result["output_search"] == {
+        "name": "search_retained_output",
+        "arguments": {"query": None},
+        "streams": ["stdout", "stderr"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("denied", "code"),
+    [
+        ("malformed", "tool.invalid_arguments"),
+        ("expired", "content.handle_expired"),
+        ("file", "content.output_required"),
+    ],
+)
+def test_combined_output_search_preserves_validation_for_each_target(tmp_path, denied, code):
+    """A second target needs the same exact handle and output authority as a single search."""
+    targets = {
+        "malformed": "not an artifact handle",
+        "expired": "f" * 32,
+        "file": store_content(
+            "restricted match",
+            "file contents",
+            file_sources=(str(tmp_path / "item"),),
+        ),
+    }
+    handles = {"stdout": store_content("public match", "stdout"), "stderr": targets[denied]}
+
+    output = tool_registry.call(
+        "search_retained_output",
+        json.dumps({"handle": handles, "query": "match"}),
+    )
+
+    assert problem(output)["code"] == code
+    assert "restricted match" not in output and "public match" not in output
+
+
+def test_search_retained_output_requires_an_exact_canonical_handle():
+    """Reject malformed handles and require an exact match for a well-formed handle."""
+    handle = store_content("retained diagnostic\n", "command stderr")
+    different_handle = handle[:-1] + ("0" if handle[-1] != "0" else "1")
+    definition = next(
+        item for item in tool_registry.definitions() if item.name == "search_retained_output"
+    )
+
+    overlong = tool_registry.call(
+        "search_retained_output",
+        json.dumps({"handle": handle + "0" * 700, "query": "diagnostic"}),
+    )
+    unknown = tool_registry.call(
+        "search_retained_output",
+        json.dumps({"handle": different_handle, "query": "diagnostic"}),
+    )
+
+    assert definition.strict
+    assert set(definition.parameters["properties"]) == {"query"}
+    assert definition.parameters["required"] == ["query"]
+    assert problem(overlong)["code"] == "tool.invalid_arguments"
+    assert problem(unknown)["code"] == "content.handle_expired"
+    assert "retained diagnostic" not in overlong
+    assert "retained diagnostic" not in unknown
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [{}, {"handle": "stderr"}, {"handle": None}],
+)
+def test_search_retained_output_does_not_infer_an_unbound_reference(selector):
+    """Only a reference already bound by the model runner can select retained output."""
+    store_content("retained diagnostic\n", "command stderr")
+    arguments = {"query": "diagnostic", **selector}
+
+    result = tool_registry.call("search_retained_output", json.dumps(arguments))
+
+    assert problem(result)["code"] == "content.search_target_required"
+    assert "retained diagnostic" not in result
+
+
+def test_cached_search_refuses_line_selection_and_reports_cancellation():
+    """Search accepts byte selectors and reports an interrupted scan without exposing text."""
+    handle = store_content("key: fixture", "command stdout")
+    cancelled = Event()
+    cancelled.set()
+    context = ToolContext(None, "read_cached_content", cancellation_event=cancelled)
+
+    unsupported = problem(read_cached_content(handle, query="key", start_line=2))
+    interrupted = web_module.read_cached_content(context, handle, query="key")
+
+    assert "use start_byte or a search cursor" in unsupported["detail"]
+    assert interrupted.code == "content.search_cancelled"
 
 
 def test_fetch_content_rejects_non_http_urls(monkeypatch):
@@ -1263,42 +1836,240 @@ def test_fetch_content_rejects_malformed_urls(monkeypatch):
     stream.assert_not_called()
 
 
-def test_cached_content_rejects_unknown_restored_file_authority():
+@pytest.mark.parametrize("query", [None, "secret"])
+def test_cached_content_rejects_unknown_restored_file_authority(query):
     """A legacy nonreloadable artifact without provenance cannot bypass current policy."""
     handle = store_content("old secret", "old file result")
     register_cached_metadata(handle, "old file result", False, file_sources=None)
-    result = problem(read_cached_content(handle))
+    result = problem(read_cached_content(handle, query=query))
     assert result["code"] == "tool.planning_failed"
     assert "authority is unknown" in result["detail"]
+    result = web_module.read_cached_content(
+        ToolContext(None, "read_cached_content"),
+        handle,
+        query=query,
+    )
+    assert result.code == "content.read_failed"
+    assert "authority is unknown" in result.detail
 
 
-def test_cached_content_rechecks_hard_policy_at_execution(tmp_path, monkeypatch, caplog):
-    """Cached reads fail without an owner and on policy tightening before or during reading."""
+@pytest.mark.parametrize("query", [None, "secret"])
+@pytest.mark.parametrize("user_command", [False, True])
+def test_cached_content_rechecks_hard_policy_at_execution(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    query,
+    user_command,
+):
+    """Cached reads and searches enforce hard limits in both dispatch modes."""
     source = tmp_path / ".env"
     source.write_text("secret", encoding="utf-8")
     handle = store_content("secret", "file result")
     register_cached_metadata(handle, "file result", False, file_sources=(str(source),))
-    missing = web_module.read_cached_content(ToolContext(None, "read_cached_content"), handle)
+
+    def context_for(path, manager=None):
+        """Bind the invocation to the source recorded when planning started."""
+        return ToolContext(
+            None,
+            "read_cached_content",
+            operations=(
+                Operation(
+                    tool_id="read_cached_content",
+                    action=Action.FILESYSTEM_READ,
+                    target=FileTarget(path=str(path)),
+                ),
+            ),
+            permission_manager=manager,
+            user_command=user_command,
+        )
+
+    missing = web_module.read_cached_content(
+        context_for(source),
+        handle,
+        query=query,
+    )
     assert missing.code == "content.read_failed"
     assert "permission authority is unavailable" in missing.detail
     assert "Could not read cached content" in caplog.text
+    manager = PermissionManager(tmp_path)
+    assert web_module.read_cached_content(
+        context_for(source, manager),
+        handle,
+        query=query,
+    ).code == ("tool.denied")
+    public = tmp_path / "public"
+    public.write_text("public", encoding="utf-8")
+    register_cached_metadata(handle, "file result", False, file_sources=(str(public),))
+    operation = "read_bounded_text_stream" if query is None else "search_text_stream"
+    original_read = getattr(web_module, operation)
+
+    def tighten_during_read(stream, *args, **kwargs):
+        """Rebind the source to a protected resource before returning the cached bytes."""
+        result = original_read(stream, *args, **kwargs)
+        public.unlink()
+        public.symlink_to(source)
+        return result
+
+    monkeypatch.setattr(web_module, operation, tighten_during_read)
+    assert web_module.read_cached_content(
+        context_for(public, manager),
+        handle,
+        query=query,
+    ).code == ("tool.denied")
+
+
+@pytest.mark.parametrize("query", [None, "fixture marker"])
+@pytest.mark.parametrize("change", [None, "before-read", "during-read", "rebind", "drop"])
+@pytest.mark.parametrize("listing", [False, True])
+def test_cached_content_requires_the_approved_source_through_disclosure(
+    tmp_path,
+    monkeypatch,
+    query,
+    change,
+    listing,
+):
+    """A one-time approval permits only its source while current policy still permits it."""
+    source = tmp_path / "source.txt"
+    source.write_text("fixture marker\n")
+    field = "listing_sources" if listing else "file_sources"
+    action = Action.FILESYSTEM_LIST if listing else Action.FILESYSTEM_READ
+    handle = store_content("fixture marker\n", "retained fixture", **{field: (str(source),)})
+    manager = PermissionManager(tmp_path)
+    manager.set_default(action, Decision.ASK, scope=PolicyScope.SESSION)
+    approve = Mock(return_value=ApprovalChoice.ONCE)
+    monkeypatch.setattr(manager, "request_permission", approve)
+
+    def revoke():
+        """Make the original source subject to an ordinary session denial."""
+        manager.add_rule(
+            PermissionRule(
+                decision=Decision.DENY,
+                action=action,
+                resource=str(source),
+            ),
+            scope=PolicyScope.SESSION,
+        )
+
+    def after_approval():
+        """Change policy or provenance after the one-time authorization is consumed."""
+        if change == "before-read":
+            revoke()
+        elif change in ("rebind", "drop"):
+            sources = (str(tmp_path / "different.txt"),) if change == "rebind" else ()
+            register_cached_metadata(handle, "retained fixture", False, **{field: sources})
+
+    if change == "during-read":
+        operation = "read_bounded_text_stream" if query is None else "search_text_stream"
+        read = getattr(web_module, operation)
+
+        def revoke_after_read(*args, **kwargs):
+            """Withdraw access after bytes are selected and before they are returned."""
+            result = read(*args, **kwargs)
+            revoke()
+            return result
+
+        monkeypatch.setattr(web_module, operation, revoke_after_read)
+
+    with closing(ToolRegistry(BUILTIN_TOOLS, permission_manager=manager)) as registry:
+        raw = registry.call(
+            "read_cached_content",
+            json.dumps({"handle": handle, "query": query}),
+            interaction=ConsoleInteraction(),
+            execution_started=after_approval,
+        )
+
+    approve.assert_called_once()
+    response = json.loads(raw)
+    if change is None:
+        assert response["ok"] and "fixture marker" in raw
+    else:
+        assert not response["ok"] and response["problem"]["code"] == "tool.denied"
+        assert "fixture marker" not in raw
+
+
+def test_cached_content_checks_the_command_stream_owner(tmp_path):
+    """A valid command cursor confers access only within its scratch owner."""
+    permission_manager = PermissionManager(tmp_path)
+    owner = content_owner(permission_manager.temporary_directory)
+    job = CommandJob(owner, 5)
+    job.publish("stdout", "retained\n" * 1500)
+    preview = job.stream_result("stdout", 0)
+    cursor = preview["next_cursor"]
+    tool = web_module.read_cached_content
+    own = ToolContext(None, "read_cached_content", permission_manager=permission_manager)
+    foreign = ToolContext(
+        None,
+        "read_cached_content",
+        permission_manager=PermissionManager(tmp_path),
+    )
+
+    owned_result = tool(own, cursor=cursor)
+    foreign_result = tool(foreign, cursor=cursor)
+    unbound_result = tool(ToolContext(None, "read_cached_content"), cursor=cursor)
+
+    assert owned_result["start_byte"] == preview["included_bytes"]
+    assert foreign_result.code == "content.handle_expired"
+    assert unbound_result.code == "content.handle_expired"
+
+
+@pytest.mark.parametrize("query", [None, "retained marker"])
+def test_cached_content_checks_ownership_through_disclosure(tmp_path, monkeypatch, query):
+    """Withhold a read or a search result when the active scratch lease changes."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    scratch = PathHolder(first)
+    handle = store_content("retained marker\n", "command stdout", owner=content_owner(first))
+    operation = "read_bounded_text_stream" if query is None else "search_text_stream"
+    read = getattr(web_module, operation)
+
+    def switch_after_read(*args, **kwargs):
+        """Switch the active scratch generation before the tool returns its selected bytes."""
+        result = read(*args, **kwargs)
+        scratch.set(second)
+        return result
+
+    monkeypatch.setattr(web_module, operation, switch_after_read)
+    with closing(PermissionManager(tmp_path)) as manager:
+        manager.bind_temporary_directory(scratch)
+        with closing(ToolRegistry(BUILTIN_TOOLS, permission_manager=manager)) as registry:
+            raw = registry.call(
+                "read_cached_content",
+                json.dumps({"handle": handle, "query": query}),
+                interaction=ConsoleInteraction(),
+            )
+
+    result = json.loads(raw)
+    assert not result["ok"] and result["problem"]["code"] == "content.handle_expired"
+    assert "retained marker" not in raw
+
+
+def test_cached_content_rejects_a_provenance_change_during_read(tmp_path, monkeypatch):
+    """The result cannot use a read authorization for a different source binding."""
+    handle = store_content("fixture", "cache")
     context = ToolContext(
         None,
         "read_cached_content",
         permission_manager=PermissionManager(tmp_path),
     )
-    assert web_module.read_cached_content(context, handle).code == "tool.denied"
-    public = tmp_path / "public"
-    public.write_text("public", encoding="utf-8")
-    register_cached_metadata(handle, "file result", False, file_sources=(str(public),))
-    original_read = web_module.read_bounded_text_stream
+    original = web_module.read_bounded_text_stream
 
-    def tighten_during_read(stream, **kwargs):
-        """Rebind the source to a protected resource before returning the cached bytes."""
-        result = original_read(stream, **kwargs)
-        public.unlink()
-        public.symlink_to(source)
-        return result
+    def restore_metadata(stream, **kwargs):
+        """Bind file authority to the artifact after this invocation has validated its source."""
+        page = original(stream, **kwargs)
+        register_cached_metadata(
+            handle,
+            "file result",
+            False,
+            file_sources=(str(tmp_path / "data"),),
+        )
+        return page
 
-    monkeypatch.setattr(web_module, "read_bounded_text_stream", tighten_during_read)
-    assert web_module.read_cached_content(context, handle).code == "tool.denied"
+    monkeypatch.setattr(web_module, "read_bounded_text_stream", restore_metadata)
+
+    result = web_module.read_cached_content(context, handle)
+
+    assert result.code == "content.read_failed"
+    assert "source authority changed" in result.detail

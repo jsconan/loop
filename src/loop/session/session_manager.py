@@ -965,6 +965,7 @@ class SessionManager:
         if not any(isinstance(item, Message) and item.context for item in context):
             return context
         supplied_bytes = {}
+        supplied_tails = {}
         hydrated = []
         for item in context:
             if not isinstance(item, Message) or not item.context:
@@ -1002,6 +1003,15 @@ class SessionManager:
                 )
                 supplied_bytes[digest] = max(previously_supplied, reference.included_bytes)
                 included = content[payload_start : reference.included_bytes]
+                tail_start = reference.tail_start_byte
+                tail = None
+                if tail_start is not None:
+                    previous_tail_start = supplied_tails.get(digest, len(content))
+                    reused_tail = (
+                        previously_supplied >= len(content) or previous_tail_start <= tail_start
+                    )
+                    tail = b"" if reused_tail else content[tail_start:]
+                    supplied_tails[digest] = min(tail_start, previous_tail_start)
                 try:
                     hydrated_content = included.decode("utf-8")
                 except UnicodeDecodeError as error:
@@ -1009,7 +1019,16 @@ class SessionManager:
                         hydrated_content = included
                     else:
                         raise ValueError(
-                            f"Referenced snapshot '{reference.path}' has an invalid UTF-8 boundary.",
+                            f"Referenced snapshot '{reference.path}' has an invalid UTF-8 "
+                            "boundary.",
+                        ) from error
+                if tail is not None:
+                    try:
+                        tail = tail.decode("utf-8")
+                    except UnicodeDecodeError as error:
+                        raise ValueError(
+                            f"Referenced snapshot '{reference.path}' has an invalid UTF-8 "
+                            "boundary.",
                         ) from error
                 references.append(
                     reference.model_copy(
@@ -1017,6 +1036,7 @@ class SessionManager:
                             "content": hydrated_content,
                             "payload_start_bytes": payload_start,
                             "reused": reused,
+                            "tail_content": tail,
                         },
                     ),
                 )
@@ -1747,7 +1767,7 @@ class SessionManager:
                     self._validate_session_workspace(session)
             if session.workspace_id is None:
                 session.workspace_id = self._workspace_id
-            cache_restorations = []
+            reference_restorations = []
             for message in session.messages:
                 if isinstance(message, Message):
                     for reference in message.context:
@@ -1794,14 +1814,9 @@ class SessionManager:
                                 cache_valid = cached[0].read_bytes() == stored
                             except OSError:
                                 cache_valid = False
-                        if not cache_valid:
-                            cache_restorations.append((reference, stored))
-            for reference, stored in cache_restorations:
-                store_content(
-                    stored,
-                    f"mentioned {reference.kind} {reference.label}",
-                    handle=reference.handle,
-                )
+                        reference_restorations.append((reference, None if cache_valid else stored))
+            for reference, stored in reference_restorations:
+                self._cache_reference(reference, stored)
             for message in session.messages:
                 if isinstance(message, ToolResult):
                     for artifact in message.artifacts:
@@ -1810,6 +1825,7 @@ class SessionManager:
                             artifact.source,
                             artifact.reloadable,
                             file_sources=artifact.file_sources,
+                            listing_sources=artifact.listing_sources,
                         )
             if session.pending_interactions:
                 candidate = deepcopy(session)
@@ -2303,6 +2319,7 @@ class SessionManager:
         captured = tuple(
             reference.model_copy(
                 update={
+                    "file_sources": reference.file_sources or (),
                     "next_cursor": (
                         encode_content_cursor(reference.handle, reference.included_bytes)
                         if reference.truncated
@@ -2340,6 +2357,13 @@ class SessionManager:
                 raise ValueError(
                     f"Referenced snapshot '{reference.path}' has invalid included bytes.",
                 )
+            if reference.tail_start_byte is not None and (
+                not reference.included_bytes < reference.tail_start_byte < reference.size_bytes
+                or not isinstance(reference.content, str)
+            ):
+                raise ValueError(
+                    f"Referenced snapshot '{reference.path}' has an invalid tail range.",
+                )
             if reference.truncated != (reference.included_bytes < reference.size_bytes):
                 raise ValueError(
                     f"Referenced snapshot '{reference.path}' has inconsistent truncation metadata.",
@@ -2349,14 +2373,35 @@ class SessionManager:
                     f"Referenced snapshot '{reference.path}' failed integrity validation.",
                 )
         for reference in captured:
-            store_content(
-                reference.content,
-                f"mentioned {reference.kind} {reference.label}",
-                handle=reference.handle,
-            )
+            self._cache_reference(reference, reference.content)
         message = Message(role="user", content=content, context=captured)
 
         return message
+
+    @staticmethod
+    def _cache_reference(reference: ContextReference, content: str | bytes | None) -> None:
+        """Publish a reference's provenance and restore its bytes if needed."""
+        source = f"mentioned {reference.kind} {reference.label}"
+        file_sources = reference.file_sources
+        listing_sources = ()
+        if reference.kind == "directory" and file_sources is not None:
+            listing_sources, file_sources = file_sources, ()
+        if content is None:
+            register_cached_metadata(
+                reference.handle,
+                source,
+                False,
+                file_sources=file_sources,
+                listing_sources=listing_sources,
+            )
+        else:
+            store_content(
+                content,
+                source,
+                handle=reference.handle,
+                file_sources=file_sources,
+                listing_sources=listing_sources,
+            )
 
     def add_tool_call(
         self,
@@ -2380,16 +2425,7 @@ class SessionManager:
             duration_seconds (float): Tool-function execution duration in seconds.
         """
         identities = tuple(active_skills)
-        output, handle = bound_tool_result(output, f"tool result {call_id}")
-        if handle is not None:
-            self._interaction.info(
-                f"Tool result '{call_id}' exceeded the context limit and was cached as '{handle}'.",
-            )
-        result = ToolResult(
-            call_id=call_id,
-            output=output,
-            artifacts=self._content_artifacts(output),
-        )
+        result = self._prepare_tool_result(call_id, output)
 
         def apply(session: Session) -> None:
             session.update_instruction_state(working_directory, identities)
@@ -2437,16 +2473,7 @@ class SessionManager:
             asyncio.CancelledError: If the owning task is cancelled after persistence settles.
         """
         identities = tuple(active_skills)
-        output, handle = bound_tool_result(output, f"tool result {call_id}")
-        if handle is not None:
-            self._interaction.info(
-                f"Tool result '{call_id}' exceeded the context limit and was cached as '{handle}'.",
-            )
-        result = ToolResult(
-            call_id=call_id,
-            output=output,
-            artifacts=self._content_artifacts(output),
-        )
+        result = self._prepare_tool_result(call_id, output)
 
         def apply(session: Session) -> None:
             session.update_instruction_state(working_directory, identities)
@@ -2465,6 +2492,20 @@ class SessionManager:
                 )
 
         await self._commit_async(apply)
+
+    def _prepare_tool_result(self, call_id: str, output: str) -> ToolResult:
+        """Bound the recorded result within its live scratch lease before publication."""
+        directory = Path(self._temporary_directory) if self._temporary_directory else None
+        output, handle = bound_tool_result(output, f"tool result {call_id}", directory=directory)
+        if handle is not None:
+            self._interaction.info(
+                f"Tool result '{call_id}' exceeded the context limit and was cached as '{handle}'.",
+            )
+        return ToolResult(
+            call_id=call_id,
+            output=output,
+            artifacts=self._content_artifacts(output),
+        )
 
     def add_tool_call_event(self, call_id: str) -> None:
         """Persist one model tool call at its live presentation position.
@@ -2550,7 +2591,8 @@ class SessionManager:
                 handle=handle,
                 source=metadata["source"],
                 reloadable=metadata["reloadable"],
-                file_sources=metadata.get("file_sources"),
+                file_sources=metadata.get("file_sources", ()),
+                listing_sources=metadata.get("listing_sources", ()),
             ),
         )
 

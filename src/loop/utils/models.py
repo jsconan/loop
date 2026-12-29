@@ -10,6 +10,7 @@ type Scalar = str | int | float | bool | None
 type IgnoreRule = tuple[Path, GitIgnoreSpec]
 type IgnoreRules = dict[str, list[IgnoreRule]]
 type TextSearchCase = Literal["smart", "sensitive", "insensitive"]
+type RetainedSearchReference = Literal["stdout", "stderr", "result"]
 
 
 @dataclass(frozen=True)
@@ -35,13 +36,18 @@ class ChoiceItem:
         return f"({self.index}) {self.name}"
 
 
-class BoundedTextContent(TypedDict):
-    """Describe one bounded, resumable portion of textual content."""
+class TextContentRange(TypedDict):
+    """Describe a textual excerpt at an exact half-open byte range."""
 
     content: str
-    size_bytes: int
     start_byte: int
     end_byte: int
+
+
+class BoundedTextContent(TextContentRange):
+    """Describe a bounded text page, optionally with a second excerpt from the end."""
+
+    size_bytes: int
     included_bytes: int
     truncated: bool
     section: NotRequired[str]
@@ -53,6 +59,9 @@ class BoundedTextContent(TypedDict):
     end_line: NotRequired[int]
     next_start_byte: NotRequired[int]
     next_start_line: NotRequired[int]
+    next_end_byte: NotRequired[int]
+    direction: NotRequired[Literal["backward"]]
+    tail: NotRequired[TextContentRange]
 
 
 class CachedContentMetadata(TypedDict):
@@ -62,6 +71,7 @@ class CachedContentMetadata(TypedDict):
     reloadable: bool
     allow_nul: NotRequired[bool]
     file_sources: NotRequired[tuple[str, ...] | None]
+    listing_sources: NotRequired[tuple[str, ...]]
 
 
 class TextSearchContext(TypedDict):

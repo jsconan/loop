@@ -585,9 +585,10 @@ def test_resource_loading_rejects_escapes_and_bounds_oversized_content(tmp_path)
     assert manager.read_resource("safe", "assets/missing").code == "skill.invalid_resource"
     oversized = manager.read_resource("safe", "assets/large.bin")
     assert oversized["size_bytes"] == 64 * 1024 + 1
-    assert oversized["included_bytes"] == 16 * 1024
+    assert oversized["included_bytes"] == 6 * 1024
+    assert oversized["tail"]["content"] == "x" * (2 * 1024)
     assert oversized["truncated"] is True
-    assert oversized["next_start_byte"] == 16 * 1024
+    assert oversized["next_start_byte"] == oversized["included_bytes"]
 
 
 def test_text_resource_automatically_completes_small_utf8_page(tmp_path):
@@ -909,6 +910,23 @@ def test_catalog_retains_a_referenced_skill_when_a_warning_would_exhaust_the_lim
     assert "<name>first</name>" not in catalog
 
 
+def test_catalog_suggestion_requires_a_unique_match_to_visible_metadata(tmp_path):
+    """Suggest a description from the rendered catalog without activating any skill."""
+    archive = Skill("archive", "Investigate failed archive compression.", tmp_path / "a.md")
+    calendar = Skill("calendar", "Schedule calendar events.", tmp_path / "c.md")
+    duplicate = Skill("recovery", archive.description, tmp_path / "r.md")
+    manager = SkillManager([archive, calendar])
+    catalog = manager.catalog()
+    request = "Why did the archives fail to compress?"
+
+    assert manager.suggest_catalog_skill(request, catalog) == "archive"
+    assert manager.suggest_catalog_skill("Which archive?", catalog) is None
+    assert manager.suggest_catalog_skill(request, SkillManager([calendar]).catalog()) is None
+    manager = SkillManager([archive, calendar, duplicate])
+    assert manager.suggest_catalog_skill(request, manager.catalog()) is None
+    assert manager.activated == 0
+
+
 def test_catalog_drops_entries_to_keep_an_omission_warning_within_its_limit(tmp_path):
     """A tight limit retains valid catalog framing and an accurate omission warning."""
     skills_directory = tmp_path / "skills"
@@ -930,7 +948,7 @@ def test_catalog_omits_an_oversized_preferred_entry_without_truncating_markup(tm
     catalog = manager.catalog(max_chars=120, preferred_names=("long",))
 
     assert catalog == (
-        "<available_skills>\nActivate matching skills before beginning work.\n</available_skills>"
+        "<available_skills>\nActivate skills required by the current task.\n</available_skills>"
     )
 
 

@@ -1,6 +1,6 @@
 """Expose progressively loaded Agent Skills to the model."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field
@@ -13,11 +13,11 @@ from ..instructions.models import (
 )
 from ..models import ToolResultPresentation, ToolResultPresentationSpec
 from ..permissions import Action, Operation, OperationPlan, SessionTarget
-from ..tooling import ToolContext, normalize_optional_null, tool
-from ..utils import VirtualPath
+from ..tooling import Tool, ToolContext, normalize_optional_null, tool
+from ..utils import add_text_read_continuations, fit_tool_text_page
 
 _FIELDS_BY_NAME = {
-    "activate": ("name", "status", "instructions_updated", "skill_root"),
+    "activate": ("name", "status", "instructions_updated"),
     "deactivate": ("name", "status", "instructions_updated"),
     "deactivate_all": ("status", "deactivated", "instructions_updated"),
     "list_resources": ("name", "resources"),
@@ -39,6 +39,9 @@ _FIELDS_BY_NAME = {
         "end_line",
         "next_start_byte",
         "next_start_line",
+        "next_end_byte",
+        "direction",
+        "tail",
     ),
 }
 
@@ -61,7 +64,11 @@ def _public_result(action: str, result: SkillOperationResult) -> PublicSkillOper
         }
     public = _filter_fields(result, _FIELDS_BY_NAME[action])
     if action == "activate":
-        public["skill_root"] = f"{VirtualPath.SKILLS}/{result['name']}"
+        public["instructions_in_context"] = True
+        public["guidance"] = (
+            "The active instructions already supply the complete skill body. Follow it directly "
+            "and open only additional resources it requires."
+        )
     return public
 
 
@@ -131,13 +138,13 @@ def activate_skill(
         str,
         Field(
             description=(
-                "Exact name from available_skills. Load it before working when the user's task "
-                "matches its description."
+                "Exact catalog name of a skill applicable to the current work "
+                "or selected by the user."
             ),
         ),
     ],
 ) -> PublicSkillOperationResult:
-    """Load a skill; its /skills root is for file tools, not a shell pathname."""
+    """Load an applicable skill before task work. Send activation calls alone without a preamble."""
     manager = context.instructions_manager
     if manager is None:
         return SkillOperationError(
@@ -175,8 +182,12 @@ def manage_skills(
             "read_resource",
         ],
         Field(
-            description="Skill action: list, activate, deactivate, deactivate_all, "
-            "list_resources, or read_resource. Use list for the full skill catalog.",
+            description="Use activate for an applicable unloaded skill. A successful activation "
+            "confirms the skill is active and supplies its instructions. Use list for information "
+            "the user asks for or when the catalog reports omissions and no visible skill applies. "
+            "Continue routine work without listing when no skill catalog is supplied. "
+            "Use list_resources to locate a needed resource with an unknown path or read_resource "
+            "to open one with a known path.",
         ),
     ],
     name: Annotated[
@@ -212,6 +223,14 @@ def manage_skills(
         ),
         BeforeValidator(normalize_optional_null),
     ] = 1,
+    end_byte: Annotated[
+        int | Literal["end"] | None,
+        Field(
+            description="Read a text resource backward up to this exclusive byte boundary, "
+            'or use "end" for its final page. For a forward read, use JSON null (unquoted).',
+        ),
+        BeforeValidator(normalize_optional_null),
+    ] = None,
     max_lines: Annotated[
         int | None,
         Field(
@@ -238,7 +257,9 @@ def manage_skills(
         BeforeValidator(normalize_optional_null),
     ] = None,
 ) -> PublicSkillOperationResult:
-    """Manage skills and resources; /skills roots are file-tool paths, not shell paths."""
+    """Change skill state or retrieve skill information the task needs.
+    Use /skills roots in file tools.
+    """
     manager = context.instructions_manager
     if manager is None:
         return SkillOperationError(
@@ -278,10 +299,31 @@ def manage_skills(
                 path,
                 start_byte=start_byte,
                 start_line=start_line,
+                end_byte=end_byte,
                 max_lines=max_lines,
                 max_bytes=max_bytes,
                 section=section,
             )
+            if not isinstance(result, SkillOperationError):
+
+                def render(page: dict) -> PublicSkillOperationResult:
+                    public = _public_result(action, page)
+                    add_text_read_continuations(
+                        public,
+                        context.tool_name,
+                        {
+                            "action": action,
+                            "name": name,
+                            "path": result["path"],
+                            "max_bytes": max_bytes,
+                            "max_lines": max_lines,
+                        },
+                    )
+                    return public
+
+                if result["encoding"] == "utf-8":
+                    return fit_tool_text_page(result, render, ensure_ascii=False)
+                return render(result)
         else:
             result = manager.deactivate_skill(name)
     except (OSError, UnicodeError, ValueError) as error:
@@ -294,3 +336,20 @@ def manage_skills(
             operation=action,
         )
     return _public_result(action, result)
+
+
+def skill_activation_tools(tools: Iterable[Tool]) -> dict[str, Tool]:
+    """Find the registered built-ins that can activate skills under their effective names.
+
+    Args:
+        tools (Iterable[Tool]): Tool declarations from the active registry.
+
+    Returns:
+        dict[str, Tool]: Dedicated and action-based skill tools indexed by their registered names.
+    """
+    return {
+        tool.name: tool
+        for tool in tools
+        if tool.name is not None
+        and (tool.function is activate_skill or tool.function is manage_skills)
+    }

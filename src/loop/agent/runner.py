@@ -26,7 +26,11 @@ from ..backend import (
 from ..compaction import ContextCompaction
 from ..control import RunControl, RunInterrupted, RunStopRequested
 from ..errors import Problem, ProblemException, log_problem
-from ..instructions import InstructionBudgetExceededError, InstructionsManager
+from ..instructions import (
+    SKILL_ACTION_DEFERRED,
+    InstructionBudgetExceededError,
+    InstructionsManager,
+)
 from ..interaction import Interaction, require_async_interaction
 from ..model_selection import ModelSelection, ModelSelectionError
 from ..models import (
@@ -47,6 +51,7 @@ from ..models import (
     ToolCall,
     ToolCallArgumentsDelta,
     ToolExecutionMetrics,
+    ToolResult,
     Usage,
 )
 from ..permissions import PermissionManager
@@ -69,8 +74,12 @@ from ..tooling import (
     ToolExecutionOutcomeUnknown,
     ToolRegistry,
     ToolRegistryView,
+    bind_retained_searches,
+    dispatch_tool_arguments,
+    retained_search_references,
+    serialize_tool_problem,
 )
-from ..tooling.utils import serialize_tool_problem
+from ..tools import manage_skills, skill_activation_tools
 from ..utils import (
     PathReference,
     has_running_event_loop,
@@ -830,7 +839,7 @@ class AgentRunner:
                         )
                     total_turns += 1
                     turns_since_confirmation += 1
-                    self._persist_response(response)
+                    executable = self._persist_response(response)
                     if self._steering_pending():
                         self._cancel_pending_tools()
                         return self._record_run_result(
@@ -840,7 +849,7 @@ class AgentRunner:
                             started_at=started_at,
                             tools=tools,
                         )
-                    executions = self.handle_tool_calls(response)
+                    executions = self.handle_tool_calls(executable)
                     tools.extend(executions)
                     self._checkpoint()
                     if self._steering_pending():
@@ -951,7 +960,7 @@ class AgentRunner:
                         )
                     total_turns += 1
                     turns_since_confirmation += 1
-                    await self._persist_response_async(response)
+                    executable = await self._persist_response_async(response)
                     if self._steering_pending():
                         await self._cancel_pending_tools_async()
                         return await self._record_run_result_async(
@@ -961,7 +970,7 @@ class AgentRunner:
                             started_at=started_at,
                             tools=tools,
                         )
-                    executions = await self.handle_tool_calls_async(response)
+                    executions = await self.handle_tool_calls_async(executable)
                     tools.extend(executions)
                     await self._checkpoint_async()
                     if self._steering_pending():
@@ -1205,8 +1214,59 @@ class AgentRunner:
         calls = tuple(self._stored_call(call) for call in response.tool_calls)
         return response.model_copy(update={"items": items, "tool_calls": calls})
 
-    def _persist_response(self, response: Response) -> None:
-        """Save the reply with model metadata from the backend that produced it."""
+    def _prepare_response_tools(self, response: Response) -> tuple[Response, Response]:
+        """Settle premature actions with the reply, before they can become recovery work."""
+        stored = self._stored_response(response)
+        calls = response.tool_calls
+        if len(calls) < 2:
+            return stored, response
+        skills = self._instructions_manager.skill_manager
+        available = set(skills.names).difference(skills.activated_locations)
+        if not available:
+            return stored, response
+        registrations = skill_activation_tools(self.agent.tools.tools)
+        activations = set()
+        loads_instructions = False
+        for call in calls:
+            if (tool := registrations.get(call.name)) is None:
+                continue
+            arguments, _ = tool.validate_arguments(call.arguments)
+            if arguments is None or (
+                tool.function is manage_skills and arguments["action"] != "activate"
+            ):
+                continue
+            activations.add(call.call_id)
+            loads_instructions |= arguments["name"] in available
+        if not loads_instructions or len(activations) == len(calls):
+            return stored, response
+        executable = tuple(call for call in calls if call.call_id in activations)
+        deferred = tuple(
+            ToolResult(
+                call_id=call.call_id,
+                output=serialize_tool_problem(
+                    Problem(
+                        code=SKILL_ACTION_DEFERRED,
+                        title="Action deferred for skill activation",
+                        detail=(
+                            "This call did not run. Review the activation result and the skill "
+                            "instructions before choosing the next action."
+                        ),
+                        severity="warning",
+                        operation=call.name,
+                    ),
+                ),
+            )
+            for call in calls
+            if call.call_id not in activations
+        )
+        # These local results are part of the durable reply, but the provider did not count them.
+        stored = stored.model_copy(
+            update={"items": (*stored.items, *deferred), "replayable_input": False},
+        )
+        return stored, response.model_copy(update={"tool_calls": executable})
+
+    def _persist_response(self, response: Response) -> Response:
+        """Save the reply with its backend metadata and return the ready calls."""
         target, self._response_target = self._response_target, None
         if target is not None:
             backend, requested_model, admitted_capacity = target
@@ -1217,10 +1277,12 @@ class AgentRunner:
                 assignment = self._assignment_without_capacity(model, error)
             assignment.context_window = assignment.context_window or admitted_capacity
             response.assignment = assignment
-        self._session_manager.add_response(self._stored_response(response))
+        stored, executable = self._prepare_response_tools(response)
+        self._session_manager.add_response(stored)
+        return executable
 
-    async def _persist_response_async(self, response: Response) -> None:
-        """Save the reply with asynchronous metadata from its owning backend."""
+    async def _persist_response_async(self, response: Response) -> Response:
+        """Save the reply asynchronously and return the ready calls."""
         target, self._response_target = self._response_target, None
         if target is not None:
             backend, requested_model, admitted_capacity = target
@@ -1231,7 +1293,9 @@ class AgentRunner:
                 assignment = self._assignment_without_capacity(model, error)
             assignment.context_window = assignment.context_window or admitted_capacity
             response.assignment = assignment
-        await self._session_manager.add_response_async(self._stored_response(response))
+        stored, executable = self._prepare_response_tools(response)
+        await self._session_manager.add_response_async(stored)
+        return executable
 
     @staticmethod
     def _assignment_without_capacity(model: str, error: BackendError) -> ModelAssignment:
@@ -1274,7 +1338,7 @@ class AgentRunner:
             payload={
                 "call_id": tool_call.call_id,
                 "name": tool_call.name,
-                "arguments": displayed_call.arguments,
+                "arguments": dispatch_tool_arguments(displayed_call),
             },
         )
         if present:
@@ -1298,7 +1362,7 @@ class AgentRunner:
         try:
             tool_result, duration = self.agent.tools.call_with_timing(
                 tool_call.name,
-                tool_call.arguments,
+                dispatch_tool_arguments(tool_call),
                 interaction=self._interaction,
                 instructions_manager=instructions,
                 permission_manager=self._permission_manager,
@@ -1385,7 +1449,7 @@ class AgentRunner:
             payload={
                 "call_id": tool_call.call_id,
                 "name": tool_call.name,
-                "arguments": displayed_call.arguments,
+                "arguments": dispatch_tool_arguments(displayed_call),
             },
         )
         if present:
@@ -1409,7 +1473,7 @@ class AgentRunner:
         try:
             tool_result, duration = await self.agent.tools.call_with_timing_async(
                 tool_call.name,
-                tool_call.arguments,
+                dispatch_tool_arguments(tool_call),
                 interaction=self._interaction,
                 instructions_manager=instructions,
                 permission_manager=self._permission_manager,
@@ -1672,7 +1736,8 @@ class AgentRunner:
         while True:
             request = context.prepare(recovery)
             self._checkpoint(steer=True)
-            model_context = self._model_input(request)
+            hydrated = self._session_manager.hydrate_context(request.input)
+            model_context, search_references = self._model_input(request, hydrated)
             capacity = context.compaction_capacity(request.window)
             known_capacity = capacity is not None
             sized = known_capacity or request.check_headroom
@@ -1768,7 +1833,7 @@ class AgentRunner:
             input_tokens=response.usage.input_tokens,
         )
         self._response_target = (request.backend, request.window.model, capacity)
-        return response
+        return bind_retained_searches(response, search_references)
 
     async def _query_async(self, recovery: str | None = None) -> Response:
         """Retry changed async request formats and once with increased context headroom."""
@@ -1811,7 +1876,8 @@ class AgentRunner:
         while True:
             request = await context.prepare_async(recovery)
             await self._checkpoint_async(steer=True)
-            model_context = await self._model_input_async(request)
+            hydrated = await self._session_manager.hydrate_context_async(request.input)
+            model_context, search_references = self._model_input(request, hydrated)
             capacity = context.compaction_capacity(request.window)
             known_capacity = capacity is not None
             sized = known_capacity or request.check_headroom
@@ -1910,16 +1976,17 @@ class AgentRunner:
             input_tokens=response.usage.input_tokens,
         )
         self._response_target = (request.backend, request.window.model, capacity)
-        return response
+        return bind_retained_searches(response, search_references)
 
-    def _model_input(self, request: AgentRequest) -> list[ModelContextItem]:
-        """Hydrate and prepare the same input used for sizing and generation."""
-        return request.backend.prepare_context(self._session_manager.hydrate_context(request.input))
-
-    async def _model_input_async(self, request: AgentRequest) -> list[ModelContextItem]:
-        """Hydrate and prepare model input without blocking the async runner."""
-        hydrated = await self._session_manager.hydrate_context_async(request.input)
-        return request.backend.prepare_context(hydrated)
+    def _model_input(
+        self,
+        request: AgentRequest,
+        hydrated: list[ModelContextItem],
+    ) -> tuple[list[ModelContextItem], dict[str | None, str | dict[str, str]]]:
+        """Validate search references after disclosure and prepare the view for generation."""
+        prepared = request.backend.prepare_context(hydrated)
+        skill_tools = frozenset(skill_activation_tools(self.agent.tools.tools))
+        return prepared, retained_search_references(prepared, skill_tools=skill_tools)
 
     def _should_retry_compaction(
         self,

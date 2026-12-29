@@ -960,6 +960,7 @@ def test_session_persistence_snapshot_retains_empty_reference_artifacts():
     "updates",
     [
         {"included_bytes": 8},
+        {"tail_start_byte": 3},
         {"truncated": True},
         {"next_cursor": "malformed"},
     ],

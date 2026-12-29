@@ -165,6 +165,8 @@ def _run_command_definition(
     """Include command usage, active wait durations, and available runtime services."""
     properties = definition.parameters["properties"]
     definition.instructions = (
+        "Each call starts a new process. Use this tool when the current request needs a new "
+        "execution. Use recorded output for questions about an earlier execution. "
         "Check the project's documented command and configuration before substituting options. "
         "The workspace is already readable. For a read-only checkout or scratch-only check, "
         'set `"write_roots": []`. Use JSON null for other unused scopes and executable_grant. '
@@ -181,11 +183,18 @@ def _run_command_definition(
         f"Set wait_seconds to {settings.command_max_wait_seconds:g} when you need the completed "
         "result. Use the default for short probes and 0 when you intend to poll the job later. "
         "Run the command directly when you only need to limit displayed output. "
-        "Loop returns a bounded preview and retains output for paging. "
+        "Loop returns a bounded preview and retains command output. "
+        "When the preview leaves a needed fact unresolved, use the offered search_retained_output "
+        "arguments. Review the search result before consulting another source. "
+        "Use sequential pages when you need the full output. "
         "A pipeline's exit code can reflect only the final stage. "
         "When a pipeline is necessary for verification, use a shell with pipeline failure "
         "detection or check the relevant stage separately. "
         "Check sandbox_diagnostics.recovery and report any degraded execution even with exit zero. "
+        "With exit zero and both streams untruncated and capture_complete, report the observed "
+        "check result. "
+        "sandbox_diagnostics.observations_may_be_incomplete concerns denial-log collection, "
+        "not command output; do not repeat the same successful check solely for that diagnostic. "
         "When parallel execution matters after a serial fallback, include the runtime service "
         "named by the recovery result in the next review. "
         "Distinguish the checks actually completed from any skipped or failed check. "
@@ -333,7 +342,7 @@ def run_command(
         Field(
             description="Opaque POSIX shell source to run under the host OS sandbox. "
             "Use '.' to source a POSIX script. Select an explicit interpreter for other syntax. "
-            "Preserve the exit status when running checks. Use output pagination for long output. "
+            "Preserve the exit status when running checks. Long output is retained for search. "
             "Appending echo or piping a check into a display command can hide its failing exit "
             "status. The result includes the shell's exit code. "
             f'Use "{VirtualPath.TEMPORARY}/..." for session temporary files. '
@@ -648,13 +657,15 @@ def read_command_output(
         BeforeValidator(normalize_optional_null),
         Field(
             description="Opaque continuation cursor. Use JSON null (unquoted) or an empty string "
-            "for the start of the stream.",
+            "for the start of the stream. When unread bytes are already available, use "
+            "next_tool_call to keep reading.",
         ),
     ] = None,
     max_bytes: Annotated[
         int,
         Field(
-            description="Maximum UTF-8 bytes to return; a character may adjust the boundary.",
+            description="Requested UTF-8 byte limit. Serialization can shorten a page, "
+            "and an initial character may exceed a smaller requested limit.",
             ge=1,
             le=constants.MAX_TOOL_CONTENT_BYTES,
         ),

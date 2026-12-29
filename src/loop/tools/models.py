@@ -2,7 +2,7 @@
 
 from typing import Literal, NotRequired, TypedDict
 
-from ..utils import BoundedTextContent, TextSearchMatch
+from ..utils import BoundedTextContent, TextSearchMatch, TextStreamSearch
 
 
 class FolderEntry(TypedDict):
@@ -31,6 +31,17 @@ class CachedContentResult(BoundedTextContent):
 
     handle: str
     source: str
+    next_cursor: NotRequired[str]
+    next_tool_call: NotRequired[dict]
+
+
+class CachedContentSearchResult(TextStreamSearch):
+    """Describe matching excerpts and continuation within a retained artifact."""
+
+    handle: str
+    guidance: str
+    new_query: dict
+    prefer_preview: NotRequired[bool]
     next_cursor: NotRequired[str]
     next_tool_call: NotRequired[dict]
 

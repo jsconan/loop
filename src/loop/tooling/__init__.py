@@ -25,11 +25,15 @@ __all__ = [
     "ToolStatus",
     "ToolWorkerContextTransform",
     "VerificationScope",
+    "bind_retained_searches",
+    "dispatch_tool_arguments",
     "get_tool_arguments_model",
     "get_tool_description",
     "get_tool_schema",
     "normalize_null_spelling",
     "normalize_optional_null",
+    "retained_search_evidence",
+    "retained_search_references",
     "serialize_tool_problem",
     "serialize_tool_result",
     "takes_tool_context",
@@ -52,6 +56,12 @@ from .models import (
     ToolRegistrationError,
     ToolRuntimeSettings,
     ToolStatus,
+)
+from .retained_output import (
+    bind_retained_searches,
+    dispatch_tool_arguments,
+    retained_search_evidence,
+    retained_search_references,
 )
 from .tool import (
     OwnedToolTask,

@@ -12,11 +12,12 @@ import shlex
 import stat
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlsplit
@@ -44,8 +45,10 @@ from ..utils import (
     VirtualPath,
     cached_content_continuation,
     cached_path,
-    decode_content_cursor,
+    content_owner,
     open_selected_file,
+    parse_content_cursor,
+    retained_output_search_call,
     ripgrep_path,
 )
 from ..utils.content import _ContentSpool
@@ -106,11 +109,116 @@ if TYPE_CHECKING:
     from ..tooling import ToolContext
 
 _LOGGER = logging.getLogger(__name__)
+_CLOSING_EXCERPT_BYTES = 256
 
 
 def _command_paths(context: ToolContext) -> VirtualPath:
     """Use captured command roots when available, otherwise read the current roots."""
     return context.command_paths or context.instructions_manager.virtual_paths
+
+
+def _nonzero_exit_problem(tool_name: str, output: dict, *, user_command: bool) -> Problem:
+    """Expose the same recorded evidence and retained streams on either execution backend."""
+    streams = {
+        name: output[name]["handle"]
+        for name in ("stdout", "stderr")
+        if output[name].get("next_cursor")
+    }
+    if streams:
+        if not user_command and len(streams) > 1:
+            offer = retained_output_search_call(tuple(streams))
+            closing = _distinct_closing_line(output, streams)
+            if closing is not None:
+                channel = closing["stream"]
+                if "preceding_line" in closing:
+                    output = {**output, "distinct_closing_line": closing}
+                elif output[channel].get("middle_excerpts"):
+                    output = {
+                        **{name: data for name, data in output.items() if name != channel},
+                        channel: output[channel],
+                        "distinct_closing_line": closing,
+                    }
+                else:
+                    output = {channel: output[channel], **output, "distinct_closing_line": closing}
+                    offer["guidance"] = (
+                        "Activate any matching unloaded skill first. For a missing cause of the "
+                        "highlighted outcome, use a phrase copied from distinct_closing_line.text "
+                        "as the query when that excerpt is present."
+                    )
+            else:
+                sampled = {
+                    name: output[name] for name in streams if output[name].get("middle_excerpts")
+                }
+                output = {**sampled, **output}
+        else:
+            offer = {
+                name: retained_output_search_call(
+                    handle,
+                    reference=None if user_command else name,
+                    default=True,
+                )
+                for name, handle in streams.items()
+            }
+        output = {**output, "output_search": offer}
+    return Problem(
+        code="process.nonzero_exit",
+        title="Command failed",
+        detail=f"Command exited with code {output['exit_code']}.",
+        operation=tool_name,
+        metadata=output,
+    )
+
+
+def _distinct_closing_line(output: dict, streams: dict[str, str]) -> dict[str, str] | None:
+    """Surface a distinct ending tied to nearby or sampled records from its stream."""
+    distinct: list[tuple[str, str, str]] = []
+    linked: list[tuple[str, str, str]] = []
+    for name in streams:
+        content = output[name].get("tail", {}).get("content", "").rstrip()
+        preceding, separator, closing = content.rpartition("\n")
+        words = set(pairwise(re.findall(r"\w+", closing.casefold())))
+        if not separator or not words:
+            return None
+        if not _echoes_preview_lines(words, output[name]["content"], preceding):
+            distinct.append((name, preceding, closing))
+            for sample in output[name].get("middle_excerpts", ()):
+                text = sample["content"]
+                if words.intersection(pairwise(re.findall(r"\w+", text.casefold()))):
+                    linked.append((name, closing, text))
+                    break
+    if len(linked) == 1:
+        ((name, closing, middle),) = linked
+        excerpt = {"stream": name, "text": closing}
+        with_middle = {"stream": name, "middle_excerpt": middle, "text": closing}
+        if len(json.dumps(with_middle).encode()) <= _CLOSING_EXCERPT_BYTES:
+            return with_middle
+    elif len(distinct) == 1:
+        ((name, preceding, closing),) = distinct
+        if output[name].get("middle_excerpts"):
+            return None
+        earlier, _, adjacent = preceding.rpartition("\n")
+        words = set(pairwise(re.findall(r"\w+", adjacent.casefold())))
+        excerpt = {"stream": name, "text": closing}
+        if not _echoes_preview_lines(words, output[name]["content"], earlier):
+            if not earlier or not adjacent:
+                return None
+            excerpt = {"stream": name, "preceding_line": adjacent, "text": closing}
+    else:
+        return None
+    return excerpt if len(json.dumps(excerpt).encode()) <= _CLOSING_EXCERPT_BYTES else None
+
+
+def _echoes_preview_lines(words: set[tuple[str, str]], head: str, earlier_tail: str) -> bool:
+    """Find a phrase repeated on complete lines at either displayed edge."""
+    complete_lines = head.rpartition("\n")[0].split("\n") + earlier_tail.partition("\n")[2].split(
+        "\n",
+    )
+    occurrences = Counter(
+        phrase
+        for line in complete_lines
+        for phrase in words.intersection(pairwise(re.findall(r"\w+", line.casefold())))
+    )
+    return any(count > 1 for count in occurrences.values())
 
 
 def _review_command_origin(
@@ -1390,8 +1498,26 @@ class CommandExecutionService:
             context.session_manager.temporary_directory,
         ).resolve(strict=True):
             raise ValueError("Session scratch identity differs from its owner.")
-        details = path.stat()
-        return f"{path}:{details.st_dev}:{details.st_ino}"
+        return content_owner(path)
+
+    def _job_disclosure_denial(
+        self,
+        context: ToolContext,
+        owner: str,
+        title: str,
+    ) -> Problem | None:
+        """Withhold a collected job result if its session scratch owner changed."""
+        try:
+            if self._job_owner(context) == owner:
+                return None
+        except OSError, ValueError:
+            pass
+        return Problem(
+            code="command_job.unavailable",
+            title=title,
+            detail="Session scratch identity changed during this operation.",
+            operation=context.tool_name,
+        )
 
     def has_active_jobs(self) -> bool:
         """Check whether any command worker is still active.
@@ -1419,8 +1545,11 @@ class CommandExecutionService:
                 detail="Session scratch identity is unavailable.",
                 operation=context.tool_name,
             )
+        jobs = self._jobs.inspect(owner, user_command=context.user_command)
+        if denial := self._job_disclosure_denial(context, owner, "Command jobs unavailable"):
+            return denial
         return {
-            "jobs": self._jobs.inspect(owner, user_command=context.user_command),
+            "jobs": jobs,
             "limits": {
                 "active_jobs": MAX_ACTIVE_JOBS,
                 "retained_jobs": MAX_RETAINED_JOBS,
@@ -1472,7 +1601,7 @@ class CommandExecutionService:
             else None
         )
         try:
-            return job.poll(
+            result = job.poll(
                 wait_seconds,
                 max_wait_seconds=context.settings.command_max_wait_seconds,
                 stdout_cursor=stdout_cursor,
@@ -1487,6 +1616,7 @@ class CommandExecutionService:
                 detail=str(error),
                 operation=context.tool_name,
             )
+        return self._job_disclosure_denial(context, owner, "Command job unavailable") or result
 
     def read_command_output(
         self,
@@ -1522,19 +1652,26 @@ class CommandExecutionService:
             cached = cached_path(handle, user_command=context.user_command)
             if cached is not None and cached[1] in (f"command {stream}", f"host command {stream}"):
                 try:
-                    offset = decode_content_cursor(cursor, handle) if cursor is not None else 0
+                    selected, offset, backward = (
+                        parse_content_cursor(cursor) if cursor is not None else (handle, 0, False)
+                    )
                 except ValueError:
                     pass
                 else:
-                    continuation = cached_content_continuation(handle, offset)
-                    return job.model_copy(
-                        update={
-                            "operation": context.tool_name,
-                            "detail": "This handle identifies cached command output. "
-                            "Use next_tool_call to continue at the same offset.",
-                            "metadata": {"next_tool_call": continuation["next_tool_call"]},
-                        },
-                    )
+                    if selected == handle:
+                        continuation = cached_content_continuation(
+                            handle,
+                            offset,
+                            backward=backward,
+                        )
+                        return job.model_copy(
+                            update={
+                                "operation": context.tool_name,
+                                "detail": "This handle identifies cached command output. "
+                                "Use next_tool_call to continue at the same position.",
+                                "metadata": {"next_tool_call": continuation["next_tool_call"]},
+                            },
+                        )
             return job.model_copy(
                 update={
                     "operation": context.tool_name,
@@ -1543,11 +1680,7 @@ class CommandExecutionService:
                 },
             )
         try:
-            return {
-                "job_handle": handle,
-                "stream": stream,
-                **job.read_output(stream, cursor, max_bytes),
-            }
+            result = job.read_output(stream, cursor, max_bytes)
         except ValueError as error:
             return Problem(
                 code="command_output.invalid_read",
@@ -1555,6 +1688,7 @@ class CommandExecutionService:
                 detail=str(error),
                 operation=context.tool_name,
             )
+        return self._job_disclosure_denial(context, owner, "Command output unavailable") or result
 
     def cancel_command_job(self, context: ToolContext, handle: str) -> dict | Problem:
         """Request cancellation of one owned job without claiming cleanup is complete.
@@ -1986,6 +2120,7 @@ class CommandExecutionService:
                 "If the shell could not find or start a program, use resolve_executable with "
                 "the program name to check availability and required read access before retrying."
             )
+        failed = result.outcome is SandboxOutcome.COMPLETED and result.exit_code != 0
         output = {
             "boundary": boundary,
             "exit_code": result.exit_code,
@@ -1994,12 +2129,10 @@ class CommandExecutionService:
                 "roots": [redact(str(root)) for root in request.write_roots],
                 "files": [redact(str(path)) for path in request.write_files],
                 "guidance": (
-                    "Only private session scratch and the declared file scopes are writable. "
-                    f'Use "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}" for generated files and '
-                    "caches. If output must be saved outside scratch, "
-                    "request an existing output directory in write_roots or use write_files "
-                    "for a known fixed filename. Hard-denied paths remain unavailable. Inspect "
-                    "possible effects before retrying."
+                    f'"${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}" is private output '
+                    "for this command. "
+                    "The listed roots and files record its additional write grants from "
+                    "write_roots and write_files."
                 ),
             },
             "lifecycle": {
@@ -2015,8 +2148,8 @@ class CommandExecutionService:
                 if result.outcome is SandboxOutcome.COMPLETED or result.possible_effects
                 else "not_started",
             },
-            "stdout": job.stream_result("stdout", result.stdout_discarded),
-            "stderr": job.stream_result("stderr", result.stderr_discarded),
+            "stdout": job.stream_result("stdout", result.stdout_discarded, include_middle=failed),
+            "stderr": job.stream_result("stderr", result.stderr_discarded, include_middle=failed),
             "sandbox_diagnostics": {
                 "outcome": attempt.result.outcome.value,
                 "exit_code": attempt.result.exit_code,
@@ -2157,9 +2290,6 @@ class CommandExecutionService:
             "path": redact(str(scratch)),
             "output_path": redact(str(request.output_directory(scratch))),
             "lifetime": "this session",
-            "retrieval": (
-                f"Use {VirtualPath.TEMPORARY}/... in file tools; quote it in shell commands."
-            ),
         }
         if (
             result.possible_effects
@@ -2195,12 +2325,10 @@ class CommandExecutionService:
             )
         if result.outcome is SandboxOutcome.COMPLETED:
             if result.exit_code != 0:
-                return Problem(
-                    code="process.nonzero_exit",
-                    title="Command failed",
-                    detail=f"Command exited with code {result.exit_code}.",
-                    operation=context.tool_name,
-                    metadata=output,
+                return _nonzero_exit_problem(
+                    context.tool_name,
+                    output,
+                    user_command=context.user_command,
                 )
             return output
         return Problem(
@@ -2296,6 +2424,7 @@ class CommandExecutionService:
                 workspace_id=str(workspace),
                 scratch_root=scratch,
             )
+            owner = self._job_owner(context)
         except (OSError, ValueError) as exc:
             return Problem(
                 code="host_command.invalid_request",
@@ -2318,7 +2447,11 @@ class CommandExecutionService:
             """Create each output artifact only when its stream produces data."""
             with output_lock:
                 if stream not in output_spools:
-                    output_spools[stream] = _ContentSpool(f"host command {stream}")
+                    output_spools[stream] = _ContentSpool(
+                        f"host command {stream}",
+                        user_only=context.user_command,
+                        owner=owner,
+                    )
                 return output_spools[stream]
 
         def observe_output(stream: str, content: str) -> None:
@@ -2369,11 +2502,16 @@ class CommandExecutionService:
             and (result.stderr_discarded == 0 or observed["stderr"]),
         }
 
+        failed = result.outcome is SandboxOutcome.COMPLETED and result.exit_code != 0
+
         def stream_result(stream: str) -> dict:
             """Render a retained stream or the empty bounded result for no output."""
             spool = output_spools.get(stream)
             if spool is not None:
-                return spool.stream_result(complete[stream] and not output_errors)
+                return spool.stream_result(
+                    complete[stream] and not output_errors,
+                    include_middle=failed,
+                )
             return {
                 "content": "",
                 "captured_bytes": 0,
@@ -2419,12 +2557,10 @@ class CommandExecutionService:
         if result.outcome is SandboxOutcome.COMPLETED:
             if result.exit_code == 0:
                 return output
-            return Problem(
-                code="process.nonzero_exit",
-                title="Command failed",
-                detail=f"Command exited with code {result.exit_code}.",
-                operation=context.tool_name,
-                metadata=output,
+            return _nonzero_exit_problem(
+                context.tool_name,
+                output,
+                user_command=context.user_command,
             )
         return Problem(
             code=f"host_command.{result.outcome.value}",

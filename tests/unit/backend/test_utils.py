@@ -43,8 +43,18 @@ def test_projection_excludes_local_snapshots_and_artifacts_without_losing_contin
         ),
     )
     assert project_context(result) == {"call_id": "call", "output": "result"}
-    call = ToolCall(call_id="call", name="demo", arguments="{}")
-    assert project_context(call)["arguments"] == "{}"
+    call = ToolCall(
+        call_id="call",
+        name="demo",
+        arguments="{}",
+        retained_output_target="12345678123456781234567812345678",
+    )
+    assert project_context(call) == {
+        "call_id": "call",
+        "name": "demo",
+        "arguments": "{}",
+        "id": None,
+    }
     assert (
         project_context(Reasoning(content="reason", encrypted_content="opaque"))[
             "encrypted_content"
@@ -137,6 +147,25 @@ def test_estimate_budgets_hydrated_text_or_its_recorded_prefix():
     )
 
     assert estimate_context([hydrated]) < 300 <= estimate_context([unhydrated])
+
+
+def test_estimate_counts_saved_or_hydrated_tail_ranges():
+    """Budgeting accounts for a suffix before loading and skips its reused payload."""
+    reference = ContextReference(
+        kind="file",
+        path="notes.txt",
+        included_bytes=0,
+        size_bytes=2000,
+        truncated=True,
+        tail_start_byte=1100,
+        media_type="text/plain",
+    )
+
+    def estimate(tail):
+        context = (reference.model_copy(update={"tail_content": tail}),)
+        return estimate_context([Message(role="user", content="Read this", context=context)])
+
+    assert estimate("") < estimate("end") < estimate(None)
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@
 import logging
 import os
 import stat
+from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
@@ -12,7 +13,14 @@ from pydantic import BeforeValidator, Field
 
 from .. import constants
 from ..errors import Problem, ProblemException, log_problem
-from ..models import ToolResultPresentation, ToolResultPresentationSpec
+from ..models import (
+    Message,
+    ModelContextItem,
+    ToolDefinition,
+    ToolResult,
+    ToolResultPresentation,
+    ToolResultPresentationSpec,
+)
 from ..permissions import (
     Action,
     FileKind,
@@ -22,11 +30,19 @@ from ..permissions import (
     OperationPlan,
     PermissionManager,
 )
-from ..tooling import ToolContext, normalize_null_spelling, normalize_optional_null, tool
+from ..tooling import (
+    Tool,
+    ToolContext,
+    ToolRuntimeSettings,
+    normalize_null_spelling,
+    normalize_optional_null,
+    tool,
+)
 from ..utils import (
     TextSearchCase,
     VirtualPath,
     VirtualPathArgument,
+    add_text_read_continuations,
     content_digest,
     filter_paths_by_globs,
     format_content_diff,
@@ -191,15 +207,15 @@ def _readable(
     supporting: bool = False,
 ) -> bool:
     """Apply current policy before a tool discovers or inspects one path."""
-    allowed = _file_authority(context).can_inspect_file(
+    sources = _file_authority(context).authorized_inspection_paths(
         path,
         tool_id=context.tool_name,
         action=action,
         approved_root=None if supporting else _approved_read_root(context, action),
     )
-    if allowed and not supporting:
-        context.file_read_paths.add(str(path))
-    return allowed
+    if not supporting:
+        context.file_accesses.update((action, str(source)) for source in sources)
+    return bool(sources)
 
 
 def _read_identity(context: ToolContext, path: Path) -> tuple[int, int, int, int] | None:
@@ -237,7 +253,9 @@ def _open_read(context: ToolContext, path: Path, *, supporting: bool = False) ->
             None if supporting else _approved_read_root(context, Action.FILESYSTEM_READ)
         ),
     )
-    context.file_read_paths.update((str(path), str(selected)))
+    context.file_accesses.update(
+        ((Action.FILESYSTEM_READ, str(path)), (Action.FILESYSTEM_READ, str(selected))),
+    )
     return descriptor
 
 
@@ -987,7 +1005,9 @@ def list_folder(
         BeforeValidator(normalize_null_spelling),
     ] = None,
 ) -> list[FolderEntry] | Problem:
-    """List selected, non-ignored entries in a folder on the local disk."""
+    """Discover names when a path is unknown or the user requests a folder listing.
+    Read a file by its supplied path when the user asks for that file's contents.
+    """
     try:
         requested = Path(path)
         if not _readable(context, requested, Action.FILESYSTEM_LIST):
@@ -1036,11 +1056,73 @@ def list_folder(
         return problem
 
 
+def _text_read_definition(
+    definition: ToolDefinition,
+    _settings: ToolRuntimeSettings,
+    _services: tuple[str, ...],
+) -> ToolDefinition:
+    """Offer a path-only call with optional range selectors and the same runtime validation."""
+    definition.parameters["required"] = ["path"]
+    definition.strict = False
+    definition.instructions = (
+        "Use attached excerpts directly when they cover the requested text. Retrieve omitted "
+        "bytes from the same snapshot. For a requested live file read, pass the supplied path "
+        "verbatim on the first call. Start relative paths in the workspace. Use an earlier "
+        "command's scratch location only for an artifact the request refers to. For an execution "
+        "diagnosis, consult its retained record first. Wait for the retained search result before "
+        "deciding whether implementation source is needed. Open source when the user asks about "
+        "it or a necessary fact remains unresolved."
+    )
+    return definition
+
+
+def _live_read_guidance(
+    context: Sequence[ModelContextItem],
+    _tools: Sequence[Tool],
+) -> str | None:
+    """Keep earlier tool locations from changing how a follow-up file path resolves."""
+    if len(context) < 3:
+        return None
+    before, latest = context[-2:]
+    if (
+        not isinstance(latest, Message)
+        or latest.role != "user"
+        or latest.context
+        or not isinstance(before, Message)
+        or before.role != "assistant"
+    ):
+        return None
+    for item in reversed(context[:-2]):
+        if isinstance(item, ToolResult):
+            return (
+                "For a file read in the current request, use the exact path the user supplied. "
+                "Resolve relative paths from the workspace. An earlier tool's locations apply "
+                "to its artifacts explicitly requested in this message."
+            )
+        if isinstance(item, Message) and item.role == "user":
+            break
+    return None
+
+
 @tool(
     actions={Action.FILESYSTEM_READ},
     operation_planner=_text_read_plan,
+    definition_transform=_text_read_definition,
+    request_guidance=_live_read_guidance,
+    description=(
+        "Read current text from the supplied path when a live file read is requested. Use the "
+        "excerpts or continuation for an attached snapshot. Relative paths start at the "
+        "workspace root. Pass just path for a bounded preview. To extend it, use the "
+        "continuation arguments from the chosen edge. "
+        "For a line range, add start_line and max_lines and omit byte positions. "
+        "Use the returned content directly when it covers the requested text."
+    ),
     result_presentation=ToolResultPresentationSpec(kind=ToolResultPresentation.TEXT),
-    result_path_fields=(("result", "path"), ("result", "next_tool_call", "arguments", "path")),
+    result_path_fields=(
+        ("result", "path"),
+        ("result", "next_tool_call", "arguments", "path"),
+        ("result", "tail", "next_tool_call", "arguments", "path"),
+    ),
 )
 def read_text_file(
     context: ToolContext,
@@ -1048,19 +1130,21 @@ def read_text_file(
         str,
         VirtualPathArgument,
         Field(
-            description="Text file path or a Markdown link destination such as guide.md#setup. "
+            description="Pass the exact path string from the current request. A bare filename "
+            f"or relative path resolves from {VirtualPath.WORKSPACE}. Only use "
+            f"{VirtualPath.TEMPORARY} for a requested scratch artifact. Preserve an explicit "
+            "root in the supplied path. Supports Markdown destinations such as guide.md#setup. "
             "Resolve relative links from the directory of the containing file. "
             "For a literal filename containing #, pass the entire name as path and use JSON null "
             "for section. Exact filenames take precedence over #heading syntax. "
-            f"Use the supplied {VirtualPath.PROJECT} prefix for inherited instruction links. "
-            f"Use {VirtualPath.TEMPORARY}/ for session files.",
+            f"Preserve the {VirtualPath.PROJECT} prefix on inherited instruction links.",
         ),
     ],
     start_line: Annotated[
         int | None,
         Field(
-            description="One-based starting line. When continuing by byte offset, use JSON "
-            "null (unquoted).",
+            description="One-based starting line for a line read. Use JSON null (unquoted) "
+            "for a preview or a byte read.",
             ge=1,
         ),
         BeforeValidator(normalize_optional_null),
@@ -1068,18 +1152,25 @@ def read_text_file(
     start_byte: Annotated[
         int | None,
         Field(
-            description="Byte offset from next_start_byte when a line is split. "
-            "For line-based reads, use JSON null (unquoted). With a later starting line, "
-            "a zero byte offset selects the line.",
+            description="Zero-based UTF-8 byte boundary for an explicit forward range. "
+            "For line reads, previews, and backward reads, use JSON null (unquoted).",
             ge=0,
+        ),
+        BeforeValidator(normalize_optional_null),
+    ] = None,
+    end_byte: Annotated[
+        int | Literal["end"] | None,
+        Field(
+            description='Exclusive byte boundary for backward reads only. Use "end" for the '
+            "final page. For line reads, previews, and forward reads, use JSON null (unquoted).",
         ),
         BeforeValidator(normalize_optional_null),
     ] = None,
     max_lines: Annotated[
         int | None,
         Field(
-            description="Line ceiling; the first reached line or byte limit wins. "
-            "For no line ceiling, use JSON null (unquoted).",
+            description="Maximum lines to read from the selected start. Use 1 for a single line. "
+            "Use JSON null (unquoted) for a prefix-and-tail preview or for no line ceiling.",
             ge=1,
         ),
         BeforeValidator(normalize_optional_null),
@@ -1103,7 +1194,7 @@ def read_text_file(
         BeforeValidator(normalize_optional_null),
     ] = None,
 ) -> FileContentResult | Problem:
-    """Read a bounded UTF-8 text range with its complete source version."""
+    """Read a bounded preview or range from a known text file."""
     try:
         file_path = Path(path)
         with os.fdopen(_open_read(context, file_path), "rb") as stream:
@@ -1114,6 +1205,10 @@ def read_text_file(
                     section=section,
                     start_byte=start_byte,
                     start_line=None if start_byte is not None and start_line == 1 else start_line,
+                    end_byte=end_byte,
+                    preview=start_byte is None
+                    and start_line in (None, 1)
+                    and max_bytes == constants.MAX_TOOL_CONTENT_BYTES,
                     max_lines=max_lines,
                     max_bytes=max_bytes,
                     preserve_line_boundaries=True,
@@ -1122,21 +1217,11 @@ def read_text_file(
             )
         if not _readable(context, file_path):
             raise PermissionError("File policy changed while reading.")
-        if result["truncated"]:
-            next_line = result.get("next_start_line")
-            arguments = {
-                "path": path,
-                "start_line": next_line,
-                "start_byte": result["next_start_byte"] if next_line is None else None,
-                "max_lines": max_lines,
-                "max_bytes": max_bytes,
-            }
-            if "section" in result:
-                arguments["section"] = result["section"]
-            result["next_tool_call"] = {
-                "name": context.tool_name,
-                "arguments": arguments,
-            }
+        add_text_read_continuations(
+            result,
+            context.tool_name,
+            {"path": path, "max_lines": max_lines, "max_bytes": max_bytes},
+        )
         context.record_file_read(file_path, result["version"])
         context.observe_file(path)
         return result
@@ -1185,7 +1270,10 @@ def search_text(
     ],
     query: Annotated[
         str,
-        Field(description="Non-empty literal text or regular expression to find.", min_length=1),
+        Field(
+            description="Literal text or regular expression to match inside file contents.",
+            min_length=1,
+        ),
     ],
     regex: Annotated[
         bool,
@@ -1228,7 +1316,7 @@ def search_text(
         ),
     ] = constants.MAX_TOOL_CONTENT_BYTES,
 ) -> TextSearchResult | Problem:
-    """Search bounded text matches in a file or folder on the local disk."""
+    """Search live workspace text. For an attached snapshot, search its retained content."""
     try:
         requested = Path(path)
         if not _readable(context, requested):

@@ -19,6 +19,7 @@ from ..models import (
     CompactionContextItem,
     DeveloperInput,
     InstructionLayout,
+    Message,
     ModelContextItem,
     ReasoningConfiguration,
     ReasoningEffort,
@@ -35,6 +36,7 @@ from ..session import (
     SessionManager,
     WindowSettings,
 )
+from ..tools import skill_activation_tools
 from ..utils import PathReference, new_uuid
 from .agent import Agent
 from .context import render_environment
@@ -364,7 +366,7 @@ class AgentContext:
                 recovery=recovery,
                 pinned=target.current.baseline if target.current is not None else None,
             )
-        return self._assemble(target, snapshot)
+        return self._assemble(target, snapshot, recovery)
 
     async def prepare_async(self, recovery: str | None) -> AgentRequest:
         """Prepare a logical request using asynchronous instruction discovery.
@@ -387,12 +389,24 @@ class AgentContext:
                 recovery=recovery,
                 pinned=target.current.baseline if target.current is not None else None,
             )
-        return self._assemble(target, snapshot)
+        return self._assemble(target, snapshot, recovery)
 
-    def _assemble(self, target: _WindowTarget, snapshot: PreparedInstructions) -> AgentRequest:
+    def _assemble(
+        self,
+        target: _WindowTarget,
+        snapshot: PreparedInstructions,
+        recovery: str | None,
+    ) -> AgentRequest:
         """Project the prepared snapshot onto its captured window and replay order."""
         if self.backend is not target.backend or self._target_model() != target.model:
             self._raise_stale_request()
+        if target.current is not None and not self._tools_still_eligible(target.current):
+            target = self._window_target()
+            snapshot = self._instructions.snapshot(
+                self._agent_for(target.settings),
+                recovery=recovery,
+                pinned=target.current.baseline if target.current is not None else None,
+            )
         session = self._sessions.session
         previous_window = session.window
         active_checkpoint = session.checkpoint()
@@ -431,12 +445,9 @@ class AgentContext:
         if not recorded and window.follows_default != follows_default:
             window = window.model_copy(update={"follows_default": follows_default})
         disclosure = self._disclosure
-        sample, environment = self._request_environment(
-            window,
-            (stored or dispatch).id,
-            snapshot,
-            disclosure,
-        )
+        sample = self._sample_environment(window, (stored or dispatch).id, disclosure)
+        context, usage_offsets = session.generation_context(window, None if recorded else dispatch)
+        environment = self._request_guidance(window, snapshot, sample, context)
         leading = window.leading_instructions(
             revision.snapshot
             if revision is not None
@@ -448,11 +459,10 @@ class AgentContext:
             leading,
             snapshot.suffix,
             environment,
-            trailing_environment=(
+            supports_trailing=(
                 window.layout == "leading" and self.backend.supports_trailing_guidance(window.model)
             ),
         )
-        context, usage_offsets = session.generation_context(window, None if recorded else dispatch)
         first_dispatch = not records or (
             stored is not None and stored.position == records[0].position
         )
@@ -820,12 +830,12 @@ class AgentContext:
             int: Local estimate for guidance that stays outside the checkpoint and provider count.
         """
         snapshot = replace(window.baseline, suffix=self._instructions.request_suffix())
-        _, environment = self._request_environment(
+        sample = self._sample_environment(window, None, self._disclosure, request=request)
+        environment = self._request_guidance(
             window,
-            None,
             snapshot,
-            self._disclosure,
-            request=request,
+            sample,
+            request.input if request is not None else self._sessions.session.messages,
         )
         leading = window.leading_instructions(rebuilt=True)
         separate, trailing = _place_request_guidance(
@@ -833,7 +843,7 @@ class AgentContext:
             leading,
             snapshot.suffix,
             environment,
-            trailing_environment=(
+            supports_trailing=(
                 window.layout == "leading" and self.backend.supports_trailing_guidance(window.model)
             ),
         )
@@ -1079,7 +1089,11 @@ class AgentContext:
             registry.settings,
             **{name: getattr(settings, name) for name in CommandTiming.model_fields},
         )
-        return tuple(registry.definitions(settings=effective))
+        definitions = tuple(registry.definitions(settings=effective))
+        if self._instructions.skill_manager.names or self._instructions.active_skill_identities:
+            return definitions
+        skill_tools = skill_activation_tools(self.agent.tools.tools)
+        return tuple(tool for tool in definitions if tool.name not in skill_tools)
 
     def _new_window(self, target: _WindowTarget, snapshot: PreparedInstructions) -> ModelWindow:
         """Capture baseline, tools, and the initial effort at a rebuild."""
@@ -1114,8 +1128,13 @@ class AgentContext:
         )
 
     def _tools_still_eligible(self, window: ModelWindow) -> bool:
-        """Detect a withdrawn capability while allowing optional schema changes to wait."""
+        """Detect withdrawn tools and skill availability while deferring optional schemas."""
         live = {tool.name: tool for tool in self._tools(window.settings)}
+        skill_tools = frozenset(skill_activation_tools(self.agent.tools.tools))
+        if {tool.name for tool in window.tools if tool.name in skill_tools} != (
+            skill_tools & live.keys()
+        ):
+            return False
         return all(
             tool.name in live
             and set(tool.parameters.get("properties", {}))
@@ -1161,16 +1180,43 @@ class AgentContext:
             window.baseline,
         )
 
-    def _request_environment(
+    def _sample_environment(
         self,
         window: ModelWindow,
         dispatch_id: str | None,
-        snapshot: PreparedInstructions,
         disclosure: ContextSettings,
         *,
         request: AgentRequest | None = None,
-    ) -> tuple[str | None, str | None]:
-        """Return the reusable sample and the environment that fits the request budget."""
+    ) -> str | None:
+        """Reuse only an authorized environment sample for the current model request."""
+        cached = self._dispatch_sample
+        if (
+            request is not None
+            and request.window.layout == window.layout
+            and request.disclosure == disclosure
+        ):
+            return request.environment_sample
+        if (
+            cached is not None
+            and cached.dispatch_id == dispatch_id
+            and cached.disclosure == disclosure
+        ):
+            return cached.environment
+        return render_environment(
+            disclosure,
+            self._working_directory,
+            client_timezone=self.agent.tools.registry.settings.client_timezone,
+            include_time=window.layout == "suffix",
+        )
+
+    def _request_guidance(
+        self,
+        window: ModelWindow,
+        snapshot: PreparedInstructions,
+        sample: str | None,
+        history: Sequence[ModelContextItem],
+    ) -> str | None:
+        """Fit request-local environment and evidence guidance within the instruction budget."""
         instruction_bytes = len(snapshot.content_with_suffix.encode()) + len(
             window.tool_instructions.encode(),
         )
@@ -1179,31 +1225,45 @@ class AgentContext:
                 "Prepared instructions exceed the configured instruction limit when including "
                 "tool instructions.",
             )
-        cached = self._dispatch_sample
-        if (
-            request is not None
-            and request.window.layout == window.layout
-            and request.disclosure == disclosure
-        ):
-            sample = request.environment_sample
-        elif (
-            cached is not None
-            and cached.dispatch_id == dispatch_id
-            and cached.disclosure == disclosure
-        ):
-            sample = cached.environment
-        else:
-            sample = render_environment(
-                disclosure,
-                self._working_directory,
-                client_timezone=self.agent.tools.registry.settings.client_timezone,
-                include_time=window.layout == "suffix",
+        names = {definition.name for definition in window.tools}
+        tools = tuple(tool for tool in self.agent.tools.tools if tool.name in names)
+        guidance = tuple(
+            section
+            for tool in tools
+            if tool.request_guidance is not None
+            and (section := tool.request_guidance(history, tools))
+        )
+        skill_selection = None
+        latest = history[-1] if history else None
+        if isinstance(latest, Message) and latest.role == "user":
+            catalog = (
+                next(
+                    (
+                        section.content
+                        for section in snapshot.sections
+                        if section.kind == "skill_catalog"
+                    ),
+                    None,
+                )
+                if skill_activation_tools(tools)
+                else None
             )
-        if sample is not None and (
-            instruction_bytes + len(sample.encode()) + 2 > self._instructions.max_bytes
-        ):
-            return sample, None
-        return sample, sample
+            skill_selection, pending = self._instructions.skill_manager.selection_guidance(
+                latest.content,
+                catalog,
+                active=bool(snapshot.active_skills),
+                focus_catalog=bool(guidance),
+            )
+            if pending:
+                guidance = ()
+        sections = []
+        for section in (sample, skill_selection, *guidance):
+            if section is not None:
+                size = len(section.encode()) + 2
+                if instruction_bytes + size <= self._instructions.max_bytes:
+                    sections.append(section)
+                    instruction_bytes += size
+        return "\n\n".join(sections) or None
 
 
 def _place_request_guidance(
@@ -1212,20 +1272,13 @@ def _place_request_guidance(
     suffix: str | None,
     environment: str | None,
     *,
-    trailing_environment: bool,
+    supports_trailing: bool,
 ) -> tuple[str, tuple[DeveloperInput, ...]]:
-    """Place transient guidance in the separate field or at the end of the input."""
-    trailing = ()
-    if layout == "inline" and suffix:
-        trailing = (DeveloperInput(suffix),)
-        suffix = None
-    if trailing_environment and environment:
-        trailing = (DeveloperInput(environment),)
-        environment = None
-    separate = "\n\n".join(section for section in (suffix, environment) if section)
-    if leading and separate:
-        separate = f"\n\n{separate}"
-    return separate, trailing
+    """Keep transient guidance in one replaceable item when the renderer supports it."""
+    guidance = "\n\n".join(section for section in (suffix, environment) if section)
+    if guidance and (layout == "inline" or supports_trailing):
+        return "", (DeveloperInput(guidance, request_local=True),)
+    return (f"\n\n{guidance}" if leading and guidance else guidance), ()
 
 
 def _guidance_tokens(

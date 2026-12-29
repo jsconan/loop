@@ -278,7 +278,7 @@ def test_file_discovery_requires_independent_managed_child_authority(tmp_path, d
         (Action.FILESYSTEM_LIST, "list_folder"),
     ):
         for candidate in (selected, alias):
-            assert not manager.can_inspect_file(
+            assert not manager.authorized_inspection_paths(
                 candidate,
                 tool_id=tool,
                 action=action,
@@ -320,15 +320,12 @@ def test_file_discovery_inherits_only_an_approved_ancestor_default(tmp_path):
                 )
             else:
                 target = FileTarget(path=str(root))
-        assert (
-            manager.can_inspect_file(
-                path,
-                tool_id="search_text",
-                action=Action.FILESYSTEM_READ,
-                approved_root=target,
-            )
-            is allowed
-        )
+        assert manager.authorized_inspection_paths(
+            path,
+            tool_id="search_text",
+            action=Action.FILESYSTEM_READ,
+            approved_root=target,
+        ) == ((path,) if allowed else ())
 
 
 def test_uncertain_retry_generation_requires_current_human_decisions(tmp_path):
