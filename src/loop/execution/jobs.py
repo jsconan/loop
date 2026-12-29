@@ -9,12 +9,12 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from contextvars import copy_context
 from dataclasses import dataclass
 from uuid import uuid4
 
 from .. import constants
 from ..errors import Problem, log_problem
+from ..telemetry import copy_context_with_telemetry
 from ..utils import BoundedTextContent, fit_tool_text_page
 from ..utils.content import _ContentSpool, decode_content_cursor, encode_content_cursor
 from ..utils.network import MAX_ORIGIN_REVIEWS
@@ -1067,7 +1067,7 @@ class CommandJobs:
                 del self._jobs[old.handle]
             job = CommandJob(owner, runtime_limit_seconds, terminal, user_only=user_only)
             self._jobs[job.handle] = job
-            execution_context = copy_context()
+            execution_context = copy_context_with_telemetry()
             thread = threading.Thread(target=lambda: execution_context.run(execute), daemon=True)
             job.thread = thread
             try:

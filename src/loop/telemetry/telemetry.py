@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from contextvars import ContextVar, Token
+from contextvars import Context, ContextVar, Token, copy_context
 from types import MappingProxyType
 from typing import cast
 from uuid import uuid4
@@ -32,6 +32,7 @@ _CURRENT_CONTEXT: ContextVar[TelemetryContext | None] = ContextVar(
     "loop_telemetry_context",
     default=None,
 )
+_TELEMETRY_OWNER: ContextVar[Telemetry | None] = ContextVar("loop_telemetry_owner")
 _ACTIVE_TELEMETRY: Telemetry | None = None
 _OPERATIONAL_LEVELS = {
     "debug": logging.DEBUG,
@@ -444,12 +445,23 @@ def set_telemetry(telemetry: Telemetry | None) -> None:
 
 
 def get_telemetry() -> Telemetry | None:
-    """Return the process-wide facade when telemetry is configured.
+    """Return the telemetry owner for this execution context.
 
     Returns:
-        Telemetry | None: Active facade, or ``None`` before initialization.
+        Telemetry | None: Scoped owner when bound, otherwise the process-wide facade.
     """
-    return _ACTIVE_TELEMETRY
+    return _TELEMETRY_OWNER.get(_ACTIVE_TELEMETRY)
+
+
+def copy_context_with_telemetry() -> Context:
+    """Copy execution context with the current telemetry destination bound.
+
+    Returns:
+        Context: Context for work that may outlive its originating runtime.
+    """
+    context = copy_context()
+    context.run(_TELEMETRY_OWNER.set, get_telemetry())
+    return context
 
 
 def telemetry_activity(
@@ -470,8 +482,8 @@ def telemetry_activity(
         "Operational activity",
         extra={"event.name": safe_scalar(event_name)},
     )
-    if _ACTIVE_TELEMETRY is not None:
-        _ACTIVE_TELEMETRY.activity(event_name, severity=severity, **attributes)
+    if (telemetry := get_telemetry()) is not None:
+        telemetry.activity(event_name, severity=severity, **attributes)
 
 
 def telemetry_error(
@@ -504,8 +516,8 @@ def telemetry_error(
         "Operational error",
         extra=diagnostic,
     )
-    if _ACTIVE_TELEMETRY is not None:
-        _ACTIVE_TELEMETRY.error(
+    if (telemetry := get_telemetry()) is not None:
+        telemetry.error(
             event_name,
             error_type=error_type,
             severity=severity,
@@ -521,8 +533,8 @@ def telemetry_audit(event_name: str, **attributes: object) -> None:
         event_name (str): Stable audit event class name.
         **attributes (object): Structured decision metadata.
     """
-    if _ACTIVE_TELEMETRY is not None:
-        _ACTIVE_TELEMETRY.audit(event_name, **attributes)
+    if (telemetry := get_telemetry()) is not None:
+        telemetry.audit(event_name, **attributes)
 
 
 def telemetry_trace_event(
@@ -545,7 +557,7 @@ def telemetry_trace_event(
         digest_payload (bool): Whether to compute the canonical payload digest after construction.
         **attributes (object): Structured trace metadata.
     """
-    if _ACTIVE_TELEMETRY is None:
+    if (telemetry := get_telemetry()) is None:
         return
     try:
         traced_payload = payload_factory() if payload_factory is not None else payload
@@ -553,7 +565,7 @@ def telemetry_trace_event(
     except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         _diagnose("payload_preparation_failed", error)
         return
-    _ACTIVE_TELEMETRY.trace_event(
+    telemetry.trace_event(
         event_name,
         payload=traced_payload,
         payload_sha256=digest,
@@ -581,9 +593,9 @@ def telemetry_span(
     Returns:
         AbstractContextManager[TelemetryContext | None]: Active span or a no-op context manager.
     """
-    if _ACTIVE_TELEMETRY is None:
+    if (telemetry := get_telemetry()) is None:
         return nullcontext()
-    return _ACTIVE_TELEMETRY.context(
+    return telemetry.context(
         session_id=session_id,
         message_sequence=message_sequence,
         trace_id=trace_id,

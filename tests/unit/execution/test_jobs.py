@@ -2,12 +2,13 @@
 
 import json
 from threading import Event, Thread
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
 from loop.errors import Problem
 from loop.execution import jobs
+from loop.telemetry import Telemetry, get_telemetry, set_telemetry, telemetry_audit
 from loop.utils.content import cached_metadata, cached_path, encode_content_cursor
 
 
@@ -1014,6 +1015,33 @@ def test_registry_reports_active_jobs(workers):
     assert registry.has_active()
     job.complete({"exit_code": 0})
     assert not registry.has_active()
+
+
+@pytest.mark.parametrize("has_owner", [True, False])
+def test_detached_job_audit_cannot_follow_a_new_workspace(workers, has_owner):
+    """Keep a late settlement with the telemetry owner captured at job start."""
+    original, next_owner = Mock(spec=Telemetry), Mock(spec=Telemetry)
+    service = jobs.CommandJobs()
+    previous = get_telemetry()
+
+    def run(_job):
+        """Emit settlement after the next runtime has installed its telemetry."""
+        telemetry_audit("sandbox.completed")
+        return {}
+
+    try:
+        set_telemetry(original if has_owner else None)
+        job = service.start("session", run, runtime_limit_seconds=60)
+        assert isinstance(job, jobs.CommandJob)
+        set_telemetry(next_owner)
+        workers[0].target()
+        telemetry_audit("application.started")
+    finally:
+        set_telemetry(previous)
+
+    assert job.finished.is_set()
+    assert original.audit.call_args_list == ([call("sandbox.completed")] if has_owner else [])
+    assert next_owner.audit.call_args_list == [call("application.started")]
 
 
 def test_command_jobs_report_worker_failure_and_start_failure(workers, monkeypatch):

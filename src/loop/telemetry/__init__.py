@@ -17,6 +17,7 @@ __all__ = [
     "TelemetrySignal",
     "TelemetryValue",
     "configure_operational_logging",
+    "copy_context_with_telemetry",
     "current_run_timing",
     "get_telemetry",
     "import_legacy_operational_log",
@@ -49,6 +50,7 @@ from .models import (
 from .policy import ModelInputPolicy, OperationalDisclosurePolicy
 from .telemetry import (
     Telemetry,
+    copy_context_with_telemetry,
     get_telemetry,
     set_telemetry,
     telemetry_activity,
