@@ -5009,14 +5009,65 @@ def test_reasoning_discovery_uses_an_alternate_source_after_a_probe_fails(
     assert result == ("low",)
 
 
+@pytest.mark.parametrize(
+    ("advertised", "explicit", "expected"),
+    [
+        (["low", "none"], None, "none"),
+        (["low", "minimal"], None, "minimal"),
+        (["high", "low"], None, "low"),
+        (["high"], None, None),
+        (None, None, None),
+        (["none", "high"], "high", "high"),
+    ],
+)
+def test_low_latency_generation_uses_advertised_reasoning_without_probing(
+    compatibility_endpoint,
+    advertised,
+    explicit,
+    expected,
+):
+    """Choose a low declared effort without probing, and honor explicit caller controls."""
+    wire = []
+    probes = []
+
+    def handle(request):
+        """Serve the model catalog and record policy-prepared generation."""
+        if request.method == "GET":
+            assert request.url.path.endswith("/models")
+            return catalog_record("fixture", "local", supported_reasoning_efforts=advertised)
+        wire.append(json.loads(request.content))
+        return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
+
+    backend = compatibility_endpoint(handle, probes=probes)
+    controls = GenerationHyperparameters(
+        reasoning_effort=explicit,
+        prefer_low_latency=True,
+    )
+
+    run_wire_operations(
+        backend,
+        False,
+        ("get_models", (), {}),
+        ("get_response", ("Exchange with fixture-registered-key",), {"hyperparameters": controls}),
+    )
+
+    assert probes == []
+    assert len(wire) == 1
+    assert "fixture-registered-key" not in wire[0]["input"]
+    if expected is None:
+        assert "reasoning" not in wire[0]
+    else:
+        assert wire[0]["reasoning"] == {"effort": expected}
+
+
 @pytest.mark.parametrize("chat", [False, True])
-@pytest.mark.parametrize("effort", ["low", "none"])
+@pytest.mark.parametrize("effort", ["low", "none", None])
 def test_template_efforts_use_the_same_wire_for_counting_and_generation(
     compatibility_endpoint,
     chat,
     effort,
 ):
-    """Template-backed levels explicitly set thinking on the effective request and its count."""
+    """Apply advertised template controls to generation and counting on either wire."""
     wire = []
 
     def native(operation, request):
@@ -5046,7 +5097,10 @@ def test_template_efforts_use_the_same_wire_for_counting_and_generation(
         return httpx.Response(200, json={"object": "response", "status": "completed", "output": []})
 
     backend = compatibility_endpoint(handle, native=native)
-    controls = GenerationHyperparameters(reasoning_effort=effort)
+    controls = GenerationHyperparameters(
+        reasoning_effort=effort,
+        prefer_low_latency=effort is None,
+    )
     options, _, count, _ = run_wire_operations(
         backend,
         False,
@@ -5067,13 +5121,14 @@ def test_template_efforts_use_the_same_wire_for_counting_and_generation(
 
     assert options == ("low", "none")
     assert count == 64
-    expected = {"chat_template_kwargs": {"enable_thinking": effort != "none"}}
+    submitted = effort or "none"
+    expected = {"chat_template_kwargs": {"enable_thinking": submitted != "none"}}
     for request in wire[:2]:
         if chat:
-            assert request["reasoning_effort"] == effort
+            assert request["reasoning_effort"] == submitted
             assert request["chat_template_kwargs"] == expected["chat_template_kwargs"]
         else:
-            assert request["reasoning"] == {"effort": effort}
+            assert request["reasoning"] == {"effort": submitted}
             assert request["extra_params"] == expected
     assert "chat_template_kwargs" not in repr(wire[-1])
 
@@ -6495,6 +6550,45 @@ def test_structured_failure_exposes_terminal_attempt_context():
     assert captured.value.mode == "native"
     assert captured.value.raw_output == "not-json"
     assert captured.value.usage == Usage(input_tokens=4, output_tokens=2, total_tokens=6)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_low_latency_structured_generation_uses_one_attempt(asynchronous):
+    """Reject invalid optional output without sending a corrective generation."""
+    invalid = sdk_response(
+        output=[],
+        output_text='{"name":"Ada","age":"old"}',
+        usage=SimpleNamespace(input_tokens=5, output_tokens=2, total_tokens=7),
+        model="served-model",
+    )
+    sdk = Mock()
+    if asynchronous:
+        sdk.responses.create = AsyncMock(return_value=invalid)
+        sdk.close = AsyncMock()
+        factory = "loop.backend.openai.AsyncOpenAI"
+    else:
+        sdk.responses.create.return_value = invalid
+        factory = "loop.backend.openai.OpenAI"
+    controls = GenerationHyperparameters(prefer_low_latency=True, output_token_ceiling=512)
+
+    with patch(factory, return_value=sdk), pytest.raises(StructuredOutputValidationError) as caught:
+        run_wire_operations(
+            OpenAIBackend(default_model="default"),
+            asynchronous,
+            (
+                "get_response",
+                ("Describe the person",),
+                {
+                    "hyperparameters": controls,
+                    "output_format": StructuredOutputFormat.from_model(Person),
+                },
+            ),
+        )
+
+    assert caught.value.attempt == 1
+    assert caught.value.usage == Usage(input_tokens=5, output_tokens=2, total_tokens=7)
+    sdk.responses.create.assert_called_once()
+    assert sdk.responses.create.call_args.kwargs["max_output_tokens"] == 496
 
 
 def test_structured_response_rejects_empty_final_text():

@@ -1740,16 +1740,21 @@ class OpenAIBackend(Backend):
         hyperparameters: GenerationHyperparameters | None,
     ) -> dict[str, object]:
         """Return generation controls supported by the selected model."""
+        if hyperparameters is None:
+            return {}
         unsupported = self._unsupported_hyperparameters.get((model, None), set())
         parameters = {}
-        if (
-            hyperparameters is not None
-            and hyperparameters.temperature is not None
-            and "temperature" not in unsupported
-        ):
+        if hyperparameters.temperature is not None and "temperature" not in unsupported:
             parameters["temperature"] = hyperparameters.temperature
-        if hyperparameters is not None and hyperparameters.reasoning_effort is not None:
-            parameters["reasoning"] = {"effort": hyperparameters.reasoning_effort}
+        effort = hyperparameters.reasoning_effort
+        if effort is None and hyperparameters.prefer_low_latency:
+            advertised = self._reasoning_efforts(model) or ()
+            effort = next(
+                (level for level in ("none", "minimal", "low") if level in advertised),
+                None,
+            )
+        if effort is not None:
+            parameters["reasoning"] = {"effort": effort}
         return parameters
 
     def _requested_hyperparameters(
@@ -2739,6 +2744,7 @@ class OpenAIBackend(Backend):
                     aggregate_usage,
                     attempt,
                     mode,
+                    hyperparameters,
                 )
                 attempt += 1
                 continue
@@ -2939,6 +2945,7 @@ class OpenAIBackend(Backend):
                     aggregate_usage,
                     attempt,
                     mode,
+                    hyperparameters,
                 )
                 attempt += 1
                 continue
@@ -2997,10 +3004,15 @@ class OpenAIBackend(Backend):
         usage: Usage,
         attempt: int,
         mode: StructuredOutputTransport,
+        hyperparameters: GenerationHyperparameters | None,
     ) -> Usage:
         """Account for a failed validation and prepare a bounded corrective attempt."""
         usage = self._merge_usage(usage, error.usage or Usage())
-        if error.category == "refusal" or attempt > self._structured_output_max_retries:
+        if (
+            error.category == "refusal"
+            or attempt > self._structured_output_max_retries
+            or (hyperparameters is not None and hyperparameters.prefer_low_latency)
+        ):
             self._enrich_validation_error(error, attempt, request["model"], mode, usage)
             raise error
         request["input"] = self._corrective_input(original_input, output_format, error)

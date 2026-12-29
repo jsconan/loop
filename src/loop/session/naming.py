@@ -7,6 +7,7 @@ from contextlib import aclosing
 from typing import TYPE_CHECKING
 
 from .. import constants
+from ..backend import GenerationHyperparameters
 from ..models import ResponseCompleted, StructuredOutputFormat
 from .models import SESSION_NAME_SOURCES, GeneratedSessionName
 
@@ -27,6 +28,7 @@ _TITLE_FORMAT = StructuredOutputFormat.from_model(
     name="session_name",
     description="A concise human-readable title for a conversation.",
 )
+_TITLE_OUTPUT_TOKEN_CEILING = 512
 
 
 def validate_session_source(source: str, allow_none: bool = False) -> None:
@@ -93,18 +95,26 @@ def initial_session_name(message: str = "") -> str:
 class LocalSessionNameGenerator:
     """Generate deterministic session titles."""
 
-    def generate(self, user_message: str, assistant_message: str, model: str | None) -> str:
+    def generate(
+        self,
+        user_message: str,
+        assistant_message: str,
+        model: str | None,
+        *,
+        automatic: bool = False,
+    ) -> str:
         """Derive a local title from the user's first message.
 
         Args:
             user_message (str): First user message.
             assistant_message (str): Unused answer, accepted for the naming contract.
             model (str | None): Unused model, accepted for the naming contract.
+            automatic (bool): Unused request mode, accepted for the naming contract.
 
         Returns:
             str: Bounded deterministic session name.
         """
-        del assistant_message, model
+        del assistant_message, model, automatic
         return initial_session_name(user_message)
 
 
@@ -138,13 +148,22 @@ class BackendSessionNameGenerator:
         """
         self._backend = backend
 
-    def generate(self, user_message: str, assistant_message: str, model: str | None) -> str | None:
+    def generate(
+        self,
+        user_message: str,
+        assistant_message: str,
+        model: str | None,
+        *,
+        automatic: bool = False,
+    ) -> str | None:
         """Generate a bounded name without adding content to the session.
 
         Args:
             user_message (str): First user message.
             assistant_message (str): First completed assistant answer.
             model (str | None): Conversation model, or ``None`` to use the backend default.
+            automatic (bool): Whether to use the bounded, low-latency request for an automatic
+                title. Explicit requests use the backend generation defaults.
 
         Returns:
             str | None: Generated name, or ``None`` when the backend returned no useful title.
@@ -155,6 +174,7 @@ class BackendSessionNameGenerator:
             input=prompt,
             instructions=_TITLE_INSTRUCTIONS,
             model=model,
+            hyperparameters=_title_controls() if automatic else None,
             output_format=_TITLE_FORMAT,
         ):
             if isinstance(event, ResponseCompleted):
@@ -168,6 +188,8 @@ class BackendSessionNameGenerator:
         user_message: str,
         assistant_message: str,
         model: str | None,
+        *,
+        automatic: bool = False,
     ) -> str | None:
         """Generate a bounded name through the backend's asynchronous response stream.
 
@@ -175,6 +197,8 @@ class BackendSessionNameGenerator:
             user_message (str): First user message.
             assistant_message (str): First completed assistant answer.
             model (str | None): Conversation model, or ``None`` to use the backend default.
+            automatic (bool): Whether to use the bounded, low-latency request for an automatic
+                title. Explicit requests use the backend generation defaults.
 
         Returns:
             str | None: Generated name, or ``None`` when the backend returned no useful title.
@@ -187,6 +211,7 @@ class BackendSessionNameGenerator:
             input=prompt,
             instructions=_TITLE_INSTRUCTIONS,
             model=model,
+            hyperparameters=_title_controls() if automatic else None,
             output_format=_TITLE_FORMAT,
         )
         generated = None
@@ -197,6 +222,14 @@ class BackendSessionNameGenerator:
         if not isinstance(generated, GeneratedSessionName):
             return None
         return normalize_session_name(generated.title) or None
+
+
+def _title_controls() -> GenerationHyperparameters:
+    """Reserve room for the title and any reasoning the provider still requires."""
+    return GenerationHyperparameters(
+        output_token_ceiling=_TITLE_OUTPUT_TOKEN_CEILING,
+        prefer_low_latency=True,
+    )
 
 
 def _title_prompt(user_message: str, assistant_message: str) -> str:

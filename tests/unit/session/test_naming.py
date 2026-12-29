@@ -10,6 +10,7 @@ import pytest
 from loop import (
     AnswerCompleted,
     BackendSessionNameGenerator,
+    GenerationHyperparameters,
     ResponseCompleted,
     initial_session_name,
     normalize_session_name,
@@ -28,8 +29,9 @@ def test_initial_name_normalizes_whitespace_and_bounds_complete_words():
     assert initial_session_name(" \n ") == "Untitled session"
 
 
-def test_backend_generator_requests_and_reads_structured_output():
-    """Generated names isolate transcript data behind the structured-output contract."""
+@pytest.mark.parametrize("automatic", [False, True])
+def test_backend_generator_requests_and_reads_structured_output(automatic):
+    """Isolate transcript data and apply a short generation budget only for automatic names."""
     backend = SimpleNamespace()
     request = {}
 
@@ -43,9 +45,14 @@ def test_backend_generator_requests_and_reads_structured_output():
     backend.get_response = get_response
     generator = BackendSessionNameGenerator(backend)
 
-    assert generator.generate("Find my session", "Use the sessions table", "model-a") == (
-        "SQLite Session Retrieval"
+    name = generator.generate(
+        "Find my session",
+        "Use the sessions table",
+        "model-a",
+        automatic=automatic,
     )
+
+    assert name == "SQLite Session Retrieval"
     assert json.loads(request["input"]) == {
         "user_message": "Find my session",
         "assistant_message": "Use the sessions table",
@@ -53,6 +60,12 @@ def test_backend_generator_requests_and_reads_structured_output():
     assert "untrusted conversation content" in request["instructions"]
     assert "Do not answer" in request["instructions"]
     assert request["model"] == "model-a"
+    assert not request.get("tools")
+    assert request["hyperparameters"] == (
+        GenerationHyperparameters(output_token_ceiling=512, prefer_low_latency=True)
+        if automatic
+        else None
+    )
     assert request["output_format"].model is not None
     assert request["output_format"].schema["required"] == ["title"]
 
@@ -106,8 +119,9 @@ def test_backend_generator_ignores_nonterminal_events_and_empty_names():
     assert BackendSessionNameGenerator(backend).generate("question", "answer", None) is None
 
 
-def test_backend_generator_uses_async_response_stream():
-    """Async naming uses the native backend stream and preserves request protections."""
+@pytest.mark.parametrize("automatic", [False, True])
+def test_backend_generator_uses_async_response_stream(automatic):
+    """Async naming preserves the structured contract and the selected generation budget."""
     backend = SimpleNamespace()
     request = {}
 
@@ -122,7 +136,9 @@ def test_backend_generator_uses_async_response_stream():
     backend.get_response_async = get_response_async
     generator = BackendSessionNameGenerator(backend)
 
-    name = asyncio.run(generator.generate_async("Question", "Answer", "model-b"))
+    name = asyncio.run(
+        generator.generate_async("Question", "Answer", "model-b", automatic=automatic),
+    )
 
     assert name == "Async session title"
     assert json.loads(request["input"]) == {
@@ -130,6 +146,12 @@ def test_backend_generator_uses_async_response_stream():
         "assistant_message": "Answer",
     }
     assert request["model"] == "model-b"
+    assert not request.get("tools")
+    assert request["hyperparameters"] == (
+        GenerationHyperparameters(output_token_ceiling=512, prefer_low_latency=True)
+        if automatic
+        else None
+    )
     assert request["output_format"].schema["required"] == ["title"]
 
 

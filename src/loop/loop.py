@@ -1273,8 +1273,11 @@ class Loop:
 
         if self._run_control is not None:
             self._run_control.checkpoint()
-        if self._session_manager.session.has_initial_name():
-            self._session_manager.generate_session_name(self._session_name_generator)
+        if (context := self._session_manager.session_name_context()) is not None:
+            self._session_manager.generate_session_name(
+                self._session_name_generator,
+                context=context,
+            )
 
     async def _complete_agent_run_async(self, result: AgentRunResult) -> None:
         """Present run metrics and schedule a fallback title request when needed."""

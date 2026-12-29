@@ -509,7 +509,7 @@ def test_loop_preserves_an_injected_name_generator_during_backend_replacement(tm
     loop.replace_backend(replacement)
     loop.run()
 
-    generator.generate.assert_called_once_with("hello", "answer", "default-model")
+    generator.generate.assert_called_once_with("hello", "answer", "default-model", automatic=True)
     assert loop.session.name == "Custom title"
 
 
@@ -2042,7 +2042,12 @@ def test_async_run_completion_uses_async_session_naming(tmp_path):
 
     asyncio.run(loop.run_async(input_source=read_input))
 
-    generator.generate_async.assert_awaited_once_with("Question", "Answer", "default-model")
+    generator.generate_async.assert_awaited_once_with(
+        "Question",
+        "Answer",
+        "default-model",
+        automatic=True,
+    )
     assert loop.session.name == "Async title"
     interaction.run_metrics.assert_called_once_with(metrics)
     control.checkpoint.assert_called_once_with()
@@ -2055,7 +2060,7 @@ def test_async_run_resumes_while_automatic_title_generation_is_pending(tmp_path)
     interaction = output_interaction()
     generation_count = 0
 
-    async def generate_async(*_args):
+    async def generate_async(*_args, **_kwargs):
         """Hold title generation until the conversation reaches its next input."""
         nonlocal generation_count
         generation_count += 1
@@ -2168,7 +2173,7 @@ def test_async_loop_cancels_title_task_and_preserves_conversation_error(tmp_path
     cancelled = asyncio.Event()
     interaction = output_interaction()
 
-    async def generate_async(*_args):
+    async def generate_async(*_args, **_kwargs):
         """Remain pending until the parent conversation fails and cancels this task."""
         started.set()
         try:

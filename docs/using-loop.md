@@ -72,7 +72,9 @@ Requests place a compact manifest and bounded previews before the user's message
 
 ### Sessions
 
-The CLI stores conversations in the active workspace. A Git worktree is one workspace; outside Git, the launch directory is the workspace. Sessions are tied to their workspace and cannot be resumed from another one. The first user message creates the session and gives it a provisional name. In asynchronous runs, Loop starts a separate title request as soon as it has saved the first non-empty assistant response, while the agent continues handling that response. The title request does not appear in the conversation, and Loop keeps the provisional name if generation fails or the session is renamed before the generated title is saved. Synchronous `Loop.run()` calls start naming after each agent run completes.
+The CLI stores conversations in the active workspace. A Git worktree is one workspace. Outside Git, the launch directory is the workspace. Sessions are tied to their workspace and cannot be resumed from another one. The first user message creates the session and gives it a provisional name. In asynchronous runs, Loop starts a separate title request as soon as it has saved the first non-empty assistant response, while the agent continues handling that response. Synchronous `Loop.run()` starts naming after the agent run completes.
+
+Naming uses the session's backend in a tool-free request outside the conversation. Automatic requests reserve at most 512 tokens for output, including any reasoning. The OpenAI-compatible backend uses a low advertised reasoning effort when available and skips corrective generation if structured validation fails. A failed request leaves the provisional name in place, and a user rename takes precedence over any pending title. Use `/rename` without a name to request a title with the backend's usual generation and structured-output retry settings.
 
 Model-assisted naming is the default. Library callers can use `LocalSessionNameGenerator` for deterministic local titles.
 

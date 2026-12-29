@@ -338,6 +338,9 @@ class GenerationHyperparameters:
             the provider default.
         output_token_ceiling (int | None): Available context for output. Backends can use it to
             lower a known output limit. Defaults to no additional ceiling.
+        prefer_low_latency (bool): Allow a backend to choose a low advertised reasoning effort
+            when none is requested and skip corrective generation for invalid structured output.
+            Defaults to ``False``.
 
     Raises:
         ValueError: If temperature is outside [0, 2] or the output ceiling is invalid.
@@ -346,6 +349,7 @@ class GenerationHyperparameters:
     temperature: float | None = None
     reasoning_effort: ReasoningEffort | None = None
     output_token_ceiling: int | None = None
+    prefer_low_latency: bool = False
 
     def __post_init__(self) -> None:
         if self.temperature is not None and (

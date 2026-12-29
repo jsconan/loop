@@ -2925,6 +2925,7 @@ def test_manager_generates_names_regardless_of_the_current_name_source():
         "Please review this app",
         "The architecture is sound.",
         None,
+        automatic=False,
     )
     manager.rename_session("My review")
     manager.generate_session_name(generator)
@@ -2976,7 +2977,7 @@ def test_sync_automatic_name_ignores_stale_context_and_session_switches():
     generator.generate.assert_not_called()
     manager.load_session(original)
 
-    def switch_during_generation(*_args):
+    def switch_during_generation(*_args, **_kwargs):
         """Switch sessions before returning a generated title."""
         manager.load_session(other)
         return "Stale title"
@@ -3002,7 +3003,7 @@ def test_async_automatic_name_does_not_overwrite_a_user_rename():
     manager.add_message(Message(role="assistant", content="Answer"))
     context = manager.session_name_context()
 
-    async def generate_async(*_args):
+    async def generate_async(*_args, **_kwargs):
         """Wait until the test makes the active title user-controlled."""
         started.set()
         await release.wait()
@@ -3045,7 +3046,7 @@ def test_async_automatic_name_does_not_cross_a_session_switch():
     manager.add_message(Message(role="assistant", content="Answer"))
     context = manager.session_name_context()
 
-    async def generate_async(*_args):
+    async def generate_async(*_args, **_kwargs):
         """Wait until another session becomes active."""
         calls.append("started")
         started.set()
@@ -3173,7 +3174,7 @@ def test_manager_keeps_provisional_name_without_a_usable_exchange_or_generated_n
     manager.generate_session_name(generator)
 
     assert session.name == "Initial"
-    generator.generate.assert_called_once_with("question", "answer", None)
+    generator.generate.assert_called_once_with("question", "answer", None, automatic=False)
     assert store.save.call_count == 2
 
     empty = SessionManager(
@@ -3198,7 +3199,12 @@ def test_manager_generates_session_names_asynchronously_and_keeps_sync_generator
 
     assert session.name == "Generated title"
     assert session.name_source == "generated"
-    generator.generate_async.assert_awaited_once_with("Question", "Answer", "model-a")
+    generator.generate_async.assert_awaited_once_with(
+        "Question",
+        "Answer",
+        "model-a",
+        automatic=False,
+    )
     generator.generate.assert_not_called()
     interaction.info.assert_has_calls(
         [call("Generating a session name..."), call("Session name: Generated title")],
@@ -3206,7 +3212,7 @@ def test_manager_generates_session_names_asynchronously_and_keeps_sync_generator
 
     fallback_threads = []
 
-    def generate(*_args):
+    def generate(*_args, **_kwargs):
         """Record the thread used for a legacy blocking generator."""
         fallback_threads.append(get_ident())
 
@@ -3227,7 +3233,7 @@ def test_async_session_name_generation_reports_legacy_worker_failure(monkeypatch
     manager.add_user_message("Question")
     manager.add_message(Message(role="assistant", content="Answer"))
 
-    def fail_generation(*_args):
+    def fail_generation(*_args, **_kwargs):
         """Raise a representative legacy generator failure."""
         raise RuntimeError("generator unavailable")
 
@@ -3254,7 +3260,7 @@ def test_async_session_name_generation_settles_legacy_worker_before_cancellation
     manager.add_user_message("Question")
     manager.add_message(Message(role="assistant", content="Answer"))
 
-    def generate(*_args):
+    def generate(*_args, **_kwargs):
         """Return a title or fail after the worker is released."""
         if worker_fails:
             raise RuntimeError("generator unavailable")

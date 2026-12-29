@@ -594,13 +594,21 @@ class SessionRecoveryState:
 class SessionNameGenerator(Protocol):
     """Generate an improved name from the first conversation exchange."""
 
-    def generate(self, user_message: str, assistant_message: str, model: str | None) -> str | None:
+    def generate(
+        self,
+        user_message: str,
+        assistant_message: str,
+        model: str | None,
+        *,
+        automatic: bool = False,
+    ) -> str | None:
         """Generate a session name for one exchange.
 
         Args:
             user_message (str): First user message.
             assistant_message (str): First completed assistant answer.
             model (str | None): Conversation model, or ``None`` to use the backend default.
+            automatic (bool): Whether the request is a background or post-run automatic title.
 
         Returns:
             str | None: Generated name, or ``None`` when no valid name was produced.

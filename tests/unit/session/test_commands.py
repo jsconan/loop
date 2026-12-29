@@ -1324,7 +1324,7 @@ def test_rename_reports_invalid_session_names():
 
 
 def test_rename_without_a_name_generates_a_session_name():
-    """Rename without arguments uses the configured automatic naming service."""
+    """Rename without arguments requests an explicit generated title."""
     interaction = Mock(spec=ConsoleInteraction)
     generator = Mock()
     generator.generate.return_value = "Generated topic"
@@ -1340,6 +1340,7 @@ def test_rename_without_a_name_generates_a_session_name():
         "Describe this repository",
         "It is a conversation loop.",
         None,
+        automatic=False,
     )
     assert sessions.session.name == "Generated topic"
     assert sessions.session.name_source == "generated"

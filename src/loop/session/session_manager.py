@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import fields, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from threading import Event, Lock, RLock, get_ident
 from typing import Any
@@ -1955,6 +1956,7 @@ class SessionManager:
                 context.user_message,
                 context.assistant_message,
                 context.model,
+                automatic=require_initial_name,
             )
             if name:
                 self._commit(
@@ -2023,10 +2025,11 @@ class SessionManager:
                     context.user_message,
                     context.assistant_message,
                     context.model,
+                    automatic=require_initial_name,
                 )
             else:
                 name = await self._run_blocking_async(
-                    generator.generate,
+                    partial(generator.generate, automatic=require_initial_name),
                     context.user_message,
                     context.assistant_message,
                     context.model,
