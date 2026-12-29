@@ -14,7 +14,13 @@ from rich.text import Text
 
 from .. import constants
 from ..errors import Problem
-from ..interaction import AsyncInteractionInput, Interaction, ListMarker, require_async_interaction
+from ..interaction import (
+    ActivityCompletion,
+    AsyncInteractionInput,
+    Interaction,
+    ListMarker,
+    require_async_interaction,
+)
 from ..models import RAW_TOOL_RESULT_PRESENTATION, RunMetrics, ToolResultPresentationSpec
 from ..telemetry import RunStage, measure_stage
 from ..utils import ChoiceItem, choice_items, current_interaction_correlation
@@ -215,6 +221,18 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             run_id=correlation.run_id,
             operation_id=correlation.operation_id,
         )
+
+    def start_activity(self, *, tool_name: str | None = None) -> ActivityCompletion | None:
+        """Schedule activity independently of mailbox requests that await user input.
+
+        Args:
+            tool_name (str | None): Registered tool name, or ``None`` for a model request.
+
+        Returns:
+            ActivityCompletion | None: Thread-safe callback taking elapsed seconds and a safe
+                failure summary (``None`` on success), or ``None`` on unsupported surfaces.
+        """
+        return self._source.start_activity(tool_name=tool_name)
 
     @contextmanager
     def response_context(self) -> Generator[None]:

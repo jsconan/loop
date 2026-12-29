@@ -19,6 +19,7 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
 
@@ -41,6 +42,7 @@ from loop import (
     SessionManager,
     SQLiteSessionStore,
     ToolCall,
+    ToolCallCompleted,
     ToolRegistry,
     ToolResult,
     delete_path,
@@ -541,6 +543,146 @@ def test_async_loop_dispatches_model_commands_without_blocking_the_ui(tmp_path):
     assert backend_threads == [owner_thread]
     assert "fixture" in output.getvalue()
     assert "Using model: fixture" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "output_mode",
+    ["terminal", "editor_redirected", "stdout_redirected", "editor_plain"],
+)
+def test_native_terminal_shows_model_and_tool_activity_at_live_boundaries(tmp_path, output_mode):
+    """Clear live activity after execution and keep each completion in terminal output."""
+    transcript = StringIO()
+    transcript.isatty = lambda: True
+    terminal = Vt100_Output(
+        transcript,
+        lambda: Size(rows=30, columns=100),
+        term="xterm-256color",
+        enable_cpr=False,
+    )
+    redirected = StringIO()
+    if output_mode == "editor_plain":
+        redirected.isatty = lambda: True
+    plain = PlainTextOutput(redirected)
+    editor_supports_activity = output_mode in {"terminal", "stdout_redirected"}
+    requests = []
+
+    async def scenario():
+        """Hold the model and tool at independent gates while observing real terminal output."""
+        model_entered, release_model, tool_entered, release_tool, completed = (
+            asyncio.Event() for _ in range(5)
+        )
+
+        async def hold_tool() -> str:
+            """Keep the registered tool active until the user can see it."""
+            tool_entered.set()
+            await release_tool.wait()
+            return "tool data"
+
+        async def get_response(**kwargs):
+            """Block before the first event, then produce one tool call and a final answer."""
+            requests.append(kwargs["input"])
+            if len(requests) == 1:
+                model_entered.set()
+                await release_model.wait()
+                call = ToolCall(call_id="call", name="hold_tool", arguments="{}")
+                yield ToolCallCompleted(call=call)
+                yield ResponseCompleted(items=(call,))
+            else:
+                yield AnswerDelta(text="fixture answer")
+                yield ResponseCompleted(answer="fixture answer")
+
+        with (
+            create_pipe_input() as pipe,
+            create_app_session(
+                input=pipe,
+                output=plain if output_mode == "stdout_redirected" else terminal,
+            ),
+        ):
+            editor = PromptSession(output=terminal if editor_supports_activity else plain)
+            source = ConsoleInteraction(
+                session=editor,
+                console=Console(width=100, color_system=None),
+                markdown=False,
+            )
+            original_metrics = source.run_metrics
+
+            def run_metrics(value):
+                """Signal that presentation reached the completed run footer."""
+                original_metrics(value)
+                completed.set()
+
+            source.run_metrics = run_metrics
+
+            async def current_frame():
+                """Read the next actual prompt-toolkit screen after queued output settles."""
+                await source.flush_output_async()
+                redrawn = asyncio.Event()
+
+                def rendered(_app):
+                    """Signal completion of the requested redraw."""
+                    redrawn.set()
+
+                editor.app.after_render += rendered
+                try:
+                    editor.app.invalidate()
+                    await redrawn.wait()
+                    screen = editor.app.renderer.last_rendered_screen
+                    return "\n".join(
+                        "".join(cell.char for _, cell in sorted(row.items()))
+                        for _, row in sorted(screen.data_buffer.items())
+                    )
+                finally:
+                    editor.app.after_render -= rendered
+
+            controller = SessionController(source)
+            loop = Loop.create_default(
+                model_backend(default_model="fixture", get_response_async=get_response),
+                interaction=controller.interaction,
+                run_control=controller.control,
+                tool_registry=ToolRegistry([hold_tool]),
+                working_directory=tmp_path,
+                session_name_generator=LocalSessionNameGenerator(),
+            )
+            controller.bind_command_manager(loop.command_manager)
+            task = asyncio.create_task(
+                controller.run_async(lambda receive: loop.run_async(input_source=receive)),
+            )
+            try:
+                async with asyncio.timeout(5):
+                    pipe.send_text("please use the tool\n")
+                    await model_entered.wait()
+                    waiting_for_model = await current_frame()
+                    release_model.set()
+                    await tool_entered.wait()
+                    waiting_for_tool = await current_frame()
+                    release_tool.set()
+                    await completed.wait()
+                    idle = await current_frame()
+                    pipe.send_text("/exit\n")
+                    await task
+            finally:
+                controller.stop()
+                await asyncio.gather(task, return_exceptions=True)
+        return waiting_for_model, waiting_for_tool, idle
+
+    waiting_for_model, waiting_for_tool, idle = asyncio.run(scenario())
+
+    assert ("Waiting for model" in waiting_for_model) is editor_supports_activity
+    assert ("Running hold_tool" in waiting_for_tool) is editor_supports_activity
+    assert "Waiting for model" not in waiting_for_tool
+    assert "Waiting for model" not in idle
+    assert "Running hold_tool" not in idle
+    assert "Waiting for model" not in redirected.getvalue()
+    assert "Running hold_tool" not in redirected.getvalue()
+    output = redirected.getvalue() if output_mode == "stdout_redirected" else transcript.getvalue()
+    assert output.count("Model finished in ") == 2
+    assert output.count("hold_tool finished in ") == 1
+    assert "Model request started." not in output
+    assert "Model request finished." not in output
+    assert "Tool hold_tool starting." not in output
+    assert "Tool hold_tool finished." not in output
+    assert output.count("fixture answer") == 1
+    assert len(requests) == 2
 
 
 def test_async_model_check_can_select_a_fallback_without_stopping_the_loop(tmp_path):

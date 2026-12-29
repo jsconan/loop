@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import termios
@@ -14,9 +15,11 @@ from contextlib import (
     nullcontext,
     redirect_stderr,
     redirect_stdout,
+    suppress,
 )
-from contextvars import Context, copy_context
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
+from functools import partial
 from itertools import islice
 from pprint import pformat
 from typing import Any, Literal, TextIO, cast
@@ -34,11 +37,14 @@ from prompt_toolkit.completion import (
 )
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import AnyFormattedText
 from prompt_toolkit.history import DummyHistory, History, InMemoryHistory
 from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.output import Output
+from prompt_toolkit.output.plain_text import PlainTextOutput
+from prompt_toolkit.utils import get_cwidth
 from rich.columns import Columns
 from rich.console import Console
 from rich.constrain import Constrain
@@ -52,7 +58,7 @@ from rich.text import Text
 from rich.tree import Tree
 
 from .. import constants
-from ..errors import Problem
+from ..errors import Problem, log_problem
 from ..models import (
     RAW_TOOL_RESULT_PRESENTATION,
     RunMetrics,
@@ -67,9 +73,11 @@ from ..utils import (
     render_terminal_text,
     settle_future_async,
 )
-from .interaction import AsyncInteractionInput, EditDraft, Interaction
+from .interaction import ActivityCompletion, AsyncInteractionInput, EditDraft, Interaction
 from .models import ListMarker
 from .response import format_run_metrics
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class MarkdownStream:
@@ -118,26 +126,67 @@ class MarkdownStream:
         return sum(len(line) for line in lines[:final_start])
 
 
+def _is_terminal_output(output: Output) -> bool:
+    """Check terminal support on the stream owner, including closed outputs."""
+    with suppress(OSError, ValueError):
+        stream = output.stdout
+        return bool(stream is not None and stream.isatty())
+    return False
+
+
 class _TerminalOutput:
     """Publish stdout and stderr in order on the loop that owns the terminal editor."""
 
     _loop: asyncio.AbstractEventLoop
     _context: Context
     _output: Output
+    _activity_terminal: Output | None
+    _is_terminal: bool
+    _editor_can_render_activity: bool
     _line: list[str]
-    _pending: list[str]
+    _pending: list[tuple[str, bool]]
     _render: asyncio.Task[None] | None
     _render_allowed: asyncio.Event
+    _activities: dict[object, str | None]
+    _activity_editor: Application[str] | None
+    _activity_closed: bool
+    _prompt_open: bool
+    _terminal_reserved: bool
+    _activity_visible: bool
+    _at_line_start: bool
 
-    def __init__(self) -> None:
+    def __init__(self, editor_output: Output) -> None:
         self._loop = asyncio.get_running_loop()
         self._context = copy_context()
         self._output = get_app_session().output
+        self._is_terminal = _is_terminal_output(self._output)
+        output_can_render_activity = self._is_terminal and not isinstance(
+            self._output,
+            PlainTextOutput,
+        )
+        self._editor_can_render_activity = (
+            output_can_render_activity
+            if editor_output is self._output
+            else not isinstance(editor_output, PlainTextOutput)
+            and _is_terminal_output(editor_output)
+        )
+        self._activity_terminal = None
+        if output_can_render_activity:
+            self._activity_terminal = self._output
+        elif self._editor_can_render_activity:
+            self._activity_terminal = editor_output
         self._line = []
         self._pending = []
         self._render = None
         self._render_allowed = asyncio.Event()
         self._render_allowed.set()
+        self._activities = {}
+        self._activity_editor = None
+        self._activity_closed = False
+        self._prompt_open = False
+        self._terminal_reserved = False
+        self._activity_visible = False
+        self._at_line_start = True
 
     def write(self, text: str) -> int:
         """Schedule terminal text from the UI or a synchronous worker."""
@@ -164,7 +213,132 @@ class _TerminalOutput:
 
     def isatty(self) -> bool:
         """Report whether the active output stream is a terminal."""
-        return self._output.stdout is not None and self._output.stdout.isatty()
+        return self._is_terminal
+
+    def start_activity(self, tool_name: str | None) -> ActivityCompletion | None:
+        """Schedule activity and bind its completion to this terminal owner."""
+        if self._activity_closed:
+            return None
+        key = object()
+        self._schedule_activity(key, tool_name)
+
+        def complete(duration_seconds: float, failure: str | None) -> None:
+            """Schedule the final duration and outcome on the owning loop."""
+            self._schedule_activity(key, tool_name, duration_seconds, failure)
+
+        return complete
+
+    def _schedule_activity(
+        self,
+        key: object,
+        tool_name: str | None,
+        duration_seconds: float | None = None,
+        failure: str | None = None,
+    ) -> None:
+        """Post activity without waiting on the UI or retaining another conversation."""
+        with suppress(RuntimeError):  # A detached command may settle after the UI loop closes.
+            self._loop.call_soon_threadsafe(
+                self._set_activity,
+                key,
+                tool_name,
+                duration_seconds,
+                failure,
+                context=self._context,
+            )
+
+    def _set_activity(
+        self,
+        key: object,
+        tool_name: str | None,
+        duration_seconds: float | None,
+        failure: str | None,
+    ) -> None:
+        """Start live activity or replace it with a durable completion line."""
+        if self._activity_closed:
+            return
+        if duration_seconds is None:
+            self._activities[key] = tool_name
+            self._redraw_activity()
+        elif key in self._activities:
+            del self._activities[key]
+            name = "Model" if tool_name is None else tool_name
+            elapsed = f"{duration_seconds:.2f}s"
+            if failure is None:
+                status = f"{name} finished in {elapsed}"
+            else:
+                safe_failure = render_terminal_text(failure).replace("\n", "␊")
+                status = f"{name} {safe_failure} after {elapsed}"
+            if not self._terminal_reserved:
+                self._queue_line()
+            self._pending.append((f"{status}\n", True))
+            self._schedule_render()
+
+    def _redraw_activity(self) -> None:
+        """Refresh only the output that owns the activity line."""
+        if self._activity_editor is not None:
+            self._activity_editor.invalidate()
+        elif not self._prompt_open and self._activity_terminal is not None:
+            self._schedule_render()
+
+    def _activity_text(self, output: Output) -> str:
+        """Fit current work on one terminal line."""
+        if not self._activities:
+            return ""
+        columns = max(0, output.get_size().columns - 1)
+        tool_name = self._activities[next(reversed(self._activities))]
+        label = "Waiting for model" if tool_name is None else f"Running {tool_name}"
+        others = len(self._activities) - 1
+        if others:
+            label = f"{label} (+{others} active)"
+        if get_cwidth(label) > columns:
+            label = "Working"[:columns]
+        return label
+
+    def prompt_message(self, prompt: ConsolePrompt) -> AnyFormattedText:
+        """Use the editor's leading blank line without committing activity to scrollback."""
+        editor = self._activity_editor
+        if (
+            editor is not None
+            and not editor.is_done
+            and (status := self._activity_text(editor.output))
+        ):
+            return [("fg:ansicyan", status), ("", prompt.message)]
+        return prompt.message
+
+    @contextmanager
+    def activity_prompt(self, editor: Application[str] | None = None) -> Generator[None]:
+        """Reserve the terminal for input and show activity only in the chat editor."""
+        self._erase_activity()
+        previous_open, previous_editor = self._prompt_open, self._activity_editor
+        self._prompt_open = True
+        self._activity_editor = editor if self._editor_can_render_activity else None
+        try:
+            yield
+        finally:
+            self._prompt_open = previous_open
+            self._activity_editor = previous_editor
+            if self._activities:
+                self._redraw_activity()
+
+    @contextmanager
+    def reserve_terminal(self) -> Generator[None]:
+        """Keep activity off the screen while an external operation owns the terminal."""
+        previous = self._terminal_reserved
+        self._terminal_reserved = True
+        try:
+            with self.activity_prompt():
+                yield
+        finally:
+            self._terminal_reserved = previous
+            if not previous and self._pending:
+                self._schedule_render()
+
+    def finish_activity(self) -> None:
+        """Clear the display as the conversation releases its terminal."""
+        self._activity_closed = True
+        self._activities.clear()
+        if self._activity_visible:
+            self._schedule_render()
 
     @contextmanager
     def defer_rendering(self) -> Generator[None]:
@@ -188,18 +362,94 @@ class _TerminalOutput:
         text = "".join(self._line)
         self._line.clear()
         if text:
-            self._pending.append(text)
-            if self._render is None:
-                self._render = self._loop.create_task(self._render_pending_async())
+            self._pending.append((text, False))
+            self._schedule_render()
+
+    def _schedule_render(self) -> None:
+        """Coalesce pending output and activity into one terminal render."""
+        if self._render is None:
+            self._render = self._loop.create_task(self._render_pending_async())
+
+    def _erase_activity(self) -> None:
+        """Erase the transient line used while the ordinary editor is absent."""
+        if self._activity_visible and (output := self._activity_terminal) is not None:
+            self._activity_visible = False
+            with self._activity_terminal_io():
+                output.erase_end_of_line()
+                output.flush()
+
+    def _render_activity(self) -> None:
+        """Draw a transient line without leaving the cursor or advancing scrollback."""
+        output = self._activity_terminal
+        if (
+            self._prompt_open
+            or output is None
+            or (output is self._output and not self._at_line_start)
+        ):
+            return
+        with self._activity_terminal_io():
+            label = self._activity_text(output)
+            if label:
+                output.write(label)
+                output.cursor_backward(get_cwidth(label))
+                if output is not self._output:
+                    output.flush()
+                self._activity_visible = True
+
+    @contextmanager
+    def _activity_terminal_io(self) -> Generator[None]:
+        """Handle loss of the transient terminal independently of ordinary output."""
+        try:
+            yield
+        except (OSError, ValueError) as error:
+            self._activity_terminal = None
+            log_problem(
+                _LOGGER,
+                Problem(
+                    code="interaction.activity_terminal_unavailable",
+                    title="Could not update the terminal activity line",
+                    detail="The terminal could not display transient activity.",
+                    severity="warning",
+                    operation="render_activity",
+                ),
+                error,
+            )
+
+    def _publish_lines(self) -> None:
+        """Publish queued lines and hold completions during an exclusive terminal handoff."""
+        lines, deferred = [], []
+        at_line_start = self._at_line_start
+        for text, completion in self._pending:
+            if completion:
+                if self._terminal_reserved:
+                    deferred.append((text, completion))
+                    continue
+                if not at_line_start:
+                    lines.append("\n")
+            lines.append(text)
+            at_line_start = text.endswith("\n")
+        self._pending = deferred
+        self._output.write_raw("".join(lines))
+        self._at_line_start = at_line_start
+
+    def _can_render_pending(self) -> bool:
+        """Allow only ordinary output while the terminal is reserved."""
+        return not self._terminal_reserved or any(not completion for _, completion in self._pending)
 
     async def _render_pending_async(self) -> None:
         """Publish a batch above any active editor and let it redraw."""
         await self._render_allowed.wait()
+        if not self._can_render_pending():
+            self._render = None
+            return
         async with in_terminal():
-            self._output.enable_autowrap()
-            self._output.write_raw("".join(self._pending))
-            self._pending.clear()
-            self._output.flush()
+            if self._can_render_pending():
+                self._output.enable_autowrap()
+                self._erase_activity()
+                if self._pending:
+                    self._publish_lines()
+                self._render_activity()
+                self._output.flush()
         self._render = None
 
     async def drain_async(self) -> None:
@@ -497,6 +747,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
     _plain_stream_has_output: bool
     _prompt_intro: str | None
     _terminal_output: _TerminalOutput | None
+    _activity_output: ContextVar[_TerminalOutput]
 
     def __init__(
         self,
@@ -519,6 +770,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         self._plain_stream_has_output = False
         self._prompt_intro = None
         self._terminal_output = None
+        self._activity_output = ContextVar("loop_terminal_activity_output")
 
     @asynccontextmanager
     async def conversation_context_async(self) -> AsyncGenerator[None]:
@@ -527,9 +779,11 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         Yields:
             None: Control while the conversation owns the terminal.
         """
-        output = _TerminalOutput()
+        output = _TerminalOutput(self._session.app.output)
         stream = cast(TextIO, output)
         self._terminal_output = output
+        # Workers carrying this conversation context keep its terminal after a workspace switch.
+        activity_token = self._activity_output.set(output)
         primary: BaseException | None = None
         try:
             with redirect_stdout(stream), redirect_stderr(stream):
@@ -538,6 +792,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             primary = error
             raise
         finally:
+            # Consume completions already posted to the owner before closing its display.
+            asyncio.get_running_loop().call_soon(output.finish_activity)
             drain = asyncio.create_task(output.drain_async())
             try:
                 await asyncio.wait((drain,))
@@ -558,11 +814,40 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                         )
                 finally:
                     self._terminal_output = None
+                    self._activity_output.reset(activity_token)
 
     async def flush_output_async(self) -> None:
         """Wait until earlier conversation output is visible at the terminal."""
         if self._terminal_output is not None:
             await self._terminal_output.drain_async()
+
+    def start_activity(self, *, tool_name: str | None = None) -> ActivityCompletion | None:
+        """Schedule a live indicator and print the completion in conversation output.
+
+        Args:
+            tool_name (str | None): Registered tool name, or ``None`` for a model request.
+
+        Returns:
+            ActivityCompletion | None: Thread-safe callback taking elapsed seconds and a safe
+                failure summary (``None`` on success), or ``None`` outside a responsive
+                conversation.
+        """
+        if (output := self._activity_output.get(self._terminal_output)) is None:
+            return None
+        if tool_name is not None:
+            tool_name = render_terminal_text(tool_name).replace("\n", "␊")
+        return output.start_activity(tool_name)
+
+    @contextmanager
+    def terminal_context(self) -> Generator[None]:
+        """Keep activity updates off the screen while another program owns the terminal.
+
+        Yields:
+            None: Control during the reserved terminal interaction.
+        """
+        output = self._terminal_output
+        with output.reserve_terminal() if output is not None else nullcontext():
+            yield
 
     def replace_input_history(
         self,
@@ -826,16 +1111,25 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             return choice.value if approved else False
         modal = message is not None or choices is not None or secret or prompt.scoped
         output = self._terminal_output
+        message = (
+            partial(output.prompt_message, prompt)
+            if output is not None and not modal
+            else prompt.message
+        )
+
         while True:
             if modal:
                 await self.flush_output_async()
             with (
+                output.activity_prompt(None if modal else prompt.session.app)
+                if output is not None
+                else nullcontext(),
                 output.defer_rendering() if secret and output is not None else nullcontext(),
                 self._prompt_editor(prompt, secret=secret, initial=initial),
             ):
                 try:
                     text = await prompt.session.prompt_async(
-                        prompt.message,
+                        message,
                         completer=prompt.completer,
                         complete_in_thread=True,
                         is_password=secret,
@@ -1486,9 +1780,11 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             self.info(context)
         await self.flush_output_async()
         completer = WordCompleter(("yes", "no"), ignore_case=True)
+        output = self._terminal_output
         while True:
             try:
                 with (
+                    output.activity_prompt() if output is not None else nullcontext(),
                     self._editor_layout(session, prompt),
                     self._isolated_editor_input(session),
                 ):

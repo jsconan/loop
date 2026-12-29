@@ -8,6 +8,7 @@ import termios
 from contextlib import asynccontextmanager
 from functools import partial
 from io import StringIO
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -15,12 +16,14 @@ import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, DummyCompleter
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import DummyHistory, InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.output import Output
+from prompt_toolkit.output.plain_text import PlainTextOutput
 from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import Markdown
@@ -63,6 +66,303 @@ def test_default_message_editor_uses_the_completers_own_limits(monkeypatch):
     assert supplied.default_buffer.max_number_of_completions == 250
 
 
+def test_terminal_activity_tracks_concurrent_work_and_respects_terminal_reservations():
+    """Hold activity output while the terminal is reserved and show other work afterward."""
+    owner = get_ident()
+
+    def is_terminal():
+        """Require terminal capability checks to stay with the owner."""
+        assert get_ident() == owner
+        return True
+
+    output = Mock(spec=Output)
+    output.stdout = Mock(isatty=is_terminal)
+    output.get_size.return_value = Size(rows=24, columns=100)
+    editor = Mock()
+    editor.app.output = output
+    editor.prompt_async = AsyncMock(return_value="yes")
+    interaction = ConsoleInteraction(session=editor, choices_session=Mock())
+
+    async def conversation():
+        """Render worker activity while no editor is running, then hand the terminal off."""
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                release_model = interaction.start_activity()
+                await interaction.flush_output_async()
+                output.write.assert_called_once_with("Waiting for model")
+
+                release_tool = await asyncio.to_thread(
+                    interaction.start_activity,
+                    tool_name="worker\n\x1b[2J",
+                )
+                await interaction.flush_output_async()
+                output.write.assert_called_with("Running worker␊␛[2J (+1 active)")
+                await asyncio.to_thread(release_model, 1.5, None)
+                await interaction.flush_output_async()
+                output.write_raw.assert_called_once_with("Model finished in 1.50s\n")
+                output.write.assert_called_with("Running worker␊␛[2J")
+
+                output.write.reset_mock()
+                output.enable_autowrap.reset_mock()
+                with interaction.terminal_context():
+                    release_reserved = interaction.start_activity(tool_name="reserved")
+                    await asyncio.to_thread(release_reserved, 0.25, "failed")
+                    await interaction.flush_output_async()
+                    output.enable_autowrap.assert_not_called()
+                    sys.stdout.write("Setup review\n")
+                    assert await interaction.prompt_async("Proceed?") == "yes"
+                    await interaction.flush_output_async()
+                    output.write.assert_not_called()
+                    assert output.write_raw.call_args_list == [
+                        call("Model finished in 1.50s\n"),
+                        call("Setup review\n"),
+                    ]
+                output.get_size.return_value = Size(rows=24, columns=9)
+                await interaction.flush_output_async()
+                output.write.assert_called_once_with("Working")
+                output.erase_end_of_line.reset_mock()
+                output.write.reset_mock()
+            release_tool(2.0, None)
+            await deliver_callbacks()
+
+    asyncio.run(conversation())
+
+    output.erase_end_of_line.assert_called_once()
+    output.write.assert_not_called()
+    assert output.write_raw.call_args_list == [
+        call("Model finished in 1.50s\n"),
+        call("Setup review\n"),
+        call("reserved failed after 0.25s\n"),
+    ]
+    assert interaction.start_activity() is None
+
+
+def test_terminal_handoff_holds_a_completion_already_queued_for_rendering(monkeypatch):
+    """Keep a queued completion off the terminal until the outer reservation releases it."""
+    output = Mock(spec=Output, stdout=StringIO())
+    editor = Mock()
+    editor.app.output = output
+    interaction = ConsoleInteraction(session=editor, choices_session=Mock())
+    waiting, render = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def wait_for_terminal():
+        """Keep the queued completion pending until the terminal is reserved."""
+        waiting.set()
+        await render.wait()
+        yield
+
+    monkeypatch.setattr(console_module, "in_terminal", wait_for_terminal)
+
+    async def conversation():
+        """Resume the queued render while nested reservations still own the terminal."""
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                interaction.start_activity(tool_name="worker")(0.5, None)
+                await waiting.wait()
+                with interaction.terminal_context():
+                    with interaction.terminal_context():
+                        render.set()
+                        await interaction.flush_output_async()
+                    await interaction.flush_output_async()
+                    output.write_raw.assert_not_called()
+                    output.enable_autowrap.assert_not_called()
+
+    asyncio.run(conversation())
+
+    output.write_raw.assert_called_once_with("worker finished in 0.50s\n")
+
+
+def test_activity_invalidates_the_chat_editor_without_entering_the_submitted_prompt():
+    """Remove the live label from the editor and print the completion above it."""
+    output = Mock(spec=Output)
+    output.stdout = Mock(isatty=Mock(return_value=True))
+    output.get_size.return_value = Size(rows=24, columns=80)
+    editor = Mock()
+    editor.app.is_done = False
+    editor.app.output = output
+    interaction = ConsoleInteraction(session=editor, choices_session=Mock())
+
+    async def read(message, **_kwargs):
+        """Observe the dynamic leading line before and after the editor completes."""
+        assert message() == "\nYou: "
+        release = interaction.start_activity()
+        await interaction.flush_output_async()
+        editor.app.invalidate.assert_called_once_with()
+        assert message() == [("fg:ansicyan", "Waiting for model"), ("", "\nYou: ")]
+        release(2.25, "interrupted")
+        await interaction.flush_output_async()
+        assert message() == "\nYou: "
+        editor.app.is_done = True
+        assert message() == "\nYou: "
+        return "message"
+
+    editor.prompt_async = AsyncMock(side_effect=read)
+
+    async def conversation():
+        """Host the ordinary prompt under the active terminal owner."""
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                return await interaction.prompt_async()
+
+    assert asyncio.run(conversation()) == "message"
+    output.write.assert_not_called()
+    output.write_raw.assert_called_once_with("Model interrupted after 2.25s\n")
+
+
+@pytest.mark.parametrize("flush_partial", [False, True])
+def test_completion_is_printed_on_its_own_line_even_without_a_live_frame(flush_partial):
+    """Preserve one safe completion per operation, including at the conversation boundary."""
+    output = Mock(spec=Output)
+    output.stdout = Mock(isatty=Mock(return_value=True))
+    output.get_size.return_value = Size(rows=24, columns=1)
+    editor = Mock()
+    editor.app.output = output
+    interaction = ConsoleInteraction(session=editor, choices_session=Mock())
+
+    async def conversation():
+        """Post a completion during ordinary output just before releasing the terminal."""
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                complete = interaction.start_activity(tool_name="quick")
+                sys.stdout.write("Partial output")
+                if flush_partial:
+                    await interaction.flush_output_async()
+                complete(0.01, "failed\n\x1b[2J")
+                complete(9.99, None)
+
+    asyncio.run(conversation())
+    output.write.assert_not_called()
+    assert "".join(args[0] for args, _ in output.write_raw.call_args_list) == (
+        "Partial output\nquick failed␊␛[2J after 0.01s\n"
+    )
+
+
+def test_late_activity_from_a_previous_conversation_cannot_reach_the_next_editor():
+    """Keep delayed work with the terminal owner that admitted it."""
+    output = Mock(spec=Output)
+    output.stdout = Mock(isatty=Mock(return_value=True))
+    output.get_size.return_value = Size(rows=24, columns=100)
+    editor = Mock()
+    editor.app.output = output
+    interaction = ConsoleInteraction(session=editor, choices_session=Mock())
+    allow_late_start = asyncio.Event()
+
+    async def delayed_activity():
+        """Report activity after the terminal has moved to the next conversation."""
+        await allow_late_start.wait()
+        return interaction.start_activity(tool_name="previous")
+
+    async def conversations():
+        """Reuse the console while work from its first owner is outstanding."""
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                previous = asyncio.create_task(delayed_activity())
+            async with interaction.conversation_context_async():
+                allow_late_start.set()
+                late = await previous
+                release = interaction.start_activity(tool_name="current")
+                await interaction.flush_output_async()
+                assert output.write.call_args_list == [call("Running current")]
+                assert late is None
+                release(0.5, None)
+
+    asyncio.run(conversations())
+    output.write_raw.assert_called_once_with("current finished in 0.50s\n")
+
+
+@pytest.mark.parametrize("stream_kind", ["absent", "redirected", "closed", "plain"])
+def test_conversation_prints_only_completion_without_cursor_control(stream_kind):
+    """Keep transient labels out of plain output while preserving completion status."""
+    output = Mock(spec=PlainTextOutput if stream_kind == "plain" else Output)
+    stream = None if stream_kind == "absent" else StringIO()
+    if stream_kind == "closed":
+        stream.close()
+    elif stream_kind == "plain":
+        stream.isatty = lambda: True
+    output.stdout = stream
+    editor = Mock()
+    editor.app.output = output
+    interaction = ConsoleInteraction(session=editor, choices_session=Mock())
+
+    async def conversation():
+        """Attempt to start an indicator inside a redirected conversation."""
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                assert sys.stdout.isatty() is (stream_kind == "plain")
+                complete = interaction.start_activity(tool_name="worker")
+                await interaction.flush_output_async()
+                output.write_raw.assert_not_called()
+                complete(3.0, None)
+
+    asyncio.run(conversation())
+
+    output.write.assert_not_called()
+    output.cursor_backward.assert_not_called()
+    output.write_raw.assert_called_once_with("worker finished in 3.00s\n")
+
+
+def test_activity_uses_the_editor_terminal_between_prompts_when_stdout_is_redirected():
+    """Draw active work on the available terminal and persist completion in stdout."""
+    output = Mock(spec=PlainTextOutput, stdout=StringIO())
+    terminal = Mock(spec=Output)
+    terminal.stdout = Mock(isatty=Mock(return_value=True))
+    terminal.get_size.return_value = Size(rows=24, columns=100)
+    editor = Mock()
+    editor.app.output = terminal
+    interaction = ConsoleInteraction(session=editor, choices_session=Mock())
+
+    async def conversation():
+        """Run work between editor sessions with a separate durable output stream."""
+        with create_app_session(output=output):
+            async with interaction.conversation_context_async():
+                complete = interaction.start_activity(tool_name="worker")
+                await interaction.flush_output_async()
+                terminal.write.assert_called_once_with("Running worker")
+                output.write_raw.assert_not_called()
+                complete(3.0, None)
+
+    asyncio.run(conversation())
+
+    terminal.erase_end_of_line.assert_called_once_with()
+    terminal.write_raw.assert_not_called()
+    output.write_raw.assert_called_once_with("worker finished in 3.00s\n")
+
+
+@pytest.mark.parametrize("when", ["draw", "erase"])
+def test_activity_terminal_failure_preserves_redirected_completion(caplog, when):
+    """Keep the transcript writable if cursor output fails during active work."""
+    transcript = StringIO()
+    terminal = Mock(spec=Output)
+    terminal.stdout = Mock(isatty=Mock(return_value=True))
+    terminal.get_size.return_value = Size(rows=24, columns=100)
+    editor = Mock()
+    editor.app.output = terminal
+    interaction = ConsoleInteraction(session=editor, choices_session=Mock())
+    if when == "draw":
+        terminal.flush.side_effect = ValueError("private terminal detail")
+
+    async def conversation():
+        """Settle a tool after its optional terminal can no longer display activity."""
+        with create_app_session(output=PlainTextOutput(transcript)):
+            async with interaction.conversation_context_async():
+                complete = interaction.start_activity(tool_name="worker")
+                await interaction.flush_output_async()
+                if when == "erase":
+                    terminal.flush.side_effect = OSError("private terminal detail")
+                complete(0.5, None)
+                await interaction.flush_output_async()
+                interaction.start_activity(tool_name="followup")(1.0, "failed")
+
+    asyncio.run(conversation())
+
+    assert transcript.getvalue() == "worker finished in 0.50s\nfollowup failed after 1.00s\n"
+    assert [record.__dict__["error.type"] for record in caplog.records] == [
+        "interaction.activity_terminal_unavailable",
+    ]
+    assert "private terminal detail" not in caplog.text
+
+
 @pytest.mark.parametrize("tty", [False, True])
 @pytest.mark.parametrize("secret", [False, True])
 def test_conversation_publishes_worker_and_console_output_before_reading_input(
@@ -70,7 +370,7 @@ def test_conversation_publishes_worker_and_console_output_before_reading_input(
     secret,
     monkeypatch,
 ):
-    """The active terminal stream drains in order before a review and on exceptional exit."""
+    """Drain output before a review and keep completions off screen during masked input."""
     rendered = StringIO()
     output = Mock(spec=Output)
     output.stdout = Mock(isatty=Mock(return_value=True)) if tty else None
@@ -85,9 +385,18 @@ def test_conversation_publishes_worker_and_console_output_before_reading_input(
     async def read(message, **_options):
         """Accept only after the terminal already contains the full review."""
         assert message == "Proceed? "
-        assert rendered.getvalue() == (
+        review_output = (
             "Worker output\n\n[TOOL CALL]: example()\nReview context\n(N) Deny\n(Y) Allow\n"
         )
+        assert rendered.getvalue() == review_output
+        complete = interaction.start_activity(tool_name="other")
+        complete(0.5, None)
+        if secret:
+            await deliver_callbacks()
+            assert rendered.getvalue() == review_output
+        else:
+            await interaction.flush_output_async()
+            assert rendered.getvalue() == review_output + "other finished in 0.50s\n"
         return "n"
 
     async def conversation():
@@ -138,7 +447,7 @@ def test_conversation_publishes_worker_and_console_output_before_reading_input(
     with pytest.raises(LookupError, match="conversation failed"):
         asyncio.run(conversation())
 
-    assert rendered.getvalue().endswith("Finishing")
+    assert rendered.getvalue().endswith("other finished in 0.50s\nFinishing")
     assert (sys.stdout, sys.stderr) == (stdout, stderr)
 
 

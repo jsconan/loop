@@ -9,6 +9,7 @@ The project defaults to a local server at `http://localhost:8000/v1` running `nv
 - Interactive, multi-turn conversations
 - Responsive terminal input with queued follow-ups, active-run steering and interruption, and separate approval replies
 - Agent-scoped instructions, tools, permissions, and bounded model/tool execution
+- Live terminal indicator and lasting completion status for model requests and tools
 - Streaming response and reasoning output
 - Synchronous and asynchronous backend access
 - Automatic use of Responses or Chat Completions with function calling and structured output
