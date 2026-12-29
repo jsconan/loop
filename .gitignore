@@ -34,3 +34,9 @@ htmlcov/
 # Agentic / Tooling
 .codex/
 graphify-out/
+
+# Loop exports
+/loop-session-*.md
+/loop-session-*.zip
+/benchmark-*.json
+/benchmark-*.md
