@@ -290,12 +290,16 @@ def test_compatible_generation_detects_missing_responses_route(
             if route_status == 200:
                 return httpx.Response(
                     200,
-                    json={"error": f"Unexpected endpoint or method. (POST {request.url.path})"},
+                    json={
+                        "error": f"Unexpected endpoint or method. (POST {request.url.path})",
+                        "choices": None,
+                    },
                 )
             return httpx.Response(route_status, text="404 page not found\n")
         return chat_result(stream=True)
 
     backend = compatibility_endpoint(handle)
+    trace = backend.start_generation_trace() if asynchronous else None
     operation = ("get_response", ("Check",), {"stream": True})
     first, second = run_wire_operations(backend, asynchronous, operation, operation)
 
@@ -305,6 +309,42 @@ def test_compatible_generation_detects_missing_responses_route(
         "/loop-gateway/v1/chat/completions",
         "/loop-gateway/v1/chat/completions",
     ]
+    if trace is not None:
+        assert [exchange.succeeded for exchange in trace.exchanges()] == [False, True, True]
+
+
+def test_generation_trace_distinguishes_replaceable_and_retained_tail(compatibility_endpoint):
+    """Keep local guidance and durable instructions distinguishable without changing wire fields."""
+
+    def handle(request):
+        """Return a Chat completion after inspecting the actual SDK body."""
+        body = json.loads(request.content)
+        history = body.get("input", body.get("messages"))
+        assert history[-1]["content"] == "Guide"
+        assert "request_local" not in request.content.decode()
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(404, text="404 page not found\n")
+        return chat_result(stream=True)
+
+    backend = compatibility_endpoint(handle)
+    trace = backend.start_generation_trace()
+    user = Message(role="user", content="Check")
+    items = [user, DeveloperInput("Guide", request_local=True)]
+    persistent = [user, DeveloperInput("Guide")]
+
+    first, second = run_wire_operations(
+        backend,
+        True,
+        ("get_response", (iter(items),), {"stream": True}),
+        ("get_response", (persistent,), {"stream": True}),
+    )
+
+    assert first[-1].answer == second[-1].answer == "Ready."
+    rejected, replaceable, retained = trace.exchanges()
+    assert not rejected.succeeded
+    assert replaceable.prompt == retained.prompt
+    assert replaceable.prefix_bytes_without_tail == len(retained.prompt.rsplit(b"\n", 1)[0])
+    assert retained.prefix_bytes_without_tail is None
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -2468,13 +2508,14 @@ def test_strict_hyperparameter_policy_preserves_provider_rejection():
     )
     sdk = Mock()
     sdk.responses.create.side_effect = rejected
+    backend = OpenAIBackend(default_model="model", hyperparameter_policy="strict")
 
     with (
         patch("loop.backend.openai.OpenAI", return_value=sdk),
         pytest.raises(BackendBadRequestError),
     ):
         list(
-            OpenAIBackend(default_model="model", hyperparameter_policy="strict").get_response(
+            backend.get_response(
                 "hello",
                 hyperparameters=GenerationHyperparameters(temperature=0.2),
             ),
@@ -3700,6 +3741,86 @@ def test_native_async_compaction_falls_back_only_for_unsupported_endpoints():
     compact.assert_awaited_once()
 
 
+@pytest.mark.parametrize("fallback", [None, "unsupported", "invalid", "unusable", "unmeasured"])
+def test_wire_observation_attributes_usage_to_the_completed_compaction_request(fallback):
+    """Share normalized receipts for native compaction and its portable fallback."""
+    usage = {
+        "input_tokens": 90,
+        "output_tokens": 20,
+        "input_tokens_details": {"cached_tokens": 10},
+        "output_tokens_details": {"reasoning_tokens": 5},
+        "total_tokens": 110,
+    }
+
+    async def transport(request):
+        """Serve the charged response from the native or portable route."""
+        if request.url.path.endswith("/compact"):
+            if fallback == "unsupported":
+                return httpx.Response(404, json={"error": {"code": "route_not_found"}})
+            if fallback == "invalid":
+                return httpx.Response(200, text="No native checkpoint")
+            return httpx.Response(
+                200,
+                json={
+                    "object": "response.compaction",
+                    "model": "model",
+                    "output": {"status": "unusable"}
+                    if fallback
+                    else [{"type": "compaction", "encrypted_content": "opaque"}],
+                    "usage": None if fallback == "unmeasured" else usage,
+                },
+            )
+        assert request.url.path.endswith("/responses")
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "model": "model",
+                "output": [sdk_output_message("<checkpoint>Saved.</checkpoint>").model_dump()],
+                "usage": usage,
+            },
+        )
+
+    async def exercise():
+        """Compare compaction receipts with normal generation on the same transport."""
+        backend = OpenAIBackend(
+            default_model="model",
+            api_key="fixture",
+            async_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(transport),
+            ),
+        )
+        try:
+            trace = backend.start_generation_trace()
+            result = await backend.compact_async(
+                [Message(role="user", content="hello")],
+                model="model",
+            )
+            async for _ in backend.get_response_async("continue"):
+                pass
+            return result, trace.exchanges()
+        finally:
+            await backend.close_async()
+
+    result, exchanges = asyncio.run(exercise())
+
+    assert len(exchanges) == (3 if fallback else 2)
+    if fallback:
+        assert exchanges[0].compaction
+        assert exchanges[0].succeeded is (fallback != "unsupported")
+        if fallback == "unusable":
+            assert exchanges[0].compaction_metrics.usage.total_tokens == 110
+            assert exchanges[0].proposals == ()
+        else:
+            assert exchanges[0].compaction_metrics is None
+    completed, continuation = exchanges[-2:]
+    assert completed.compaction and completed.succeeded
+    assert completed.compaction_metrics.usage == result.usage
+    assert completed.compaction_metrics.usage.reasoning_tokens == 5
+    assert completed.compaction_metrics.model == "model"
+    assert not continuation.compaction and continuation.compaction_metrics is None
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("changed_before_native", [False, True])
 def test_native_compaction_rechecks_target_before_dispatch_and_portable_fallback(
@@ -4241,7 +4362,10 @@ def test_file_input_mode_defaults_from_the_endpoint_and_allows_overrides():
     ],
 )
 def test_probe_health_uses_one_bounded_model_discovery_request(
-    monkeypatch, base_url, endpoint, data
+    monkeypatch,
+    base_url,
+    endpoint,
+    data,
 ):
     """Reachability preserves SDK headers and the provider path without retrying or paginating."""
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -4293,7 +4417,7 @@ def test_probe_health_translates_connection_failures(monkeypatch, error, expecte
 
     with pytest.raises(expected):
         asyncio.run(
-            OpenAIBackend(base_url="https://backend.test", api_key="fixture").probe_health_async()
+            OpenAIBackend(base_url="https://backend.test", api_key="fixture").probe_health_async(),
         )
     reply.assert_called_once()
 
@@ -4331,7 +4455,7 @@ def test_probe_health_reports_unavailable_transport_configuration(monkeypatch, t
 def test_probe_health_reports_unusable_http_replies(monkeypatch, body, media_type):
     """An endpoint returning a non-catalog body produces a backend diagnostic without a retry."""
     reply = Mock(
-        return_value=httpx.Response(200, content=body, headers={"Content-Type": media_type})
+        return_value=httpx.Response(200, content=body, headers={"Content-Type": media_type}),
     )
     monkeypatch.setattr(
         "loop.backend.openai.DefaultAsyncHttpxClient",
@@ -4365,7 +4489,11 @@ def test_probe_health_reports_unusable_http_replies(monkeypatch, body, media_typ
     ],
 )
 def test_probe_health_closes_a_stream_without_reading_past_its_budget(
-    monkeypatch, status, encoding, expected, expected_reads
+    monkeypatch,
+    status,
+    encoding,
+    expected,
+    expected_reads,
 ):
     """Cap a successful catalog and avoid redirect, HTTP error, or compressed bodies."""
     reads = []
@@ -4390,7 +4518,7 @@ def test_probe_health_closes_a_stream_without_reading_past_its_budget(
             status,
             stream=Catalog(),
             headers={"Content-Encoding": encoding, "Location": "https://redirect.test/models"},
-        )
+        ),
     )
     monkeypatch.setattr(
         "loop.backend.openai.DefaultAsyncHttpxClient",
@@ -4445,6 +4573,40 @@ def test_models_are_listed_asynchronously_from_the_backend():
         ]
 
     sdk.models.list.assert_called_once_with(timeout=2.0)
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_wire_observation_is_owned_by_the_async_backend(early):
+    """Attach the opt-in observer without changing the configured SDK transport."""
+
+    async def transport(request):
+        """Return the catalog through the configured HTTP client."""
+        assert request.url.path == "/v1/models"
+        return httpx.Response(200, json={"data": []})
+
+    async def exercise():
+        """Trace only before requests begin and reuse the same observer when enabled."""
+        backend = OpenAIBackend(
+            base_url="https://provider.test/v1",
+            api_key="fixture",
+            async_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(transport),
+            ),
+        )
+        try:
+            if early:
+                trace = backend.start_generation_trace()
+                assert backend.start_generation_trace() is trace
+                assert await backend.get_models_async() == []
+                assert trace.exchanges() == ()
+            else:
+                assert await backend.get_models_async() == []
+                with pytest.raises(RuntimeError, match="Enable generation tracing before"):
+                    backend.start_generation_trace()
+        finally:
+            await backend.close_async()
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

@@ -154,6 +154,7 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
             chat_chunk(usage=usage),
         ),
     )
+    trace = backend.start_generation_trace() if asynchronous else None
 
     async def stream_async():
         """Collect the stream on the asynchronous SDK client's owning loop."""
@@ -186,6 +187,10 @@ def test_chat_stream_pairs_interleaved_fragments_and_terminal_usage(
     )
     assert events[-1].model == "fixture"
     assert events[-1].items[-1].metadata.response_id == "chatcmpl-fixture"
+    if trace is not None:
+        rejected, accepted = trace.exchanges()
+        assert not rejected.succeeded
+        assert accepted.proposals == (("lookup", {}), ("lookup", {"x": 2}))
 
 
 @pytest.mark.parametrize(

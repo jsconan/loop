@@ -37,6 +37,11 @@ def test_openai_adapter_satisfies_the_complete_backend_contract():
     assert isinstance(OpenAIBackend(), Backend)
 
 
+def test_backend_observation_is_optional():
+    """Transports without wire instrumentation explicitly report it unavailable."""
+    assert Backend.start_generation_trace(OpenAIBackend()) is None
+
+
 def test_default_effort_discovery_uses_the_backend_catalog():
     """Backends without a native discovery operation expose their catalog's effort choices."""
     backend = OpenAIBackend()

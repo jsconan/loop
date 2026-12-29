@@ -35,6 +35,7 @@ from .errors import (
     BackendCompactionRefusedError,
     BackendRequestFormatChangedError,
 )
+from .trace import GenerationTrace
 from .utils import estimate_context, project_portable_context
 
 _COMPACTION_INSTRUCTIONS = (
@@ -453,6 +454,14 @@ class Backend(ABC):
 
     def close(self) -> None:
         """Release resources owned by the synchronous backend path."""
+
+    def start_generation_trace(self) -> GenerationTrace | None:
+        """Enable opt-in observation before generation starts.
+
+        Returns:
+            GenerationTrace | None: Backend-owned trace if supported by this implementation.
+        """
+        return None
 
     async def close_async(self) -> None:
         """Release async resources and offload sync-only cleanup to a bounded worker.

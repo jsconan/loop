@@ -14,7 +14,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import aclosing, closing, contextmanager
+from contextlib import aclosing, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -149,6 +149,8 @@ from .errors import (
     BackendStatusError,
     BackendTimeoutError,
 )
+from .openai_trace import OpenAIWireTrace
+from .trace import GenerationTrace
 from .utils import estimate_context, project_context
 
 _ReasoningChannel = Literal["content", "summary"]
@@ -288,6 +290,8 @@ class OpenAIBackend(Backend):
             controls such as temperature or preserve their errors. Reasoning has its own fallback.
         retention_policy (RetentionPolicy | None): Provider retention capability. Defaults to
             requiring ``store=False`` for OpenAI and provider-managed retention for custom URLs.
+        async_client_factory (Callable[[], httpx.AsyncClient] | None): Create a fresh backend-owned
+            HTTP client for async SDK traffic. Defaults to the SDK client without redirects.
 
     Raises:
         ValueError: If a configured value is invalid.
@@ -368,12 +372,15 @@ class OpenAIBackend(Backend):
         repetition_min_count: int = constants.DEFAULT_REPETITION_MIN_COUNT,
         hyperparameter_policy: HyperparameterPolicy = (constants.DEFAULT_HYPERPARAMETER_POLICY),
         retention_policy: RetentionPolicy | None = None,
+        async_client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         base_url = base_url or os.environ.get("OPENAI_BASE_URL")
         super().__init__(base_url=base_url, default_model=default_model, api_key=api_key)
         self._client = None
         self._async_client = None
         self._async_client_loop = None
+        self._async_client_factory = async_client_factory
+        self._wire_trace: OpenAIWireTrace | None = None
         self._configured_context_window = context_window
         self._file_input_mode = self.resolve_file_input_mode(file_input_mode)
         self._file_projection = ContextVar("loop_file_projection", default=None)
@@ -1363,16 +1370,38 @@ class OpenAIBackend(Backend):
             )
         return self._client
 
+    def start_generation_trace(self) -> GenerationTrace:
+        """Enable a body-only generation trace before this backend opens its async client.
+
+        Returns:
+            GenerationTrace: Live trace owned by this backend.
+
+        Raises:
+            RuntimeError: If generation tracing starts after the client was created.
+        """
+        if self._wire_trace is None:
+            if self._async_client is not None:
+                raise RuntimeError("Enable generation tracing before using the backend.")
+            self._wire_trace = OpenAIWireTrace()
+        return self._wire_trace
+
     def _get_async_client(self) -> AsyncOpenAI:
         """Return the lazily initialized asynchronous OpenAI client."""
         loop = asyncio.get_running_loop()
         if self._async_client is None:
+            client = (
+                self._async_client_factory()
+                if self._async_client_factory is not None
+                else DefaultAsyncHttpxClient(follow_redirects=False)
+            )
+            if self._wire_trace is not None:
+                self._wire_trace.attach(client)
             self._async_client = AsyncOpenAI(
                 base_url=self._base_url,
                 api_key=self._api_key,
                 max_retries=self._max_retries,
                 timeout=self._request_timeout_seconds,
-                http_client=DefaultAsyncHttpxClient(follow_redirects=False),
+                http_client=client,
             )
             self._async_client_loop = loop
         elif self._async_client_loop is not loop:
@@ -2463,7 +2492,8 @@ class OpenAIBackend(Backend):
             async with (
                 asyncio.timeout(_HEALTH_PROBE_TIMEOUT_SECONDS),
                 DefaultAsyncHttpxClient(
-                    follow_redirects=False, timeout=_HEALTH_PROBE_TIMEOUT_SECONDS
+                    follow_redirects=False,
+                    timeout=_HEALTH_PROBE_TIMEOUT_SECONDS,
                 ) as transport,
             ):
                 # Reuse the SDK's authentication and configured headers. Read the response
@@ -2475,7 +2505,7 @@ class OpenAIBackend(Backend):
                         key: value
                         for key, value in client.default_headers.items()
                         if isinstance(value, str)
-                    }
+                    },
                 )
                 headers["Accept-Encoding"] = "identity"
                 async with transport.stream("GET", endpoint, headers=headers) as response:
@@ -2494,7 +2524,8 @@ class OpenAIBackend(Backend):
                     if response.headers.get("content-encoding", "identity").lower() != "identity":
                         raise self._invalid_model_catalog(operation="backend_health")
                     payload = await anext(
-                        response.aiter_bytes(chunk_size=_METADATA_MAX_BYTES + 1), b""
+                        response.aiter_bytes(chunk_size=_METADATA_MAX_BYTES + 1),
+                        b"",
                     )
         except TimeoutError:
             raise
@@ -2760,6 +2791,8 @@ class OpenAIBackend(Backend):
                 tuple(tools),
             ):
                 response_started = True
+                if isinstance(event, ResponseCompleted) and self._wire_trace is not None:
+                    self._wire_trace.record_compaction(event.usage, event.model)
                 yield event
         except OpenAIError as error:
             translated = self._translated_error(error, operation)
@@ -2813,6 +2846,7 @@ class OpenAIBackend(Backend):
     ) -> AsyncIterator[ResponseEvent]:
         """Asynchronously yield events while provider errors remain available for recovery."""
         selected_model = self._select_model(model)
+        input = input if isinstance(input, str) else tuple(input)
         serialized, portable = self._generation_input(input, selected_model)
         if self._needs_capabilities(serialized, output_format):
             await self._discover_capabilities_async()
@@ -2829,7 +2863,21 @@ class OpenAIBackend(Backend):
             output_format,
         )
         if output_format is None:
-            reply = await self._create_response_async(request, selected_model, portable=portable)
+            trace = self._wire_trace
+            replaceable = (
+                trace is not None
+                and isinstance(input, tuple)
+                and bool(input)
+                and isinstance(last := input[-1], DeveloperInput)
+                and last.request_local
+                and not self.retains_request_guidance(selected_model)
+            )
+            with trace.request_tail(replaceable) if trace is not None else nullcontext():
+                reply = await self._create_response_async(
+                    request,
+                    selected_model,
+                    portable=portable,
+                )
             response = reply.response
             if stream:
                 async with aclosing(
@@ -3780,35 +3828,38 @@ class OpenAIBackend(Backend):
             BackendCompactionRefusedError: If the provider explicitly declines compaction.
         """
         context = self._compaction_input(input)
-        try:
-            if native and self.native_compaction_support(model, prefix=prefix) is not False:
-                try:
-                    self._validate_input_submission(validate_target)
-                    request = self._compact_request(context, model)
-                    raw = await self._get_async_client().responses.with_raw_response.compact(
-                        **request,
-                    )
-                    if result := self._native_compaction_result(raw.http_response, model):
-                        return result
-                except APIStatusError as error:
-                    if not self._can_fallback_compact(error, model):
-                        raise
-            # Native continuation state has no complete portable interpretation. The
-            # window owner can retry with the canonical source history for that block.
-            if any(isinstance(item, CompactionContextItem) for item in context):
-                return None
-            return await super().compact_async(
-                context,
-                model=model,
-                capacity=capacity,
-                replay=replay,
-                hyperparameters=hyperparameters,
-                validate_target=validate_target,
-                checkpoint_items=checkpoint_items,
-                retained_request=retained_request,
-            )
-        except OpenAIError as error:
-            raise self._translated_error(error, "compact") from error
+        scope = (
+            self._wire_trace.compaction_scope() if self._wire_trace is not None else nullcontext()
+        )
+        with scope:
+            try:
+                if native and self.native_compaction_support(model, prefix=prefix) is not False:
+                    try:
+                        self._validate_input_submission(validate_target)
+                        request = self._compact_request(context, model)
+                        raw = await self._get_async_client().responses.with_raw_response.compact(
+                            **request,
+                        )
+                        if result := self._native_compaction_result(raw.http_response, model):
+                            return result
+                    except APIStatusError as error:
+                        if not self._can_fallback_compact(error, model):
+                            raise
+                # The window owner can rebuild an opaque checkpoint from canonical history.
+                if any(isinstance(item, CompactionContextItem) for item in context):
+                    return None
+                return await super().compact_async(
+                    context,
+                    model=model,
+                    capacity=capacity,
+                    replay=replay,
+                    hyperparameters=hyperparameters,
+                    validate_target=validate_target,
+                    checkpoint_items=checkpoint_items,
+                    retained_request=retained_request,
+                )
+            except OpenAIError as error:
+                raise self._translated_error(error, "compact") from error
 
     @contextmanager
     def _portable_compaction_limits(self, replayed: bool) -> Generator[None]:
@@ -3970,14 +4021,20 @@ class OpenAIBackend(Backend):
         if response.get("object") != "response.compaction":
             return None
         output = response.get("output")
-        if not isinstance(output, list) or any(not isinstance(item, dict) for item in output):
-            return None
-        if sum(item.get("type") == "compaction" for item in output) != 1:
-            return None
-        items = tuple(
-            CompactionContextItem(route=self.route, model=model, data=item) for item in output
+        has_checkpoint = (
+            isinstance(output, list)
+            and all(isinstance(item, dict) for item in output)
+            and sum(item.get("type") == "compaction" for item in output) == 1
         )
         usage = self._usage(response)
+        if not has_checkpoint and not usage.available_counts():
+            return None
+        if self._wire_trace is not None:
+            reported_model = response.get("model")
+            self._wire_trace.record_compaction(
+                usage,
+                reported_model if isinstance(reported_model, str) else None,
+            )
         telemetry_activity(
             "compaction.inference",
             component="backend",
@@ -3985,6 +4042,11 @@ class OpenAIBackend(Backend):
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
             cached_tokens=usage.cached_tokens,
+        )
+        if not has_checkpoint:
+            return None
+        items = tuple(
+            CompactionContextItem(route=self.route, model=model, data=item) for item in output
         )
         if not self.can_replay_checkpoint(items, model):
             return None
