@@ -11,6 +11,11 @@ from loop.interaction import ConsoleInteraction, prompt_with_context, prompt_wit
 from loop.telemetry import RunStage, current_run_timing, measure_run, measure_stage
 
 
+def test_default_activity_is_optional_for_nonterminal_surfaces():
+    """Custom output adapters can omit transient activity presentation."""
+    assert Interaction.start_activity(Mock(spec=Interaction), tool_name="worker") is None
+
+
 def test_default_conversation_context_uses_the_supplied_surface():
     """An adapter without a presentation lifecycle can host a conversation directly."""
     interaction = Mock()

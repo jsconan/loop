@@ -59,6 +59,7 @@ from ..utils import (
     VirtualPath,
     YAMLError,
     canonical_path,
+    current_interaction_correlation,
     dump_yaml,
     ensure_private_directory,
     load_yaml,
@@ -5041,8 +5042,11 @@ class PermissionManager:
         source: str | None = None,
         rule_id: str | None = None,
         outcome: str | None = None,
+        tool_name: str | None = None,
+        exit_code: int | None = None,
+        duration_seconds: float | None = None,
     ) -> None:
-        """Durably audit a host admission or execution event without command material.
+        """Durably audit a host event with its session identity when a run owns it.
 
         Args:
             event_name (str): Fixed host boundary event name.
@@ -5052,14 +5056,21 @@ class PermissionManager:
             source (str | None): Authorization or denial category.
             rule_id (str | None): Exact session rule or trusted grant identifier.
             outcome (str | None): Process outcome, if execution settled.
+            tool_name (str | None): Registered tool that dispatched the host command.
+            exit_code (int | None): Process exit code when available.
+            duration_seconds (float | None): Elapsed time in the host executor.
         """
         payload: dict[str, object] = {"command_hash": sha256_digest(command)}
         for name, value in (
+            ("session_id", current_interaction_correlation().session_id),
             ("attempt_id", attempt_id),
             ("offer_id", offer_id),
             ("source", source),
             ("rule_id", rule_id),
             ("outcome", outcome),
+            ("tool_name", tool_name),
+            ("exit_code", exit_code),
+            ("duration_seconds", duration_seconds),
         ):
             if value is not None:
                 payload[name] = value

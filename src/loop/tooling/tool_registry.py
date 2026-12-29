@@ -2211,6 +2211,7 @@ class ToolRegistry:
                 else None
             ),
             user_command=context.user_command,
+            start_activity=context.start_activity,
         )
 
     def _authorize(
@@ -2489,6 +2490,7 @@ class ToolRegistry:
 
         if interaction is None:
             interaction = self._interaction
+        start_activity = getattr(interaction, "start_activity", None)
 
         def authorize_additional(
             arguments: dict[str, object],
@@ -2544,6 +2546,9 @@ class ToolRegistry:
             ),
             execution_mode="async" if is_async_callable(tool.function) else "sync",
             user_command=user_command,
+            start_activity=(
+                partial(start_activity, tool_name=tool.name) if callable(start_activity) else None
+            ),
         )
 
 

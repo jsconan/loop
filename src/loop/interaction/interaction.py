@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
@@ -13,11 +14,49 @@ from rich.markdown import Markdown
 from rich.text import Text
 
 from .. import constants
-from ..errors import Problem, ProblemException
+from ..errors import Problem, ProblemException, log_problem
 from ..models import RAW_TOOL_RESULT_PRESENTATION, RunMetrics, ToolResultPresentationSpec
 from ..telemetry import RunStage, measure_stage
 from ..utils import ChoiceItem, ShutdownRequested, render_terminal_text
 from .models import ListMarker
+
+_LOGGER = logging.getLogger(__name__)
+
+type ActivityCompletion = Callable[[float, str | None], None]
+
+
+def notify_activity[T, **P](
+    callback: Callable[P, T] | None,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> T | None:
+    """Keep optional activity presentation independent of execution and its result.
+
+    Args:
+        callback (Callable[P, T] | None): Optional thread-safe activity callback.
+        *args (P.args): Positional arguments forwarded to the callback.
+        **kwargs (P.kwargs): Keyword arguments forwarded to the callback.
+
+    Returns:
+        T | None: The callback's result, or ``None`` if it is unavailable or fails.
+    """
+    if callback is None:
+        return None
+    try:
+        return callback(*args, **kwargs)
+    except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        log_problem(
+            _LOGGER,
+            Problem(
+                code="interaction.activity_callback_failed",
+                title="Could not update the activity indicator",
+                detail="The optional activity callback failed.",
+                severity="warning",
+                operation="notify_activity",
+            ),
+            error,
+        )
+        return None
 
 
 class InteractionInput(ABC):
@@ -194,6 +233,18 @@ class AsyncInteractionInput(ABC):
 
 class InteractionOutput(ABC):
     """Present user-visible output without reading input."""
+
+    def start_activity(self, *, tool_name: str | None = None) -> ActivityCompletion | None:
+        """Report active work from any execution thread without blocking it.
+
+        Args:
+            tool_name (str | None): Registered tool name, or ``None`` for a model request.
+
+        Returns:
+            ActivityCompletion | None: Thread-safe callback taking elapsed seconds and a safe
+                failure summary (``None`` on success), or ``None`` on unsupported surfaces.
+        """
+        return None
 
     @abstractmethod
     def response_context(self) -> AbstractContextManager[None]:

@@ -10,7 +10,7 @@ from threading import Event
 from typing import TYPE_CHECKING, Literal
 
 from ..errors import Problem, ProblemException
-from ..interaction import Interaction, require_async_interaction
+from ..interaction import ActivityCompletion, Interaction, require_async_interaction
 from ..models import SandboxEnvironment
 from ..utils import VirtualPath
 from .models import ToolRuntimeSettings
@@ -155,6 +155,8 @@ class ToolContext:
             produced the executable plan.
         call_id (str | None): Provider identifier for this model call, or ``None`` for direct
             user-command invocations. Identifiers can recur in later responses.
+        start_activity (Callable[[], ActivityCompletion | None] | None): Optional thread-safe
+            terminal activity scope for this tool. Starting it returns its completion callback.
         additional_authorizer (AdditionalAuthorizer | None): Registry-owned callback that plans
             and authorizes effects discovered during execution, or ``None`` when unavailable.
         additional_authorizer_async (AdditionalAuthorizerAsync | None): Native asynchronous
@@ -239,6 +241,7 @@ class ToolContext:
     sandbox_output_only: bool = False
     sandbox_backend_options: tuple[str, ...] = ()
     user_command: bool = False
+    start_activity: Callable[[], ActivityCompletion | None] | None = None
 
     def record_file_read(self, path: Path, version: str | None) -> None:
         """Attest to the source version actually inspected by a file reader.

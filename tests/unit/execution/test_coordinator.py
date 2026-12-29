@@ -32,9 +32,11 @@ from loop.permissions import (
     ProcessBoundary,
     ProcessTarget,
     SandboxPathAccess,
+    SQLitePermissionAudit,
 )
 from loop.permissions.managed import ManagedPolicyStore
 from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
+from loop.utils import interaction_run
 from loop.workspace import Workspace, WorkspaceRepository
 
 
@@ -615,6 +617,119 @@ def test_sandbox_denied_during_approval_never_starts_backend(tmp_path):
     host.run_host_command.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("outcome", "failure", "indicator_failure"),
+    [
+        (None, None, None),
+        (CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0), None, None),
+        (CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=7), "failed (exit 7)", None),
+        (CommandProcessResult(SandboxOutcome.TIMED_OUT), "timed out", None),
+        (CommandProcessResult(SandboxOutcome.CANCELLED), "cancelled", None),
+        (CommandProcessResult(SandboxOutcome.DENIED), "failed (denied)", None),
+        (OSError("synthetic execution failure"), "failed", None),
+        (KeyboardInterrupt(), "interrupted", None),
+        (CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0), None, "start"),
+        (CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0), None, "finish"),
+        (OSError("synthetic execution failure"), "failed", "finish"),
+    ],
+    ids=[
+        "approval-denied",
+        "success",
+        "nonzero-exit",
+        "timeout",
+        "cancellation",
+        "sandbox-denied",
+        "execution-error",
+        "interruption",
+        "start-error",
+        "finish-error",
+        "both-errors",
+    ],
+)
+def test_sandbox_activity_and_audit_follow_actual_dispatch(
+    tmp_path,
+    outcome,
+    failure,
+    indicator_failure,
+    caplog,
+):
+    """Keep activity separate from approval, execution, and the backend result."""
+    interaction = Mock(spec=Interaction)
+    manager = PermissionManager(tmp_path, interaction=interaction)
+    backend = Mock()
+    start = Mock(return_value=Mock())
+    if indicator_failure == "start":
+        start.side_effect = OSError("private indicator stream")
+    elif indicator_failure == "finish":
+        start.return_value.side_effect = OSError("private indicator stream")
+    command = request(tmp_path, source="printf private-command")
+    service = CommandExecutionCoordinator(
+        backend,
+        Mock(),
+        manager,
+        interaction,
+        start_activity=start,
+    )
+
+    def review(*_args, **_kwargs):
+        """Observe the command while it is still awaiting human consent."""
+        start.assert_not_called()
+        return "deny" if outcome is None else "approve"
+
+    def run(*_args, **_kwargs):
+        """Verify native execution owns the indicator until it returns or fails."""
+        start.assert_called_once_with()
+        start.return_value.assert_not_called()
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    interaction.prompt.side_effect = review
+    backend.run.side_effect = run
+    adapter = MemoryTelemetryAdapter()
+    telemetry = Telemetry(adapter)
+    set_telemetry(telemetry)
+    try:
+        if isinstance(outcome, BaseException):
+            with pytest.raises(type(outcome)) as captured:
+                service.run_sandboxed(command, "run_command")
+            assert captured.value is outcome
+        else:
+            attempt = service.run_sandboxed(command, "run_command")
+            assert attempt.result is outcome
+    finally:
+        set_telemetry(None)
+        assert telemetry.close(1)
+
+    records = {record.event_name: record for record in adapter.records}
+    if outcome is None:
+        start.assert_not_called()
+        backend.run.assert_not_called()
+        assert "sandbox.started" not in records
+        return
+    if indicator_failure is not None:
+        assert [event.__dict__["error.type"] for event in caplog.records] == [
+            "interaction.activity_callback_failed",
+        ]
+        assert "private indicator stream" not in caplog.text
+    event = "sandbox.aborted" if isinstance(outcome, BaseException) else "sandbox.completed"
+    started, settled = records["sandbox.started"], records[event]
+    assert 0 < started.timestamp_ns <= settled.timestamp_ns
+    assert started.attributes["tool_name"] == settled.attributes["tool_name"] == "run_command"
+    assert (
+        started.attributes["attempt_id"] == settled.attributes["attempt_id"] == command.attempt_id
+    )
+    assert settled.attributes["duration_seconds"] >= 0
+    if indicator_failure == "start":
+        start.return_value.assert_not_called()
+    else:
+        start.return_value.assert_called_once_with(settled.attributes["duration_seconds"], failure)
+    assert "private-command" not in str(settled.attributes)
+    if isinstance(outcome, CommandProcessResult):
+        assert settled.attributes["outcome"] == outcome.outcome.value
+        assert settled.attributes["exit_code"] == outcome.exit_code
+
+
 def test_host_cancellation_at_admission_prevents_launch(tmp_path):
     """Cancellation at the final host boundary prevents execution after approval."""
     service, backend, host, interaction = coordinator(
@@ -1103,11 +1218,12 @@ def test_trusted_host_boundary_writes_minimized_durable_audit(tmp_path):
     )
     service = CommandExecutionCoordinator(Mock(), host, manager, None)
 
-    result = service.request_host_command(
-        trusted_request(tmp_path, manager, "printf synthetic-secret"),
-        "request_host_command",
-        "Needed",
-    )
+    with interaction_run("session", "run"):
+        result = service.request_host_command(
+            trusted_request(tmp_path, manager, "printf synthetic-secret"),
+            "request_host_command",
+            "Needed",
+        )
 
     assert result is not None and result.outcome is SandboxOutcome.COMPLETED
     manager.remove_trusted_host_command_rule(grant.id)
@@ -1127,7 +1243,21 @@ def test_trusted_host_boundary_writes_minimized_durable_audit(tmp_path):
         "synthetic-secret" not in payload and str(tmp_path) not in payload for _, payload in rows
     )
     assert json.loads(rows[2][1])["source"] == "trusted"
-    assert json.loads(rows[3][1])["outcome"] == "completed"
+    executed = json.loads(rows[3][1])
+    assert executed["outcome"] == "completed"
+    assert executed["tool_name"] == "request_host_command"
+    assert executed["exit_code"] == 0
+    assert executed["duration_seconds"] >= 0
+    exported = SQLitePermissionAudit(audit_path).export_jsonl(
+        tmp_path / "session-audit.jsonl",
+        workspace_id="workspace",
+        session_id="session",
+    )
+    assert sorted(json.loads(row)["event_name"] for row in exported.read_text().splitlines()) == [
+        "host_command.approved",
+        "host_command.executed",
+        "host_command.offered",
+    ]
     manager.close()
 
 
@@ -2470,7 +2600,7 @@ def test_host_executor_failure_is_audited_and_not_replayed(tmp_path):
 
 
 def test_offer_approval_and_host_execution_have_distinct_sanitized_audit_events(tmp_path):
-    """Audit records separate the offer, user decision, and host launch without shell text."""
+    """Correlate the offer, decision and execution through a refreshed request."""
     service, _, _, _ = coordinator(
         tmp_path,
         CommandProcessResult(SandboxOutcome.DENIED, detail="policy denial"),
@@ -2482,7 +2612,8 @@ def test_offer_approval_and_host_execution_have_distinct_sanitized_audit_events(
     set_telemetry(telemetry)
     try:
         offer = service.run_sandboxed(approved, "run_command").offer
-        assert service.retry_host_command(offer, approved) == "host-result"
+        refreshed = replace(approved, attempt_id="refreshed-attempt")
+        assert service.retry_host_command(offer, refreshed) == "host-result"
         assert telemetry.close(1)
     finally:
         set_telemetry(None)
@@ -2491,14 +2622,21 @@ def test_offer_approval_and_host_execution_have_distinct_sanitized_audit_events(
     assert events == [
         "sandbox.permission_rule_added",
         "sandbox.permission_decided",
+        "sandbox.started",
         "sandbox.completed",
         "host_command.offered",
         "host_command.rule_added",
         "host_command.approved",
+        "host_command.started",
         "host_command.executed",
     ]
     assert all("private-command" not in str(record.attributes) for record in adapter.records)
     assert all(record.attributes["attempt_id"] == approved.attempt_id for record in adapter.records)
+    assert all(
+        record.attributes["offer_id"] == offer.token
+        for record in adapter.records
+        if record.event_name in {"host_command.started", "host_command.executed"}
+    )
 
 
 def test_local_host_executor_does_not_launch_after_deadline(tmp_path, monkeypatch):

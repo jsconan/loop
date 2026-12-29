@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import replace
 from sqlite3 import OperationalError, connect
 from threading import Event, get_ident
+from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 
 import pytest
@@ -251,6 +252,57 @@ def test_usage_audit_failure_preserves_telemetry_and_later_audit_copies(
         if "error.type" in record.__dict__
     ] == ["usage.audit_copy_failed"]
     assert "private database path" not in caplog.text
+
+
+def test_command_audit_copy_preserves_correlation_without_repeating_host_audit(
+    dependencies,
+    assembled,
+):
+    """Copy minimized activity events while leaving host outcomes to their durable writer."""
+    workspace, paths, workspace_paths, settings = assembled
+    with ApplicationRuntime.create(
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
+    ):
+        relay = dependencies["SQLiteTelemetryAdapter"].call_args.kwargs["audit_writer"]
+        record = TelemetryRecord(
+            record_id="one",
+            timestamp_ns=10,
+            observed_timestamp_ns=20,
+            event_sequence=1,
+            signal="audit",
+            event_name="sandbox.started",
+            workspace_id=workspace.id,
+            session_id="session",
+            attributes=MappingProxyType({"workspace_id": workspace.id, "tool_name": "run_command"}),
+        )
+        relay(
+            (
+                record,
+                replace(record, event_name="host_command.executed"),
+                replace(record, event_name="host_command.execution_failed"),
+                replace(record, signal="trace"),
+            ),
+        )
+
+    audit = SQLitePermissionAudit(paths.permissions_audit)
+    target = audit.export_jsonl(paths.state_root / "all.jsonl", workspace_id=workspace.id)
+    filtered = audit.export_jsonl(
+        paths.state_root / "session.jsonl",
+        workspace_id=workspace.id,
+        session_id="session",
+    )
+    records = [json.loads(line) for line in target.read_text().splitlines()]
+    assert [row["event_name"] for row in records] == ["sandbox.started"]
+    assert filtered.read_text() == target.read_text()
+    copied = records[0]
+    assert copied["timestamp_ns"] == record.timestamp_ns
+    assert copied["payload"] == {"session_id": "session", "tool_name": "run_command"}
 
 
 def test_trusted_persistent_yolo_is_announced_before_runtime_use(dependencies, assembled):
@@ -883,6 +935,47 @@ def test_publication_follows_complete_command_registration(dependencies, assembl
 
     assert [name for name, _value in events] == ["register"] * 5 + ["publish"]
     runtime.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_shutdown_keeps_command_settlement_auditable(
+    dependencies,
+    assembled,
+    monkeypatch,
+    asynchronous,
+):
+    """Keep the runtime's telemetry live until its command workers settle."""
+    workspace, paths, workspace_paths, settings = assembled
+    monkeypatch.setattr(runtime_module, "SQLiteTelemetryAdapter", SQLiteTelemetryAdapter)
+    monkeypatch.setattr(runtime_module, "Telemetry", Telemetry)
+
+    def close_registry():
+        """Publish the outcome a command produces during owned shutdown."""
+        telemetry = dependencies["get_telemetry"]()
+        if telemetry is not None:
+            telemetry.audit("sandbox.completed", attempt_id="closing-command", outcome="cancelled")
+
+    dependencies["create_default_tool_registry"].return_value.close = close_registry
+    runtime = ApplicationRuntime.create(
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        Mock(),
+    )
+    if asynchronous:
+        asyncio.run(runtime.close_async())
+    else:
+        runtime.close()
+
+    audit = SQLitePermissionAudit(paths.permissions_audit)
+    exported = audit.export_jsonl(paths.state_root / "shutdown.jsonl", workspace_id=workspace.id)
+    records = [json.loads(line) for line in exported.read_text().splitlines()]
+    assert [record["event_name"] for record in records] == ["sandbox.completed"]
+    assert records[0]["payload"] == {"attempt_id": "closing-command", "outcome": "cancelled"}
+    assert dependencies["get_telemetry"]() is None
 
 
 def test_close_is_idempotent_and_context_exit_closes_resources():

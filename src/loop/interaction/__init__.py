@@ -1,6 +1,7 @@
 """Expose interaction classes."""
 
 __all__ = [
+    "ActivityCompletion",
     "AsyncInteractionInput",
     "ConsoleInteraction",
     "EditDraft",
@@ -12,6 +13,7 @@ __all__ = [
     "format_model_call_metrics",
     "format_run_metrics",
     "format_usage_summary",
+    "notify_activity",
     "prompt_recovery",
     "prompt_recovery_async",
     "prompt_with_context",
@@ -21,11 +23,13 @@ __all__ = [
 
 from .console import ConsoleInteraction
 from .interaction import (
+    ActivityCompletion,
     AsyncInteractionInput,
     EditDraft,
     Interaction,
     InteractionInput,
     InteractionOutput,
+    notify_activity,
     prompt_recovery,
     prompt_recovery_async,
     prompt_with_context,

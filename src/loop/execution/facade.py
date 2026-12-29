@@ -1963,6 +1963,7 @@ class CommandExecutionService:
             context.interaction,
             **({"host_audit": context.audit_host_detached} if context.audit_host_detached else {}),
             host_recovery_revision=context.host_recovery_detached,
+            start_activity=context.start_activity,
         )
         reason_argument = {"reason": reason} if reason is not None else {}
         invalidated = False
@@ -2437,6 +2438,7 @@ class CommandExecutionService:
             self._host_executor,
             context.permission_manager,
             context.interaction,
+            start_activity=context.start_activity,
         )
         output_spools: dict[str, _ContentSpool] = {}
         observed = {"stdout": False, "stderr": False}

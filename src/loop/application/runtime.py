@@ -16,7 +16,7 @@ from ..configuration import ApplicationSettings, ConfigurationCommands, Configur
 from ..conversation import ConversationCommands, ConversationRecoveryCommands, SessionController
 from ..conversation.interaction import ApprovalInteraction
 from ..errors import Problem, log_problem
-from ..execution import CommandExecutionService
+from ..execution import CommandActivityEvent, CommandExecutionService
 from ..execution.sandbox import SandboxCommands
 from ..instructions import InstructionsManager
 from ..interaction import AsyncInteractionInput, Interaction
@@ -251,14 +251,33 @@ class ApplicationRuntime:
             audit = SQLitePermissionAudit(paths.permissions_audit)
 
             def write_usage_audit(records: tuple[TelemetryRecord, ...]) -> None:
-                """Put minimized usage events alongside the existing permission audit."""
+                """Put minimized execution evidence alongside the permission audit."""
                 try:
                     audit.append_batch(
                         workspace.id,
                         (
-                            (record.timestamp_ns, record.event_name, dict(record.attributes))
+                            (
+                                record.timestamp_ns,
+                                record.event_name,
+                                {
+                                    **(
+                                        {"session_id": record.session_id}
+                                        if record.session_id is not None
+                                        else {}
+                                    ),
+                                    **{
+                                        key: value
+                                        for key, value in record.attributes.items()
+                                        if key != "workspace_id"
+                                    },
+                                },
+                            )
                             for record in records
-                            if record.event_name.startswith("usage.")
+                            if record.signal == "audit"
+                            and (
+                                record.event_name.startswith("usage.")
+                                or record.event_name in CommandActivityEvent
+                            )
                         ),
                     )
                 except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
@@ -293,6 +312,7 @@ class ApplicationRuntime:
             cleanup_callbacks.append(
                 lambda: cls._close_telemetry(telemetry, settings.telemetry.shutdown_timeout),
             )
+            telemetry_restore_index = len(cleanup_callbacks)
             session_store = SQLiteSessionStore(
                 workspace_paths.sessions,
                 workspace_id=workspace.id,
@@ -494,6 +514,8 @@ class ApplicationRuntime:
             set_telemetry(telemetry)
             cleanup_callbacks.append(lambda: cls._restore_telemetry(telemetry, previous_telemetry))
             telemetry_activity("application.started", severity="info", component="main")
+            # Keep telemetry published through command cleanup and restore it before closing it.
+            cleanup_callbacks.insert(telemetry_restore_index, cleanup_callbacks.pop())
             return runtime
         except BaseException as error:
             cleanup_succeeded = cls._cleanup(cleanup_callbacks, primary=error)

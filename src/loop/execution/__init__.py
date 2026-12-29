@@ -1,6 +1,7 @@
 """Expose the command execution service."""
 
 __all__ = [
+    "CommandActivityEvent",
     "CommandAttempt",
     "CommandExecutionCoordinator",
     "CommandExecutionService",
@@ -18,6 +19,7 @@ __all__ = [
 ]
 
 from .coordinator import (
+    CommandActivityEvent,
     CommandAttempt,
     CommandExecutionCoordinator,
     HostCommandExecutor,

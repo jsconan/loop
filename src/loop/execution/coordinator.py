@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -11,13 +12,15 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
+from enum import StrEnum
+from functools import partial
 from pathlib import Path
-from time import get_clock_info
+from time import get_clock_info, perf_counter
 from typing import Protocol
 from uuid import uuid4
 
 from .. import constants
-from ..interaction import Interaction, prompt_with_context
+from ..interaction import ActivityCompletion, Interaction, notify_activity, prompt_with_context
 from ..permissions import (
     Action,
     ApprovalChoice,
@@ -38,6 +41,19 @@ from ..utils import (
 )
 from ..utils.process import is_finite_deadline
 from .sandbox import CommandProcessResult, SandboxBackend, SandboxOutcome, SandboxRequest
+
+
+class CommandActivityEvent(StrEnum):
+    """Name command telemetry events copied to the application audit.
+
+    The permission manager persists host completion and failure directly.
+    """
+
+    SANDBOX_STARTED = "sandbox.started"
+    SANDBOX_ABORTED = "sandbox.aborted"
+    SANDBOX_COMPLETED = "sandbox.completed"
+    HOST_STARTED = "host_command.started"
+    HOST_ABORTED = "host_command.aborted"
 
 
 def _prepare_command_output(request: SandboxRequest) -> None:
@@ -292,6 +308,8 @@ class CommandExecutionCoordinator:
             reader, or None to use the permission manager.
         host_audit (Callable[..., None] | None): Thread-safe host audit callback, or None to use
             the permission manager.
+        start_activity (Callable[[], ActivityCompletion | None] | None): Optional thread-safe
+            terminal activity factory for admitted command execution.
     """
 
     _backend: SandboxBackend
@@ -302,6 +320,7 @@ class CommandExecutionCoordinator:
     _offers: dict[str, HostCommandOffer]
     _host_audit: Callable[..., None]
     _host_recovery_revision: Callable[[], int | None]
+    _start_activity: Callable[[], ActivityCompletion | None] | None
 
     def __init__(
         self,
@@ -313,6 +332,7 @@ class CommandExecutionCoordinator:
         auto_approval: bool = False,
         host_audit: Callable[..., None] | None = None,
         host_recovery_revision: Callable[[], int | None] | None = None,
+        start_activity: Callable[[], ActivityCompletion | None] | None = None,
     ) -> None:
         self._backend = backend
         self._host_executor = host_executor
@@ -322,6 +342,60 @@ class CommandExecutionCoordinator:
         self._offers = {}
         self._host_audit = host_audit or permissions.record_host_boundary
         self._host_recovery_revision = host_recovery_revision or permissions.host_recovery_revision
+        self._start_activity = start_activity
+
+    def _execute_with_activity(
+        self,
+        request: SandboxRequest,
+        tool_id: str,
+        run: Callable[[], CommandProcessResult],
+        *,
+        started_event: CommandActivityEvent,
+        aborted_event: CommandActivityEvent,
+        offer_id: str | None = None,
+    ) -> tuple[CommandProcessResult, float]:
+        """Observe an admitted command only while the execution backend owns it."""
+        audit_fields = {
+            "workspace_id": request.workspace_id,
+            "attempt_id": request.attempt_id,
+            "tool_name": tool_id,
+        }
+        if offer_id is not None:
+            audit_fields["offer_id"] = offer_id
+        telemetry_audit(started_event.value, **audit_fields)
+        complete = notify_activity(self._start_activity)
+        started = perf_counter()
+        try:
+            result = run()
+        except BaseException as error:
+            duration = perf_counter() - started
+            telemetry_audit(
+                aborted_event.value,
+                duration_seconds=duration,
+                **audit_fields,
+            )
+            failure = (
+                "interrupted"
+                if isinstance(error, (KeyboardInterrupt, asyncio.CancelledError))
+                else "failed"
+            )
+            notify_activity(complete, duration, failure)
+            raise
+        duration = perf_counter() - started
+        failure = None
+        if isinstance(result, CommandProcessResult):
+            match result.outcome:
+                case SandboxOutcome.COMPLETED:
+                    if result.exit_code != 0:
+                        failure = f"failed (exit {result.exit_code})"
+                case SandboxOutcome.TIMED_OUT:
+                    failure = "timed out"
+                case SandboxOutcome.CANCELLED:
+                    failure = "cancelled"
+                case outcome:
+                    failure = f"failed ({outcome.value})"
+        notify_activity(complete, duration, failure)
+        return result, duration
 
     def run_sandboxed(
         self,
@@ -389,6 +463,7 @@ class CommandExecutionCoordinator:
             return CommandAttempt(prelaunch_failure, None)
         reason_argument = {"reason": reason} if reason is not None else {}
         approved_revision: list[int] = []
+        duration_seconds = None
         runtime_roots = getattr(self._backend, "system_read_roots", ())
         authorized = self._permissions.authorize_sandboxed_command(
             request,
@@ -477,22 +552,32 @@ class CommandExecutionCoordinator:
                                 or review_origin
                                 else {}
                             )
-                            result = self._backend.run(
+                            result, duration_seconds = self._execute_with_activity(
                                 bound,
-                                cancellation_event=cancellation,
-                                **authority,
-                                **output_argument,
-                                **(
-                                    {"review_origin": review_origin}
-                                    if review_origin is not None
-                                    else {}
+                                tool_id,
+                                partial(
+                                    self._backend.run,
+                                    bound,
+                                    cancellation_event=cancellation,
+                                    **authority,
+                                    **output_argument,
+                                    **(
+                                        {"review_origin": review_origin}
+                                        if review_origin is not None
+                                        else {}
+                                    ),
                                 ),
+                                started_event=CommandActivityEvent.SANDBOX_STARTED,
+                                aborted_event=CommandActivityEvent.SANDBOX_ABORTED,
                             )
         telemetry_audit(
-            "sandbox.completed",
+            CommandActivityEvent.SANDBOX_COMPLETED.value,
             workspace_id=request.workspace_id,
             attempt_id=request.attempt_id,
+            tool_name=tool_id,
             outcome=result.outcome.value,
+            exit_code=result.exit_code,
+            duration_seconds=duration_seconds,
         )
         if (
             result.outcome not in {SandboxOutcome.UNAVAILABLE, SandboxOutcome.DENIED}
@@ -782,6 +867,9 @@ class CommandExecutionCoordinator:
             )
             self._record_host_boundary("host_command.denied", offer, source="interactive")
             return None
+        # A refreshed context still belongs to the attempt that issued this offer.
+        if current_request.attempt_id != offer.request.attempt_id:
+            current_request = replace(current_request, attempt_id=offer.request.attempt_id)
         current_request = _renew_command_deadline(current_request, execution_timeout)
         authority_current = (
             current_request.paths_are_current()
@@ -916,26 +1004,45 @@ class CommandExecutionCoordinator:
                 host_arguments["cancellation_event"] = cancellation_event
             if output_observer is not None:
                 host_arguments["output_observer"] = output_observer
-            result = self._host_executor.run_host_command(host_request, **host_arguments)
+            result, duration_seconds = self._execute_with_activity(
+                current_request,
+                offer.tool_id,
+                partial(self._host_executor.run_host_command, host_request, **host_arguments),
+                started_event=CommandActivityEvent.HOST_STARTED,
+                aborted_event=CommandActivityEvent.HOST_ABORTED,
+                offer_id=offer.token,
+            )
         except Exception:
+            failed_event = "host_command.execution_failed"
             telemetry_audit(
-                "host_command.execution_failed",
+                failed_event,
                 workspace_id=offer.request.workspace_id,
                 attempt_id=offer.request.attempt_id,
                 offer_id=offer.token,
             )
-            self._record_host_boundary("host_command.execution_failed", offer)
+            self._record_host_boundary(failed_event, offer)
             raise
+        executed_event = "host_command.executed"
+        outcome = exit_code = None
+        if isinstance(result, CommandProcessResult):
+            outcome = result.outcome.value
+            exit_code = result.exit_code
         telemetry_audit(
-            "host_command.executed",
+            executed_event,
             workspace_id=offer.request.workspace_id,
             attempt_id=offer.request.attempt_id,
             offer_id=offer.token,
+            tool_name=offer.tool_id,
+            outcome=outcome,
+            exit_code=exit_code,
+            duration_seconds=duration_seconds,
         )
         self._record_host_boundary(
-            "host_command.executed",
+            executed_event,
             offer,
-            outcome=result.outcome.value if isinstance(result, CommandProcessResult) else None,
+            outcome=outcome,
+            exit_code=exit_code,
+            duration_seconds=duration_seconds,
         )
         return result
 
@@ -947,6 +1054,8 @@ class CommandExecutionCoordinator:
         source: str | None = None,
         rule_id: str | None = None,
         outcome: str | None = None,
+        exit_code: int | None = None,
+        duration_seconds: float | None = None,
     ) -> None:
         """Write a minimized durable record for one host offer or execution boundary."""
         self._host_audit(
@@ -957,6 +1066,9 @@ class CommandExecutionCoordinator:
             source=source,
             rule_id=rule_id,
             outcome=outcome,
+            tool_name=offer.tool_id if duration_seconds is not None else None,
+            exit_code=exit_code,
+            duration_seconds=duration_seconds,
         )
 
     @staticmethod
