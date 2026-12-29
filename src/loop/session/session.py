@@ -2,7 +2,7 @@
 
 import json
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from mimetypes import guess_type
@@ -14,6 +14,7 @@ from ..backend import estimate_response_tokens
 from ..models import (
     AgentRunStopReason,
     ConversationItem,
+    DeveloperInput,
     Message,
     ModelAssignment,
     ModelCallMetrics,
@@ -511,6 +512,8 @@ class Session:
         self,
         window: ModelWindow,
         dispatch: ModelDispatch | None,
+        *,
+        request_guidance: Mapping[str, tuple[DeveloperInput, ...]] | None = None,
     ) -> tuple[list[ModelContextItem], dict[int, int]]:
         """Project generation input and locate the first item after each measured history prefix.
 
@@ -518,12 +521,19 @@ class Session:
             window (ModelWindow): Candidate window used to render the generation.
             dispatch (ModelDispatch | None): Uncommitted dispatch, or None to replay existing
                 records.
+            request_guidance (Mapping[str, tuple[DeveloperInput, ...]] | None): Live guidance
+                from completed dispatches to replay while generating.
 
         Returns:
             tuple[list[ModelContextItem], dict[int, int]]: Projected input and offsets for the
                 canonical usage and checkpoint boundaries that occur in the replay.
         """
-        return self._model_context(window, dispatch, track_usage=True)
+        return self._model_context(
+            window,
+            dispatch,
+            track_usage=True,
+            request_guidance=request_guidance,
+        )
 
     def _model_context(
         self,
@@ -532,6 +542,7 @@ class Session:
         *,
         before: int | None = None,
         track_usage: bool = False,
+        request_guidance: Mapping[str, tuple[DeveloperInput, ...]] | None = None,
     ) -> tuple[list[ModelContextItem], dict[int, int]]:
         """Project replay items and optionally locate the measured prefix boundaries."""
         window = window or self.window
@@ -583,6 +594,8 @@ class Session:
         for record in records:
             items = record_positions.setdefault(record.position, [])
             items.extend(record.model_items(inline=inline))
+            if request_guidance and record.position < end:
+                items.extend(request_guidance.get(record.id, ()))
         usage_boundaries = (self.usage_boundary, frontier) if track_usage else ()
         usage_offsets = {}
         for index in suffix:

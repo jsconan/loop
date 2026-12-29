@@ -7,7 +7,7 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..instructions import PreparedInstructions
+from ..instructions import PreparedInstructions, build_instructions
 from ..models import (
     CommandTiming,
     DeveloperInput,
@@ -162,10 +162,11 @@ class ModelWindow(BaseModel):
         """
         if self.layout != "leading":
             return None
-        content = (snapshot or self.baseline).content + self.tool_instructions
+        # Keep the pinned tool reference first and the effective rules and skill bodies together.
+        content = build_instructions(self.tool_instructions, (snapshot or self.baseline).content)
         if not rebuilt:
-            return content
-        return f"{content}\n\n{_HISTORY_GUIDANCE}"
+            return content or ""
+        return build_instructions(content, _HISTORY_GUIDANCE)
 
 
 class InstructionRevision(BaseModel):

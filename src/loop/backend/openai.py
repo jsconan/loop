@@ -186,6 +186,8 @@ _REJECTED_PARAMETER = (
 )
 _CHAT_REPLAY_ITEMS = frozenset({"message", "reasoning", "function_call", "function_call_output"})
 _MODEL_METADATA_OPERATIONS = ("api/v1/models", "props", "api/ps")
+_APPLICATION_CONTEXT_OPEN = "<loop_application_context>"
+_APPLICATION_CONTEXT_CLOSE = "</loop_application_context>"
 _UNKNOWN_CAPABILITIES = EndpointCapabilities()
 _CAPABILITY_CACHE_SECONDS = 60.0
 _EFFORT_LIST = TypeAdapter(tuple[ReasoningEffort, ...])
@@ -328,6 +330,8 @@ class OpenAIBackend(Backend):
     _endpoint_capabilities_expire: float
     _chat_only: set[str]
     _leading_guidance_only: set[str]
+    _native_instruction_roles: dict[str, Literal["developer", "system"]]
+    _checkpointed_prompt_models: set[str]
     _compaction_counts: dict[FileInputMode, tuple[_CompactionCount, ...]]
     _native_compaction_observations: dict[str, tuple[float, bool]]
     _unavailable_chat: dict[str, float]
@@ -407,6 +411,8 @@ class OpenAIBackend(Backend):
         self._endpoint_capabilities_expire = 0.0
         self._chat_only = set()
         self._leading_guidance_only = set()
+        self._native_instruction_roles = {}
+        self._checkpointed_prompt_models = set()
         self._compaction_counts = {}
         self._native_compaction_observations = {}
         self._unavailable_chat = {}
@@ -490,7 +496,7 @@ class OpenAIBackend(Backend):
             validate_target()
 
     def instruction_layout(self, model: str) -> InstructionLayout:
-        """Select only developer-message placements supported by this route.
+        """Select the application instruction placement supported by this route.
 
         Args:
             model (str): Requested model identifier.
@@ -499,14 +505,19 @@ class OpenAIBackend(Backend):
             InstructionLayout: Verified request layout for the selected model.
         """
         if self.base_url is not None:
-            return "leading"
+            return (
+                "inline"
+                if model in self._native_instruction_roles
+                and self.supports_trailing_guidance(model)
+                else "leading"
+            )
         match = _GPT_VERSION.match(model)
         if match and (int(match[1]), int(match[2] or 0)) >= (6, 2):
             return "suffix"
         return "inline"
 
     def supports_trailing_guidance(self, model: str) -> bool:
-        """Use a transient developer message unless the compatible route rejects it.
+        """Use a trailing application message unless the compatible deployment rules it out.
 
         Args:
             model (str): Requested model identifier.
@@ -515,6 +526,19 @@ class OpenAIBackend(Backend):
             bool: Whether to append request-local guidance on the compatible route.
         """
         return self.base_url is not None and model not in self._leading_guidance_only
+
+    def retains_request_guidance(self, model: str) -> bool:
+        """Retain guidance before checkpoints on a compatible native generation route.
+
+        Args:
+            model (str): Requested model identifier.
+
+        Returns:
+            bool: Whether to replay earlier request guidance to preserve turn checkpoints.
+        """
+        return (
+            model in self._checkpointed_prompt_models and self.instruction_layout(model) == "inline"
+        )
 
     def supports_reasoning_updates(self, model: str) -> bool:
         """Check whether the selected Responses route accepts configuration updates.
@@ -610,6 +634,8 @@ class OpenAIBackend(Backend):
         return (
             model in self._chat_only,
             self.supports_trailing_guidance(model),
+            self._native_instruction_roles.get(model),
+            self.retains_request_guidance(model),
             capabilities.responses,
             capabilities.chat,
             capabilities.template,
@@ -1505,7 +1531,10 @@ class OpenAIBackend(Backend):
         prepared = deepcopy(values)
         if "instructions" in prepared:
             prepared["instructions"] = self._model_input_policy.apply(prepared["instructions"])
-        prepared["input"] = self._prepared_input(prepared["input"])
+        prepared["input"] = self._prepared_input(
+            prepared["input"],
+            quote_controls=self._native_instruction_roles.get(prepared["model"]) == "system",
+        )
         if "tools" in prepared:
             prepared["tools"] = [
                 {
@@ -1619,12 +1648,29 @@ class OpenAIBackend(Backend):
         for detector, count in counts.items():
             telemetry_activity("gen_ai.input_redacted", detector=detector, count=count)
 
-    def _prepared_input(self, value: str | list[dict]) -> str | list[dict]:
+    def _prepared_input(
+        self,
+        value: str | list[dict],
+        *,
+        quote_controls: bool = False,
+    ) -> str | list[dict]:
         """Return a copied input with semantic fields filtered and protocol data unchanged."""
+
+        def prepare(content: object, *, quote: bool) -> object:
+            """Filter one field without admitting a control frame from conversation data."""
+            safe = self._model_input_policy.apply(content)
+            return (
+                self._quote_application_context(safe) if quote and isinstance(safe, str) else safe
+            )
+
         if isinstance(value, str):
-            return self._model_input_policy.apply(value)
+            return prepare(value, quote=quote_controls)
         prepared = deepcopy(value)
         for item in prepared:
+            # Canonical messages and replayable checkpoints cannot supply a system message.
+            quote = quote_controls and not (
+                item.get("type", "message") == "message" and item.get("role") == "system"
+            )
             for field in ("content", "summary", "arguments", "output"):
                 if field not in item:
                     continue
@@ -1633,14 +1679,22 @@ class OpenAIBackend(Backend):
                     for part in content:
                         part.update(
                             {
-                                key: self._model_input_policy.apply(part[key])
+                                key: prepare(part[key], quote=quote)
                                 for key in ("text", "filename")
                                 if key in part
                             },
                         )
                 else:
-                    item[field] = self._model_input_policy.apply(content)
+                    item[field] = prepare(content, quote=quote)
         return prepared
+
+    @staticmethod
+    def _quote_application_context(text: str) -> str:
+        """Keep application framing out of untrusted text on native templates."""
+        return text.replace(_APPLICATION_CONTEXT_OPEN, "&lt;loop_application_context>").replace(
+            _APPLICATION_CONTEXT_CLOSE,
+            "&lt;/loop_application_context>",
+        )
 
     def _validate_effort_input(self, effort: str) -> None:
         """Reject a credential in an effort field before tracing or submission."""
@@ -2118,14 +2172,19 @@ class OpenAIBackend(Backend):
                 route.schema_error = error
                 return True
         items = request["input"]
+        role = self._native_instruction_roles.get(model, "developer")
         if (
             self.supports_trailing_guidance(model)
             and isinstance(items, list)
-            and items
-            and items[-1].get("role") == "developer"
-            and self._rejects_developer_role(error.status_code, str(error))
+            and any(item.get("role") == role for item in items)
+            and self._rejects_instruction_role(error.status_code, str(error), roles=(role,))
         ):
-            self._leading_guidance_only.add(model)
+            # Only native metadata that verifies a system role justifies an inline retry.
+            if role == "developer" and model in self._native_instruction_roles:
+                self._native_instruction_roles[model] = "system"
+            else:
+                self._native_instruction_roles.pop(model, None)
+                self._leading_guidance_only.add(model)
             raise BackendRequestFormatChangedError(
                 provider="openai",
                 model=model,
@@ -2141,14 +2200,19 @@ class OpenAIBackend(Backend):
         )
 
     @staticmethod
-    def _rejects_developer_role(status: int | None, explanation: str) -> bool:
-        """Recognize a schema rejection specific to a developer message."""
+    def _rejects_instruction_role(
+        status: int | None,
+        explanation: str,
+        *,
+        roles: tuple[str, ...] = ("developer", "system"),
+    ) -> bool:
+        """Recognize an explicit schema rejection of an application instruction role."""
         if status not in (400, 422):
             return False
         message = explanation.casefold()
         return (
             "role" in message
-            and "developer" in message
+            and any(role in message for role in roles)
             and any(marker in message for marker in (*_REJECTED_PARAMETER, "input should be"))
         )
 
@@ -3457,6 +3521,20 @@ class OpenAIBackend(Backend):
                 dict,
             ):
                 return False
+            developer = caps.get("supports_developer_role") is True
+            if (
+                caps.get("supports_system_role") is True
+                and model not in self._leading_guidance_only
+            ):
+                # Keep an observed role rejection authoritative over metadata on refresh.
+                self._native_instruction_roles.setdefault(
+                    model,
+                    "developer" if developer else "system",
+                )
+                if isinstance(data.get("basalt"), dict):
+                    self._checkpointed_prompt_models.add(model)
+            elif not developer and model not in self._native_instruction_roles:
+                self._leading_guidance_only.add(model)
             efforts = self._parse_effort_list(caps.get("reasoning_effort_levels"))
             rejected = self._parse_effort_list(caps.get("reasoning_effort_rejected")) or ()
         elif operation == "api/show":
@@ -3769,7 +3847,7 @@ class OpenAIBackend(Backend):
                         raise BackendCompactionRefusedError(provider=error.provider) from error
             if replayed and (
                 self._unsupported_compaction_input(error.status_code, error.code)
-                or self._rejects_developer_role(error.status_code, str(error))
+                or self._rejects_instruction_role(error.status_code, str(error))
             ):
                 return
             raise
@@ -3913,7 +3991,12 @@ class OpenAIBackend(Backend):
         self._remember_native_compaction(model, supported=True)
         return CompactionResult(items=items, usage=usage)
 
-    def prepare_context(self, context: Iterable[ModelContextItem]) -> list[ModelContextItem]:
+    def prepare_context(
+        self,
+        context: Iterable[ModelContextItem],
+        *,
+        application_context: bool = False,
+    ) -> list[ModelContextItem]:
         """Apply input policy to file-bearing context without changing source identities.
 
         Reference metadata retains its immutable digest and byte offsets. Transformed references
@@ -3922,6 +4005,7 @@ class OpenAIBackend(Backend):
 
         Args:
             context (Iterable[ModelContextItem]): Canonical conversation items to prepare.
+            application_context (bool): Quote reserved control markers for the native renderer.
 
         Returns:
             list[ModelContextItem]: Prepared copies suitable for generation and observation.
@@ -3934,11 +4018,17 @@ class OpenAIBackend(Backend):
             if isinstance(item, Message):
                 item = item.model_copy(
                     update={
-                        "context": tuple(self._prepared_reference(ref) for ref in item.context),
+                        "context": tuple(
+                            self._prepared_reference(ref, application_context=application_context)
+                            for ref in item.context
+                        ),
                     },
                 )
             elif isinstance(item, ToolCall):
-                arguments = self._prepared_tool_text(item.arguments)
+                arguments = self._prepared_tool_text(
+                    item.arguments,
+                    application_context=application_context,
+                )
                 item = item.model_copy(
                     update={
                         "arguments": arguments,
@@ -3948,20 +4038,35 @@ class OpenAIBackend(Backend):
                 )
             elif isinstance(item, ToolResult):
                 item = item.model_copy(
-                    update={"output": self._prepared_tool_text(item.output, read_result=True)},
+                    update={
+                        "output": self._prepared_tool_text(
+                            item.output,
+                            read_result=True,
+                            application_context=application_context,
+                        ),
+                    },
                 )
             prepared.append(item)
         return prepared
 
-    def _prepared_tool_text(self, value: str, *, read_result: bool = False) -> str:
+    def _prepared_tool_text(
+        self,
+        value: str,
+        *,
+        read_result: bool = False,
+        application_context: bool = False,
+    ) -> str:
         """Filter decoded JSON and assignment text, flagging only changed source content."""
         try:
             original = json.loads(value)
         except json.JSONDecodeError:
-            return self._model_input_policy.apply(value)
+            output = self._model_input_policy.apply(value)
+            return self._quote_application_context(output) if application_context else output
         prepared = self._model_input_policy.apply(original)
         output = json.dumps(prepared, ensure_ascii=False) if prepared != original else value
         output = self._model_input_policy.apply(output)
+        if application_context:
+            output = self._quote_application_context(output)
         if not read_result or output == value:
             return output
         try:
@@ -4015,7 +4120,8 @@ class OpenAIBackend(Backend):
         model: str,
     ) -> list[OpenAIInputItemParam]:
         """Translate conversation items into OpenAI-compatible request items."""
-        context = self.prepare_context(input)
+        application_context = self._native_instruction_roles.get(model) == "system"
+        context = self.prepare_context(input, application_context=application_context)
         checkpoint = [item for item in context if isinstance(item, CompactionContextItem)]
         has_prefix = bool(checkpoint) and not isinstance(context[0], CompactionContextItem)
         if not self.can_replay_checkpoint(checkpoint, model, prefix=has_prefix):
@@ -4024,7 +4130,19 @@ class OpenAIBackend(Backend):
                 provider="openai",
                 operation="prepare_context",
             )
-        return [self._serialize_item(item) for item in context]
+        items = [self._serialize_item(item) for item in context]
+        if application_context:
+            for index, item in enumerate(items):
+                if isinstance(context[index], DeveloperInput):
+                    content = self._quote_application_context(item["content"])
+                    item["role"] = "system"
+                    # The opening policy uses the ordinary system slot. Frame later updates.
+                    item["content"] = (
+                        content
+                        if index == 0
+                        else f"{_APPLICATION_CONTEXT_OPEN}\n{content}\n{_APPLICATION_CONTEXT_CLOSE}"
+                    )
+        return items
 
     def _attachment_message(self, reference: ContextReference) -> dict[str, Any]:
         """Translate one file snapshot into a backend-compatible content part."""
@@ -4070,7 +4188,12 @@ class OpenAIBackend(Backend):
             ),
         }
 
-    def _prepared_reference(self, reference: ContextReference) -> ContextReference:
+    def _prepared_reference(
+        self,
+        reference: ContextReference,
+        *,
+        application_context: bool,
+    ) -> ContextReference:
         """Apply model-input policy while retaining canonical artifact metadata.
 
         The sanitized payload is a transport representation of the same source-byte range. Its
@@ -4081,6 +4204,10 @@ class OpenAIBackend(Backend):
             return reference
         sanitized = self._model_input_policy.apply(reference.content)
         tail = self._model_input_policy.apply(reference.tail_content)
+        if application_context:
+            sanitized = self._quote_application_context(sanitized)
+            if tail is not None:
+                tail = self._quote_application_context(tail)
         if sanitized == reference.content and tail == reference.tail_content:
             return reference
         return reference.model_copy(

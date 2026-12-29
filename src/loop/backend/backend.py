@@ -591,6 +591,17 @@ class Backend(ABC):
         """
         return False
 
+    def retains_request_guidance(self, model: str) -> bool:
+        """Check whether generation must replay prior guidance to reuse prompt checkpoints.
+
+        Args:
+            model (str): Requested model identifier.
+
+        Returns:
+            bool: Whether to keep submitted inline guidance during the live model window.
+        """
+        return False
+
     def supports_reasoning_updates(self, model: str) -> bool:
         """Check whether live reasoning changes can be appended to history.
 

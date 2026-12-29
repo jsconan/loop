@@ -1252,6 +1252,7 @@ def test_default_window_capabilities_and_unavailable_count():
     assert Backend.generation_reserve(backend, 4096) == 512
     assert Backend.supports_reasoning_updates(backend, "model") is False
     assert Backend.supports_trailing_guidance(backend, "model") is False
+    assert Backend.retains_request_guidance(backend, "model") is False
     assert Backend.native_compaction_support(backend, "model") is False
     assert Backend.preserves_compacted_reasoning.fget(backend) is False
     portable = Message(role="user", content="summary")

@@ -134,6 +134,18 @@ class _DispatchRendering:
     input_tokens: int | None = field(default=None, compare=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _GuidanceReplay:
+    """Keep live generation guidance scoped to the window and disclosed environment."""
+
+    session_id: str
+    window_id: str
+    backend: Backend
+    scope: object
+    environment: str | None
+    items: dict[str, tuple[DeveloperInput, ...]] = field(default_factory=dict, compare=False)
+
+
 class AgentContext:
     """Own the pinned prefix, live disclosure, and rebuild policy for an agent.
 
@@ -157,6 +169,7 @@ class AgentContext:
     _disclosure: ContextSettings
     _dispatch_sample: _DispatchSample | None
     _settled_rendering: _DispatchRendering | None
+    _guidance_replay: _GuidanceReplay | None
     _invalidated_usage: tuple[str, int | None] | None
 
     def __init__(
@@ -187,6 +200,7 @@ class AgentContext:
         self._disclosure = settings
         self._dispatch_sample = None
         self._settled_rendering = None
+        self._guidance_replay = None
         self._invalidated_usage = None
 
     def replace_agent(self, agent: Agent) -> None:
@@ -446,7 +460,24 @@ class AgentContext:
             window = window.model_copy(update={"follows_default": follows_default})
         disclosure = self._disclosure
         sample = self._sample_environment(window, (stored or dispatch).id, disclosure)
-        context, usage_offsets = session.generation_context(window, None if recorded else dispatch)
+        replay = self._guidance_replay
+        context, usage_offsets = session.generation_context(
+            window,
+            None if recorded else dispatch,
+            request_guidance=(
+                replay.items
+                if replay is not None
+                and replay
+                == _GuidanceReplay(
+                    session.id,
+                    window.id,
+                    target.backend,
+                    target.backend.token_count_scope(window.model),
+                    sample,
+                )
+                else None
+            ),
+        )
         environment = self._request_guidance(window, snapshot, sample, context)
         leading = window.leading_instructions(
             revision.snapshot
@@ -650,6 +681,20 @@ class AgentContext:
             scope,
             input_tokens=input_tokens,
         )
+        if request.backend.retains_request_guidance(request.window.model):
+            replay = _GuidanceReplay(
+                request.session_id,
+                request.window.id,
+                request.backend,
+                scope,
+                request.environment_sample,
+            )
+            if self._guidance_replay != replay:
+                self._guidance_replay = replay
+            if request.trailing_guidance:
+                self._guidance_replay.items[request.dispatch.id] = request.trailing_guidance
+        else:
+            self._guidance_replay = None
 
     def _settled_sample(
         self,
@@ -741,6 +786,13 @@ class AgentContext:
         records = session.model_dispatches(current)
         sample = self._settled_sample(current, records)
         if sample is None or (current.layout != "suffix" and sample.separate_guidance):
+            return None
+        replay = self._guidance_replay
+        if replay is not None and any(
+            record.id in replay.items and record.position < max(before, replay_end or before)
+            for record in records
+        ):
+            # A summary must not consume the generation-only history embedded in this prefix.
             return None
         snapshot = self._effective_snapshot(current, records)
         if snapshot.digest != window.baseline.digest or (
@@ -989,6 +1041,7 @@ class AgentContext:
                 if (
                     guidance
                     and same_rendering
+                    and not request.backend.retains_request_guidance(window.model)
                     and (sample := self._settled_sample(window, records)) is not None
                     and records[-1].position < boundary
                     and sample.separate_guidance == request.separate_guidance

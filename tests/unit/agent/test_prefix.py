@@ -174,6 +174,45 @@ def test_inline_environment_is_omitted_when_it_exceeds_the_budget(tmp_path):
     assert all("<environment_context>" not in item.content for item in sent["input"])
 
 
+def test_checkpointed_generation_retains_submitted_guidance_until_disclosure_changes(tmp_path):
+    """Keep the live prompt append-only and exclude runtime facts from durable history and summaries."""
+    backend = _backend(layout="inline")
+    backend.retains_request_guidance = lambda model: True
+    reply = ResponseCompleted(
+        items=(Message(role="assistant", content="Recorded."),),
+        usage=Usage(input_tokens=1800, output_tokens=20),
+    )
+    backend.get_response.side_effect = lambda **kwargs: iter((reply,))
+    loop = Loop.create_default(
+        backend,
+        working_directory=tmp_path,
+        context_settings=ContextSettings(show_country=True, country="LU"),
+    )
+    _turn(loop, "First request")
+    first = backend.get_response.call_args.kwargs
+    _turn(loop, "Follow up")
+    second = backend.get_response.call_args.kwargs
+    _turn(loop, "Another follow-up")
+    third = backend.get_response.call_args.kwargs
+
+    assert "country: LU" in first["input"][-1].content
+    assert second["input"][: len(first["input"])] == first["input"]
+    assert third["input"][: len(second["input"])] == second["input"]
+    assert first["instructions"] is second["instructions"] is third["instructions"] is None
+    assert "<environment_context>" not in loop.session.serialize()
+    context = loop.agent_runner.request_context
+    window = context.capture()
+    assert context.compaction_prompt(window, before=1, input_budget=8192) is not None
+    assert context.compaction_prompt(window, before=2, input_budget=8192) is None
+
+    loop.configure_context(ApplicationSettings(context=ContextSettings(mode="off")))
+    _turn(loop, "Withdraw disclosure")
+    next_request = backend.get_response.call_args.kwargs
+
+    assert all("<environment_context>" not in item.content for item in next_request["input"])
+    assert next_request["input"][:-1] == loop.session.model_context()[:-2]
+
+
 @pytest.mark.parametrize(
     ("layout", "too_large"),
     [("leading", False), ("inline", False), ("suffix", False), ("leading", True)],
@@ -226,6 +265,8 @@ def test_published_tool_instructions_follow_the_request_and_its_budget(tmp_path,
     assert '<tool name="published">\nUsage guidance for published.' in text
     assert text.count("Usage guidance for published.") == 1
     assert "Usage guidance for unavailable." not in text
+    if layout == "leading":
+        assert text.index("<tool_instructions>") < text.index("<agent_identity")
     restored = Session.deserialize(loop.session.serialize())
     assert "<tool_instructions>" not in restored.window.baseline.content
     assert next(t for t in restored.window.tools if t.name == "published").instructions == (
