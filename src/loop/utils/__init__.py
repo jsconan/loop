@@ -1,6 +1,7 @@
 """Provide utilities."""
 
 __all__ = [
+    "MAX_STREAM_QUERY_CHARS",
     "BoolValueHolder",
     "BoundedTextContent",
     "CachedContentMetadata",
@@ -22,10 +23,14 @@ __all__ = [
     "Scalar",
     "ShutdownRequested",
     "StrValueHolder",
+    "StreamSearchBudget",
     "TextSearchCase",
     "TextSearchContext",
+    "TextSearchExcerpt",
     "TextSearchMatch",
+    "TextSearchRange",
     "TextStream",
+    "TextStreamSearch",
     "ValueHolder",
     "ValueReference",
     "VirtualPath",
@@ -106,6 +111,7 @@ __all__ = [
     "run_in_worker_async",
     "safe_scalar",
     "search_text_paths",
+    "search_text_stream",
     "settle_future_async",
     "sha256_digest",
     "snippet",
@@ -189,7 +195,10 @@ from .models import (
     Scalar,
     TextSearchCase,
     TextSearchContext,
+    TextSearchExcerpt,
     TextSearchMatch,
+    TextSearchRange,
+    TextStreamSearch,
 )
 from .normalization import normalized_key, safe_scalar
 from .path import (
@@ -224,7 +233,13 @@ from .process import (
     supervise_process,
 )
 from .rotating_file import PrivateRotatingTextFile
-from .search import ripgrep_path, search_text_paths
+from .search import (
+    MAX_STREAM_QUERY_CHARS,
+    StreamSearchBudget,
+    ripgrep_path,
+    search_text_paths,
+    search_text_stream,
+)
 from .signals import ShutdownRequested, register_shutdown_signals
 from .text import (
     choice_items,

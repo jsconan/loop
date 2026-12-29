@@ -79,3 +79,37 @@ class TextSearchMatch(TypedDict):
     column: int
     text: str
     context: NotRequired[list[TextSearchContext]]
+
+
+class TextSearchRange(TypedDict):
+    """Describe an excerpt and its exact original byte offsets."""
+
+    text: str
+    start_byte: int
+    end_byte: int
+
+
+class TextSearchExcerpt(TextSearchRange):
+    """Describe a literal hit and any neighboring source excerpts."""
+
+    match_byte: int
+    context: NotRequired[dict[str, TextSearchRange]]
+
+
+class RelatedTextSearchExcerpt(TextSearchExcerpt):
+    """Describe related evidence from the original phrase or the captured stream."""
+
+    term: str
+    from_stream_ending: NotRequired[bool]
+
+
+class TextStreamSearch(TypedDict):
+    """Describe matching excerpts and the part of a stream searched for match starts."""
+
+    matches: list[TextSearchExcerpt]
+    size_bytes: int
+    start_byte: int
+    end_byte: int
+    truncated: bool
+    truncation_reason: NotRequired[Literal["scan_limit", "result_limit", "time_limit"]]
+    related_matches: NotRequired[list[RelatedTextSearchExcerpt]]

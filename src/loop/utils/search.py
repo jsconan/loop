@@ -17,12 +17,20 @@ from io import StringIO, TextIOWrapper
 from itertools import chain, groupby
 from operator import itemgetter
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import regex as re
 
 from .. import constants
-from .models import TextSearchCase, TextSearchContext, TextSearchMatch
+from .models import (
+    RelatedTextSearchExcerpt,
+    TextSearchCase,
+    TextSearchContext,
+    TextSearchExcerpt,
+    TextSearchMatch,
+    TextSearchRange,
+    TextStreamSearch,
+)
 from .path import open_selected_file
 from .process import ProcessCapture, ProcessCaptureStatus
 
@@ -33,10 +41,40 @@ _NATIVE_BATCH_SIZE = 200
 _SEARCH_SECONDS = 30
 _SEARCH_TIMEOUT_MESSAGE = "Search exceeded its time limit."
 _CONTEXT_FIELD_BYTES = len(', "context": []')
+MAX_STREAM_QUERY_CHARS = 256
+_STREAM_EXCERPT_SIDE_BYTES = 256
+_STREAM_CONTEXT_LINES = 2
+_STREAM_SCAN_BYTES = 64 * 1024 * 1024
+_RELATED_SEARCH_TERMS = 2
+_RELATED_TERM_MATCHES = 4
+_RELATED_RESULT_BYTES = 2 * 1024
 
 type _FileState = tuple[int, int, int, int, int, int, int]
 type _RevalidateRead = Callable[[Path, int | None], None]
 type _MeasuredMatch = tuple[TextSearchMatch, int]
+
+
+@dataclass(frozen=True, slots=True)
+class StreamSearchBudget:
+    """Share stream search byte budgets and one deadline between artifacts.
+
+    Args:
+        shares (int): Positive number of artifacts sharing the budget.
+        result_bytes (int): Combined serialized allowance for matching excerpts.
+
+    Raises:
+        ValueError: If there are no shares or the result budget is empty.
+    """
+
+    shares: int = 1
+    result_bytes: int = field(default_factory=lambda: constants.MAX_TOOL_CONTENT_BYTES)
+    deadline: float = field(default_factory=lambda: time.monotonic() + _SEARCH_SECONDS, init=False)
+
+    def __post_init__(self) -> None:
+        if self.shares < 1:
+            raise ValueError("A search budget needs at least one share.")
+        if self.result_bytes < 1:
+            raise ValueError("A search budget needs a positive result byte limit.")
 
 
 @dataclass(slots=True)
@@ -207,9 +245,347 @@ def _include_context(
     return False
 
 
-def _result_item_bytes(item: TextSearchMatch | TextSearchContext) -> int:
+def _result_item_bytes(item: TextSearchMatch | TextSearchContext | TextSearchExcerpt) -> int:
     """Budget the wire JSON representation, including an array separator."""
     return len(json.dumps(item)) + 2
+
+
+def _read_search_range(stream: BinaryIO, start: int, stop: int, allow_nul: bool) -> bytes:
+    """Read an exact range from the snapshot, applying the caller's text policy."""
+    stream.seek(start)
+    data = stream.read(stop - start)
+    if len(data) != stop - start:
+        raise ValueError("Text stream changed during search.")
+    if not allow_nul and b"\0" in data:
+        raise ValueError("Content appears to be binary.")
+    return data
+
+
+def _search_excerpt(
+    stream: BinaryIO,
+    match: int,
+    needle: bytes,
+    size: int,
+    allow_nul: bool,
+) -> tuple[TextSearchExcerpt, dict[str, TextSearchRange]]:
+    """Keep a whole-character match excerpt and any complete neighboring lines."""
+    start = max(0, match - _STREAM_EXCERPT_SIDE_BYTES)
+    stop = min(size, match + len(needle) + _STREAM_EXCERPT_SIDE_BYTES)
+    data = _read_search_range(stream, start, min(size, stop + 1), allow_nul)
+    index = match - start
+    after_match = index + len(needle)
+    if data[index:after_match] != needle:
+        raise ValueError("Text stream changed during search.")
+    left = data.rfind(b"\n", 0, index) + 1
+    newline = data.find(b"\n", after_match)
+    right = stop - start if newline == -1 else newline
+
+    # A window starting partway through the file may cut its first line.
+    before_lines = data[:left].split(b"\n")
+    first = 1 if start else 0
+    before = b"\n".join(before_lines[first:-1][-_STREAM_CONTEXT_LINES:])
+    after = b""
+    if newline != -1:
+        after_lines = data[newline + 1 :].split(b"\n")
+        if stop < size or data.endswith(b"\n"):
+            after_lines.pop()
+        after = b"\n".join(after_lines[:_STREAM_CONTEXT_LINES])
+    context = {
+        side: TextSearchRange(
+            text=text.decode("utf-8"),
+            start_byte=offset,
+            end_byte=offset + len(text),
+        )
+        for side, text, offset in (
+            ("before", before, start + left - 1 - len(before)),
+            ("after", after, start + newline + 1),
+        )
+        if text
+    }
+
+    while data[left] & 0xC0 == 0x80:
+        left += 1
+    while right < len(data) and data[right] & 0xC0 == 0x80:
+        right -= 1
+    excerpt = TextSearchExcerpt(
+        text=data[left:right].decode("utf-8"),
+        start_byte=start + left,
+        end_byte=start + right,
+        match_byte=match,
+    )
+    return excerpt, context
+
+
+def _include_stream_context(
+    contexts: Iterable[tuple[TextSearchExcerpt, dict[str, TextSearchRange]]],
+    remaining: int,
+) -> None:
+    """Spend only the bytes left after admitting matching excerpts."""
+    for excerpt, context in contexts:
+        # The comma and space in the result replace the braces counted here.
+        context_size = len(json.dumps({"context": context}))
+        if context_size <= remaining:
+            excerpt["context"] = context
+            remaining -= context_size
+
+
+def search_text_stream(
+    stream: BinaryIO,
+    query: str,
+    *,
+    start_byte: int,
+    max_results: int,
+    case: TextSearchCase = "sensitive",
+    allow_nul: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+    related: Literal["query", "ending"] | None = None,
+    budget: StreamSearchBudget | None = None,
+) -> TextStreamSearch:
+    """Find literal matches in a bounded snapshot of an authorized text stream.
+
+    Args:
+        stream (BinaryIO): Caller-owned regular file open for binary reads.
+        query (str): Literal of 1 to 256 characters within a single line.
+        start_byte (int): First byte at which a match may start.
+        max_results (int): Positive maximum number of matching excerpts to return.
+        case (TextSearchCase): Literal case strategy, matching the workspace search options.
+        allow_nul (bool): Whether the stream's text can contain NUL characters.
+        cancelled (Callable[[], bool] | None): Optional check for a cancelled search.
+        related (Literal["query", "ending"] | None): Include bounded hits for parts of a
+            sparse literal query. For a combined output search, "ending" also permits
+            earlier hits for words from the stream's last line when the query gives no hits.
+        budget (StreamSearchBudget | None): Byte and time allowance, shared by related scans.
+            None uses the full allowance for one artifact.
+
+    Returns:
+        TextStreamSearch: Matching excerpts using original byte offsets and up to two complete
+            lines on either side when the result budget permits. Includes the captured size and
+            the next byte to search when a scan, result, or time limit is reached.
+
+    Raises:
+        ValueError: If the query, range, or result count is invalid, or the stream changes or
+            contains non-text data in a selected range.
+        InterruptedError: If the caller cancels during the scan.
+    """
+    if not 1 <= len(query) <= MAX_STREAM_QUERY_CHARS or "\n" in query:
+        raise ValueError(f"Search requires 1 to {MAX_STREAM_QUERY_CHARS} characters on one line.")
+    if max_results < 1:
+        raise ValueError("Search requires a positive result limit.")
+    size = os.fstat(stream.fileno()).st_size
+    if not 0 <= start_byte <= size:
+        raise ValueError("The search byte offset is outside the cached content.")
+    chunk_bytes = constants.DEFAULT_STREAM_CHUNK_SIZE
+    if start_byte and not allow_nul:
+        _read_search_range(stream, 0, min(size, chunk_bytes), allow_nul)
+    budget = budget or StreamSearchBudget()
+    result = _scan_stream(
+        stream,
+        query,
+        size,
+        start_byte,
+        max_results,
+        budget,
+        allow_nul,
+        cancelled,
+        case=case,
+    )
+    if related and not result["truncated"] and len(result["matches"]) <= 1:
+        additional = _related_stream_matches(
+            stream,
+            query,
+            result,
+            budget,
+            allow_nul,
+            cancelled,
+            use_ending=related == "ending",
+        )
+        if additional:
+            result["related_matches"] = additional
+    return result
+
+
+def _scan_stream(
+    stream: BinaryIO,
+    query: str,
+    size: int,
+    start_byte: int,
+    max_results: int,
+    budget: StreamSearchBudget,
+    allow_nul: bool,
+    cancelled: Callable[[], bool] | None,
+    *,
+    case: TextSearchCase = "sensitive",
+) -> TextStreamSearch:
+    """Scan one literal against the size captured at the start of the search."""
+    needle = query.encode("utf-8")
+    pattern = _search_pattern(query, regex=False, case=case) if case != "sensitive" else None
+    # Case-equivalent text can use a different number of UTF-8 bytes.
+    overlap = (4 * len(query.casefold()) if pattern else len(needle)) - 1
+    stop = min(size, start_byte + _STREAM_SCAN_BYTES // budget.shares)
+    matches: list[TextSearchExcerpt] = []
+    contexts: list[tuple[TextSearchExcerpt, dict[str, TextSearchRange]]] = []
+    remaining = budget.result_bytes // budget.shares - len("[]")
+    position = start_byte
+    reason = "scan_limit"
+    while position < stop:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("Cached content search cancelled.")
+        if time.monotonic() >= budget.deadline:
+            reason = "time_limit"
+            break
+        end = min(stop, position + constants.DEFAULT_STREAM_CHUNK_SIZE)
+        # Read enough overlap to see any match that starts before this block ends.
+        data = _read_search_range(stream, position, min(size, end + overlap), allow_nul)
+        if pattern:
+            text = data.decode("utf-8", errors="surrogateescape")
+            hit = pattern.search(text)
+            found = (
+                len(text[: hit.start()].encode("utf-8", errors="surrogateescape")) if hit else -1
+            )
+            matched = hit.group().encode("utf-8") if hit else b""
+        else:
+            found = data.find(needle)
+            matched = needle
+        if not 0 <= found < end - position:
+            position = end
+            continue
+        position += found
+        if len(matches) >= max_results:
+            reason = "result_limit"
+            break
+        excerpt, context = _search_excerpt(stream, position, matched, size, allow_nul)
+        cost = _result_item_bytes(excerpt)
+        if not matches and cost > remaining:
+            # A large surrounding line must not prevent the cursor from reaching this hit.
+            excerpt = TextSearchExcerpt(
+                text=matched.decode("utf-8"),
+                start_byte=position,
+                end_byte=position + len(matched),
+                match_byte=position,
+            )
+            context = {}
+            cost = _result_item_bytes(excerpt)
+        if cost > remaining:
+            reason = "result_limit"
+            break
+        matches.append(excerpt)
+        if context:
+            contexts.append((excerpt, context))
+        remaining -= cost
+        # Avoid returning hits already visible in this excerpt. Search across its trailing edge.
+        position = min(stop, max(position + len(matched), excerpt["end_byte"] - overlap))
+
+    _include_stream_context(contexts, remaining)
+
+    result = TextStreamSearch(
+        matches=matches,
+        size_bytes=size,
+        start_byte=start_byte,
+        end_byte=position,
+        truncated=position < size,
+    )
+    if result["truncated"]:
+        result["truncation_reason"] = reason
+    return result
+
+
+def _related_stream_matches(
+    stream: BinaryIO,
+    query: str,
+    literal: TextStreamSearch,
+    budget: StreamSearchBudget,
+    allow_nul: bool,
+    cancelled: Callable[[], bool] | None,
+    *,
+    use_ending: bool,
+) -> list[RelatedTextSearchExcerpt]:
+    """Find rare terms from the query, its single hit, or an unmatched stream ending."""
+    literal_bytes = len("[]") + sum(_result_item_bytes(match) for match in literal["matches"])
+    remaining = min(
+        _RELATED_RESULT_BYTES // budget.shares,
+        budget.result_bytes // budget.shares - literal_bytes - len(', "related_matches": []'),
+    )
+    if remaining <= 0:
+        return []
+
+    words = dict.fromkeys(re.findall(r"\w+", query))
+    if len(words) < 2:
+        words = (
+            dict.fromkeys(
+                word
+                for word in re.findall(r"\w+", literal["matches"][0]["text"])
+                if word not in words
+            )
+            if literal["matches"]
+            else {}
+        )
+    terms = sorted(
+        (word for word in words if len(word) <= MAX_STREAM_QUERY_CHARS),
+        key=len,
+        reverse=True,
+    )[:_RELATED_SEARCH_TERMS]
+    size = literal["size_bytes"]
+    scan_budget = _STREAM_SCAN_BYTES // budget.shares
+    spent = size * (1 + len(terms))
+    if not size or spent > scan_budget:
+        return []
+
+    candidates: list[tuple[str, int | None]] = [(term, None) for term in terms]
+    sample_bytes = min(size, _STREAM_EXCERPT_SIDE_BYTES)
+    if use_ending and not literal["matches"] and spent + sample_bytes + size <= scan_budget:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("Cached content search cancelled.")
+        if time.monotonic() < budget.deadline:
+            sample_start = size - sample_bytes
+            sample = _read_search_range(stream, sample_start, size, allow_nul).rstrip()
+            preceding, newline, line = sample.rpartition(b"\n")
+            if newline or not sample_start:
+                line_start = sample_start + len(preceding) + len(newline)
+                end_words = dict.fromkeys(re.findall(r"\w+", line.decode("utf-8")))
+                limit = min(_RELATED_SEARCH_TERMS, (scan_budget - spent - sample_bytes) // size)
+                end_terms = sorted(
+                    (word for word in end_words if word not in words),
+                    key=len,
+                    reverse=True,
+                )
+                candidates.extend((term, line_start) for term in end_terms[:limit])
+
+    seen = {(match["start_byte"], match["end_byte"]) for match in literal["matches"]}
+    related = []
+    contexts = []
+    for index, (term, before) in enumerate(candidates):
+        if index == len(terms) and related:
+            break
+        hits = _scan_stream(
+            stream,
+            term,
+            size,
+            literal["start_byte"],
+            _RELATED_TERM_MATCHES,
+            budget,
+            allow_nul,
+            cancelled,
+        )
+        if hits["truncated"]:
+            continue
+        for match in hits["matches"]:
+            bounds = (match["start_byte"], match["end_byte"])
+            if bounds in seen or (before is not None and match["start_byte"] >= before):
+                continue
+            context = match.pop("context", None)
+            hit = RelatedTextSearchExcerpt(**match, term=term)
+            if before is not None:
+                hit["from_stream_ending"] = True
+            cost = _result_item_bytes(hit)
+            if cost > remaining:
+                continue
+            related.append(hit)
+            if context:
+                contexts.append((hit, context))
+            remaining -= cost
+            seen.add(bounds)
+    _include_stream_context(contexts, remaining)
+    return related
 
 
 def search_text_paths(

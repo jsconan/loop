@@ -8,8 +8,14 @@ from unittest.mock import Mock
 import pytest
 
 from loop import constants
+from loop.utils import search as search_module
 from loop.utils.process import ProcessCapture, ProcessCaptureStatus
-from loop.utils.search import ripgrep_path, search_text_paths
+from loop.utils.search import (
+    StreamSearchBudget,
+    ripgrep_path,
+    search_text_paths,
+    search_text_stream,
+)
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -55,6 +61,436 @@ def test_ripgrep_path_reports_missing_binary(monkeypatch):
     monkeypatch.setattr("loop.utils.search.shutil.which", lambda *_args, **_kwargs: None)
     with pytest.raises(FileNotFoundError, match="not installed"):
         ripgrep_path()
+
+
+def test_stream_search_budget_requires_positive_limits():
+    """Require at least one stream and room for serialized excerpts."""
+    with pytest.raises(ValueError, match="at least one share"):
+        StreamSearchBudget(shares=0)
+    with pytest.raises(ValueError, match="positive result byte limit"):
+        StreamSearchBudget(result_bytes=0)
+
+
+def test_stream_search_budget_shares_scan_bytes_and_deadline(tmp_path, monkeypatch):
+    """Each stream has a bounded share and subsequent scans keep the original deadline."""
+    source = tmp_path / "output"
+    source.write_bytes(b"line\n" * 8 + b"match\n")
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(search_module, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(search_module, "_STREAM_SCAN_BYTES", 60)
+    budget = StreamSearchBudget(shares=2)
+
+    with source.open("rb") as stream:
+        first = search_text_stream(stream, "match", start_byte=0, max_results=20, budget=budget)
+        clock.return_value = budget.deadline
+        second = search_text_stream(stream, "match", start_byte=0, max_results=20, budget=budget)
+
+    assert first["matches"] == [] and first["end_byte"] == 30
+    assert first["truncation_reason"] == "scan_limit"
+    assert second["end_byte"] == 0 and second["truncation_reason"] == "time_limit"
+
+
+def test_stream_search_finds_a_literal_across_chunks_with_utf8_excerpt_boundaries(tmp_path):
+    """Search matches across read boundaries and clips long excerpts to whole characters."""
+    query = "item[7]"
+    prefix = "𐍈" * (constants.DEFAULT_STREAM_CHUNK_SIZE // 4 - 1) + "x"
+    data = (prefix + query + "y" + "𐍈" * 300).encode()
+    path = tmp_path / "output"
+    path.write_bytes(data)
+
+    with path.open("rb") as stream:
+        result = search_text_stream(stream, query, start_byte=0, max_results=20)
+
+    (hit,) = result["matches"]
+    assert hit["match_byte"] == len(prefix.encode())
+    assert hit["text"] == data[hit["start_byte"] : hit["end_byte"]].decode()
+    assert hit["start_byte"] > 0
+    assert hit["end_byte"] < len(data)
+    assert result["end_byte"] == len(data)
+    assert result["truncated"] is False
+
+
+@pytest.mark.parametrize(
+    ("case", "query", "found"),
+    [
+        ("sensitive", "ledger", False),
+        ("insensitive", "ledger", True),
+        ("smart", "ledger", True),
+        ("smart", "LEDGER", False),
+    ],
+)
+def test_stream_search_preserves_source_byte_ranges_for_case_equivalent_text(
+    tmp_path,
+    case,
+    query,
+    found,
+):
+    """Case modes keep exact offsets across chunks, including a wider UTF-8 character."""
+    prefix = b"x" * (constants.DEFAULT_STREAM_CHUNK_SIZE - 2)
+    evidence = "LEDGer K\n".encode()
+    path = tmp_path / "output"
+    path.write_bytes(prefix + evidence)
+
+    with path.open("rb") as stream:
+        result = search_text_stream(stream, query, start_byte=0, max_results=1, case=case)
+        wide = search_text_stream(stream, "k", start_byte=0, max_results=1, case="insensitive")
+
+    assert bool(result["matches"]) is found
+    if found:
+        [match] = result["matches"]
+        assert match["match_byte"] == len(prefix)
+    [hit] = wide["matches"]
+    assert hit["match_byte"] == len(prefix) + len(b"LEDGer ")
+    assert hit["end_byte"] == len(prefix + evidence) - 1
+    assert hit["text"].endswith("LEDGer K")
+
+
+def test_stream_search_skips_partial_neighbors_at_excerpt_boundaries(tmp_path):
+    """Keep complete neighboring lines while excluding clipped UTF-8 before and after."""
+    data = "𐍈" * 800 + "\ncontext before: vérifié\nmarker\ncontext after: résumé\n" + "𐍈" * 800
+    path = tmp_path / "output"
+    path.write_text(data, encoding="utf-8")
+
+    with path.open("rb") as stream:
+        result = search_text_stream(stream, "marker", start_byte=0, max_results=20)
+
+    (hit,) = result["matches"]
+    assert hit["text"] == "marker"
+    for side, expected in (
+        ("before", "context before: vérifié"),
+        ("after", "context after: résumé"),
+    ):
+        excerpt = hit["context"][side]
+        assert excerpt["text"] == expected
+        assert data.encode()[excerpt["start_byte"] : excerpt["end_byte"]] == expected.encode()
+
+
+def test_stream_search_budgets_context_after_matching_excerpts(tmp_path, monkeypatch):
+    """Both matches survive when their surrounding lines would exceed the JSON budget."""
+    data = "example hit one\nnearby evidence\nexample hit two\nfinal context"
+    path = tmp_path / "output"
+    path.write_text(data, encoding="utf-8")
+    expected = [
+        {
+            "text": line,
+            "start_byte": data.index(line),
+            "end_byte": data.index(line) + len(line),
+            "match_byte": data.index(line) + line.index("hit"),
+        }
+        for line in ("example hit one", "example hit two")
+    ]
+    monkeypatch.setattr(constants, "MAX_TOOL_CONTENT_BYTES", len(json.dumps(expected)) + 2)
+
+    with path.open("rb") as stream:
+        result = search_text_stream(stream, "hit", start_byte=0, max_results=20)
+
+    assert result["matches"] == expected
+    assert result["truncated"] is False
+
+
+def test_stream_search_reports_a_scan_limit_and_resumes_at_its_byte_boundary(tmp_path, monkeypatch):
+    """A scan with zero results can still have unsearched bytes and a match in the next range."""
+    monkeypatch.setattr("loop.utils.search._STREAM_SCAN_BYTES", 8)
+    path = tmp_path / "output"
+    path.write_bytes(b"0123456789\nkey: fixture\n")
+
+    with path.open("rb") as stream:
+        first = search_text_stream(stream, "key", start_byte=0, max_results=20)
+        next_page = search_text_stream(
+            stream,
+            "key",
+            start_byte=first["end_byte"],
+            max_results=20,
+        )
+
+    assert first["matches"] == []
+    assert first["truncation_reason"] == "scan_limit"
+    assert first["end_byte"] == 8
+    assert next_page["matches"] == [
+        {
+            "text": "key: fixture",
+            "start_byte": 11,
+            "end_byte": 23,
+            "match_byte": 11,
+            "context": {
+                "before": {"text": "0123456789", "start_byte": 0, "end_byte": 10},
+            },
+        },
+    ]
+
+
+@pytest.mark.parametrize("limit", [None, "scan", "result", "common"])
+def test_stream_search_can_follow_rare_parts_of_a_literal(tmp_path, monkeypatch, limit):
+    """Related hits expand a sparse phrase while preserving the original literal and bounds."""
+    evidence = "transfer requires a destination\n"
+    text = evidence + "notes\n" * 10 + "transfer stopped\n"
+    if limit == "common":
+        text = "transfer progress\n" * 5 + text
+    elif limit == "scan":
+        monkeypatch.setattr(search_module, "_STREAM_SCAN_BYTES", len(text))
+    elif limit == "result":
+        monkeypatch.setattr(search_module, "_RELATED_RESULT_BYTES", 1)
+    path = tmp_path / "captured.txt"
+    path.write_text(text)
+
+    with path.open("rb") as stream:
+        result = search_text_stream(
+            stream,
+            "transfer stopped",
+            start_byte=0,
+            max_results=20,
+            related="query",
+        )
+
+    assert [match["text"] for match in result["matches"]] == ["transfer stopped"]
+    assert result["end_byte"] == len(text)
+    assert result["truncated"] is False
+    if limit is None:
+        (match,) = result["related_matches"]
+        assert match["term"] == "transfer"
+        assert match["text"] == evidence.rstrip("\n")
+        assert match["start_byte"] == 0
+    else:
+        assert "related_matches" not in result
+
+
+def test_stream_search_uses_the_matching_line_to_expand_a_single_term(tmp_path):
+    """The terms in a lone status match can find an earlier distinct line."""
+    path = tmp_path / "captured.txt"
+    path.write_text("transfer requires a destination\n" + "notes\n" * 10 + "transfer stopped\n")
+
+    with path.open("rb") as stream:
+        result = search_text_stream(
+            stream,
+            "stopped",
+            start_byte=0,
+            max_results=20,
+            related="query",
+        )
+
+    assert result["matches"][0]["text"] == "transfer stopped"
+    assert result["related_matches"][0]["text"] == "transfer requires a destination"
+    assert result["related_matches"][0]["term"] == "transfer"
+
+
+def test_related_stream_search_uses_only_spare_result_budget(tmp_path):
+    """Optional expansion cannot spend the bytes needed for a literal match."""
+    path = tmp_path / "captured.txt"
+    preceding = "transfer started\n" + "notes\n" * 10
+    query = "transfer stopped"
+    path.write_text(preceding + query + "\n")
+    expected = {
+        "text": query,
+        "start_byte": len(preceding),
+        "end_byte": len(preceding + query),
+        "match_byte": len(preceding),
+    }
+    budget = StreamSearchBudget(result_bytes=len(json.dumps([expected])) + 2)
+
+    with path.open("rb") as stream:
+        result = search_text_stream(
+            stream,
+            query,
+            start_byte=0,
+            max_results=2,
+            related="query",
+            budget=budget,
+        )
+
+    assert result["matches"] == [expected]
+    assert result["truncated"] is False
+    assert "related_matches" not in result
+
+
+def test_stream_search_preserves_a_literal_hit_with_an_oversized_expansion_term(tmp_path):
+    """Keep the literal result when a captured word exceeds the query limit."""
+    path = tmp_path / "captured.txt"
+    text = "a" * 300 + "marker" + "b" * 300 + "\n"
+    path.write_text(text)
+
+    with path.open("rb") as stream:
+        result = search_text_stream(stream, "marker", start_byte=0, max_results=10, related="query")
+
+    (match,) = result["matches"]
+    assert match["match_byte"] == 300
+    assert match["text"] == text[match["start_byte"] : match["end_byte"]]
+    assert result["truncated"] is False
+    assert "related_matches" not in result
+
+
+def test_related_stream_search_keeps_the_original_snapshot_when_capture_grows(tmp_path):
+    """Exclude bytes appended after the literal scan captured its stream size."""
+    path = tmp_path / "captured.txt"
+    original = "transfer stopped\n"
+    path.write_text(original)
+    checks = 0
+
+    def publish_more_output():
+        """Grow the underlying stream while search is in progress."""
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            with path.open("a") as writer:
+                writer.write("transfer output published later\n")
+        return False
+
+    with path.open("rb") as stream:
+        result = search_text_stream(
+            stream,
+            "transfer stopped",
+            start_byte=0,
+            max_results=10,
+            cancelled=publish_more_output,
+            related="query",
+        )
+
+    assert path.stat().st_size > len(original)
+    assert result["size_bytes"] == result["end_byte"] == len(original)
+    assert [match["text"] for match in result["matches"]] == ["transfer stopped"]
+    assert "related_matches" not in result
+
+
+def test_stream_search_keeps_a_missing_single_term_empty(tmp_path):
+    """The search can only expand a single query word when it has a matching line."""
+    path = tmp_path / "captured.txt"
+    path.write_text("transfer stopped\n")
+
+    with path.open("rb") as stream:
+        result = search_text_stream(stream, "absent", start_byte=0, max_results=20, related="query")
+
+    assert result["matches"] == []
+    assert "related_matches" not in result
+
+
+@pytest.mark.parametrize("ending", ["distinct", "scan_limit", "deadline", "long", "query_hit"])
+def test_stream_search_uses_an_unmatched_ending_within_the_same_budget(
+    tmp_path,
+    monkeypatch,
+    ending,
+):
+    """Look for earlier evidence from a stream's closing line when the query misses."""
+    earlier = "transfer requires a destination"
+    text = earlier + "\n" + "middle row\n" * 50 + "transfer stopped\n"
+    if ending == "long":
+        text += "note " * 100
+    path = tmp_path / "captured.txt"
+    path.write_text(text)
+    if ending == "scan_limit":
+        monkeypatch.setattr(search_module, "_STREAM_SCAN_BYTES", len(text) * 2)
+    if ending == "deadline":
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 31]))
+        monkeypatch.setattr(search_module, "time", clock)
+    query = "transfer missing" if ending == "query_hit" else "relay"
+
+    with path.open("rb") as stream:
+        result = search_text_stream(stream, query, start_byte=0, max_results=20, related="ending")
+
+    assert result["matches"] == []
+    assert not result["truncated"]
+    if ending == "distinct":
+        (excerpt,) = result["related_matches"]
+        assert excerpt["term"] == "transfer"
+        assert excerpt["from_stream_ending"] is True
+        assert excerpt["match_byte"] == 0
+        assert excerpt["text"] == earlier
+        assert excerpt["start_byte"] == 0
+    elif ending == "query_hit":
+        assert [hit["text"] for hit in result["related_matches"]] == [earlier, "transfer stopped"]
+        assert all("from_stream_ending" not in hit for hit in result["related_matches"])
+    else:
+        assert "related_matches" not in result
+
+
+def test_stream_search_checks_cancellation_before_using_the_ending(tmp_path):
+    """Honor cancellation after the literal scan and before the additional range read."""
+    path = tmp_path / "captured.txt"
+    path.write_text("transfer stopped\n")
+    cancelled = Mock(side_effect=[False, True])
+
+    with path.open("rb") as stream, pytest.raises(InterruptedError, match="search cancelled"):
+        search_text_stream(
+            stream,
+            "absent",
+            start_byte=0,
+            max_results=20,
+            cancelled=cancelled,
+            related="ending",
+        )
+
+
+def test_stream_search_preserves_matches_when_its_deadline_expires(tmp_path, monkeypatch):
+    """Deadline expiry yields existing matches with a position for further searching."""
+    path = tmp_path / "output"
+    path.write_bytes(b"key: first\nkey: second\n")
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 31]))
+    monkeypatch.setattr("loop.utils.search.time", clock)
+
+    with path.open("rb") as stream:
+        result = search_text_stream(
+            stream,
+            "key",
+            start_byte=0,
+            max_results=20,
+            cancelled=lambda: False,
+        )
+
+    assert [match["text"] for match in result["matches"]] == ["key: first"]
+    assert result["truncation_reason"] == "time_limit"
+    assert result["start_byte"] < result["end_byte"] < result["size_bytes"]
+
+
+@pytest.mark.parametrize(
+    ("query", "start_byte", "max_results", "message"),
+    [
+        ("", 0, 1, "characters on one line"),
+        ("x" * 257, 0, 1, "characters on one line"),
+        ("x\ny", 0, 1, "characters on one line"),
+        ("x", 5, 1, "outside the cached content"),
+        ("x", 0, 0, "positive result limit"),
+    ],
+)
+def test_stream_search_rejects_invalid_queries_and_ranges(
+    tmp_path,
+    query,
+    start_byte,
+    max_results,
+    message,
+):
+    """Invalid literals, ranges, and match limits produce specific diagnostics."""
+    path = tmp_path / "output"
+    path.write_bytes(b"x\n")
+
+    with path.open("rb") as stream, pytest.raises(ValueError, match=message):
+        search_text_stream(stream, query, start_byte=start_byte, max_results=max_results)
+
+
+def test_stream_search_rejects_a_binary_source_even_after_seeking(tmp_path):
+    """A resumed search still checks the original artifact's binary content policy."""
+    path = tmp_path / "output"
+    path.write_bytes(b"\0\ntext\n")
+
+    with path.open("rb") as stream, pytest.raises(ValueError, match="appears to be binary"):
+        search_text_stream(stream, "text", start_byte=2, max_results=20)
+
+
+@pytest.mark.parametrize("replacement", [b"", b"other words\n"])
+def test_stream_search_rejects_a_rewritten_match_during_excerpt_read(tmp_path, replacement):
+    """Search never returns a stale match if the selected stream changes during capture."""
+    path = tmp_path / "output"
+    path.write_bytes(b"noise match\n")
+
+    with path.open("rb", buffering=0) as stream:
+
+        def mutate_after_read(size):
+            """Replace the bytes immediately after the search reads the original block."""
+            data = stream.read(size)
+            path.write_bytes(replacement)
+            return data
+
+        selected = Mock(wraps=stream)
+        selected.read.side_effect = mutate_after_read
+        with pytest.raises(ValueError, match="Text stream changed during search"):
+            search_text_stream(selected, "match", start_byte=0, max_results=20)
 
 
 def test_search_text_paths_matches_unicode_context_and_case(tmp_path):
@@ -602,7 +1038,8 @@ def test_search_one_line_context_skips_gaps_and_exhausted_lines(tmp_path):
     """Keep adjacent context in order when some matches have no neighbor."""
     source = tmp_path / "source.txt"
     source.write_text(
-        "before\nneedle\nneedle\nneedle\nshared\nneedle\nneedle\nneedle\n", encoding="utf-8"
+        "before\nneedle\nneedle\nneedle\nshared\nneedle\nneedle\nneedle\n",
+        encoding="utf-8",
     )
 
     matches, truncated = search_text_paths([source], "needle", root=tmp_path, context_lines=1)
@@ -628,7 +1065,10 @@ def test_search_keeps_overlapping_context_separate_across_files(tmp_path):
     second.write_text("needle\nsecond context\nneedle\n", encoding="utf-8")
 
     matches, truncated = search_text_paths(
-        [second, first], "needle", root=tmp_path, context_lines=1
+        [second, first],
+        "needle",
+        root=tmp_path,
+        context_lines=1,
     )
 
     assert not truncated
@@ -1056,7 +1496,8 @@ def test_late_fallback_reuses_literal_results_after_an_incompatible_batch(
     expected = search_text_paths(candidates, "needle", **options)
     serialize = Mock(wraps=json.dumps)
     monkeypatch.setattr(
-        "loop.utils.search.json", SimpleNamespace(loads=json.loads, dumps=serialize)
+        "loop.utils.search.json",
+        SimpleNamespace(loads=json.loads, dumps=serialize),
     )
     result = search_text_paths(
         candidates,
@@ -1169,3 +1610,53 @@ def test_native_literal_search_fails_safe_on_unusable_results(tmp_path, outcome)
     else:
         with pytest.raises(RuntimeError):
             search_text_paths([source], "needle", root=tmp_path, native_runner=run)
+
+
+def test_related_stream_search_admits_distinct_hits_before_expensive_context(tmp_path):
+    """Escaped neighbors cannot displace another exact related record from the result."""
+    path = tmp_path / "captured.txt"
+    filler = ('é"\\\t' * 24 + "\n") * 7
+    status = "transfer stage stopped"
+    start = "transfer began"
+    condition = "transfer needs a destination"
+    content = filler + start + "\n" + filler + condition + "\n" + filler + status + "\n"
+    path.write_text(content)
+    budget = StreamSearchBudget(shares=2)
+
+    with path.open("rb") as stream:
+        result = search_text_stream(
+            stream,
+            status,
+            start_byte=0,
+            max_results=4,
+            budget=budget,
+            related="query",
+        )
+
+    assert result["matches"][0]["text"] == status
+    related = result["related_matches"]
+    assert [item["text"] for item in related] == [start, condition]
+    data = content.encode()
+    for item in related:
+        assert data[item["start_byte"] : item["end_byte"]].decode() == item["text"]
+    assert len(json.dumps(related)) <= 1024
+
+
+def test_related_stream_search_returns_an_isolated_line_without_nearby_context(tmp_path):
+    """The distinct hit remains usable when neither neighboring line fits the excerpt."""
+    path = tmp_path / "captured.txt"
+    cause = "transfer requires a destination"
+    path.write_text(f"{cause}\n{'x' * 1000}\ntransfer stopped\n")
+
+    with path.open("rb") as stream:
+        result = search_text_stream(
+            stream,
+            "transfer stopped",
+            start_byte=0,
+            max_results=4,
+            related="query",
+        )
+
+    [match] = result["related_matches"]
+    assert match["text"] == cause
+    assert "context" not in match
