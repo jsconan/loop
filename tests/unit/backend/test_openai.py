@@ -4,6 +4,7 @@ import asyncio
 import json
 from base64 import b64decode
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
@@ -93,7 +94,10 @@ from loop.configuration import ContextSettings
 from loop.models import DeveloperInput, ReasoningConfiguration
 from loop.telemetry import MemoryTelemetryAdapter, ModelInputPolicy, Telemetry, set_telemetry
 from loop.telemetry.policy import thaw
+from loop.tooling import dispatch_tool_arguments
 from loop.utils import payload_digest
+from loop.utils.content import encode_content_cursor
+from loop.utils.trial import TRIAL_INPUTS, TrialInputs
 
 
 class Person(BaseModel):
@@ -7080,8 +7084,9 @@ def test_user_context_preserves_metadata_and_uses_native_multipart_input():
     assert content[2] == {"type": "input_text", "text": "Review it"}
 
 
-def test_attachment_range_previews_preserve_cursors_and_redact_tail_content():
-    """Split previews use bounded text on native routes and omit repeated payloads."""
+@pytest.mark.parametrize("assessment", [False, True])
+def test_attachment_range_previews_preserve_cursors_and_redact_tail_content(assessment):
+    """Split previews omit repeated payloads and keep both edges bound to the local source."""
     secret = "fixture-secret-for-a-range"
     tail = f"finish {secret}"
     reference = ContextReference(
@@ -7106,15 +7111,30 @@ def test_attachment_range_previews_preserve_cursors_and_redact_tail_content():
         model="model",
     )
     backend = OpenAIBackend(default_model="model", api_key=secret, file_input_mode="native")
-    with patch("loop.backend.openai.OpenAI", return_value=sdk):
+    trial = TrialInputs("notes", datetime(2026, 12, 31, tzinfo=UTC)) if assessment else None
+    with TRIAL_INPUTS.set(trial), patch("loop.backend.openai.OpenAI", return_value=sdk):
         list(
             backend.get_response(
                 [Message(role="user", content="Review", context=(reference, repeated))],
             ),
         )
 
-    content = sdk.responses.create.call_args.kwargs["input"][0]["content"]
-    manifest = json.loads(content[0]["text"].partition("\n")[2])
+        content = sdk.responses.create.call_args.kwargs["input"][0]["content"]
+        manifest = json.loads(content[0]["text"].partition("\n")[2])
+        resolved = []
+        for page in (manifest[0], manifest[0]["tail"]):
+            proposal = ToolCall(
+                name="read_cached_content",
+                call_id="read",
+                arguments=json.dumps({"cursor": page["next_cursor"]}),
+            )
+            resolved.append(json.loads(dispatch_tool_arguments(proposal))["cursor"])
+
+    assert (manifest[0]["handle"] != reference.handle) is assessment
+    assert resolved == [
+        encode_content_cursor(reference.handle, reference.included_bytes),
+        encode_content_cursor(reference.handle, reference.tail_start_byte, backward=True),
+    ]
     assert manifest[0]["tail"]["start_byte"] == reference.tail_start_byte
     assert manifest[0]["omitted_bytes"] == reference.tail_start_byte - reference.included_bytes
     assert "truncated" not in manifest[0]

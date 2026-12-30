@@ -16,6 +16,7 @@ from ..models import (
     ToolDefinition,
     ToolResult,
 )
+from ..utils.trial import TRIAL_INPUTS
 
 _NON_DIGIT_BYTES = bytes(value for value in range(256) if value not in b"0123456789")
 _NUMERIC_SEPARATOR = re.compile(rb"(?<=[0-9])[ .,:;/_-](?=[0-9])")
@@ -41,7 +42,7 @@ def project_context(item: ModelContextItem) -> dict:
     if isinstance(item, ReasoningConfiguration):
         return {"type": "configuration_update", "reasoning": {"effort": item.effort}}
     if isinstance(item, Message):
-        return {
+        projected = {
             "role": item.role,
             "content": item.content,
             "context": [
@@ -69,6 +70,10 @@ def project_context(item: ModelContextItem) -> dict:
                 for ref in item.context
             ],
         }
+        if (trial := TRIAL_INPUTS.get()) is not None:
+            for reference in projected["context"]:
+                trial.project_attachment(reference)
+        return projected
     if isinstance(item, Reasoning):
         return {
             "content": item.content,
@@ -85,7 +90,11 @@ def project_context(item: ModelContextItem) -> dict:
             "id": item.id,
         }
     if isinstance(item, ToolResult):
-        return {"call_id": item.call_id, "output": item.output}
+        trial = TRIAL_INPUTS.get()
+        return {
+            "call_id": item.call_id,
+            "output": trial.output(item.output) if trial is not None else item.output,
+        }
     if isinstance(item, CompactionContextItem):
         return item.model_dump()
     raise TypeError(f"Unsupported conversation item: {type(item).__name__}")

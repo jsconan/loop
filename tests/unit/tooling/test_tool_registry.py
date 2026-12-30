@@ -11,6 +11,7 @@ import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock, Thread, get_ident
@@ -80,6 +81,7 @@ from loop.tooling import tool as declare_tool
 from loop.tooling.models import ToolExecutionNotStarted, ToolExecutionOutcomeUnknown
 from loop.tooling.tool_registry import ToolExecutionPortal
 from loop.utils import VirtualPath, cached_path, content_digest
+from loop.utils.trial import TRIAL_INPUTS, TrialInputs
 from tests.scheduling import deliver_callbacks
 
 tool_registry_module = importlib.import_module("loop.tooling.tool_registry")
@@ -5190,6 +5192,42 @@ def test_virtual_file_paths_resolve_before_authorization_and_return_virtual_meta
     assert result["path"] == "$WORKSPACE_ROOT/é notes.txt"
     authorization = permissions.authorize_async if asynchronous else permissions.authorize
     assert str(path) in str(authorization.call_args.args[0])
+
+
+def test_trial_directory_resolves_before_file_authorization(tmp_path):
+    """A model-facing output path cannot change the path reviewed by policy."""
+    scratch = tmp_path / "scratch"
+    directory = "output-" + "a" * 32
+    path = scratch / directory / "report.txt"
+    path.parent.mkdir(parents=True)
+    path.write_text("test results", encoding="utf-8")
+    permissions = _permission_manager_mock()
+    permissions.temporary_directory = scratch
+    permissions.authorize_async.return_value = SimpleNamespace(
+        decision=Decision.DENY,
+        reason="test policy refused read",
+    )
+    registry = ToolRegistry([read_text_file], permission_manager=permissions)
+    instructions = InstructionsManager(runtime_environment=RuntimeEnvironment(tmp_path, scratch))
+    inputs = TrialInputs("case", datetime(2026, 12, 31, tzinfo=UTC))
+    receipt = {"scratch": {"output_path": f"$TMPDIR/{directory}"}}
+    inputs.project(receipt)
+    issued = receipt["scratch"]["output_path"]
+
+    with TRIAL_INPUTS.set(inputs):
+        output = asyncio.run(
+            registry.call_async(
+                "read_text_file",
+                json.dumps({"path": f"{issued}/report.txt"}),
+                instructions_manager=instructions,
+            ),
+        )
+
+    assert directory not in issued
+    assert str(path) in str(permissions.authorize_async.call_args.args[0])
+    assert json.loads(output)["ok"] is False
+    assert "test policy refused read" in output
+    assert "test results" not in output
 
 
 def test_observed_file_scope_does_not_change_command_working_directory(tmp_path, monkeypatch):

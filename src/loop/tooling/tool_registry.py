@@ -66,6 +66,7 @@ from ..utils import (
     is_async_callable,
     settle_future_async,
 )
+from ..utils.trial import TRIAL_INPUTS
 from .context import ApprovalTimeLeft, ToolContext, VerificationScope
 from .file_observations import FileObservations
 from .models import (
@@ -2035,19 +2036,19 @@ class ToolRegistry:
     ) -> dict[str, object]:
         """Resolve typed model paths through the virtual-path boundary."""
         resolved = {}
+        trial = TRIAL_INPUTS.get()
         for name, value in arguments.items():
             metadata = tool.arguments_model.model_fields[name].metadata
-            if VirtualPathArgument in metadata:
-                resolved[name] = VirtualPathArgument(
-                    str(value),
-                    command_paths or instructions_manager.virtual_paths,
-                )
-            elif VirtualPath.METADATA_KEY in metadata:
-                resolved[name] = (command_paths or instructions_manager.virtual_paths).resolve(
-                    str(value),
-                )
-            else:
+            if VirtualPathArgument not in metadata and VirtualPath.METADATA_KEY not in metadata:
                 resolved[name] = value
+                continue
+            paths = command_paths or instructions_manager.virtual_paths
+            path = trial.resolve_path(str(value)) if trial is not None else str(value)
+            resolved[name] = (
+                VirtualPathArgument(path, paths)
+                if VirtualPathArgument in metadata
+                else paths.resolve(path)
+            )
         return resolved
 
     def _command_plan(

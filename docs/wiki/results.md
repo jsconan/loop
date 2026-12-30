@@ -29,7 +29,7 @@ Saved [attachment snapshots](instructions.md#file-mentions) differ from process-
 
 ## Read bounded text
 
-For a cached artifact, generate a random UUIDv4 as 32 lowercase hexadecimal characters without separators. Parse handles by round-tripping the UUID to this canonical spelling without checking the UUID version. Encode a continuation as compact UTF-8 JSON `[direction,handle,offset]`, URL-safe Base64 without trailing padding. Direction 1 reads forward and 2 backward. Restore padding on decode. Reject malformed triples, booleans in integer fields, unknown directions, noncanonical handles and negative offsets. A forward-only continuation also rejects another handle or the backward direction. The cursor is a locator. It cannot confer current read authority.
+For a cached artifact, generate a random UUIDv4 as 32 lowercase hexadecimal characters without separators. Parse handles by round-tripping the UUID to this canonical spelling without checking the UUID version. Encode a continuation as compact UTF-8 JSON `[direction,handle,offset]`, URL-safe Base64 without trailing padding. Direction 1 reads forward and 2 backward. Restore padding on decode. Reject malformed triples, booleans in integer fields, unknown directions, noncanonical handles and negative offsets. A forward-only continuation also rejects another handle or the backward direction. The cursor is a locator. It cannot confer current read authority. [Benchmark trials](assessment.md#repeatable-inputs) relabel these references for the model and resolve them before access checks.
 
 Read a known text file by supplying `path`. A relative file name resolves from the workspace. Add `start_line` and `max_lines` for a line range and leave the byte selectors unset.
 

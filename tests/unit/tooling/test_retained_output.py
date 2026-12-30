@@ -1,6 +1,7 @@
 """Test request-scoped references to retained output searches."""
 
 import json
+from datetime import UTC, datetime
 
 import pytest
 
@@ -18,6 +19,8 @@ from loop.tooling import (
     retained_search_references,
 )
 from loop.utils import retained_output_search_call
+from loop.utils.content import encode_content_cursor
+from loop.utils.trial import TRIAL_INPUTS, TrialInputs
 
 _STDOUT = "0123456789abcdef0123456789abcdef"
 _STDERR = "fedcba9876543210fedcba9876543210"
@@ -514,3 +517,66 @@ def test_dispatch_target_cannot_change_another_tool_or_repair_ambiguous_argument
 
     assert dispatch_tool_arguments(ordinary) == ordinary.arguments
     assert dispatch_tool_arguments(malformed) == malformed.arguments
+
+
+def test_dispatch_resolves_only_issued_trial_references_and_keeps_raw_proposals():
+    """A projected cursor identifies local bytes without rewriting model text or bad JSON."""
+    trial = TrialInputs("case", datetime(2026, 12, 31, tzinfo=UTC))
+    cursor = encode_content_cursor(_STDOUT, 40, backward=True)
+    page = {"handle": _STDOUT, "next_cursor": cursor}
+    trial.project(page)
+    label = page["handle"]
+    arguments = {"cursor": page["next_cursor"], "handle": None, "query": label}
+    call = ToolCall(call_id="call", name="read_cached_content", arguments=json.dumps(arguments))
+    ambiguous = call.model_copy(
+        update={"arguments": f'{{"handle":"{label}","handle":"{_STDERR}"}}'},
+    )
+    unknown = call.model_copy(update={"arguments": '{"handle":"expired"}'})
+    other_tool = call.model_copy(update={"name": "other"})
+
+    with TRIAL_INPUTS.set(trial):
+        resolved = dispatch_tool_arguments(call)
+        refused = dispatch_tool_arguments(ambiguous)
+        unchanged = dispatch_tool_arguments(unknown)
+        unrelated = dispatch_tool_arguments(other_tool)
+
+    assert json.loads(resolved) == {**arguments, "cursor": cursor}
+    assert refused == ambiguous.arguments
+    assert unchanged == unknown.arguments
+    assert unrelated == other_tool.arguments
+    assert dispatch_tool_arguments(call) == call.arguments == json.dumps(arguments)
+
+
+def test_trial_job_inventory_and_poll_offer_reuse_both_stream_bindings():
+    """Inspection and a running job expose the same labels and resume each private stream."""
+    trial = TrialInputs("case", datetime(2026, 12, 31, tzinfo=UTC))
+    job = {"handle": "b" * 32, "output_handles": {"stdout": _STDOUT, "stderr": _STDERR}}
+    arguments = {
+        "handle": job["handle"],
+        "wait_seconds": None,
+        "stdout_cursor": encode_content_cursor(_STDOUT, 40),
+        "stderr_cursor": encode_content_cursor(_STDERR, 0),
+    }
+    receipt = {
+        **job,
+        "stdout": {"next_cursor": arguments["stdout_cursor"]},
+        "stderr": {"next_cursor": arguments["stderr_cursor"]},
+        "next_tool_call": {"name": "poll_command_job", "arguments": arguments},
+    }
+
+    inventory = json.loads(trial.output(json.dumps({"result": {"jobs": [job]}})))
+    projected = json.loads(trial.output(json.dumps({"result": receipt})))["result"]
+    offer = projected["next_tool_call"]
+    call = ToolCall(call_id="call", name=offer["name"], arguments=json.dumps(offer["arguments"]))
+
+    with TRIAL_INPUTS.set(trial):
+        resolved = dispatch_tool_arguments(call)
+
+    assert inventory["result"]["jobs"] == [{key: projected[key] for key in job}]
+    assert projected["handle"] != job["handle"]
+    assert offer["arguments"]["handle"] == projected["handle"]
+    for stream in ("stdout", "stderr"):
+        cursor = offer["arguments"][f"{stream}_cursor"]
+        assert cursor == projected[stream]["next_cursor"]
+        assert cursor != arguments[f"{stream}_cursor"]
+    assert json.loads(resolved) == arguments

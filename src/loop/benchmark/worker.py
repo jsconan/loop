@@ -41,6 +41,7 @@ from ..permissions import (
 from ..session.models import RunCompletedEvent, ToolExecutionStartedEvent
 from ..tooling import dispatch_tool_arguments
 from ..utils.content import cached_path
+from ..utils.trial import TRIAL_INPUTS, TrialInputs
 from ..workspace import Workspace, WorkspaceRepository
 from .corpus import ASSETS, Case, Suite, asset_path, check_turn, load_suite, read_transcript
 from .judge import judge_checkpoint_async
@@ -574,7 +575,8 @@ async def _run_async(request: BenchmarkRequest, output: Path, assets: Path, suit
             }
             trial_started = perf_counter()
             try:
-                await _trial_async(directory, assets, suite, case, request.settings, report)
+                with TRIAL_INPUTS.set(TrialInputs(case.id, request.started_at)):
+                    await _trial_async(directory, assets, suite, case, request.settings, report)
                 report["tokens"] = task_token_counts(report["actions"], report["compaction_calls"])
             except Exception as error:  # noqa: BLE001 - retain each infrastructure failure.
                 report["infrastructure_error"] = f"{type(error).__name__}: {error}"

@@ -14,8 +14,19 @@ from ..models import (
     ToolResult,
 )
 from ..utils import load_unique_json, validate_content_handle
+from ..utils.trial import TRIAL_INPUTS
 
 _SEARCH_TOOL = "search_retained_output"
+_HANDLE_TOOLS = frozenset(
+    {
+        _SEARCH_TOOL,
+        "read_cached_content",
+        "poll_command_job",
+        "read_command_output",
+        "cancel_command_job",
+        "control_command_terminal",
+    },
+)
 type RetainedSearchPhase = Literal[
     "preview",
     "middle_context",
@@ -310,16 +321,27 @@ def _bind_call(call: ToolCall, references: dict[str | None, RetainedOutputTarget
 
 
 def dispatch_tool_arguments(call: ToolCall) -> str:
-    """Resolve the private target of a retained-output search at dispatch.
+    """Resolve bound targets and trial references before registry validation.
 
     Args:
         call (ToolCall): Original tool proposal and any bound retained-output target.
 
     Returns:
-        str: Arguments for registry validation with only the search handle resolved.
+        str: Dispatch arguments with the original proposal preserved on the call.
     """
     if call.name == _SEARCH_TOOL and call.retained_output_target is not None:
         arguments = _object(call.arguments)
         if arguments is not None:
             return json.dumps({**arguments, "handle": call.retained_output_target})
+    if (
+        (trial := TRIAL_INPUTS.get()) is not None
+        and call.name in _HANDLE_TOOLS
+        and (arguments := _object(call.arguments))
+    ):
+        resolved = dict(arguments)
+        for key in ("handle", "cursor", "stdout_cursor", "stderr_cursor"):
+            if isinstance(value := arguments.get(key), str):
+                resolved[key] = trial.resolve(value)
+        if resolved != arguments:
+            return json.dumps(resolved)
     return call.arguments

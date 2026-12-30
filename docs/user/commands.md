@@ -77,4 +77,4 @@ loop benchmark --repeats 1 --no-export
 
 To compare models without changing the conversation’s selection, enter `/benchmark model=<id> repeats=3 format=json` at an idle prompt for each model. Replace `<id>` with a model ID from `/models`. Keep the fixture version, settings and machine the same.
 
-In a terminal, `loop benchmark --details --format json` uses your configured model. Check that the configured model matches the one you want to test. The JSON report retains original receipts. Keep it private when [comparing requests and tool calls](../wiki/assessment.md#comparing-requests). [Benchmark options and scoring](../wiki/assessment.md#model-benchmark)
+In a terminal, `loop benchmark --details --format json` uses your configured model. Check that the configured model matches the one you want to test. Repeats use stable attachment and command references. The JSON report retains original receipts. Keep it private when [comparing requests and tool calls](../wiki/assessment.md#comparing-requests). [Benchmark options and scoring](../wiki/assessment.md#model-benchmark)

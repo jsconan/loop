@@ -367,3 +367,9 @@ Current owners · [Files, search and mutation](../files.md) · [Native confineme
 Each assessment copied its fixture to a random directory. Hashing the copy’s absolute path changed the model’s instruction label on every repeat. Even with identical guidance, that change could affect whether the model proposed a tool. The worker adopted the fixture’s corpus-relative path for labels while retaining private copies, ordinary instruction discovery and the same grading rules.
 
 Current owners · [Model assessment](../assessment.md) · [Instructions, mentions and skills](../instructions.md)
+
+### Repeatable assessment inputs
+
+Stable instruction labels left a second source of variation. Replaying a recorded command or attaching an identical snapshot still changed opaque identifiers and continuation cursors. The assessment began giving the model stable references with a fresh mapping to each trial's actual targets. This retained independent storage, policy checks and original receipts. A split preview could generate a new cursor after projection. Job listings and two-stream poll offers also carried references outside the single-cursor fields. Binding these at presentation and dispatch preserved the original byte boundaries without sharing a cache across trials. Automatic context also stopped disclosing disposable paths and adopted a common start instant so a calendar boundary could not change a repeat. Provider replies and explicit observations remained live.
+
+Current owners · [Model assessment](../assessment.md) · [Bounded evidence and continuations](../results.md) · [Configuration](../configuration.md)

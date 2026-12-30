@@ -9,6 +9,7 @@ from platform import machine, system
 from .. import constants
 from ..configuration import ContextSettings
 from ..utils import PathReference, VirtualPath, resolve_local_datetime, utc_now, utc_offset
+from ..utils.trial import TRIAL_INPUTS
 
 _REGIONAL_LOCALE = re.compile(r"[A-Za-z]{2,8}(?:[-_][A-Za-z]{4})?[-_]([A-Za-z]{2})(?:[.@].*)?")
 
@@ -33,10 +34,11 @@ def render_environment(
     """
     if settings.mode == "off":
         return None
+    trial = TRIAL_INPUTS.get()
     fields: dict[str, str | None] = {}
     if include_time:
         local, zone = resolve_local_datetime(
-            utc_now(),
+            trial.started_at if trial is not None else utc_now(),
             client=client_timezone,
             configured=settings.timezone,
         )
@@ -45,7 +47,7 @@ def render_environment(
             fields["timezone"] = zone
             fields["utc_offset"] = utc_offset(local)
     workspace_path = None
-    if settings.show_workspace_path:
+    if settings.show_workspace_path and trial is None:
         with suppress(OSError, RuntimeError):
             workspace_path = str(working_directory.resolve())
     fields.update(

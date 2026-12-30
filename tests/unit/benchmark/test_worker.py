@@ -6,18 +6,22 @@ from datetime import UTC, datetime
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 
 from loop.agent import Agent
+from loop.agent.context import render_environment
 from loop.backend.trace import GenerationExchange
+from loop.backend.utils import project_context
 from loop.benchmark import worker
 from loop.benchmark.models import BenchmarkRequest
 from loop.benchmark.worker import run_worker
-from loop.configuration import ApplicationSettings, AppSettings, BackendSettings
+from loop.configuration import ApplicationSettings, AppSettings, BackendSettings, ContextSettings
 from loop.models import (
     AgentRunStopReason,
+    ContextReference,
     Message,
     ModelCallMetrics,
     RunMetrics,
@@ -28,6 +32,8 @@ from loop.models import (
 )
 from loop.permissions import Action, ApprovalChoice, Decision, PolicyScope
 from loop.session.models import RunCompletedEvent, ToolExecutionStartedEvent
+from loop.tooling import dispatch_tool_arguments
+from loop.utils.content import encode_content_cursor
 
 
 @pytest.fixture
@@ -53,6 +59,8 @@ def assessment(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "cached_path", lambda _: (retained, "fixture"))
     observed = SimpleNamespace(
         mode="ok",
+        settings=settings,
+        observe=None,
         repeats=None,
         runtimes=[],
         instructions=[],
@@ -75,7 +83,7 @@ def assessment(tmp_path, monkeypatch):
     def run():
         """Write the case manifest and launch the public worker entry point."""
         request = BenchmarkRequest(
-            settings=settings,
+            settings=observed.settings,
             started_at=datetime(2026, 1, 1, tzinfo=UTC),
             repeats=observed.repeats,
         )
@@ -120,6 +128,8 @@ def assessment(tmp_path, monkeypatch):
         state = Mock(loop=loop, close_async=AsyncMock())
         observed.runtimes.append((workspace, state, effective))
         observed.instructions.append(instructions.prepare(Agent("Loop")))
+        if observed.observe is not None:
+            observed.observe(workspace, effective)
         receipt = {
             "exit_code": 19 if observed.mode == "wrong-status" else 17,
             "stdout": {
@@ -412,6 +422,66 @@ def test_worker_repeats_keep_instruction_labels_independent_of_trial_paths(asses
     assert first.render() == second.render() == "Use the supplied facts."
     assert first.identity == second.identity
     assert first.source == second.source == "project/AGENTS.md"
+
+
+def test_worker_repeats_keep_model_inputs_stable_and_bind_each_snapshot_locally(assessment):
+    """Keep isolation metadata out of repeated requests and resolve only the current snapshot."""
+    assessment.repeats = 2
+    assessment.settings = assessment.settings.model_copy(
+        update={"context": ContextSettings(show_workspace_path=True, timezone="UTC")},
+    )
+    requests = []
+    originals = []
+    dispatched = []
+
+    def observe(workspace, settings):
+        """Exercise the real model projection and dispatch boundaries in each worker profile."""
+        handle = uuid4().hex
+        reference = ContextReference(
+            kind="file",
+            path="notes.md",
+            content="head",
+            size_bytes=20,
+            included_bytes=4,
+            truncated=True,
+            handle=handle,
+            next_cursor=encode_content_cursor(handle, 4),
+        )
+        message = Message(role="user", content="Read @notes.md", context=(reference,))
+        receipt = ToolResult(
+            call_id="fixture-command",
+            output=json.dumps(
+                {
+                    "ok": False,
+                    "problem": {
+                        "instance": f"err_{uuid4().hex}",
+                        "metadata": {"scratch": {"output_path": f"$TMPDIR/output-{uuid4().hex}"}},
+                    },
+                },
+            ),
+        )
+        environment = render_environment(
+            settings.context,
+            workspace.working_directory,
+            client_timezone=None,
+            include_time=True,
+        )
+        projected = project_context(message)
+        requests.append((projected, project_context(receipt), environment))
+        arguments = json.dumps({"handle": projected["context"][0]["handle"]})
+        call = ToolCall(call_id="call", name="read_cached_content", arguments=arguments)
+        dispatched.append(json.loads(dispatch_tool_arguments(call))["handle"])
+        originals.append(reference.handle)
+
+    assessment.observe = observe
+    report = assessment.run()
+
+    assert report["passing"] == 2
+    assert originals[0] != originals[1]
+    assert dispatched == originals
+    assert requests[0] == requests[1]
+    assert "current_date: 2026-01-01" in requests[0][2]
+    assert "workspace_path:" not in requests[0][2]
 
 
 def test_worker_scores_a_completed_action_after_a_provider_fallback(assessment):
