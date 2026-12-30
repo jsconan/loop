@@ -6,6 +6,7 @@ import stat
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -903,9 +904,13 @@ def test_store_rejects_a_concurrent_write_during_workspace_upgrade(tmp_path, mon
                     )
             return super().execute(sql, parameters)
 
+    def competing_connection(database):
+        """Inject the competing writer only for the session store under test."""
+        return connect(database, factory=RacingConnection)
+
     monkeypatch.setattr(
-        "loop.session.store.sqlite.sqlite3.connect",
-        lambda database: connect(database, factory=RacingConnection),
+        "loop.session.store.sqlite.sqlite3",
+        SimpleNamespace(**vars(sqlite3) | {"connect": competing_connection}),
     )
 
     with pytest.raises(SessionRevisionConflictError) as conflict:

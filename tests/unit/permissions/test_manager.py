@@ -3614,10 +3614,11 @@ def test_live_namespace_refuses_changed_registry_provenance(tmp_path, monkeypatc
 
         monkeypatch.setattr(manager, "_validate_namespace_catalog", replace_before_final_validation)
     elif failure == "sqlite":
+        unavailable = Mock(side_effect=sqlite3.OperationalError("registry unavailable"))
         monkeypatch.setattr(
-            manager_module.sqlite3,
-            "connect",
-            Mock(side_effect=sqlite3.OperationalError("registry unavailable")),
+            manager_module,
+            "sqlite3",
+            SimpleNamespace(**vars(sqlite3) | {"connect": unavailable}),
         )
     else:
         manager._user_configuration_path = None

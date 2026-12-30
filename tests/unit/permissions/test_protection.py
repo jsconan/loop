@@ -1855,7 +1855,11 @@ def test_alias_inventory_reports_unavailable_checkpoint_storage(monkeypatch, tmp
         """Inject a SQLite open failure at the storage boundary."""
         raise sqlite3.OperationalError("unable to open database file")
 
-    monkeypatch.setattr(sqlite3, "connect", unavailable)
+    monkeypatch.setattr(
+        protection,
+        "sqlite3",
+        SimpleNamespace(**vars(sqlite3) | {"connect": unavailable}),
+    )
     with pytest.raises(OSError, match="Alias inventory checkpoint storage is unavailable"):
         inspect_hardlink_aliases((tmp_path,), float("inf"))
 

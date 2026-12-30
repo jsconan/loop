@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
@@ -145,7 +146,10 @@ def test_repository_closes_connection_when_schema_setup_fails(tmp_path: Path, mo
     catalog = tmp_path / "app" / "workspaces.db"
     catalog.parent.mkdir()
     catalog.touch()
-    monkeypatch.setattr("loop.workspace.repository.sqlite3.connect", Mock(return_value=connection))
+    monkeypatch.setattr(
+        "loop.workspace.repository.sqlite3",
+        SimpleNamespace(**vars(sqlite3) | {"connect": Mock(return_value=connection)}),
+    )
 
     with pytest.raises(sqlite3.OperationalError, match="schema failed"):
         WorkspaceRepository(catalog).initialize(Workspace.discover(tmp_path))
