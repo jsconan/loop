@@ -401,8 +401,11 @@ async def _trial_async(
             root = Path(temp).resolve()
             project = root / "workspace" / "project"
             project.parent.mkdir()
+            label_root = None
             if case.workspace:
-                shutil.copytree(asset_path(assets, case.workspace), project)
+                fixture = asset_path(assets, case.workspace)
+                shutil.copytree(fixture, project)
+                label_root = fixture.relative_to(assets)
             else:
                 project.mkdir()
             report["sources"] = {
@@ -427,6 +430,7 @@ async def _trial_async(
                 ),
                 workspace_id=workspace.id,
                 workspace_root=project,
+                workspace_label_root=label_root,
             )
             with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
                 interaction = _Interaction(

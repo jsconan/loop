@@ -361,3 +361,9 @@ Current owners · [Development](../development.md) · [Native confinement](../is
 The benchmark gave its worker a private temporary root. Linux search relied on the client and installed receiver sharing a default root, so the receiver rejected valid search copies even after the sandbox probe passed. Search adopted the probe’s explicit directory binding. This preserved worker isolation, receiver checks and the rule against retrying a search with uncertain authority.
 
 Current owners · [Files, search and mutation](../files.md) · [Native confinement](../isolation.md) · [Model assessment](../assessment.md)
+
+### Stable instruction labels across trials
+
+Each assessment copied its fixture to a random directory. Hashing the copy’s absolute path changed the model’s instruction label on every repeat. Even with identical guidance, that change could affect whether the model proposed a tool. The worker adopted the fixture’s corpus-relative path for labels while retaining private copies, ordinary instruction discovery and the same grading rules.
+
+Current owners · [Model assessment](../assessment.md) · [Instructions, mentions and skills](../instructions.md)

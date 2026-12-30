@@ -602,8 +602,12 @@ def test_manager_discovers_project_instructions_and_skills(tmp_path):
     assert manager.skill_manager.count == 1
 
 
-def test_prepared_sections_capture_relocatable_workspace_and_external_provenance(tmp_path):
-    """Prepared snapshots attach relocatable references only to file-backed sections."""
+@pytest.mark.parametrize("label_root", [None, Path("fixtures/project")])
+def test_prepared_sections_capture_relocatable_workspace_and_external_provenance(
+    tmp_path,
+    label_root,
+):
+    """Logical labels apply only within the workspace and preserve physical file provenance."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "AGENTS.md").write_text("Project rules.", encoding="utf-8")
@@ -613,6 +617,7 @@ def test_prepared_sections_capture_relocatable_workspace_and_external_provenance
         workspace,
         workspace_id="workspace-id",
         workspace_root=workspace,
+        workspace_label_root=label_root,
         skill_manager=SkillManager([internal, external]),
     )
     manager.activate_skill("local")
@@ -622,12 +627,15 @@ def test_prepared_sections_capture_relocatable_workspace_and_external_provenance
     references = {
         section.source: section.reference for section in sections if section.reference is not None
     }
-    project_reference = references[str((workspace / "AGENTS.md").resolve())]
-    internal_reference = references[str(internal.location)]
+    source_root = label_root or workspace.resolve()
+    project_reference = references[str(source_root / "AGENTS.md")]
+    internal_reference = references[str(source_root / ".agents/skills/local/SKILL.md")]
     external_reference = references[str(external.location)]
     moved = tmp_path / "moved"
 
     assert project_reference.workspace_id == "workspace-id"
+    assert project_reference.captured_absolute_path == (workspace / "AGENTS.md").resolve()
+    assert internal_reference.captured_absolute_path == internal.location
     assert project_reference.workspace_relative_path == "AGENTS.md"
     assert internal_reference.workspace_relative_path == ".agents/skills/local/SKILL.md"
     assert project_reference.resolve("workspace-id", moved) == moved / "AGENTS.md"

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import ValidationError
 
+from loop.agent import Agent
 from loop.backend.trace import GenerationExchange
 from loop.benchmark import worker
 from loop.benchmark.models import BenchmarkRequest
@@ -54,6 +55,7 @@ def assessment(tmp_path, monkeypatch):
         mode="ok",
         repeats=None,
         runtimes=[],
+        instructions=[],
         prompts=[],
         case={
             "id": "case",
@@ -117,6 +119,7 @@ def assessment(tmp_path, monkeypatch):
         loop.session.active_skills = []
         state = Mock(loop=loop, close_async=AsyncMock())
         observed.runtimes.append((workspace, state, effective))
+        observed.instructions.append(instructions.prepare(Agent("Loop")))
         receipt = {
             "exit_code": 19 if observed.mode == "wrong-status" else 17,
             "stdout": {
@@ -388,6 +391,27 @@ def test_worker_exports_scope_retention_and_exact_prefix(assessment, tmp_path):
         "thinking_tokens": 2,
         "non_thinking_output_tokens": 4,
     }
+
+
+def test_worker_repeats_keep_instruction_labels_independent_of_trial_paths(assessment, tmp_path):
+    """Fresh trial copies send identical project guidance while retaining separate provenance."""
+    (tmp_path / "assets/project/AGENTS.md").write_text("Use the supplied facts.")
+    assessment.repeats = 2
+
+    report = assessment.run()
+
+    assert report["passing"] == 2
+    first, second = (
+        section
+        for snapshot in assessment.instructions
+        for section in snapshot.sections
+        if section.kind == "agents"
+    )
+    assert first.reference.workspace_id != second.reference.workspace_id
+    assert first.reference.captured_absolute_path != second.reference.captured_absolute_path
+    assert first.render() == second.render() == "Use the supplied facts."
+    assert first.identity == second.identity
+    assert first.source == second.source == "project/AGENTS.md"
 
 
 def test_worker_scores_a_completed_action_after_a_provider_fallback(assessment):

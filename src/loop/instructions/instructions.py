@@ -90,6 +90,7 @@ class InstructionsManager:
     _agents_filenames: tuple[str, ...]
     _workspace_id: str | None
     _workspace_root: Path | None
+    _workspace_label_root: Path | None
     _skill_catalog_priorities: tuple[str, ...]
     _refresh_revision: int
 
@@ -120,6 +121,7 @@ class InstructionsManager:
         self._workspace_root = (
             Path(workspace_root).resolve() if workspace_root is not None else None
         )
+        self._workspace_label_root = None
         self._skill_catalog_priorities = ()
         self._refresh_revision = 0
         self._dirty = False
@@ -147,6 +149,7 @@ class InstructionsManager:
         agents_filenames: tuple[str, ...] = (constants.DEFAULT_AGENTS_FILENAME,),
         workspace_id: str | None = None,
         workspace_root: Path | str | None = None,
+        workspace_label_root: Path | None = None,
     ) -> Self:
         """Discover project instructions and skills for a working directory.
 
@@ -159,6 +162,8 @@ class InstructionsManager:
                 order, deduplicated with ``AGENTS.md`` normally first.
             workspace_id (str | None): Durable workspace identity for relocatable provenance.
             workspace_root (Path | str | None): Current root for workspace-relative references.
+            workspace_label_root (Path | None): Logical root for revision labels in a copied
+                workspace. File discovery and captured references always use the physical root.
 
         Returns:
             InstructionsManager: Manager containing the discovered instruction sources.
@@ -181,6 +186,7 @@ class InstructionsManager:
             workspace_id=workspace_id,
             workspace_root=workspace_root,
         )
+        manager._workspace_label_root = workspace_label_root
         manager._skill_discovery_enabled = skill_manager is None
         manager._project_sources = loaded.sources
         manager._refresh_diagnostics = manager._load_diagnostics(loaded)
@@ -1296,7 +1302,10 @@ class InstructionsManager:
                 content = (
                     f'<instruction_file path="{escape(source)}">\n{content}\n</instruction_file>'
                 )
-        return InstructionSection(kind, content, str(path), reference, name=name)
+        label_source = path
+        if self._workspace_label_root is not None and relative is not None:
+            label_source = self._workspace_label_root / relative
+        return InstructionSection(kind, content, str(label_source), reference, name=name)
 
     @staticmethod
     def _render_sections(sections: tuple[InstructionSection, ...]) -> str:
