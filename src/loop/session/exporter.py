@@ -66,7 +66,7 @@ def export_session(
     Args:
         session (Session): Session to export.
         store (SessionStore): Store used to read persisted reference artifacts.
-        destination (Path | str): File to create or replace.
+        destination (Path | str): File entry to create or replace, under its resolved parent.
         workspace (Workspace | None): Current identity and canonical root of the owning workspace.
         format (SessionExportFormat): Export representation. Defaults to ``"markdown"``.
         overwrite (bool): Whether to replace an existing destination. Defaults to ``False``.
@@ -86,21 +86,19 @@ def export_session(
             f"Workspace '{workspace.id}' does not own session '{session.id}'.",
         )
 
-    target = Path(destination).expanduser().resolve()
+    target = Path(destination).expanduser()
+    target = target.parent.resolve() / target.name
     store_path = getattr(store, "path", None)
     if store_path is not None and is_sqlite_storage_path(target, Path(store_path).expanduser()):
         raise ValueError("Export destination must not be the session database or its sidecars.")
-    if target.is_dir():
+    if target.is_dir(follow_symlinks=False):
         raise ValueError("Export destination must be a file.")
-    if target.exists() and not overwrite:
+    if not overwrite and target.exists(follow_symlinks=False):
         raise FileExistsError(f"Export destination already exists: {target}")
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=f".{target.name}.",
-        dir=target.parent,
-    ) as temporary_directory:
-        temporary_path = Path(temporary_directory) / "export.tmp"
+    with tempfile.TemporaryDirectory(prefix=".loop-export-", dir=target.parent) as directory:
+        temporary_path = Path(directory) / "export.tmp"
         temporary_path.touch(mode=0o600)
         os.chmod(temporary_path, 0o600)
         metadata = _export_metadata(session, workspace)

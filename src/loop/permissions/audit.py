@@ -209,10 +209,13 @@ class SQLitePermissionAudit:
             FileExistsError: If the destination already exists.
             ValueError: If the destination is part of the audit database.
         """
-        target = Path(destination).resolve()
+        target = Path(destination)
+        target = target.parent.resolve() / target.name
         if is_sqlite_storage_path(target, self.path):
             raise ValueError("Audit export destination must not be part of the audit database.")
-        if target.exists() and not force:
+        if target.is_dir(follow_symlinks=False):
+            raise ValueError("Audit export destination must be a file.")
+        if target.exists(follow_symlinks=False) and not force:
             raise FileExistsError(f"Audit export already exists: {target}")
         query = (
             "SELECT record_id, timestamp_ns, workspace_id, process_id, event_name, payload_json, "

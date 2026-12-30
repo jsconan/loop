@@ -13,24 +13,29 @@ from loop.cli.benchmark import run_benchmark
 from loop.utils import signals
 
 
-@pytest.mark.parametrize("passed", [True, False])
+@pytest.mark.parametrize(("passed", "terminal"), [(True, False), (False, False), (True, True)])
 def test_cli_benchmark_uses_effective_selection_and_returns_assessment_status(
     tmp_path,
     monkeypatch,
     passed,
+    terminal,
 ):
     """The user profile and workspace resolve normally and are left intact."""
     paths = ApplicationPaths(tmp_path / "config", tmp_path / "data", tmp_path / "state")
     workspace = tmp_path / "project"
     config = workspace / ".loop" / "config.toml"
     config.parent.mkdir(parents=True)
-    source = '[app]\nmodel = "local-selected"\n'
+    source = '[app]\nmodel = "local-selected"\ncompact_choices = false\n'
     config.write_text(source)
     current = workspace / "nested"
     current.mkdir()
     monkeypatch.chdir(current)
     runner = AsyncMock(return_value=passed)
     monkeypatch.setattr(benchmark, "run_benchmark_async", runner)
+    stream = Mock(isatty=Mock(return_value=terminal))
+    monkeypatch.setattr(benchmark, "sys", SimpleNamespace(stdin=stream, stdout=stream))
+    console = Mock()
+    monkeypatch.setattr(benchmark, "ConsoleInteraction", console)
 
     code = run_benchmark(
         paths,
@@ -47,6 +52,9 @@ def test_cli_benchmark_uses_effective_selection_and_returns_assessment_status(
     assert code == (0 if passed else 1)
     args = runner.await_args
     assert args.args[0].app.model == "local-selected"
+    assert args.args[1] is console.return_value
+    assert console.return_value.compact_choices is False
+    assert bool(console.call_args.kwargs) is not terminal
     assert args.kwargs == {
         "working_directory": current,
         "model": "override",

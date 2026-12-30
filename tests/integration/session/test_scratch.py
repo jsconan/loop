@@ -307,8 +307,8 @@ else:
     "outcome",
     ["answer", "reject", "cancel", "crash", "failure", "registration-stop"],
 )
-def test_idle_export_confirmation_excludes_concurrent_recovery(tmp_path, mode, outcome):
-    """Idle export confirmations retain ownership through answer, cancellation, or owner death."""
+def test_idle_export_choice_excludes_concurrent_recovery(tmp_path, mode, outcome):
+    """Idle export choices retain ownership through answer, cancellation, or owner death."""
     database = tmp_path / "private" / "sessions.db"
     destination = tmp_path / "work" / "existing export.md"
     destination.parent.mkdir(mode=0o700)
@@ -339,11 +339,13 @@ async def register_then_stop(*args,**kwargs):
         controller.stop()
         await asyncio.sleep(0)
 manager.record_interaction_requested_async=register_then_stop
-async def prompt(*args,**kwargs):
-    return await inputs.get()
-async def confirm(*args,**kwargs):
+export_prompts=[]
+async def prompt(message=None,**kwargs):
+    if message!="Replace the existing file?":
+        return await inputs.get()
+    export_prompts.append(message)
     if sys.argv[4]=="registration-stop":
-        return True
+        return "replace"
     print(json.dumps({"id":manager.session.id}),flush=True)
     answer=(await asyncio.to_thread(sys.stdin.readline)).strip()
     if answer=="cancel":
@@ -351,12 +353,11 @@ async def confirm(*args,**kwargs):
         await asyncio.Future()
     if answer=="failure":
         manager.store.save=MagicMock(side_effect=OSError("settlement unavailable"))
-    return answer=="answer"
+    return "replace" if answer=="answer" else "cancel"
 def info(message=""):
     if message.startswith("Exported session ") or message=="Session export stopped.":
         inputs.put_nowait(False)
 ui.prompt_async.side_effect=prompt
-ui.confirm_async.side_effect=confirm
 ui.info.side_effect=info
 workspace=Path(sys.argv[2]).parent
 permissions=PermissionManager(workspace)
@@ -376,7 +377,7 @@ try:
         asyncio.run(controller.run_async(
             lambda receive:loop.run_async(input_source=receive),route_idle_commands=True))
     if sys.argv[4]=="registration-stop":
-        assert ui.confirm_async.await_count==0
+        assert not export_prompts
 except OSError as error:
     if str(error)!="settlement unavailable":
         raise

@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from ..completion import CommandCompletion, CommandCompletionAdapter
 from ..constants import DEFAULT_COMMAND_MARKER
 from ..errors import Problem, ProblemException, log_problem
-from ..interaction import AsyncInteractionInput, Interaction
+from ..interaction import AsyncInteractionInput, Interaction, prompt_with_context
 from ..models import CommandCapability, CommandCapabilityProvider
 from ..telemetry import telemetry_activity, telemetry_error
 from ..utils import close_awaitable, has_running_event_loop, is_async_callable
@@ -83,6 +83,22 @@ class SyncCommandInteraction(AsyncInteractionInput):
             ValueError: If the underlying synchronous confirmation rejects its arguments.
         """
         return self._source.confirm(message, default=default)
+
+    async def prompt_while_async(self, message: str, *, intro: str, **options: Any) -> object:
+        """Keep a scoped command prompt on the synchronous input owner.
+
+        Args:
+            message (str): Question to show in the editor.
+            intro (str): Context that scopes the editor.
+            **options (Any): Scoped prompt options forwarded to the owner.
+
+        Returns:
+            object: The owner's choice, entered text, or cancellation result.
+
+        Raises:
+            ValueError: If the underlying prompt rejects its arguments.
+        """
+        return prompt_with_context(self._source, message, intro=intro, **options)
 
     async def confirm_host_async(self, message: str) -> bool:
         """Request fresh maintenance confirmation on the synchronous command owner.

@@ -2,12 +2,13 @@
 
 import asyncio
 import signal
+import sys
 from collections.abc import Coroutine
 from pathlib import Path
 from threading import current_thread, main_thread
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
 
 from .. import constants
@@ -57,22 +58,25 @@ def run_benchmark(
         root / constants.APP_DIRECTORY / constants.APP_CONFIGURATION_FILENAME,
         dotenv_routing=dotenv_routing,
     ).load()
-    with create_pipe_input() as pipe:
-        session = PromptSession(input=pipe, output=DummyOutput())
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        interaction = ConsoleInteraction()
+    else:
+        session = PromptSession(input=DummyInput(), output=DummyOutput())
         interaction = ConsoleInteraction(session=session, choices_session=session)
-        passed = _run_assessment(
-            run_benchmark_async(
-                settings,
-                interaction,
-                working_directory=Path.cwd(),
-                model=model,
-                output=output,
-                repeats=repeats,
-                export=export,
-                details=details,
-                format=format,
-            ),
-        )
+    interaction.compact_choices = settings.app.compact_choices
+    passed = _run_assessment(
+        run_benchmark_async(
+            settings,
+            interaction,
+            working_directory=Path.cwd(),
+            model=model,
+            output=output,
+            repeats=repeats,
+            export=export,
+            details=details,
+            format=format,
+        ),
+    )
     return 0 if passed else 1
 
 

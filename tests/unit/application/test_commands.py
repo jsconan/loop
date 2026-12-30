@@ -121,10 +121,39 @@ def test_logs_and_audit_export_create_files_and_filter_workspace(application, tm
     assert len(audit_records) == 1
     assert "workspace-id" in audit_records[0]
     assert "other-workspace" not in audit_records[0]
-    with pytest.raises(CommandArgumentError, match="already exists"):
-        _call_app(commands, context, "logs", str(log_export))
-    with pytest.raises(CommandArgumentError, match="already exists"):
-        _call_app(commands, context, "audit", str(audit_export))
+
+
+@pytest.mark.parametrize("action", ["logs", "audit"])
+@pytest.mark.parametrize("choice", ["replace", "numbered", "path", "cancel"])
+def test_operational_export_resolves_an_existing_file(
+    application, tmp_path, monkeypatch, action, choice
+):
+    """Both operational exports respect the user's destination decision after a collision."""
+    commands, _ = application
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "export.jsonl"
+    target.write_text("original")
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt_async.side_effect = (
+        [choice, "new export.jsonl"] if choice == "path" else [choice]
+    )
+
+    _call_app(commands, CommandContext("app", interaction), action, target)
+
+    assert target.read_text() == ("" if choice == "replace" else "original")
+    assert (tmp_path / "export-1.jsonl").is_file() is (choice == "numbered")
+    assert (tmp_path / "new export.jsonl").is_file() is (choice == "path")
+    assert interaction.prompt_async.await_count == (2 if choice == "path" else 1)
+
+
+@pytest.mark.parametrize("action", ["logs", "audit"])
+def test_operational_export_rejects_directory_destinations(application, tmp_path, action):
+    """A directory is invalid even with explicit replacement authorization."""
+    commands, _ = application
+    interaction = Mock(spec=ConsoleInteraction)
+    with pytest.raises(CommandArgumentError, match="destination must be a file"):
+        _call_app(commands, CommandContext("app", interaction), action, tmp_path, force=True)
+    interaction.prompt_async.assert_not_awaited()
 
 
 def test_audit_export_creates_empty_file_when_no_records(application, tmp_path):
@@ -426,7 +455,10 @@ def test_log_export_streams_archives_with_filters_and_force(application, tmp_pat
     assert wrong_event.read_text(encoding="utf-8") == ""
 
 
-def test_log_export_filters_iso_timestamps_and_rejects_source_overwrite(application, tmp_path):
+@pytest.mark.parametrize("alias", [False, True])
+def test_log_export_filters_iso_timestamps_and_rejects_source_overwrite(
+    application, tmp_path, alias
+):
     """Older ISO timestamps remain filterable and exports cannot replace their own input."""
     commands, paths = application
     paths.operational_log.parent.mkdir(parents=True, exist_ok=True)
@@ -438,12 +470,16 @@ def test_log_export_filters_iso_timestamps_and_rejects_source_overwrite(applicat
     target = tmp_path / "filtered.jsonl"
     _call_app(commands, CommandContext("app", Mock()), "logs", str(target), start_ns=1_000_000_000)
     assert json.loads(target.read_text())["timestamp_ns"] == 1_000_000_000
+    source_path = paths.operational_log
+    if alias:
+        source_path = tmp_path / "source alias.jsonl"
+        source_path.hardlink_to(paths.operational_log)
     with pytest.raises(CommandArgumentError, match="must not be"):
         _call_app(
             commands,
             CommandContext("app", Mock()),
             "logs",
-            str(paths.operational_log),
+            str(source_path),
             force=True,
         )
 

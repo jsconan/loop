@@ -19,9 +19,11 @@ __all__ = [
     "prompt_with_context",
     "prompt_with_context_async",
     "require_async_interaction",
+    "write_user_file_async",
 ]
 
 from .console import ConsoleInteraction
+from .file_write import write_user_file_async
 from .interaction import (
     ActivityCompletion,
     AsyncInteractionInput,

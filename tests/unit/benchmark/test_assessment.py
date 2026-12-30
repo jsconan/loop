@@ -71,7 +71,9 @@ def test_assessment_isolates_settings_and_keeps_model_override_local(
         app=AppSettings(model="saved", reasoning_effort="medium", yolo=True),
         backend=BackendSettings(api_key=SecretStr("private-key")),
     )
-    interaction = Mock(flush_output_async=AsyncMock())
+    interaction = Mock(
+        flush_output_async=AsyncMock(), prompt_async=AsyncMock(return_value="replace")
+    )
     render = Mock()
     monkeypatch.setattr(assessment, "show_report", render)
     monkeypatch.setattr(assessment, "utc_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
@@ -299,11 +301,55 @@ def test_worker_failure_retains_available_diagnostics_when_export_is_enabled(
         assert not destination.exists()
 
 
+@pytest.mark.parametrize("choice", ["numbered", "cancel", "directory"])
+def test_benchmark_report_respects_collision_choice(monkeypatch, tmp_path, choice):
+    """An occupied report is preserved when the user selects a sibling or cancels publication."""
+    destination = tmp_path / "assessment.json"
+    if choice != "directory":
+        destination.write_text("previous report", encoding="utf-8")
+    interaction = Mock(flush_output_async=AsyncMock(), prompt_async=AsyncMock(return_value=choice))
+
+    async def worker(root, _request):
+        """Record one completed score in the assessment scratch directory."""
+        if choice == "directory":
+            destination.mkdir()
+        source = root / "report"
+        source.mkdir()
+        (source / "report.json").write_text(
+            json.dumps({"critical_passing": 1, "critical_total": 1, "infrastructure_errors": 0}),
+        )
+
+    show = Mock()
+    monkeypatch.setattr(assessment, "_run_worker_async", worker)
+    monkeypatch.setattr(assessment, "show_report", show)
+
+    assessment_run = run_benchmark_async(
+        ApplicationSettings(),
+        interaction,
+        working_directory=tmp_path,
+        output=destination,
+    )
+    if choice == "directory":
+        with pytest.raises(ValueError, match="destination must be a file"):
+            asyncio.run(assessment_run)
+        interaction.prompt_async.assert_not_awaited()
+        assert not list(destination.iterdir())
+        return
+    assert asyncio.run(assessment_run)
+
+    assert destination.read_text() == "previous report"
+    assert (tmp_path / "assessment-1.json").is_file() is (choice == "numbered")
+    interaction.prompt_async.assert_awaited_once()
+    show.assert_called_once()
+
+
 def test_export_failure_preserves_a_previous_report(monkeypatch, tmp_path):
     """A failed write leaves the existing report intact and removes temporary output."""
     destination = tmp_path / "assessment.json"
     destination.write_text("previous report", encoding="utf-8")
-    interaction = Mock(flush_output_async=AsyncMock())
+    interaction = Mock(
+        flush_output_async=AsyncMock(), prompt_async=AsyncMock(return_value="replace")
+    )
 
     async def create(*arguments, **options):
         """Supply a completed worker report with one unreadable artifact."""
@@ -680,7 +726,9 @@ def test_assessment_preserves_the_pipe_diagnostic_during_partial_export(
     cleanup_fails,
 ):
     """Cancellation preserves the pipe diagnostic and an existing report if publication fails."""
-    interaction = Mock(flush_output_async=AsyncMock())
+    interaction = Mock(
+        flush_output_async=AsyncMock(), prompt_async=AsyncMock(return_value="replace")
+    )
     failure = OSError("benchmark pipe failed")
     worker = Mock(
         communicate=AsyncMock(side_effect=failure),

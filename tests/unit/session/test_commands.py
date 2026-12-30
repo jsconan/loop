@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import shlex
 import sqlite3
 from contextlib import closing
@@ -995,9 +996,9 @@ def test_export_command_keeps_generated_filename_safe_for_unusual_session_ids(
 
 
 def test_export_command_prompts_before_replacing_generated_destination(tmp_path, monkeypatch):
-    """An existing generated filename stays intact when yes-or-no confirmation is declined."""
+    """A collision on the generated filename offers destination choices and defaults to cancel."""
     interaction = Mock(spec=ConsoleInteraction)
-    interaction.confirm.return_value = False
+    interaction.prompt.return_value = "cancel"
     manager = CommandManager(interaction=interaction)
     manager.register_provider(SessionCommands(SessionManager(session=Session(id="active")), Mock()))
     monkeypatch.chdir(tmp_path)
@@ -1007,9 +1008,17 @@ def test_export_command_prompts_before_replacing_generated_destination(tmp_path,
     manager.call("session", "export")
 
     assert target.read_text(encoding="utf-8") == "Keep this file."
-    interaction.confirm.assert_called_once_with(
-        f"Replace the existing file at '{target}'?",
-        default=False,
+    interaction.prompt.assert_called_once_with(
+        "Replace the existing file?",
+        exit_commands=None,
+        choices={
+            "cancel": "No",
+            "replace": "Yes",
+            "numbered": "Save a numbered copy",
+            "path": "Choose a different path",
+        },
+        index={"cancel": "N", "replace": "Y", "numbered": "A", "path": "P"},
+        default="cancel",
     )
 
 
@@ -1102,7 +1111,7 @@ def test_export_command_preserves_existing_destination_when_replacement_is_decli
 ):
     """Only an explicit approval permits replacing an existing export."""
     interaction = Mock(spec=ConsoleInteraction)
-    interaction.confirm.return_value = response
+    interaction.prompt.return_value = response
     manager = CommandManager(interaction=interaction)
     export_workspace = Mock()
     manager.register_provider(
@@ -1114,11 +1123,8 @@ def test_export_command_preserves_existing_destination_when_replacement_is_decli
     manager.call("session", f"export {shlex.quote(str(target))}")
 
     assert target.read_text(encoding="utf-8") == "Keep this file."
-    interaction.confirm.assert_called_once_with(
-        f"Replace the existing file at '{target.resolve()}'?",
-        default=False,
-    )
-    interaction.info.assert_called_once_with("Session export stopped.")
+    interaction.prompt.assert_called_once()
+    interaction.info.assert_called_with("Session export stopped.")
     export_workspace.assert_not_called()
 
 
@@ -1171,7 +1177,7 @@ def test_async_export_dispatch_keeps_file_work_off_the_event_loop(tmp_path, monk
 def test_export_command_replaces_existing_destination_after_confirmation(tmp_path):
     """A yes response authorizes replacing the destination and reports completion."""
     interaction = Mock(spec=ConsoleInteraction)
-    interaction.confirm.return_value = True
+    interaction.prompt.return_value = "replace"
     session = Session(name="Replace session", name_source="user")
     sessions = SessionManager(session=session)
     manager = CommandManager(interaction=interaction)
@@ -1182,19 +1188,144 @@ def test_export_command_replaces_existing_destination_after_confirmation(tmp_pat
     manager.call("session", f"export {shlex.quote(str(target))}")
 
     assert "Old contents." not in target.read_text(encoding="utf-8")
-    interaction.confirm.assert_called_once_with(
-        f"Replace the existing file at '{target.resolve()}'?",
-        default=False,
-    )
-    interaction.info.assert_called_once_with(
+    interaction.prompt.assert_called_once()
+    interaction.info.assert_called_with(
         f"Exported session 'Replace session' to {target.resolve()}.",
     )
 
 
-def test_export_command_prompts_if_the_destination_appears_during_export(tmp_path, monkeypatch):
-    """A raced export collision still requires yes-or-no replacement confirmation."""
+def test_export_command_numbered_copy_keeps_occupied_and_concurrent_entries(tmp_path, monkeypatch):
+    """Keep both files, skip occupied names, and retry an exclusive publication collision."""
     interaction = Mock(spec=ConsoleInteraction)
-    interaction.confirm.return_value = True
+    interaction.prompt.return_value = "numbered"
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(SessionCommands(SessionManager(), Mock()))
+    target = tmp_path / "session.zip"
+    target.write_bytes(b"original")
+    (tmp_path / "session-1.zip").mkdir()
+    (tmp_path / "session-2.zip").symlink_to(tmp_path / "missing.zip")
+    concurrent = tmp_path / "session-3.zip"
+    original_link = os.link
+
+    def occupy_at_publish(source, destination, **kwargs):
+        """Create a file between the free-name check and publication."""
+        if destination == concurrent:
+            concurrent.write_bytes(b"concurrent")
+        original_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(os, "link", occupy_at_publish)
+
+    manager.call("session", f"export {shlex.quote(str(target))} format=archive")
+
+    interaction.prompt.assert_called_once()
+    assert target.read_bytes() == b"original"
+    assert concurrent.read_bytes() == b"concurrent"
+    assert (tmp_path / "session-2.zip").is_symlink()
+    assert not (tmp_path / "missing.zip").exists()
+    with ZipFile(tmp_path / "session-4.zip") as archive:
+        assert "manifest.json" in archive.namelist()
+
+
+@pytest.mark.parametrize("replacement", ["another.md", ""])
+def test_export_command_offers_another_path_after_exhausting_numbered_copies(
+    tmp_path,
+    monkeypatch,
+    replacement,
+):
+    """A full numbered namespace leaves the user a way to finish or cancel the write."""
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt.side_effect = ["numbered", replacement]
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(SessionCommands(SessionManager(), Mock()))
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "session.md"
+    target.write_bytes(b"original")
+    occupied = [tmp_path / f"session-{number}.md" for number in range(1, 101)]
+    for path in occupied:
+        path.write_bytes(b"occupied")
+
+    try:
+        manager.call("session", "export session.md")
+    finally:
+        manager.close()
+
+    interaction.report.assert_not_called()
+    assert interaction.prompt.call_count == 2
+    assert interaction.prompt.call_args.args[0] == "New output path:"
+    assert target.read_bytes() == b"original"
+    assert all(path.read_bytes() == b"occupied" for path in occupied)
+    assert (tmp_path / "another.md").is_file() is bool(replacement)
+
+
+def test_export_command_offers_another_path_if_the_numbered_name_is_too_long(tmp_path):
+    """A filename at the filesystem limit still allows saving under a shorter name."""
+    limit = os.pathconf(tmp_path, "PC_NAME_MAX")
+    target = tmp_path / ("x" * (limit - len(".md")) + ".md")
+    target.write_bytes(b"original")
+    alternative = tmp_path / "copy.md"
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt.side_effect = ["numbered", str(alternative)]
+    manager = CommandManager(
+        providers=(SessionCommands(SessionManager(), Mock()),),
+        interaction=interaction,
+    )
+    try:
+        manager.call("session", f"export {shlex.quote(str(target))}")
+    finally:
+        manager.close()
+
+    interaction.report.assert_not_called()
+    assert interaction.prompt.call_args.args[0] == "New output path:"
+    assert target.read_bytes() == b"original"
+    assert alternative.is_file()
+
+
+@pytest.mark.parametrize("submitted", ["new export.md", "", False])
+def test_export_command_accepts_or_cancels_a_custom_path(tmp_path, monkeypatch, submitted):
+    """A custom filename with spaces is literal and cancelling preserves the original."""
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt.side_effect = ["path", submitted]
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(SessionCommands(SessionManager(), Mock()))
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "session.md"
+    target.write_bytes(b"original")
+
+    manager.call("session", "export session.md")
+
+    assert target.read_bytes() == b"original"
+    assert (tmp_path / "new export.md").exists() is bool(submitted)
+    assert interaction.prompt.call_args == call(
+        "New output path:",
+        exit_commands=None,
+        choices=None,
+        index=None,
+        default="",
+    )
+
+
+def test_export_command_requires_a_fresh_choice_for_an_occupied_custom_path(tmp_path, monkeypatch):
+    """Choosing a different path does not authorize replacing it if it also exists."""
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt.side_effect = ["path", "other.md", "cancel"]
+    manager = CommandManager(interaction=interaction)
+    manager.register_provider(SessionCommands(SessionManager(), Mock()))
+    monkeypatch.chdir(tmp_path)
+    target, other = tmp_path / "session.md", tmp_path / "other.md"
+    target.write_bytes(b"original")
+    other.write_bytes(b"other")
+
+    manager.call("session", "export session.md")
+
+    assert interaction.prompt.call_count == 3
+    assert target.read_bytes() == b"original"
+    assert other.read_bytes() == b"other"
+
+
+def test_export_command_prompts_if_the_destination_appears_during_export(tmp_path, monkeypatch):
+    """A raced export collision still requires a destination choice."""
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt.return_value = "replace"
     sessions = SessionManager(session=Session(name="Racing session", name_source="user"))
     manager = CommandManager(interaction=interaction)
     manager.register_provider(SessionCommands(sessions, Mock()))
@@ -1216,24 +1347,55 @@ def test_export_command_prompts_if_the_destination_appears_during_export(tmp_pat
     manager.call("session", f"export {shlex.quote(str(target))}")
 
     assert attempts == 2
-    interaction.confirm.assert_called_once_with(
-        f"Replace the existing file at '{target.resolve()}'?",
-        default=False,
-    )
+    interaction.prompt.assert_called_once()
     assert "Concurrent file." not in target.read_text(encoding="utf-8")
 
 
-def test_export_command_reports_write_collisions_after_replacement_confirmation(
+def test_export_command_rechecks_a_file_replaced_while_the_user_decides(tmp_path):
+    """Approval for the displayed output cannot replace a different file installed during review."""
+    target = tmp_path / "existing.md"
+    target.write_text("First file.")
+    replacement = tmp_path / "concurrent.md"
+    replacement.write_text("Concurrent file.")
+    interaction = Mock(spec=ConsoleInteraction)
+
+    def answer(*_args, **_kwargs):
+        """Install the new entry before returning the original choice."""
+        if replacement.exists():
+            replacement.replace(target)
+            return "replace"
+        return "cancel"
+
+    interaction.prompt.side_effect = answer
+    manager = CommandManager(
+        providers=(SessionCommands(SessionManager(), Mock()),),
+        interaction=interaction,
+    )
+    try:
+        manager.call("session", f"export {shlex.quote(str(target))}")
+    finally:
+        manager.close()
+
+    assert target.read_text() == "Concurrent file."
+    assert interaction.prompt.call_count == 2
+    interaction.warning.assert_called_once()
+    interaction.info.assert_called_with("Session export stopped.")
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_export_command_reports_unresolved_write_collisions(
     tmp_path,
     monkeypatch,
+    existing,
 ):
-    """An unresolved write collision after a yes response is reported as an export failure."""
+    """Report unrelated and authorized-replace write collisions without repeating a prompt."""
     interaction = Mock(spec=ConsoleInteraction)
-    interaction.confirm.return_value = True
+    interaction.prompt.return_value = "replace"
     manager = CommandManager(interaction=interaction)
     manager.register_provider(SessionCommands(SessionManager(), Mock()))
     target = tmp_path / "collision.md"
-    target.write_text("Preserve this file.", encoding="utf-8")
+    if existing:
+        target.write_text("Preserve this file.", encoding="utf-8")
 
     def fail_after_confirmation(*args, **kwargs):
         """Simulate a write collision that remains after replacement was authorized."""
@@ -1248,11 +1410,12 @@ def test_export_command_reports_write_collisions_after_replacement_confirmation(
     manager.call("session", f"export {shlex.quote(str(target))}")
 
     assert target.name in interaction.report.call_args.args[0].detail
-    assert target.read_text(encoding="utf-8") == "Preserve this file."
-    interaction.confirm.assert_called_once_with(
-        f"Replace the existing file at '{target.resolve()}'?",
-        default=False,
-    )
+    if existing:
+        assert target.read_text(encoding="utf-8") == "Preserve this file."
+        interaction.prompt.assert_called_once()
+    else:
+        assert not target.exists()
+        interaction.prompt.assert_not_called()
 
 
 def test_export_command_reports_workspace_lookup_conflicts_without_retrying(tmp_path):
@@ -1279,7 +1442,10 @@ def test_export_command_rejects_directories_and_the_session_database(tmp_path):
     database = tmp_path / "sessions.sqlite"
     store = SQLiteSessionStore(database, workspace_id="workspace")
     manager = CommandManager(interaction=interaction)
-    manager.register_provider(SessionCommands(SessionManager(session_store=store), Mock()))
+    sessions = SessionManager(session_store=store)
+    sessions.rename_session("Protect this session")
+    sessions.add_user_message("Keep the stored conversation.")
+    manager.register_provider(SessionCommands(sessions, Mock()))
     directory = tmp_path / "directory"
     directory.mkdir()
 
@@ -1287,6 +1453,10 @@ def test_export_command_rejects_directories_and_the_session_database(tmp_path):
     assert "destination must be a file" in interaction.report.call_args.args[0].detail
     manager.call("session", f"export {shlex.quote(str(database))}")
     assert "must not be the session database" in interaction.report.call_args.args[0].detail
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("SELECT name FROM sessions").fetchone() == (
+            "Protect this session",
+        )
     interaction.prompt.assert_not_called()
     interaction.confirm.assert_not_called()
 
@@ -1305,10 +1475,12 @@ def test_export_command_reports_missing_saved_sessions_and_invalid_formats(tmp_p
     assert "Session 'missing' was not found" in interaction.report.call_args.args[0].detail
 
     with pytest.raises(CommandArgumentError, match="Unsupported session export format"):
-        commands.export(
-            CommandContext(name="export", interaction=interaction),
-            destination=str(tmp_path / "invalid.md"),
-            format="pdf",
+        asyncio.run(
+            commands.export_async(
+                CommandContext(name="export", interaction=interaction),
+                destination=str(tmp_path / "invalid.md"),
+                format="pdf",
+            ),
         )
 
 

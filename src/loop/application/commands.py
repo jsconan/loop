@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
@@ -20,6 +23,7 @@ from ..completion import (
     SchemaCompletionProviderRegistration,
 )
 from ..execution.sandbox import SandboxHealth
+from ..interaction import write_user_file_async
 from ..permissions import SQLitePermissionAudit
 from ..telemetry import get_telemetry
 from ..utils import is_sqlite_storage_path
@@ -247,16 +251,7 @@ class ApplicationCommands:
         if action == "doctor":
             await self._doctor.show_async(context.interaction, **options.model_dump())
         elif action in {"audit", "logs"}:
-            target, settled = await context.run_blocking_async(
-                self._export,
-                action,
-                options.model_dump(),
-            )
-            if not settled:
-                context.interaction.warning(
-                    "Exported saved audit records. Some queued usage records could not be flushed.",
-                )
-            context.interaction.info(f"Exported {action} to {target}.")
+            await self._export_async(context, action, options.model_dump())
         else:
             await self._request_maintenance_async(context, action, options)
 
@@ -291,19 +286,43 @@ class ApplicationCommands:
             arguments.append(flag if value is True else f"{flag}={value}")
         raise ApplicationMaintenanceRequested(tuple(arguments), self._paths, self._workspace.root)
 
-    def _export(self, action: str, options: dict) -> tuple[Path, bool]:
-        """Export through the selected owner and report whether accepted audit work settled."""
+    async def _export_async(self, context: CommandContext, action: str, options: dict) -> None:
+        """Choose an output path on the input owner and publish through the command worker."""
         destination = options.pop("destination")
         if destination is None:
             raise CommandArgumentError(f"The {action} operation requires a destination.")
-        target = Path(destination).expanduser().resolve()
-        try:
+        overwrite = options.pop("force")
+
+        async def write_async(path: Path, replace: bool) -> bool:
+            """Write one candidate and return whether audit records were fully flushed."""
             if action == "logs":
-                self._export_logs(target, **options)
-                return target, True
-            return target, self._export_audit(target, **options)
-        except (FileExistsError, ValueError) as error:
+                await context.run_blocking_async(self._export_logs, path, force=replace, **options)
+                return True
+            return await context.run_blocking_async(
+                self._export_audit, path, force=replace, **options
+            )
+
+        try:
+            published = await write_user_file_async(
+                context.interaction,
+                Path(destination),
+                write_async,
+                overwrite=overwrite,
+                run_blocking=context.run_blocking_async,
+            )
+        except CommandArgumentError:
+            raise
+        except (OSError, ValueError) as error:
             raise CommandArgumentError(str(error)) from error
+        if published is None:
+            context.interaction.info(f"Export of {action} stopped.")
+            return
+        target, settled = published
+        if not settled:
+            context.interaction.warning(
+                "Exported saved audit records. Some queued usage records could not be flushed.",
+            )
+        context.interaction.info(f"Exported {action} to {target}.")
 
     def _directories(self) -> tuple[dict[str, str], ...]:
         """Return resolved application and active workspace paths as table rows."""
@@ -355,9 +374,6 @@ class ApplicationCommands:
         force: bool,
     ) -> None:
         """Stream matching rotated and active global log records in chronological order."""
-        if destination.exists() and not force:
-            raise FileExistsError(f"Log export already exists: {destination}")
-        destination.parent.mkdir(parents=True, exist_ok=True)
         source_path = self._paths.operational_log
         archives = sorted(
             source_path.parent.glob(f"{source_path.name}.*"),
@@ -365,55 +381,78 @@ class ApplicationCommands:
             reverse=True,
         )
         sources = [*archives, source_path]
-        if destination in {path.resolve() for path in sources}:
-            raise ValueError("Log export destination must not be an active or rotated log file.")
-        with destination.open("w" if force else "x", encoding="utf-8") as output:
-            for source_path in sources:
-                if not source_path.is_file():
-                    continue
-                with source_path.open(encoding="utf-8") as source:
-                    for line in source:
-                        try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError:
-                            record = {
-                                "timestamp": None,
-                                "timestamp_ns": None,
-                                "workspace_id": None,
-                                "level": "UNKNOWN",
-                                "event.name": None,
-                                "message": line.rstrip("\r\n"),
-                            }
-                        timestamp = record.get("timestamp_ns")
-                        if not isinstance(timestamp, int) and isinstance(
-                            record.get("timestamp"),
-                            str,
-                        ):
+        resolved = destination.resolve()
+        for source in sources:
+            with suppress(FileNotFoundError):
+                if resolved == source.resolve() or destination.samefile(source):
+                    raise ValueError(
+                        "Log export destination must not be an active or rotated log file."
+                    )
+        if destination.is_dir(follow_symlinks=False):
+            raise ValueError("Log export destination must be a file.")
+        if not force and destination.exists(follow_symlinks=False):
+            raise FileExistsError(f"Log export already exists: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=destination.parent) as directory:
+            staged = Path(directory) / "logs.jsonl"
+            staged.touch(mode=constants.PRIVATE_FILE_MODE, exist_ok=False)
+            with staged.open("w", encoding="utf-8") as output:
+                for source_path in sources:
+                    if not source_path.is_file():
+                        continue
+                    with source_path.open(encoding="utf-8") as source:
+                        for line in source:
                             try:
-                                timestamp = int(
-                                    datetime.fromisoformat(record["timestamp"]).timestamp()
-                                    * 1_000_000_000,
-                                )
-                            except ValueError:
-                                timestamp = None
-                        record["timestamp_ns"] = timestamp
-                        if start_ns is not None and (
-                            not isinstance(timestamp, int) or timestamp < start_ns
-                        ):
-                            continue
-                        if end_ns is not None and (
-                            not isinstance(timestamp, int) or timestamp > end_ns
-                        ):
-                            continue
-                        if workspace_id is not None and record.get("workspace_id") != workspace_id:
-                            continue
-                        if (
-                            severity is not None
-                            and record.get("level", "").lower() != severity.lower()
-                        ):
-                            continue
-                        if event_name is not None and record.get("event.name") != event_name:
-                            continue
-                        output.write(
-                            json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n",
-                        )
+                                record = json.loads(line)
+                            except json.JSONDecodeError:
+                                record = {
+                                    "timestamp": None,
+                                    "timestamp_ns": None,
+                                    "workspace_id": None,
+                                    "level": "UNKNOWN",
+                                    "event.name": None,
+                                    "message": line.rstrip("\r\n"),
+                                }
+                            timestamp = record.get("timestamp_ns")
+                            if not isinstance(timestamp, int) and isinstance(
+                                record.get("timestamp"),
+                                str,
+                            ):
+                                try:
+                                    timestamp = int(
+                                        datetime.fromisoformat(record["timestamp"]).timestamp()
+                                        * 1_000_000_000,
+                                    )
+                                except ValueError:
+                                    timestamp = None
+                            record["timestamp_ns"] = timestamp
+                            if start_ns is not None and (
+                                not isinstance(timestamp, int) or timestamp < start_ns
+                            ):
+                                continue
+                            if end_ns is not None and (
+                                not isinstance(timestamp, int) or timestamp > end_ns
+                            ):
+                                continue
+                            if (
+                                workspace_id is not None
+                                and record.get("workspace_id") != workspace_id
+                            ):
+                                continue
+                            if (
+                                severity is not None
+                                and record.get("level", "").lower() != severity.lower()
+                            ):
+                                continue
+                            if event_name is not None and record.get("event.name") != event_name:
+                                continue
+                            output.write(
+                                json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+                                + "\n",
+                            )
+                output.flush()
+                os.fsync(output.fileno())
+            if force:
+                staged.replace(destination)
+            else:
+                os.link(staged, destination)

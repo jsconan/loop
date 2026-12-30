@@ -1,6 +1,7 @@
 """Verify session transcript and archive exports."""
 
 import json
+import os
 import stat
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
@@ -1209,9 +1210,13 @@ def test_archive_export_rejects_incomplete_artifact_identity(tmp_path, monkeypat
         export_session(session, MemorySessionStore(), tmp_path / "incomplete.zip", format="archive")
 
 
-def test_export_refuses_overwrite_by_default_and_replaces_when_authorized(tmp_path):
+@pytest.mark.parametrize("at_name_limit", [False, True])
+def test_export_refuses_overwrite_by_default_and_replaces_when_authorized(tmp_path, at_name_limit):
     """Export files are private, exclusive by default, and replaced only by explicit choice."""
-    target = tmp_path / "existing.md"
+    stem = (
+        "x" * (os.pathconf(tmp_path, "PC_NAME_MAX") - len(".md")) if at_name_limit else "existing"
+    )
+    target = tmp_path / f"{stem}.md"
     target.write_text("preserve", encoding="utf-8")
     session = Session(messages=[Message(role="user", content="Updated")])
 
@@ -1222,7 +1227,26 @@ def test_export_refuses_overwrite_by_default_and_replaces_when_authorized(tmp_pa
     export_session(session, MemorySessionStore(), target, overwrite=True)
     assert "Updated" in target.read_text(encoding="utf-8")
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
-    assert list(tmp_path.glob(".existing.md.*.tmp")) == []
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_export_publishes_to_the_selected_name_when_it_is_a_symbolic_link(tmp_path):
+    """Exclusive export treats a dangling link as occupied and replacement stays at that entry."""
+    linked = tmp_path / "missing.md"
+    target = tmp_path / "existing.md"
+    target.symlink_to(linked)
+    store = MemorySessionStore()
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        export_session(Session(), store, target)
+    assert target.is_symlink()
+    assert not linked.exists()
+
+    export_session(Session(), store, target, overwrite=True)
+
+    assert target.is_file()
+    assert not target.is_symlink()
+    assert not linked.exists()
 
 
 def test_export_rejects_invalid_format_and_session_database_destination(tmp_path):

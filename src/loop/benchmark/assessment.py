@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory, mkstemp
 from typing import TextIO
 
 from ..configuration import ApplicationSettings, AppSettings
-from ..interaction import Interaction
+from ..interaction import Interaction, write_user_file_async
 from ..models import ModelPreference
 from ..utils import (
     base64_encode,
@@ -114,27 +114,49 @@ async def run_benchmark_async(
                 "requested_repeats": request.repeats,
                 "infrastructure_error": str(error),
             }
+        published = None
         if target is not None:
-            publication = run_in_worker_async(_export, report, report_dir, *target)
-            if failure is None:
-                await publication
-            else:
-                # Once the worker has failed, finish publishing its original diagnostic.
-                partial = asyncio.create_task(publication)
-                await settle_future_async(partial)
-                try:
+            path, selected_format = target
+
+            async def write_async(destination: Path, overwrite: bool) -> None:
+                """Settle a partial report write without shielding the destination prompt."""
+                publication = run_in_worker_async(
+                    _export,
+                    report,
+                    report_dir,
+                    destination,
+                    selected_format,
+                    overwrite,
+                )
+                if failure is None:
+                    await publication
+                else:
+                    partial = asyncio.create_task(publication)
+                    await settle_future_async(partial)
                     partial.result()
-                except (OSError, ValueError, RuntimeError) as error:
+
+            try:
+                published = await write_user_file_async(
+                    interaction,
+                    path,
+                    write_async,
+                    directory=working_directory,
+                )
+            except (OSError, ValueError, RuntimeError) as error:
+                if failure is not None:
                     _report_secondary_failure(
                         failure,
                         f"Could not save the partial report. {error}",
                         error,
                     )
+                raise
         if failure is None:
             show_report(report, interaction, details=details)
-        if target is not None:
+        if published is not None:
             label = "Report" if failure is None else "Partial report"
-            interaction.info(f"{label} saved to {render_terminal_text(str(target[0]))}")
+            interaction.info(f"{label} saved to {render_terminal_text(str(published[0]))}")
+        elif target is not None:
+            interaction.info("Benchmark report not saved.")
         if failure is not None:
             raise failure
     return (
@@ -195,8 +217,18 @@ def _report_target(
     return (directory / f"benchmark-{name}{suffix}").absolute(), selected
 
 
-def _export(report: dict, source: Path, destination: Path, format: BenchmarkFormat) -> None:
-    """Atomically replace a private report in the selected format."""
+def _export(
+    report: dict,
+    source: Path,
+    destination: Path,
+    format: BenchmarkFormat,
+    overwrite: bool,
+) -> None:
+    """Atomically publish a private report in the selected format."""
+    if destination.is_dir(follow_symlinks=False):
+        raise ValueError("Benchmark report destination must be a file.")
+    if not overwrite and destination.exists(follow_symlinks=False):
+        raise FileExistsError(f"Benchmark report already exists: {destination}")
     if format == "markdown" and "infrastructure_error" in report:
         diagnostic = source / "worker-error.txt"
         with suppress(OSError, UnicodeError):
@@ -216,7 +248,10 @@ def _export(report: dict, source: Path, destination: Path, format: BenchmarkForm
                 _write_json(file, report, source)
             file.flush()
             os.fsync(file.fileno())
-        staged.replace(destination)
+        if overwrite:
+            staged.replace(destination)
+        else:
+            os.link(staged, destination)
 
 
 def _write_json(file: TextIO, report: dict, source: Path) -> None:

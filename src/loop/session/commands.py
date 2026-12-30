@@ -15,9 +15,14 @@ from ..completion import (
     CompletionValue,
     SchemaCompletionProviderRegistration,
 )
-from ..interaction import format_model_call_metrics, format_run_metrics, format_usage_summary
+from ..interaction import (
+    format_model_call_metrics,
+    format_run_metrics,
+    format_usage_summary,
+    write_user_file_async,
+)
 from ..models import ModelPreference, UsageSummary
-from ..utils import render_terminal_text
+from ..utils import is_sqlite_storage_path, render_terminal_text
 from ..workspace import Workspace
 from .exporter import SessionExportFormat, export_session
 from .models import (
@@ -118,7 +123,7 @@ class SessionCommands:
         return (
             CommandRegistration(self.new, name="new"),
             CommandRegistration(self.rename, name="rename"),
-            CommandRegistration(self.export, name="export"),
+            CommandRegistration(self.export_async, name="export"),
             CommandRegistration(
                 self.usage,
                 name="usage",
@@ -139,7 +144,7 @@ class SessionCommands:
                 ),
             ),
             CommandRegistration(
-                self.session,
+                self.session_async,
                 name="session",
                 completion=CommandCompletion(
                     values=(
@@ -153,7 +158,7 @@ class SessionCommands:
                 ),
             ),
             CommandRegistration(
-                self.sessions,
+                self.sessions_async,
                 name="sessions",
                 completion=CommandCompletion(
                     values=(
@@ -291,7 +296,7 @@ class SessionCommands:
         self._session_manager.replay(interaction=context.interaction)
         context.interaction.info(f"Resumed session '{session.name}'.")
 
-    def export(
+    async def export_async(
         self,
         context: CommandContext,
         session_id: Annotated[
@@ -313,7 +318,7 @@ class SessionCommands:
         """Export the active or a selected persisted session to a file.
 
         Args:
-            context (CommandContext): Interaction used for replacement confirmation and status.
+            context (CommandContext): Interaction used for destination choices and status.
             session_id (str | None): Exact persisted session ID, or ``None`` to export the active
                 session.
             destination (str | None): File path, or ``None`` to generate one in the current
@@ -326,73 +331,76 @@ class SessionCommands:
         """
         try:
             session = (
-                self._session_manager.snapshot_active_session()
+                await context.run_blocking_async(self._session_manager.snapshot_active_session)
                 if session_id is None
-                else self._session_manager.load_persisted_session(session_id)
+                else await context.run_blocking_async(
+                    self._session_manager.load_persisted_session,
+                    session_id,
+                )
             )
         except ValueError as error:
             raise CommandArgumentError(str(error)) from error
-        self._export_session(
-            context,
-            session,
-            destination,
-            format,
-        )
-
-    def _export_session(
-        self,
-        context: CommandContext,
-        session: Session,
-        destination: str | None,
-        format: SessionExportFormat,
-    ) -> None:
-        """Write one selected session and ask before replacing any existing destination."""
         try:
             target = (
-                _default_export_path(session, format)
-                if destination is None
-                else Path(destination).expanduser().resolve()
+                _default_export_path(session, format) if destination is None else Path(destination)
             )
-            if target.is_dir():
-                raise CommandArgumentError("Export destination must be a file.")
-            store = self._session_manager.store
-            store_path = getattr(store, "path", None)
-            if store_path is not None and target == Path(store_path).expanduser().resolve():
-                raise CommandArgumentError("Export destination must not be the session database.")
 
-            overwrite = False
-            while True:
-                if target.exists() and not overwrite:
-                    confirmed = context.interaction.confirm(
-                        f"Replace the existing file at '{target}'?",
-                        default=False,
-                    )
-                    if confirmed is not True:
-                        context.interaction.info("Session export stopped.")
-                        return
-                    overwrite = True
-                workspace = self._export_workspace() if self._export_workspace is not None else None
-                try:
-                    export_session(
-                        session,
-                        store,
-                        target,
-                        workspace=workspace,
-                        format=format,
-                        overwrite=overwrite,
-                    )
-                except FileExistsError:
-                    if overwrite:
-                        raise
-                    continue
-                break
+            async def write_async(path: Path, overwrite: bool) -> None:
+                """Publish one candidate on the command worker."""
+                await context.run_blocking_async(
+                    self._write_session_export,
+                    session,
+                    path,
+                    format,
+                    overwrite,
+                )
+
+            published = await write_user_file_async(
+                context.interaction,
+                target,
+                write_async,
+                run_blocking=context.run_blocking_async,
+            )
         except CommandArgumentError:
             raise
         except (OSError, ValueError) as error:
             raise CommandArgumentError(str(error)) from error
+        if published is None:
+            context.interaction.info("Session export stopped.")
+            return
+        target, _ = published
         context.interaction.info(f"Exported session '{session.name or session.id}' to {target}.")
 
-    def session(
+    def _write_session_export(
+        self,
+        session: Session,
+        target: Path,
+        format: SessionExportFormat,
+        overwrite: bool,
+    ) -> None:
+        """Validate an occupied destination before looking up workspace export metadata."""
+        store = self._session_manager.store
+        if not overwrite and target.exists(follow_symlinks=False):
+            if target.is_dir(follow_symlinks=False):
+                raise ValueError("Export destination must be a file.")
+            store_path = getattr(store, "path", None)
+            if store_path is not None and is_sqlite_storage_path(
+                target,
+                Path(store_path).expanduser(),
+            ):
+                raise ValueError(
+                    "Export destination must not be the session database or its sidecars."
+                )
+            raise FileExistsError(f"Export destination already exists: {target}")
+        try:
+            workspace = self._export_workspace() if self._export_workspace is not None else None
+        except FileExistsError as error:
+            raise CommandArgumentError(str(error)) from error
+        export_session(
+            session, store, target, workspace=workspace, format=format, overwrite=overwrite
+        )
+
+    async def session_async(
         self,
         context: CommandContext,
         action: Annotated[
@@ -429,20 +437,22 @@ class SessionCommands:
                 raise CommandArgumentError("The rename operation does not accept an export format.")
             if destination is not None and name is not None:
                 raise CommandArgumentError("The rename operation accepts only one session name.")
-            self.rename(context, name if name is not None else destination)
+            await context.run_blocking_async(
+                self.rename, context, name if name is not None else destination
+            )
             return
         if action == "export":
             if name is not None:
                 raise CommandArgumentError(
                     "The export operation accepts a destination, not a name.",
                 )
-            self.export(context, destination=destination, format=format)
+            await self.export_async(context, destination=destination, format=format)
             return
         if destination is not None or name is not None or format != "markdown":
             raise CommandArgumentError("The session status view does not accept arguments.")
-        self._show_session(context)
+        await context.run_blocking_async(self._show_session, context)
 
-    def sessions(
+    async def sessions_async(
         self,
         context: CommandContext,
         action: Annotated[
@@ -489,7 +499,7 @@ class SessionCommands:
                 or format != "markdown"
             ):
                 raise CommandArgumentError("The sessions list does not accept arguments.")
-            self._list_sessions(context)
+            await context.run_blocking_async(self._list_sessions, context)
             return
         if action == "show":
             if (
@@ -499,7 +509,7 @@ class SessionCommands:
                 or format != "markdown"
             ):
                 raise CommandArgumentError("The show operation does not accept arguments.")
-            self._show_session(context)
+            await context.run_blocking_async(self._show_session, context)
             return
         if action == "new":
             if (
@@ -509,7 +519,7 @@ class SessionCommands:
                 or format != "markdown"
             ):
                 raise CommandArgumentError("The new operation does not accept arguments.")
-            self.new(context)
+            await context.run_blocking_async(self.new, context)
             return
         if action == "export":
             if session_id is None:
@@ -518,14 +528,16 @@ class SessionCommands:
                 raise CommandArgumentError(
                     "The export operation accepts a destination, not a name.",
                 )
-            self.export(context, session_id=session_id, destination=destination, format=format)
+            await self.export_async(
+                context, session_id=session_id, destination=destination, format=format
+            )
             return
         if session_id is None:
             raise CommandArgumentError(f"The {action} operation requires a session ID.")
         if action == "resume":
             if destination is not None or name is not None or format != "markdown":
                 raise CommandArgumentError("The resume operation does not accept a destination.")
-            self.resume(context, session_id)
+            await context.run_blocking_async(self.resume, context, session_id)
             return
         if format != "markdown":
             raise CommandArgumentError("The rename operation does not accept an export format.")
@@ -535,7 +547,11 @@ class SessionCommands:
         if rename is None:
             raise CommandArgumentError("The rename operation requires a new name.")
         try:
-            self._session_manager.rename_persisted_session(session_id, rename)
+            await context.run_blocking_async(
+                self._session_manager.rename_persisted_session,
+                session_id,
+                rename,
+            )
         except ValueError as error:
             raise CommandArgumentError(str(error)) from error
         context.interaction.info(f"Renamed session '{session_id}'.")

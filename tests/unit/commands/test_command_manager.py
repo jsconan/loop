@@ -1,6 +1,7 @@
 """Tests for user-command registration and dispatch."""
 
 import asyncio
+from contextlib import nullcontext
 from threading import Barrier, Event, Lock, Thread, get_ident
 from unittest.mock import Mock
 
@@ -29,6 +30,7 @@ from loop import (
 )
 from loop.commands import command_manager as module
 from loop.commands.utils import get_command_arguments_model
+from loop.interaction import prompt_with_context_async
 from loop.telemetry import MemoryTelemetryAdapter, Telemetry, set_telemetry
 
 
@@ -536,15 +538,27 @@ def test_handle_user_command_async_dispatches_sync_callbacks_to_workers():
     assert observed[0][2] != owner_thread
 
 
-def test_sync_dispatch_routes_async_prompt_through_sync_interaction_owner():
+@pytest.mark.parametrize("scoped", [False, True])
+def test_sync_dispatch_routes_async_prompt_through_sync_interaction_owner(scoped):
     """A dual sync/async interaction does not leak its loop-bound prompt into the runner."""
     interaction = Mock(spec=ConsoleInteraction)
+    interaction.prompt_context = Mock(return_value=nullcontext())
     interaction.prompt.return_value = "session"
     answers = []
 
     async def select_scope_async(context: CommandContext) -> None:
         """Use the sync dispatch adapter to obtain a scope choice."""
-        answers.append(await context.interaction.prompt_async("Choose a scope:"))
+        if scoped:
+            answer = await prompt_with_context_async(
+                context.interaction,
+                "Choose a scope:",
+                intro="Review scope",
+                default="cancel",
+                operation="scope selection",
+            )
+        else:
+            answer = await context.interaction.prompt_async("Choose a scope:")
+        answers.append(answer)
 
     manager = CommandManager(
         commands=(CommandRegistration(select_scope_async, name="select_scope"),),
@@ -556,7 +570,18 @@ def test_sync_dispatch_routes_async_prompt_through_sync_interaction_owner():
         manager.close()
 
     assert answers == ["session"]
-    interaction.prompt.assert_called_once_with("Choose a scope:")
+    if scoped:
+        interaction.prompt_context.assert_called_once_with("Review scope")
+        interaction.prompt.assert_called_once_with(
+            "Choose a scope:",
+            choices=None,
+            index=None,
+            exit_commands=None,
+            default="cancel",
+        )
+    else:
+        interaction.prompt_context.assert_not_called()
+        interaction.prompt.assert_called_once_with("Choose a scope:")
     interaction.prompt_async.assert_not_called()
 
 
