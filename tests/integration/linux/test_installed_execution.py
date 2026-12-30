@@ -102,6 +102,7 @@ _ALIAS_DIRECTORY = os.environ.get("LOOP_NATIVE_SOCKET_ALIAS_DIRECTORY")
 _ALTERNATIVE_CANARY = os.environ.get("LOOP_NATIVE_ALTERNATIVE_CANARY")
 _SYSTEM_ALIAS_FIXTURE = os.environ.get("LOOP_NATIVE_SYSTEM_ALIAS_FIXTURE")
 _CAPACITY_TEST_OPT_IN = os.environ.get("LOOP_NATIVE_CAPACITY_TEST") == "disposable-linux-host"
+_LAUNCHER_STAT_OPT_IN = os.environ.get("LOOP_NATIVE_LAUNCHER_STAT") == "sudo-stat"
 _INNER_ADVERSARIAL_OPT_IN = (
     os.environ.get("LOOP_NATIVE_INNER_ADVERSARIAL_TEST") == "disposable-linux-host"
 )
@@ -8104,17 +8105,49 @@ def test_installed_process_death_drains_its_running_command(
         file, payloads, receivers = groups[0]
         assert len(receivers) == 1, "Cannot uniquely identify the owned receiver"
         receiver = next(iter(receivers))
+
+        def is_launcher(pid):
+            """Verify a direct receiver child's executable before selecting or signaling it."""
+            process = Path("/proc") / str(pid)
+            parent = int(process.joinpath("stat").read_text().rsplit(") ", 1)[1].split()[1])
+            if parent != receiver:
+                return False
+            executable = process / "exe"
+            device, inode = installed.helper.identity[:2]
+            try:
+                details = executable.stat()
+            except PermissionError:
+                if not _LAUNCHER_STAT_OPT_IN:
+                    raise
+                assert process.stat().st_uid == os.getuid()
+                assert str(pid) in file.read_text().splitlines()
+                identity = subprocess.run(
+                    [
+                        "/usr/bin/sudo",
+                        "-n",
+                        "--",
+                        "/usr/bin/stat",
+                        "--dereference",
+                        "--format=%d:%i",
+                        "--",
+                        str(executable),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=2,
+                )
+                assert identity.stderr == ""
+                return identity.stdout == f"{device}:{inode}\n"
+            return (details.st_dev, details.st_ino) == (device, inode)
+
         target = receiver
         if victim == "launcher":
             launchers = []
             for pid in {int(value) for value in file.read_text().splitlines()}:
                 try:
-                    process = Path("/proc") / str(pid)
-                    executable = process.joinpath("exe").stat()
-                    parent = int(process.joinpath("stat").read_text().rsplit(") ", 1)[1].split()[1])
-                    if (executable.st_dev, executable.st_ino) == installed.helper.identity[
-                        :2
-                    ] and parent == receiver:
+                    if is_launcher(pid):
                         launchers.append(pid)
                 except FileNotFoundError:
                     continue
@@ -8130,11 +8163,7 @@ def test_installed_process_death_drains_its_running_command(
             assert os.fsencode(record.parent / "loop_receiver.py") in process_arguments(receiver)
             assert any(nonce.encode() in process_arguments(pid) for pid in payloads & members)
             if victim == "launcher":
-                process = Path("/proc") / str(target)
-                executable = process.joinpath("exe").stat()
-                assert (executable.st_dev, executable.st_ino) == installed.helper.identity[:2]
-                parent = int(process.joinpath("stat").read_text().rsplit(") ", 1)[1].split()[1])
-                assert parent == receiver
+                assert is_launcher(target)
             signal.pidfd_send_signal(descriptor, signal.SIGKILL)
         finally:
             os.close(descriptor)
