@@ -39,6 +39,7 @@ from loop import (
     ProblemException,
     ProcessBoundary,
     ProcessTarget,
+    RunInterrupted,
     RuntimeEnvironment,
     SessionTarget,
     Tool,
@@ -3921,6 +3922,36 @@ def test_owner_portal_runs_sync_calls_and_rejects_unawaited_owner_results():
         with pytest.raises(ProblemException, match="must be awaited"):
             portal.call(lambda: future)
         future.cancel()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_owner_portal_delivers_interruption_to_requesting_worker(asynchronous):
+    """A relayed run interruption reaches its worker while the owner loop stays alive."""
+
+    async def exercise():
+        """Call an interrupted owner operation from a separate worker thread."""
+        portal = ToolExecutionPortal(asyncio.get_running_loop())
+        owner = get_ident()
+        interruption = RunInterrupted()
+
+        async def read():
+            """Raise the run signal from the owner while supplying no approval."""
+            assert get_ident() == owner
+            raise interruption
+
+        def worker():
+            """Catch the same interruption on the requesting thread."""
+            with pytest.raises(RunInterrupted) as raised:
+                if asynchronous:
+                    asyncio.run(portal.call_method_async(SimpleNamespace(read=read), "read"))
+                else:
+                    portal.call(read)
+            return raised.value
+
+        assert await asyncio.to_thread(worker) is interruption
+        assert portal.call(lambda: "still running") == "still running"
 
     asyncio.run(exercise())
 

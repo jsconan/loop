@@ -9,7 +9,7 @@ import inspect
 import json
 import logging
 from collections.abc import Callable, Generator, Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import is_dataclass, replace
 from enum import Enum
@@ -30,6 +30,7 @@ from ..constants import (
     SHELL_COMMAND_PATH,
     Omit,
 )
+from ..control import RunInterrupted
 from ..errors import Problem, ProblemException, log_problem
 from ..execution import CommandExecutionService
 from ..instructions import InstructionsManager
@@ -127,6 +128,7 @@ class ToolExecutionPortal:
         Raises:
             ProblemException: If an owner-thread callback returns an awaitable.
             RuntimeError: If the owner loop has stopped.
+            KeyboardInterrupt: If the requested operation reports interruption.
         """
         if self._loop.is_closed() or not self._loop.is_running():
             raise RuntimeError("Tool context relay is unavailable from this thread.")
@@ -156,13 +158,29 @@ class ToolExecutionPortal:
                 )
             return _detach_owner_value(result, self)
 
-        async def invoke_async() -> Any:
-            result = callback(*args, **kwargs)
-            if inspect.isawaitable(result):
-                result = await result
-            return _detach_owner_value(result, self)
+        value, interruption = self._relay(partial(callback, *args, **kwargs)).result()
+        if interruption is not None:
+            raise interruption
+        return value
 
-        return asyncio.run_coroutine_threadsafe(invoke_async(), self._loop).result()
+    async def _invoke_async(self, callback: Callable[[], Any]) -> Any:
+        """Await an owner operation and detach its completed value."""
+        result = callback()
+        if inspect.isawaitable(result):
+            result = await result
+        return _detach_owner_value(result, self)
+
+    def _relay(self, callback: Callable[[], Any]) -> Future[tuple[Any, KeyboardInterrupt | None]]:
+        """Carry a run interruption back to the requester without stopping the owner loop."""
+
+        async def settle_async() -> tuple[Any, KeyboardInterrupt | None]:
+            """Settle the operation without raising a process-level exception in the relay task."""
+            try:
+                return await self._invoke_async(callback), None
+            except KeyboardInterrupt as interruption:
+                return None, interruption
+
+        return asyncio.run_coroutine_threadsafe(settle_async(), self._loop)
 
     def call_method(
         self,
@@ -185,6 +203,7 @@ class ToolExecutionPortal:
         Raises:
             RuntimeError: If the owner loop cannot service the request.
             ProblemException: If no async input method exists for a prompt request.
+            KeyboardInterrupt: If the requested operation reports interruption.
         """
 
         def invoke() -> Any:
@@ -215,21 +234,35 @@ class ToolExecutionPortal:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        """Invoke an asynchronous owner method and return its detached result."""
+        """Invoke an asynchronous owner method and return its detached result.
+
+        Args:
+            target (object): Service owned by the event-loop thread.
+            name (str): Method to call on the owner thread.
+            args (tuple[Any, ...]): Positional arguments passed to the method.
+            kwargs (dict[str, Any]): Keyword arguments passed to the method.
+
+        Returns:
+            Any: Detached method result.
+
+        Raises:
+            RuntimeError: If the owner loop cannot service the request.
+            KeyboardInterrupt: If the requested operation reports interruption.
+            asyncio.CancelledError: If the caller or owner cancels the request.
+        """
         if self._loop.is_closed() or not self._loop.is_running():
             raise RuntimeError("Tool context relay is unavailable from this thread.")
 
-        async def invoke_async() -> Any:
-            """Run and await one service method on the loop owner."""
-            result = getattr(target, name)(*args, **kwargs)
-            if inspect.isawaitable(result):
-                result = await result
-            return _detach_owner_value(result, self)
+        def invoke() -> Any:
+            """Resolve and call one service method on the owning thread."""
+            return getattr(target, name)(*args, **kwargs)
 
         if get_ident() == self._owner_thread:
-            return await invoke_async()
-        future = asyncio.run_coroutine_threadsafe(invoke_async(), self._loop)
-        return await asyncio.wrap_future(future)
+            return await self._invoke_async(invoke)
+        value, interruption = await asyncio.wrap_future(self._relay(invoke))
+        if interruption is not None:
+            raise interruption
+        return value
 
     def get_attribute(self, target: object, name: str) -> tuple[bool, Any]:
         """Read an owner service attribute without exposing its live value to a worker.
@@ -795,7 +828,7 @@ class ToolRegistry:
         """Report an unexpected callback failure once while cancellation settles."""
         if isinstance(error, ToolExecutionAdmissionRejected):
             error = error.__cause__
-        elif isinstance(error, ProblemException):
+        elif isinstance(error, (ProblemException, RunInterrupted)):
             return
         if error is None:
             return
