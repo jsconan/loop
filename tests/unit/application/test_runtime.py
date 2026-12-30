@@ -25,7 +25,12 @@ from loop.configuration import ApplicationSettings, ConfigurationCommands, ToolS
 from loop.conversation import ConversationCommands, ConversationRecoveryCommands
 from loop.models import ModelPreference
 from loop.permissions import PermissionNamespaceError, SQLitePermissionAudit
-from loop.telemetry import SQLiteTelemetryAdapter, Telemetry, TelemetryRecord
+from loop.telemetry import (
+    SQLiteTelemetryAdapter,
+    Telemetry,
+    TelemetryRecord,
+    configure_operational_logging,
+)
 from loop.workspace import Workspace, WorkspaceCommands
 from tests.scheduling import deliver_callbacks
 
@@ -568,21 +573,19 @@ def test_apply_configuration_routes_aggregate_domain_and_scalar_changes(dependen
     """Backend and model operations remain explicit while scalar references update directly."""
     active_loop = Mock()
     settings = ApplicationSettings.model_validate({"app": {"debug": True, "model": "model"}})
-    active_loop.apply_runtime_settings.side_effect = lambda path, _settings: (
-        "saved; restart required" if path.startswith("telemetry.") else "applied now"
-    )
-    runtime = ApplicationRuntime(active_loop, Mock(), 2.0)
+    active_loop.apply_runtime_settings.return_value = "applied now"
+    telemetry = Mock()
+    runtime = ApplicationRuntime(active_loop, telemetry, 2.0)
 
     assert runtime.apply_configuration("backend.default_model", settings) == "applied now"
     assert runtime.apply_configuration("app.temperature", settings) == "applied now"
     assert runtime.apply_configuration("app.model", settings) == "applied now"
     assert runtime.apply_configuration("app.debug", settings) == "applied now"
-    assert (
-        runtime.apply_configuration("telemetry.batch_size", settings) == "saved; restart required"
-    )
+    assert runtime.apply_configuration("telemetry.batch_size", settings) == "applied now"
 
     active_loop.replace_backend.assert_called_once_with(dependencies["OpenAIBackend"].return_value)
-    assert active_loop.apply_runtime_settings.call_count == 4
+    assert active_loop.apply_runtime_settings.call_count == 3
+    telemetry.configure.assert_called_once()
 
 
 def test_apply_configuration_async_uses_async_loop_and_backend_paths(dependencies):
@@ -591,13 +594,18 @@ def test_apply_configuration_async_uses_async_loop_and_backend_paths(dependencie
     active_loop.apply_runtime_settings_async = AsyncMock(return_value="applied now")
     active_loop.replace_backend_async = AsyncMock()
     settings = ApplicationSettings.model_validate({"app": {"model": "selected"}})
-    runtime = ApplicationRuntime(active_loop, Mock(), 2.0)
+    telemetry = Mock()
+    runtime = ApplicationRuntime(active_loop, telemetry, 2.0)
 
     async def dispatch():
-        """Apply one model change and one backend change through async callbacks."""
+        """Apply model, backend, and local telemetry settings on their actual owners."""
         assert await runtime.apply_configuration_async("app.model", settings) == "applied now"
         assert (
             await runtime.apply_configuration_async("backend.base_url", settings) == "applied now"
+        )
+        assert (
+            await runtime.apply_configuration_async("telemetry.batch_size", settings)
+            == "applied now"
         )
 
     asyncio.run(dispatch())
@@ -607,6 +615,7 @@ def test_apply_configuration_async_uses_async_loop_and_backend_paths(dependencie
         dependencies["OpenAIBackend"].return_value,
     )
     active_loop.replace_backend.assert_not_called()
+    telemetry.configure.assert_called_once()
 
 
 def test_apply_configuration_changes_async_batches_backend_and_model_updates(dependencies):
@@ -614,7 +623,8 @@ def test_apply_configuration_changes_async_batches_backend_and_model_updates(dep
     active_loop = Mock()
     active_loop.apply_runtime_settings_async = AsyncMock(return_value="applied now")
     active_loop.replace_backend_async = AsyncMock()
-    runtime = ApplicationRuntime(active_loop, Mock(), 2.0)
+    telemetry = Mock()
+    runtime = ApplicationRuntime(active_loop, telemetry, 2.0)
     settings = ApplicationSettings.model_validate({"app": {"model": "selected"}})
 
     async def dispatch():
@@ -639,9 +649,96 @@ def test_apply_configuration_changes_async_batches_backend_and_model_updates(dep
     assert active_loop.replace_backend_async.await_count == 1
     assert active_loop.apply_runtime_settings_async.await_args_list == [
         call("app.model", settings),
-        call("telemetry.batch_size", settings),
         call("app.debug", settings),
     ]
+    telemetry.configure.assert_called_once()
+
+
+def test_apply_configuration_reconfigures_logging_and_retains_telemetry_owners(tmp_path):
+    """Change logging and telemetry together, retaining the existing handler and writer."""
+    root = logging.getLogger()
+    initial_level = root.level
+    path = tmp_path / "app.log"
+    handler = configure_operational_logging(path, level="WARNING")
+    assert handler is not None
+    telemetry = Mock()
+    adapter = Mock(spec=SQLiteTelemetryAdapter)
+    runtime = ApplicationRuntime(
+        Mock(),
+        telemetry,
+        2.0,
+        logging_handler=handler,
+        telemetry_adapter=adapter,
+    )
+    settings = ApplicationSettings.model_validate(
+        {
+            "logging": {"level": "INFO", "max_bytes": 1, "backup_count": 1},
+            "telemetry": {
+                "queue_capacity": 7,
+                "batch_size": 3,
+                "flush_seconds": 2.0,
+                "sqlite_busy_timeout_ms": 19,
+                "shutdown_timeout": 5.0,
+            },
+        },
+    )
+    logger = logging.getLogger("loop.test.runtime")
+    paths = (
+        "logging.level",
+        "logging.max_bytes",
+        "telemetry.batch_size",
+        "telemetry.sqlite_busy_timeout_ms",
+    )
+
+    try:
+        logger.warning("previous record")
+        assert runtime.apply_configuration_changes(paths, settings) == dict.fromkeys(
+            paths,
+            "applied now",
+        )
+        assert handler in root.handlers
+        logger.info("reconfigured record")
+        assert "reconfigured record" in path.read_text(encoding="utf-8")
+        assert "previous record" in path.with_suffix(".log.1").read_text(encoding="utf-8")
+    finally:
+        runtime.close()
+        root.setLevel(initial_level)
+
+    telemetry.configure.assert_called_once_with(queue_capacity=7, batch_size=3, flush_seconds=2.0)
+    adapter.set_busy_timeout.assert_called_once_with(19)
+    telemetry.close.assert_called_once_with(timeout=5.0)
+
+
+def test_apply_configuration_reports_unavailable_or_startup_owned_settings():
+    """Report settings whose service is absent or whose use is confined to startup."""
+    runtime = ApplicationRuntime(Mock(), Mock(), 2.0)
+    settings = ApplicationSettings()
+    paths = ("app.startup_diagnostics", "logging.level", "telemetry.sqlite_busy_timeout_ms")
+    assert runtime.apply_configuration_changes(paths, settings) == {
+        "app.startup_diagnostics": "saved; applies at startup",
+        "logging.level": "saved; operational logging unavailable",
+        "telemetry.sqlite_busy_timeout_ms": "saved; SQLite telemetry unavailable",
+    }
+    runtime.close()
+
+
+def test_apply_configuration_reports_saved_telemetry_after_writer_shutdown():
+    """A retired telemetry owner does not turn a saved settings change into an error."""
+    telemetry = Telemetry()
+    adapter = Mock(spec=SQLiteTelemetryAdapter)
+    runtime = ApplicationRuntime(Mock(), telemetry, 2.0, telemetry_adapter=adapter)
+    assert telemetry.close()
+
+    paths = ("telemetry.batch_size", "telemetry.sqlite_busy_timeout_ms", "app.startup_diagnostics")
+    statuses = runtime.apply_configuration_changes(paths, ApplicationSettings())
+
+    assert statuses == {
+        "telemetry.batch_size": "saved; telemetry unavailable",
+        "telemetry.sqlite_busy_timeout_ms": "saved; telemetry unavailable",
+        "app.startup_diagnostics": "saved; applies at startup",
+    }
+    adapter.set_busy_timeout.assert_not_called()
+    runtime.close()
 
 
 def test_apply_configuration_changes_replaces_the_backend_once(dependencies):
@@ -1051,6 +1148,38 @@ def test_async_close_runs_sync_cleanup_off_the_event_loop():
 
     assert len(cleanup_threads) == 1
     assert cleanup_threads[0] != owner_thread
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_shutdown_runs_the_registered_bound_callback(asynchronous):
+    """An owner's async close only substitutes for its registered close method."""
+    calls = []
+
+    class Resource:
+        """Expose a separate callback alongside a loop-affine close lifecycle."""
+
+        async_close_required = True
+
+        def finish(self):
+            """Record the selected callback."""
+            calls.append("finish")
+
+        def close(self):
+            """Record an unrequested synchronous close."""
+            calls.append("close")
+
+        async def close_async(self):
+            """Record an unrequested async close."""
+            calls.append("close_async")
+
+    runtime = ApplicationRuntime(Mock(), Mock(), 1.0, cleanup_callbacks=[Resource().finish])
+
+    if asynchronous:
+        asyncio.run(runtime.close_async())
+    else:
+        runtime.close()
+
+    assert calls == ["finish"]
 
 
 def test_async_close_awaits_async_cleanup_callback_on_the_owner_loop():

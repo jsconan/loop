@@ -26,6 +26,7 @@ class SQLiteTelemetryAdapter:
 
     _path: Path
     _busy_timeout_ms: int
+    _connection_timeout_ms: int
     _connection: sqlite3.Connection | None
     _workspace_id: str
     _audit_writer: Callable[[tuple[TelemetryRecord, ...]], None] | None
@@ -41,13 +42,25 @@ class SQLiteTelemetryAdapter:
         self._path = Path(path)
         if not workspace_id:
             raise ValueError("Workspace identifier must not be empty.")
-        if busy_timeout_ms <= 0:
-            raise ValueError("SQLite busy timeout must be positive.")
         self._workspace_id = workspace_id
-        self._busy_timeout_ms = busy_timeout_ms
+        self.set_busy_timeout(busy_timeout_ms)
+        self._connection_timeout_ms = busy_timeout_ms
         self._audit_writer = audit_writer
         self._connection: sqlite3.Connection | None = None
         self._initialize()
+
+    def set_busy_timeout(self, timeout_ms: int) -> None:
+        """Set the SQLite busy timeout for the next writer operation.
+
+        Args:
+            timeout_ms (int): Positive milliseconds to wait for database locks.
+
+        Raises:
+            ValueError: If the wait is not positive.
+        """
+        if timeout_ms <= 0:
+            raise ValueError("SQLite busy timeout must be positive.")
+        self._busy_timeout_ms = timeout_ms
 
     @property
     def path(self) -> Path:
@@ -258,6 +271,8 @@ class SQLiteTelemetryAdapter:
 
     def _connect(self) -> sqlite3.Connection:
         if self._connection is not None:
+            if self._connection_timeout_ms != self._busy_timeout_ms:
+                self._apply_busy_timeout(self._connection)
             return self._connection
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._path.parent.chmod(constants.PRIVATE_DIRECTORY_MODE)
@@ -266,7 +281,7 @@ class SQLiteTelemetryAdapter:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA synchronous=FULL")
         connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms}")
+        self._apply_busy_timeout(connection)
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS telemetry_payloads (
@@ -329,6 +344,12 @@ class SQLiteTelemetryAdapter:
         finally:
             connection.close()
             self._connection = None
+
+    def _apply_busy_timeout(self, connection: sqlite3.Connection) -> None:
+        """Update the active SQLite connection on the thread that owns it."""
+        timeout = self._busy_timeout_ms
+        connection.execute(f"PRAGMA busy_timeout={timeout}")
+        self._connection_timeout_ms = timeout
 
     @staticmethod
     def _migrate_records(connection: sqlite3.Connection, workspace_id: str) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import TIMEOUT_MAX
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -303,8 +304,16 @@ class TelemetrySettings(BaseModel):
 
     queue_capacity: int = Field(default=constants.DEFAULT_TELEMETRY_QUEUE_CAPACITY, gt=0)
     batch_size: int = Field(default=constants.DEFAULT_TELEMETRY_BATCH_SIZE, gt=0)
-    flush_seconds: float = Field(default=constants.DEFAULT_TELEMETRY_FLUSH_SECONDS, gt=0)
-    shutdown_timeout: float = Field(default=constants.DEFAULT_TELEMETRY_SHUTDOWN_TIMEOUT, gt=0)
+    flush_seconds: float = Field(
+        default=constants.DEFAULT_TELEMETRY_FLUSH_SECONDS,
+        gt=0,
+        le=TIMEOUT_MAX,
+    )
+    shutdown_timeout: float = Field(
+        default=constants.DEFAULT_TELEMETRY_SHUTDOWN_TIMEOUT,
+        gt=0,
+        le=TIMEOUT_MAX,
+    )
     sqlite_busy_timeout_ms: int = Field(
         default=constants.DEFAULT_TELEMETRY_SQLITE_BUSY_TIMEOUT_MS,
         gt=0,

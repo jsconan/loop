@@ -11,6 +11,7 @@ __all__ = [
     "SQLiteTelemetryAdapter",
     "Telemetry",
     "TelemetryAdapter",
+    "TelemetryClosedError",
     "TelemetryContext",
     "TelemetryRecord",
     "TelemetrySeverity",
@@ -50,6 +51,7 @@ from .models import (
 from .policy import ModelInputPolicy, OperationalDisclosurePolicy
 from .telemetry import (
     Telemetry,
+    TelemetryClosedError,
     copy_context_with_telemetry,
     get_telemetry,
     set_telemetry,

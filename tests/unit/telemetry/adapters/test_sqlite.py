@@ -44,6 +44,41 @@ def test_sqlite_adapter_separates_payloads_and_indexes_metadata(tmp_path, teleme
     assert path.stat().st_mode & 0o777 == 0o600
 
 
+def test_sqlite_writer_updates_busy_timeout_on_the_same_connection(
+    tmp_path,
+    telemetry_record,
+    monkeypatch,
+):
+    """Apply the new lock wait at the next write on the SQLite connection's owner."""
+    statements = []
+    connect = sqlite3.connect
+
+    def trace_connection(*args, **kwargs):
+        """Record statements without changing SQLite's connection behavior."""
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", trace_connection)
+    adapter = SQLiteTelemetryAdapter(
+        tmp_path / "telemetry.db",
+        workspace_id=telemetry_record.workspace_id,
+    )
+    try:
+        adapter.write_batch((telemetry_record,))
+        statements.clear()
+        adapter.set_busy_timeout(23)
+        assert not statements
+        adapter.write_batch((replace(telemetry_record, record_id="updated"),))
+        adapter.write_batch((replace(telemetry_record, record_id="next"),))
+    finally:
+        adapter.close()
+
+    assert [sql for sql in statements if sql.casefold().startswith("pragma busy_timeout")] == [
+        "PRAGMA busy_timeout=23",
+    ]
+
+
 def test_workspace_telemetry_purge_preserves_shared_payloads(tmp_path, telemetry_record):
     """One workspace's traces and unshared payloads can be deleted independently."""
     path = tmp_path / "telemetry.db"

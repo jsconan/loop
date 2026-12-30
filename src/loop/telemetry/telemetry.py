@@ -43,6 +43,10 @@ _OPERATIONAL_LEVELS = {
 }
 
 
+class TelemetryClosedError(RuntimeError):
+    """Report an attempt to reconfigure a closing or closed telemetry writer."""
+
+
 class Telemetry:
     """Record correlated activity, errors, audit evidence, and full traces safely.
 
@@ -63,11 +67,11 @@ class Telemetry:
         flush_seconds: float = constants.DEFAULT_TELEMETRY_FLUSH_SECONDS,
         workspace_id: str | None = None,
     ) -> None:
-        if queue_capacity <= 0 or batch_size <= 0 or flush_seconds <= 0:
-            raise ValueError("Telemetry queue, batch, and flush values must be positive.")
+        self._validate_limits(queue_capacity, batch_size, flush_seconds)
         self._adapter = adapter or NoOpTelemetryAdapter()
         self._queue: queue.Queue[TelemetryRecord | LifecycleRequest] = queue.Queue()
-        self._activity_slots = threading.BoundedSemaphore(queue_capacity)
+        self._queue_capacity = queue_capacity
+        self._queued_activity = 0
         self._batch_size = batch_size
         self._flush_seconds = flush_seconds
         self._sequence = 0
@@ -87,6 +91,36 @@ class Telemetry:
             daemon=True,
         )
         self._thread.start()
+
+    @staticmethod
+    def _validate_limits(queue_capacity: int, batch_size: int, flush_seconds: float) -> None:
+        """Require positive queue limits and a flush interval the writer can wait for."""
+        if queue_capacity <= 0 or batch_size <= 0 or not 0 < flush_seconds <= threading.TIMEOUT_MAX:
+            raise ValueError(
+                "Telemetry limits must be positive and the "
+                "flush interval must fit the writer clock.",
+            )
+
+    def configure(self, *, queue_capacity: int, batch_size: int, flush_seconds: float) -> None:
+        """Update activity admission and wake the existing writer to adopt its new limits.
+
+        Args:
+            queue_capacity (int): Maximum pending activity records. Already accepted records drain.
+            batch_size (int): Maximum records in a newly assembled batch.
+            flush_seconds (float): Idle interval before a partial batch is written.
+
+        Raises:
+            ValueError: If a limit is invalid.
+            TelemetryClosedError: If shutdown has begun.
+        """
+        self._validate_limits(queue_capacity, batch_size, flush_seconds)
+        with self._state_lock:
+            if self._closed or self._closing:
+                raise TelemetryClosedError("Cannot reconfigure telemetry during or after shutdown.")
+            self._queue_capacity = queue_capacity
+            self._batch_size = batch_size
+            self._flush_seconds = flush_seconds
+            self._queue.put_nowait(LifecycleRequest(threading.Event()))
 
     @property
     def dropped_activity(self) -> int:
@@ -338,14 +372,14 @@ class Telemetry:
         except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             _diagnose("record_rejected", error)
             return
-        if signal == "activity" and not self._activity_slots.acquire(blocking=False):
-            self._dropped_activity += 1
-            return
         with self._state_lock:
             if self._closing or self._closed:
-                if signal == "activity":
-                    self._activity_slots.release()
                 return
+            if signal == "activity":
+                if self._queued_activity >= self._queue_capacity:
+                    self._dropped_activity += 1
+                    return
+                self._queued_activity += 1
             self._queue.put_nowait(record)
 
     def _wait_for_close(self, timeout: float | None) -> bool:
@@ -357,7 +391,8 @@ class Telemetry:
     def _release_activity_slot(self, record: TelemetryRecord) -> None:
         """Release queue capacity once an activity record reaches the writer."""
         if record.signal == "activity":
-            self._activity_slots.release()
+            with self._state_lock:
+                self._queued_activity -= 1
 
     def _flush_adapter(self) -> bool:
         """Flush the adapter in its owning writer thread."""

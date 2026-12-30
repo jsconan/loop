@@ -237,6 +237,33 @@ def test_activity_overload_preserves_priority_records():
     assert [record.event_name for record in adapter.records] == ["accepted", "preserved"]
 
 
+def test_reconfiguring_telemetry_preserves_accepted_records_and_updates_capacity(telemetry_writer):
+    """Change admission and batch limits on the existing writer without losing priority records."""
+    storage = MemoryTelemetryAdapter()
+    adapter = Mock(wraps=storage)
+    telemetry = Telemetry(adapter, queue_capacity=2, batch_size=10)
+    telemetry.activity("first")
+    telemetry.activity("second")
+
+    telemetry.configure(queue_capacity=1, batch_size=1, flush_seconds=2)
+    telemetry.activity("dropped")
+    telemetry.audit("preserved", decision="allow")
+    telemetry.configure(queue_capacity=3, batch_size=1, flush_seconds=2)
+    telemetry.activity("admitted")
+    assert telemetry.close()
+
+    assert telemetry.dropped_activity == 1
+    assert [record.event_name for record in storage.records] == [
+        "first",
+        "second",
+        "preserved",
+        "admitted",
+    ]
+    assert [len(batch.args[0]) for batch in adapter.write_batch.call_args_list] == [1, 1, 1, 1]
+    with pytest.raises(RuntimeError, match="during or after shutdown"):
+        telemetry.configure(queue_capacity=1, batch_size=1, flush_seconds=2)
+
+
 def test_shutdown_rejects_new_records_before_writer_settlement(telemetry_writer):
     """An admitted close rejects late records and exposes unfinished lifecycle results."""
     adapter = MemoryTelemetryAdapter()

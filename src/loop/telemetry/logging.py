@@ -83,6 +83,7 @@ class SafeRotatingFileHandler(logging.Handler):
         backup_count (int): Number of numbered archives to retain.
     """
 
+    _path: Path
     _output: PrivateRotatingTextFile
 
     def __init__(
@@ -93,12 +94,29 @@ class SafeRotatingFileHandler(logging.Handler):
         backup_count: int = constants.DEFAULT_OPERATIONAL_LOG_BACKUPS,
     ) -> None:
         super().__init__()
+        self._path = Path(path)
         self._output = PrivateRotatingTextFile(
-            path,
+            self._path,
             max_bytes=max_bytes,
             backup_count=backup_count,
         )
         self._output.prepare()
+
+    def reconfigure(self, *, level: str, max_bytes: int, backup_count: int) -> None:
+        """Adopt log level and rotation limits without replacing the active handler.
+
+        Args:
+            level (str): Minimum severity.
+            max_bytes (int): Active-file size that triggers rotation.
+            backup_count (int): Number of retained archives.
+
+        Raises:
+            ValueError: If the level or rotation limits are invalid.
+        """
+        output = PrivateRotatingTextFile(self._path, max_bytes=max_bytes, backup_count=backup_count)
+        with self.lock:
+            self.setLevel(level)
+            self._output = output
 
     def emit(self, record: logging.LogRecord) -> None:
         """Write one formatted record without exposing handler failures."""
@@ -209,6 +227,7 @@ def configure_operational_logging(
         if workspace_id is not None:
             handler.addFilter(WorkspaceFilter(workspace_id))
         handler.setFormatter(SafeOperationalFormatter())
+        handler.setLevel(level)
         root.addHandler(handler)
         root.setLevel(level)
         return handler

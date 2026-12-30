@@ -32,12 +32,14 @@ from ..session import SessionManager, SQLiteSessionStore
 from ..telemetry import (
     SQLiteTelemetryAdapter,
     Telemetry,
+    TelemetryClosedError,
     TelemetryRecord,
     configure_operational_logging,
     get_telemetry,
     set_telemetry,
     telemetry_activity,
 )
+from ..telemetry.logging import SafeRotatingFileHandler
 from ..tooling import ToolRuntimeSettings
 from ..tools import create_default_tool_registry
 from ..utils import run_in_worker_async
@@ -66,6 +68,7 @@ class ApplicationRuntime:
         telemetry (Telemetry): Application telemetry service.
         shutdown_timeout (float): Maximum seconds allowed for telemetry shutdown.
         logging_handler (logging.Handler | None): Owned process-global log handler.
+        telemetry_adapter (SQLiteTelemetryAdapter | None): Owned SQLite persistence adapter, if any.
         cleanup_callbacks (list[Callable[[], object]] | None): Acquired-resource cleanup actions in
             acquisition order. Defaults to telemetry and optional logging cleanup.
         session_controller (SessionController | None): Optional responsive conversation owner.
@@ -74,6 +77,7 @@ class ApplicationRuntime:
 
     _loop: Loop
     _telemetry: Telemetry
+    _telemetry_adapter: SQLiteTelemetryAdapter | None
     _shutdown_timeout: float
     _logging_handler: logging.Handler | None
     _cleanup_callbacks: list[Callable[[], object]]
@@ -88,16 +92,18 @@ class ApplicationRuntime:
         shutdown_timeout: float,
         *,
         logging_handler: logging.Handler | None = None,
+        telemetry_adapter: SQLiteTelemetryAdapter | None = None,
         cleanup_callbacks: list[Callable[[], object]] | None = None,
         session_controller: SessionController | None = None,
     ) -> None:
         self._loop = loop
         self._session_controller = session_controller
         self._telemetry = telemetry
+        self._telemetry_adapter = telemetry_adapter
         self._shutdown_timeout = shutdown_timeout
         self._logging_handler = logging_handler
         if cleanup_callbacks is None:
-            self._cleanup_callbacks = [lambda: self._close_telemetry(telemetry, shutdown_timeout)]
+            self._cleanup_callbacks = [self._close_owned_telemetry]
             if logging_handler is not None:
                 self._cleanup_callbacks.insert(
                     0,
@@ -309,6 +315,7 @@ class ApplicationRuntime:
             )
             if adapter_tracked:
                 cleanup_callbacks.pop()
+            telemetry_close_index = len(cleanup_callbacks)
             cleanup_callbacks.append(
                 lambda: cls._close_telemetry(telemetry, settings.telemetry.shutdown_timeout),
             )
@@ -455,9 +462,11 @@ class ApplicationRuntime:
                 telemetry,
                 settings.telemetry.shutdown_timeout,
                 logging_handler=logging_handler,
+                telemetry_adapter=telemetry_adapter,
                 cleanup_callbacks=cleanup_callbacks,
                 session_controller=session_controller,
             )
+            cleanup_callbacks[telemetry_close_index] = runtime._close_owned_telemetry
             if session_controller is not None:
                 session_controller.bind_session_manager(session_manager)
                 loop.register_command_provider(ConversationCommands(session_controller))
@@ -587,6 +596,8 @@ class ApplicationRuntime:
         Returns:
             str: Whether the setting was applied now or requires restart.
         """
+        if status := self._apply_local_settings((path,), settings).get(path):
+            return status
         if self._refreshes_backend(path):
             self._replace_backend(settings)
             return "applied now"
@@ -607,6 +618,8 @@ class ApplicationRuntime:
         Raises:
             asyncio.CancelledError: If asynchronous model metadata lookup is cancelled.
         """
+        if status := self._apply_local_settings((path,), settings).get(path):
+            return status
         if self._refreshes_backend(path):
             await self._replace_backend_async(settings)
             return "applied now"
@@ -628,7 +641,7 @@ class ApplicationRuntime:
         Returns:
             Mapping[str, str]: Per-path statuses describing whether each change was applied now.
         """
-        statuses = {}
+        statuses = self._apply_local_settings(paths, settings)
         if any(self._refreshes_backend(path) for path in paths):
             self._replace_backend(settings)
             statuses.update(
@@ -636,13 +649,11 @@ class ApplicationRuntime:
             )
         statuses.update(
             {
-                path: self._loop.apply_runtime_settings(path, settings)
+                path: self.apply_configuration(path, settings)
                 for path in paths
-                if not self._refreshes_backend(path) and path != "conversation.input_mode"
+                if path not in statuses
             },
         )
-        if "conversation.input_mode" in paths:
-            statuses["conversation.input_mode"] = self._apply_conversation_input_mode(settings)
         return statuses
 
     async def apply_configuration_changes_async(
@@ -662,18 +673,61 @@ class ApplicationRuntime:
         Raises:
             asyncio.CancelledError: If asynchronous model metadata lookup is cancelled.
         """
-        statuses = {}
+        statuses = self._apply_local_settings(paths, settings)
         if any(self._refreshes_backend(path) for path in paths):
             await self._replace_backend_async(settings)
             statuses.update(
                 {path: "applied now" for path in paths if self._refreshes_backend(path)},
             )
         for path in paths:
-            if not self._refreshes_backend(path):
-                if path == "conversation.input_mode":
-                    statuses[path] = self._apply_conversation_input_mode(settings)
-                else:
-                    statuses[path] = await self._loop.apply_runtime_settings_async(path, settings)
+            if path not in statuses:
+                statuses[path] = await self.apply_configuration_async(path, settings)
+        return statuses
+
+    def _apply_local_settings(
+        self,
+        paths: tuple[str, ...],
+        settings: ApplicationSettings,
+    ) -> dict[str, str]:
+        """Apply process settings on their existing owners without restarting the runtime."""
+        statuses = {}
+        logging_paths = tuple(path for path in paths if path.startswith("logging."))
+        if logging_paths:
+            handler = self._logging_handler
+            if isinstance(handler, SafeRotatingFileHandler):
+                handler.reconfigure(
+                    level=settings.logging.level,
+                    max_bytes=settings.logging.max_bytes,
+                    backup_count=settings.logging.backup_count,
+                )
+                logging.getLogger().setLevel(settings.logging.level)
+                statuses.update(dict.fromkeys(logging_paths, "applied now"))
+            else:
+                statuses.update(
+                    dict.fromkeys(logging_paths, "saved; operational logging unavailable"),
+                )
+        telemetry_paths = tuple(path for path in paths if path.startswith("telemetry."))
+        if telemetry_paths:
+            telemetry = settings.telemetry
+            try:
+                self._telemetry.configure(
+                    queue_capacity=telemetry.queue_capacity,
+                    batch_size=telemetry.batch_size,
+                    flush_seconds=telemetry.flush_seconds,
+                )
+            except TelemetryClosedError:
+                statuses.update(dict.fromkeys(telemetry_paths, "saved; telemetry unavailable"))
+            else:
+                self._shutdown_timeout = telemetry.shutdown_timeout
+                statuses.update(dict.fromkeys(telemetry_paths, "applied now"))
+                if self._telemetry_adapter is not None:
+                    self._telemetry_adapter.set_busy_timeout(telemetry.sqlite_busy_timeout_ms)
+                elif "telemetry.sqlite_busy_timeout_ms" in statuses:
+                    statuses["telemetry.sqlite_busy_timeout_ms"] = (
+                        "saved; SQLite telemetry unavailable"
+                    )
+        if "app.startup_diagnostics" in paths:
+            statuses["app.startup_diagnostics"] = "saved; applies at startup"
         return statuses
 
     @staticmethod
@@ -754,9 +808,8 @@ class ApplicationRuntime:
         if self._closed:
             return
         if any(
-            getattr(callback.__self__, "async_close_required", False)
+            getattr(self._close_owner(callback), "async_close_required", False)
             for callback in self._cleanup_callbacks
-            if inspect.ismethod(callback)
         ):
             raise RuntimeError("Await ApplicationRuntime.close_async() to close async resources.")
         self._closed = True
@@ -791,7 +844,7 @@ class ApplicationRuntime:
             return
         loop = asyncio.get_running_loop()
         for callback in self._cleanup_callbacks:
-            resource = callback.__self__ if inspect.ismethod(callback) else None
+            resource = self._close_owner(callback)
             owner_loop = getattr(resource, "async_close_loop", None)
             if owner_loop is not None and owner_loop is not loop:
                 raise RuntimeError("Await runtime cleanup on each async resource's owning loop.")
@@ -816,6 +869,13 @@ class ApplicationRuntime:
         return False
 
     @staticmethod
+    def _close_owner(callback: Callable[[], object]) -> object | None:
+        """Identify a resource by its registered close method."""
+        if inspect.ismethod(callback) and callback == getattr(callback.__self__, "close", None):
+            return callback.__self__
+        return None
+
+    @staticmethod
     def _close_logging_handler(
         handler: logging.Handler,
         *,
@@ -825,6 +885,8 @@ class ApplicationRuntime:
         """Remove one owned handler and restore its root level when still current."""
         root_logger = logging.getLogger()
         root_logger.removeHandler(handler)
+        if isinstance(handler, SafeRotatingFileHandler):
+            installed_level = handler.level
         if (
             previous_level is not None
             and installed_level is not None
@@ -832,6 +894,10 @@ class ApplicationRuntime:
         ):
             root_logger.setLevel(previous_level)
         handler.close()
+
+    def _close_owned_telemetry(self) -> None:
+        """Close the active writer using its current shutdown timeout."""
+        self._close_telemetry(self._telemetry, self._shutdown_timeout)
 
     @staticmethod
     def _restore_telemetry(telemetry: Telemetry, previous_telemetry: Telemetry | None) -> None:
@@ -872,8 +938,9 @@ class ApplicationRuntime:
             raise first
         return True
 
-    @staticmethod
+    @classmethod
     async def _cleanup_async(
+        cls,
         callbacks: list[Callable[[], object]],
         *,
         primary: BaseException | None = None,
@@ -884,7 +951,7 @@ class ApplicationRuntime:
         while callbacks:
             callback = callbacks.pop()
             try:
-                resource = callback.__self__ if inspect.ismethod(callback) else None
+                resource = cls._close_owner(callback)
                 close_async = getattr(resource, "close_async", None)
                 if callable(close_async):
                     result = close_async()
