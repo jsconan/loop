@@ -739,8 +739,13 @@ with patch("loop.execution.sandbox.macos.backend.SeatbeltDiagnosticService.monit
             page_command = (f'{printer} "%*s" {prefix_length} ""; '
                             f'{printer} "%s" {shlex.quote(tail)}')
             page = dispatch(run_command.__name__, command=page_command,)["stdout"]
-            assert page["content"] == " " * prefix_length and page["truncated"]
-            arguments = {"handle": page["handle"], "cursor": page["next_cursor"], "max_bytes": 1}
+            # The successful command splits its 4 KiB preview between both edges.
+            assert page["content"] == " " * 2048 and page["truncated"]
+            assert page["tail"]["content"].endswith(tail)
+            gap = dispatch(read_cached_content.__name__, handle=page["handle"],
+                cursor=page["next_cursor"], max_bytes=prefix_length - page["included_bytes"])
+            assert page["content"] + gap["content"] == " " * prefix_length
+            arguments = {"handle": page["handle"], "cursor": gap["next_cursor"], "max_bytes": 1}
             continuation = dispatch(read_cached_content.__name__, **arguments)
             assert continuation["content"] == tail[0]
             assert continuation["requested_max_bytes"] == 1
@@ -752,7 +757,22 @@ with patch("loop.execution.sandbox.macos.backend.SeatbeltDiagnosticService.monit
             literal = shlex.quote(escaped_stream)
             command = (f'{printer} "%s" {literal}; '
                 f'{printer} "%s" {literal} >&2')
-            dispatch(run_command.__name__, command=command,)
+            captured = dispatch(run_command.__name__, command=command)
+            assert captured["exit_code"] == 0 and captured["boundary"] == "sandbox"
+            # Recover both real streams before exercising the separate oversized envelope.
+            complete = dict(captured)
+            for name in ("stdout", "stderr"):
+                stream = captured[name]
+                assert stream["capture_complete"] and stream["captured_bytes"] == length
+                assert stream["content"] == stream["tail"]["content"] == '"' * 1024
+                remainder = dispatch(read_cached_content.__name__, handle=stream["handle"],
+                    cursor=stream["next_cursor"])["content"]
+                restored = stream["content"] + remainder
+                assert restored == escaped_stream
+                complete[name] = dict(content=restored, captured_bytes=length, included_bytes=length,
+                    truncated=False, capture_complete=True, discarded_characters=0, decoding_loss="none")
+            manager.add_tool_call("synthetic-" + str(len(manager.messages)),
+                json.dumps({"ok": True, "result": complete}), "$WORKSPACE_ROOT", (), succeeded=True)
             delivered_command = json.loads(manager.messages[-1].output)
             assert delivered_command["ok"] and delivered_command["result"]["exit_code"] == 0
             snapshot = json.loads(cached_path(delivered_command["handle"])[0].read_text())
