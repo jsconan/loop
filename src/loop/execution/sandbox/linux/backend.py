@@ -1043,6 +1043,7 @@ class LinuxNativeBackend:
                     policy_version=self.policy_version,
                     deadline=deadline,
                     workspace_id="native-search",
+                    scratch_root=scratch,
                     executable_identities=(
                         (
                             executable.name,

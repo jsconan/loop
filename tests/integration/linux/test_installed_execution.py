@@ -1145,6 +1145,31 @@ print(result.stdout, end="")
     require_drained(generation)
 
 
+def test_native_search_with_private_worker_tmpdir(installation, tmp_path, monkeypatch):
+    """Run a multi-file literal search with a worker-only temporary root and no fallback."""
+    backend, generation = installation
+    worker = tmp_path / "worker"
+    worker.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(worker))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    assert Path(tempfile.gettempdir()) == worker
+    other, quay = tmp_path / "other.txt", tmp_path / "quay.txt"
+    other.write_text("OTHER\n")
+    quay.write_text("QUAY-SNOW\n")
+    with other.open("rb") as first, quay.open("rb") as second:
+        descriptors = (first.fileno(), second.fileno())
+        result = backend.run_read_only_argv(
+            bind_host_file(Path("/usr/bin/rg")).path,
+            ("--no-config", "-IF", "QUAY-SNOW", *(f"/dev/fd/{fd}" for fd in descriptors)),
+            descriptors,
+            time.monotonic() + 10,
+        )
+    assert result is not None and result.exit_code == 0, result
+    assert result.stdout == "QUAY-SNOW\n" and not result.stderr
+    assert not list(worker.iterdir())
+    require_drained(generation)
+
+
 def test_public_native_search_reuses_policy_and_preserves_dialect_bounds(public, monkeypatch):
     """Trusted ripgrep handles literal/regex queries with private selected-file authority."""
     interaction, workspace, generation = public

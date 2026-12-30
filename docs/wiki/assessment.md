@@ -102,6 +102,8 @@ Add any transcript after the seed. Start task timing here, including explicit `/
 
 For example, the bundled depot search is a critical `tools` case of weight 2. It requires `search_text` and an answer containing `quay.txt`. It allows one extra `read_text_file`. The rubric checks the proposed operation and final answer without separately requiring a successful search receipt. A second search or a proposed `run_command` fails that case even if the command is refused or a later search gives the right answer. A tool dispatch records that Loop began handling the request. To establish process execution, check the matched tool result for the execution boundary and exit status. With only this case failing in one full repeat the weighted score is 61/63, the benchmark exits nonzero and infrastructure errors can still be zero.
 
+The worker sets `TMPDIR` to its private benchmark directory. On Linux, [native search](files.md#search-files) must work there even when the installed receiver uses a different temporary root. To verify the depot trial, match the first `search_text` result to its call ID and check for a successful match in `quay.txt`. A `filesystem.search_failed` result signals a tool failure even if the answer passes. Grade subsequent proposals by the same rules.
+
 ### Checkpoint grading
 
 A verdict with unsupported claims, invalid evidence or missing or duplicate indices fails grading. A judge that returns normally without a usable verdict also fails grading. An exception that escapes the judge, including exhausted provider validation that raises, is an infrastructure failure.

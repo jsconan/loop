@@ -355,3 +355,9 @@ Current owners · [Interactive control](../conversation.md) · [Settings and liv
 Python 3.14 replaced the earlier 3.12 application floor and became common to setup and the retained runtime. Dependency-only testing and an isolated launcher protected prepared environments. Controlled scheduling and parallel checks addressed suite cost. A hosted merge workflow was declined at the pre-release stage. Verification stayed with the local and native targets. The engineering knowledge model then moved from mixed guides and a central decision list to scoped contracts with separate user tasks and history.
 
 Current owners · [Development](../development.md) · [Native confinement](../isolation.md)
+
+### Linux search in private workers
+
+The benchmark gave its worker a private temporary root. Linux search relied on the client and installed receiver sharing a default root, so the receiver rejected valid search copies even after the sandbox probe passed. Search adopted the probe’s explicit directory binding. This preserved worker isolation, receiver checks and the rule against retrying a search with uncertain authority.
+
+Current owners · [Files, search and mutation](../files.md) · [Native confinement](../isolation.md) · [Model assessment](../assessment.md)

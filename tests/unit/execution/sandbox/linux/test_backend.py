@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -1275,6 +1276,40 @@ def selected(backend, monkeypatch, tmp_path):
     descriptor = os.open(source, os.O_RDONLY)
     yield backend, executable, descriptor, source
     os.close(descriptor)
+
+
+def test_search_binds_restricted_scratch_across_temporary_roots(selected, monkeypatch, tmp_path):
+    """Restore a worker's selected copies under another temp default, rejecting changed authority."""
+    backend, executable, descriptor, source = selected
+    worker = tmp_path / "worker"
+    worker.mkdir(mode=0o700)
+    monkeypatch.setattr(tempfile, "tempdir", str(worker))
+
+    def exchange(_record, payload, _deadline, **_options):
+        """Decode at the installed boundary while the caller still owns the scratch directory."""
+        with monkeypatch.context() as receiver:
+            receiver.setattr(tempfile, "tempdir", str(tmp_path))
+            request = SandboxRequest.from_wire(payload)
+            scratch = request.workspace.parent
+            assert scratch.parent == worker
+            assert request.scratch_root == scratch == Path(request.shell_environment()["TMPDIR"])
+            assert not request.scratch_data and not request.network and not request.write_roots
+            assert (request.workspace / str(descriptor)).read_bytes() == source.read_bytes()
+            scratch.chmod(0o500)
+            try:
+                with pytest.raises(ValueError, match="private real directory"):
+                    SandboxRequest.from_wire(payload)
+            finally:
+                scratch.chmod(0o700)
+        response = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+        return response.to_wire(request.attempt_id)
+
+    linux.exchange_installed_request.side_effect = exchange
+    result = backend.run_read_only_argv(executable, (f"/dev/fd/{descriptor}",), (descriptor,), 20)
+
+    assert result is not None and result.exit_code == 0
+    linux.exchange_installed_request.assert_called_once()
+    assert not list(worker.iterdir())
 
 
 @pytest.mark.parametrize(
