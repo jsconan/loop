@@ -4557,6 +4557,7 @@ def test_public_uv_runs_a_workspace_virtualenv_with_its_user_local_runtime(
     for relative in (
         "tests/__init__.py",
         "tests/conftest.py",
+        "tests/run_checks.py",
         "tests/unit/__init__.py",
         "tests/unit/conftest.py",
         "tests/unit/test_isolation.py",

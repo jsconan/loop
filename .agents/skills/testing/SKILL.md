@@ -5,6 +5,8 @@ description: Run tests and report coverage, or write, update, reorganize and dia
 
 # Testing
 
+Follow the [project knowledge rules](../../../AGENTS.md#project-knowledge). When designing or changing checks, verify the affected [capability’s acceptance cases](../../../docs/wiki/README.md#capabilities) against the owning code and observable behavior. Keep the cited checks current when their names, scope or guarantees change. Distinguish passed, skipped and unverified boundaries in the task response.
+
 Preserve 100% statement and branch coverage for active source code. Test supported behavior, edge cases, error paths, and branches. Never lower, bypass, exclude, or weaken coverage requirements to make checks pass. Do not test passive `__init__.py` barrel files unless they contain active behavior.
 
 ## Run and report unit tests
@@ -85,4 +87,4 @@ For performance work, keep the full unit suite within the [unit performance budg
 
 For architecture and unit changes, run `make test` to execute architecture checks and the complete unit suite with strict coverage. Run `make test-architecture` for architecture checks alone. Use `make test-integration` for ordinary integration or `make test-all` for strict portable checks and ordinary integration together. For native sandbox changes, run `make test-native` on prepared hosts for the affected platforms. For additional native cases, consult the relevant [macOS prerequisites](../../../tests/README.md#native-macos-writer-prerequisites) or [Linux setup](../../../tests/README.md#native-linux-test-setup).
 
-After changing tests, run the [project formatting and lint workflow](../../../docs/development.md#formatting-and-linting).
+Complete the [contract workflow](../../../docs/wiki/development.md#maintaining-contracts) for any observed change in behavior, evidence or limits. After changing tests, run the [project formatting and lint workflow](../../../docs/wiki/development.md#formatting-and-linting).

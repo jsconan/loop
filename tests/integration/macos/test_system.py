@@ -3066,20 +3066,31 @@ def test_public_session_runs_pytest_from_private_unusual_scratch(
     shutil.rmtree(native_workspace / ".ssh")
     if full_project:
         project = Path(__file__).resolve().parents[3]
-        for relative in ("src", "tests/unit", "tests/architecture"):
+        # Architecture checks resolve the maintained documentation and its test links.
+        for relative in ("src", "docs", "tests/unit", "tests/architecture", "tests/integration"):
             shutil.copytree(
                 project / relative,
                 native_workspace / relative,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
         for relative in (
+            ".agents/skills/coding/SKILL.md",
+            ".agents/skills/testing/SKILL.md",
+            "AGENTS.md",
             "Makefile",
+            "README.md",
+            "benchmarks/session_persistence.py",
+            "chat.py",
+            "main.py",
             "pyproject.toml",
+            "scripts/vendor_bubblewrap.py",
+            "tests/README.md",
             "tests/__init__.py",
             "tests/backend_doubles.py",
             "tests/conftest.py",
             "tests/scheduling.py",
             "tests/run_checks.py",
+            "uv.lock",
         ):
             target = native_workspace / relative
             target.parent.mkdir(parents=True, exist_ok=True)
