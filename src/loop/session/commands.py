@@ -389,7 +389,7 @@ class SessionCommands:
                 Path(store_path).expanduser(),
             ):
                 raise ValueError(
-                    "Export destination must not be the session database or its sidecars."
+                    "Export destination must not be the session database or its sidecars.",
                 )
             raise FileExistsError(f"Export destination already exists: {target}")
         try:
@@ -397,7 +397,12 @@ class SessionCommands:
         except FileExistsError as error:
             raise CommandArgumentError(str(error)) from error
         export_session(
-            session, store, target, workspace=workspace, format=format, overwrite=overwrite
+            session,
+            store,
+            target,
+            workspace=workspace,
+            format=format,
+            overwrite=overwrite,
         )
 
     async def session_async(
@@ -438,7 +443,9 @@ class SessionCommands:
             if destination is not None and name is not None:
                 raise CommandArgumentError("The rename operation accepts only one session name.")
             await context.run_blocking_async(
-                self.rename, context, name if name is not None else destination
+                self.rename,
+                context,
+                name if name is not None else destination,
             )
             return
         if action == "export":
@@ -529,7 +536,10 @@ class SessionCommands:
                     "The export operation accepts a destination, not a name.",
                 )
             await self.export_async(
-                context, session_id=session_id, destination=destination, format=format
+                context,
+                session_id=session_id,
+                destination=destination,
+                format=format,
             )
             return
         if session_id is None:

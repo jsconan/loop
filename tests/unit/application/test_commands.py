@@ -126,7 +126,11 @@ def test_logs_and_audit_export_create_files_and_filter_workspace(application, tm
 @pytest.mark.parametrize("action", ["logs", "audit"])
 @pytest.mark.parametrize("choice", ["replace", "numbered", "path", "cancel"])
 def test_operational_export_resolves_an_existing_file(
-    application, tmp_path, monkeypatch, action, choice
+    application,
+    tmp_path,
+    monkeypatch,
+    action,
+    choice,
 ):
     """Both operational exports respect the user's destination decision after a collision."""
     commands, _ = application
@@ -457,7 +461,9 @@ def test_log_export_streams_archives_with_filters_and_force(application, tmp_pat
 
 @pytest.mark.parametrize("alias", [False, True])
 def test_log_export_filters_iso_timestamps_and_rejects_source_overwrite(
-    application, tmp_path, alias
+    application,
+    tmp_path,
+    alias,
 ):
     """Older ISO timestamps remain filterable and exports cannot replace their own input."""
     commands, paths = application

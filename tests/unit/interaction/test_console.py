@@ -870,7 +870,7 @@ def test_choice_abbreviations_only_change_the_question_line(capsys, compact):
             "workspace": ChoiceLabel("Allow in this workspace", "Workspace"),
             "user": ChoiceLabel("Allow for this user", "User"),
             "details": ChoiceLabel("Show full scope", "Full"),
-        }
+        },
     )
     interaction = ConsoleInteraction(
         choices_session=session,
@@ -883,7 +883,7 @@ def test_choice_abbreviations_only_change_the_question_line(capsys, compact):
             "Allow this command?",
             choices=choices,
             index=("N", "Y", "S", "W", "U", "F"),
-        )
+        ),
     )
 
     assert isinstance(result, SteeringMessage)

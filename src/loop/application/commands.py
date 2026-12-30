@@ -299,7 +299,10 @@ class ApplicationCommands:
                 await context.run_blocking_async(self._export_logs, path, force=replace, **options)
                 return True
             return await context.run_blocking_async(
-                self._export_audit, path, force=replace, **options
+                self._export_audit,
+                path,
+                force=replace,
+                **options,
             )
 
         try:
@@ -386,7 +389,7 @@ class ApplicationCommands:
             with suppress(FileNotFoundError):
                 if resolved == source.resolve() or destination.samefile(source):
                     raise ValueError(
-                        "Log export destination must not be an active or rotated log file."
+                        "Log export destination must not be an active or rotated log file.",
                     )
         if destination.is_dir(follow_symlinks=False):
             raise ValueError("Log export destination must be a file.")

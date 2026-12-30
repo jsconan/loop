@@ -72,7 +72,8 @@ def test_assessment_isolates_settings_and_keeps_model_override_local(
         backend=BackendSettings(api_key=SecretStr("private-key")),
     )
     interaction = Mock(
-        flush_output_async=AsyncMock(), prompt_async=AsyncMock(return_value="replace")
+        flush_output_async=AsyncMock(),
+        prompt_async=AsyncMock(return_value="replace"),
     )
     render = Mock()
     monkeypatch.setattr(assessment, "show_report", render)
@@ -348,7 +349,8 @@ def test_export_failure_preserves_a_previous_report(monkeypatch, tmp_path):
     destination = tmp_path / "assessment.json"
     destination.write_text("previous report", encoding="utf-8")
     interaction = Mock(
-        flush_output_async=AsyncMock(), prompt_async=AsyncMock(return_value="replace")
+        flush_output_async=AsyncMock(),
+        prompt_async=AsyncMock(return_value="replace"),
     )
 
     async def create(*arguments, **options):
@@ -727,7 +729,8 @@ def test_assessment_preserves_the_pipe_diagnostic_during_partial_export(
 ):
     """Cancellation preserves the pipe diagnostic and an existing report if publication fails."""
     interaction = Mock(
-        flush_output_async=AsyncMock(), prompt_async=AsyncMock(return_value="replace")
+        flush_output_async=AsyncMock(),
+        prompt_async=AsyncMock(return_value="replace"),
     )
     failure = OSError("benchmark pipe failed")
     worker = Mock(

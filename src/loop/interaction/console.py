@@ -1144,7 +1144,13 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             termios.error: If the terminal input boundary cannot be cleared for isolated input.
         """
         prompt = self._prepare_prompt(
-            message, None, None, choices, index, secret=False, allow_message=True
+            message,
+            None,
+            None,
+            choices,
+            index,
+            secret=False,
+            allow_message=True,
         )
         return await self._prompt_async(prompt, default, secret=False, initial=initial)
 
