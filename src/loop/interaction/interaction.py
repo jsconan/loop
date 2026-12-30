@@ -215,6 +215,40 @@ class AsyncInteractionInput(ABC):
             asyncio.CancelledError: If the input task is cancelled.
         """
 
+    async def prompt_choice_or_message_async(
+        self,
+        message: str,
+        *,
+        choices: Iterable[str | ChoiceItem] | Mapping[object, str],
+        index: Iterable[str] | Mapping[object, str] | None = None,
+        default: object | None = None,
+        initial: str | None = None,
+    ) -> object | False:
+        """Read an approval choice or, on capable adapters, a literal steering message.
+
+        Args:
+            message (str): Question shown to the user.
+            choices (Iterable[str | ChoiceItem] | Mapping[object, str]): Selectable values.
+            index (Iterable[str] | Mapping[object, str] | None): Optional selection indexes.
+            default (object | None): Empty-input value, or None to require a response.
+            initial (str | None): Unsent draft to restore on adapters that accept messages.
+
+        Returns:
+            object | False: The selected value, a ``SteeringMessage`` for free text on capable
+                adapters, or ``False`` on exit. The default implementation reads choices only.
+
+        Raises:
+            ValueError: If choices or their selection indexes are invalid.
+            asyncio.CancelledError: If the input task is cancelled.
+        """
+        return await self.prompt_async(
+            message,
+            exit_commands=None,
+            choices=choices,
+            index=index,
+            default=default,
+        )
+
     @abstractmethod
     async def confirm_async(self, message: str, *, default: bool = False) -> bool:
         """Request approval without blocking the event loop.
@@ -604,10 +638,12 @@ def prompt_with_context(
     question: str,
     *,
     intro: str,
-    choices: Mapping[str, str],
-    index: Mapping[str, str],
+    choices: Mapping[str, str] | None = None,
+    index: Mapping[str, str] | None = None,
+    default: object | None = None,
     expired: Callable[[], bool] | None = None,
     recorded_question: str | None = None,
+    offer_message: bool = False,
 ) -> object:
     """Present a scoped synchronous question through the available input owner.
 
@@ -615,14 +651,16 @@ def prompt_with_context(
         interaction (Interaction): Surface receiving the review and choices.
         question (str): Question shown in the editor.
         intro (str): Context shown before the choices.
-        choices (Mapping[str, str]): Allowed values and display labels.
-        index (Mapping[str, str]): Shortcuts by choice value.
+        choices (Mapping[str, str] | None): Allowed values and display labels, or None for text.
+        index (Mapping[str, str] | None): Shortcuts by choice value, or None for numbered choices.
+        default (object | None): Value for empty input, or None to require a response.
         expired (Callable[[], bool] | None): Optional owner-expiration check. Routed input can
             retire while it is still waiting for a response.
         recorded_question (str | None): Optional safe question text for the session record.
+        offer_message (bool): Let the conversation owner offer steering during an agent review.
 
     Returns:
-        object: Choice returned by the input owner, or False on exit or retirement.
+        object: Choice or text returned by the input owner, or False on exit or retirement.
     """
     with measure_stage(RunStage.USER_WAIT):
         if callable(getattr_static(interaction, "prompt_while", None)):
@@ -633,11 +671,19 @@ def prompt_with_context(
                 expired=expired,
                 intro=intro,
                 recorded_question=recorded_question,
+                default=default,
+                offer_message=offer_message,
             )
         if expired is not None and expired():
             return False
         with _direct_prompt_context(interaction, intro):
-            answer = interaction.prompt(question, exit_commands=None, choices=choices, index=index)
+            answer = interaction.prompt(
+                question,
+                exit_commands=None,
+                choices=choices,
+                index=index,
+                **({"default": default} if default is not None else {}),
+            )
         return False if expired is not None and expired() else answer
 
 
@@ -646,9 +692,12 @@ async def prompt_with_context_async(
     question: str,
     *,
     intro: str,
-    choices: Mapping[str, str],
-    index: Mapping[str, str],
+    choices: Mapping[str, str] | None = None,
+    index: Mapping[str, str] | None = None,
+    default: object | None = None,
+    recorded_question: str | None = None,
     operation: str,
+    offer_message: bool = False,
 ) -> object:
     """Present a scoped question through the available asynchronous input owner.
 
@@ -656,9 +705,12 @@ async def prompt_with_context_async(
         interaction (Interaction): Surface receiving the review and choices.
         question (str): Question shown in the editor.
         intro (str): Context shown before the choices.
-        choices (Mapping[str, str]): Allowed values and display labels.
-        index (Mapping[str, str]): Shortcuts by choice value.
+        choices (Mapping[str, str] | None): Allowed values and display labels, or None for text.
+        index (Mapping[str, str] | None): Shortcuts by choice value, or None for numbered choices.
+        default (object | None): Value for empty input, or None to require a response.
+        recorded_question (str | None): Optional safe question text for the session record.
         operation (str): Operation requiring asynchronous input.
+        offer_message (bool): Let the conversation owner offer steering during an agent review.
 
     Returns:
         object: Choice returned by the input owner, or False on exit.
@@ -668,6 +720,7 @@ async def prompt_with_context_async(
         asyncio.CancelledError: If the input task is cancelled.
     """
     async_interaction = require_async_interaction(interaction, operation)
+    defaults = {"default": default} if default is not None else {}
     with measure_stage(RunStage.USER_WAIT):
         if callable(getattr_static(async_interaction, "prompt_while_async", None)):
             return await async_interaction.prompt_while_async(
@@ -675,6 +728,13 @@ async def prompt_with_context_async(
                 choices=choices,
                 index=index,
                 intro=intro,
+                offer_message=offer_message,
+                **defaults,
+                **(
+                    {"recorded_question": recorded_question}
+                    if recorded_question is not None
+                    else {}
+                ),
             )
         with _direct_prompt_context(interaction, intro):
             return await async_interaction.prompt_async(
@@ -682,6 +742,7 @@ async def prompt_with_context_async(
                 exit_commands=None,
                 choices=choices,
                 index=index,
+                **defaults,
             )
 
 

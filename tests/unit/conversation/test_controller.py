@@ -407,6 +407,7 @@ def test_async_controller_routes_a_scoped_prompt_from_a_tool_worker(ui, tmp_path
             index={"allow": "Y"},
             expired=lambda: False,
             intro="Command requests access to https://packages.example.",
+            offer_message=True,
         )
 
     registry = ToolRegistry((request_origin,), interaction=interaction, permission_manager=manager)
@@ -431,6 +432,151 @@ def test_async_controller_routes_a_scoped_prompt_from_a_tool_worker(ui, tmp_path
     ui.prompt_context.assert_called_once_with(
         "Command requests access to https://packages.example.",
     )
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "interrupt_rejected"])
+def test_permission_review_admits_a_literal_message_before_interrupting(ui, mode):
+    """Durably admit steering and release the review without granting permission."""
+    controller = SessionController(ui)
+    if mode == "interrupt_rejected":
+        controller.request_interrupt = Mock(return_value=False)
+    manager = SessionManager(session_store=MemorySessionStore())
+    controller.bind_session_manager(manager)
+    correction = "/exit is an example, please leave the file alone."
+    delivered = []
+
+    async def prompt(question=None, **_options):
+        """Let the controller suspend ordinary conversation input during the review."""
+        if question is None:
+            await asyncio.Future()
+        pytest.fail(f"Unexpected ordinary prompt: {question}")
+
+    ui.prompt_async.side_effect = prompt
+    ui.prompt_choice_or_message_async.return_value = SteeringMessage(correction)
+
+    async def conversation(receive):
+        """Leave the permission unpublished and receive the priority input."""
+        async_owner = mode == "async"
+        with controller.control.execution(async_owner=async_owner):
+            assert await controller.queue_async("ordinary follow-up", ui)
+            review = controller.interaction.prompt_while_async(
+                "Proceed?",
+                intro="Review proposed change",
+                choices={"deny": "Deny", "allow": "Allow"},
+                index={"deny": "N", "allow": "Y"},
+                offer_message=True,
+            )
+            if mode == "interrupt_rejected":
+                assert await review is False
+            else:
+                with pytest.raises(asyncio.CancelledError if async_owner else RunInterrupted):
+                    await review
+            assert controller.control.interrupted is (mode != "interrupt_rejected")
+        delivered.append(await receive(DummyCompleter()))
+
+    async def scenario():
+        """Run the real controller without leaving a blocked editor on failure."""
+        async with asyncio.timeout(5):
+            await controller.run_async(conversation)
+
+    asyncio.run(scenario())
+
+    (admission,) = delivered
+    assert isinstance(admission, AdmittedConversationInput)
+    assert admission.message == correction
+    assert admission.bypass_commands
+    events = manager.session.events
+    (queued,) = (
+        event for event in events if event.type == "input_queued" and event.content == correction
+    )
+    (settled,) = (event for event in events if event.type == "interaction_settled")
+    assert events.index(queued) < events.index(settled)
+    assert settled.outcome == ("answered" if mode == "interrupt_rejected" else "revoked")
+    assert settled.selection is None
+    assert manager.session.pending_interactions == ()
+    ui.prompt_choice_or_message_async.assert_awaited_once_with(
+        "Proceed?",
+        choices={"deny": "Deny", "allow": "Allow"},
+        index={"deny": "N", "allow": "Y"},
+        default=None,
+        initial=None,
+    )
+
+
+def test_permission_review_restores_the_message_draft_after_backpressure(ui):
+    """Keep the same approval choices and unsent text when the steering queue is full."""
+    controller = SessionController(ui)
+    correction = SteeringMessage("Please use the existing file.")
+    drafts = []
+
+    async def prompt(question, **options):
+        """Submit steering once and deny the same review after the failed admission."""
+        assert question == "Proceed?"
+        assert options["index"] == {"deny": "N", "allow": "Y"}
+        drafts.append(options["initial"])
+        return correction if len(drafts) == 1 else "deny"
+
+    ui.prompt_choice_or_message_async.side_effect = prompt
+
+    async def conversation(_receive):
+        """Keep all waiting inputs and explicitly settle the same active permission."""
+        with controller.control.execution(async_owner=True):
+            for number in range(16):
+                assert await controller.queue_async(f"Input {number}", ui)
+            assert (
+                await controller.interaction.prompt_while_async(
+                    "Proceed?",
+                    intro="Review proposed change",
+                    choices={"deny": "Deny", "allow": "Allow"},
+                    index={"deny": "N", "allow": "Y"},
+                    offer_message=True,
+                )
+                == "deny"
+            )
+            assert not controller.control.interrupted
+            assert controller.status_snapshot().queued_inputs == 16
+
+    asyncio.run(controller.run_async(conversation))
+
+    assert drafts == [None, correction]
+    assert any("queue is full" in call.args[0] for call in ui.warning.call_args_list)
+
+
+@pytest.mark.parametrize("answer", ["allow", SteeringMessage("Do something else.")])
+def test_permission_review_expiry_retires_its_message_editor(ui, answer):
+    """A bounded review cannot deliver a choice or message after its owner expires."""
+    controller = SessionController(ui)
+    expired = False
+
+    async def prompt(question, **_options):
+        """Retire the request as the selection or proposed text is submitted."""
+        nonlocal expired
+        assert question == "Proceed?"
+        expired = True
+        return answer
+
+    ui.prompt_choice_or_message_async.side_effect = prompt
+
+    async def conversation(_receive):
+        """Keep execution active while the review loses its bounded owner."""
+        with controller.control.execution(async_owner=True):
+            assert (
+                await controller.interaction.prompt_while_async(
+                    "Proceed?",
+                    intro="Review proposed change",
+                    choices={"deny": "Deny", "allow": "Allow"},
+                    index={"deny": "N", "allow": "Y"},
+                    expired=lambda: expired,
+                    offer_message=True,
+                )
+                is False
+            )
+            assert controller.status_snapshot().queued_inputs == 0
+            assert not controller.control.interrupted
+
+    asyncio.run(controller.run_async(conversation))
+
+    ui.prompt_choice_or_message_async.assert_awaited_once()
 
 
 @pytest.mark.parametrize("stage", ["before", "during", "expired_with_answer", "answered"])

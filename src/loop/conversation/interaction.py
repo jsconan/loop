@@ -374,25 +374,29 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         self,
         message: str,
         *,
-        choices: Mapping[str, str],
-        index: Mapping[str, str],
+        choices: Mapping[str, str] | None = None,
+        index: Mapping[str, str] | None = None,
         expired: Callable[[], bool] | None = None,
         intro: str | None = None,
         recorded_question: str | None = None,
+        default: object | None = None,
+        offer_message: bool = False,
     ) -> object:
         """Ask a scoped question that retires when its originating operation expires.
 
         Args:
             message (str): Question to show in the UI.
-            choices (Mapping[str, str]): Allowed choice values and labels.
-            index (Mapping[str, str]): Shortcuts by choice value.
+            choices (Mapping[str, str] | None): Allowed values and labels, or None for text.
+            index (Mapping[str, str] | None): Shortcuts by choice value, or None for numbering.
             expired (Callable[[], bool] | None): Optional thread-safe check for loss of this
                 input's owner.
             intro (str | None): Text to display before the choices within the modal prompt.
             recorded_question (str | None): Safe question text to use in the session record.
+            default (object | None): Value for empty input, or None to require a response.
+            offer_message (bool): Whether the UI may offer steering during an agent review.
 
         Returns:
-            object: Selected value, or False when the request retires without an answer.
+            object: Selected value or text, or False when the request retires without an answer.
 
         Raises:
             CancelledError: The input was cancelled while its owner was still active.
@@ -405,6 +409,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
                 expired=expired,
                 intro=intro,
                 recorded_question=recorded_question,
+                default=default,
+                offer_message=offer_message,
             )
         if expired is not None and expired():
             return False
@@ -416,6 +422,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             expired=expired,
             intro=intro,
             recorded_question=recorded_question,
+            default=default,
+            offer_message=offer_message,
         )
         if self._dispatch is None:
             with self._source.prompt_context(intro) if intro is not None else nullcontext():
@@ -427,25 +435,29 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         self,
         message: str,
         *,
-        choices: Mapping[str, str],
-        index: Mapping[str, str],
+        choices: Mapping[str, str] | None = None,
+        index: Mapping[str, str] | None = None,
         expired: Callable[[], bool] | None = None,
         intro: str | None = None,
         recorded_question: str | None = None,
+        default: object | None = None,
+        offer_message: bool = False,
     ) -> object:
         """Await a scoped question through the asynchronous UI owner.
 
         Args:
             message (str): Question to show in the UI.
-            choices (Mapping[str, str]): Allowed choice values and labels.
-            index (Mapping[str, str]): Shortcuts by choice value.
+            choices (Mapping[str, str] | None): Allowed values and labels, or None for text.
+            index (Mapping[str, str] | None): Shortcuts by choice value, or None for numbering.
             expired (Callable[[], bool] | None): Optional thread-safe check for loss of this
                 input's owner.
             intro (str | None): Text to display before the choices within the modal prompt.
             recorded_question (str | None): Safe question text to use in the session record.
+            default (object | None): Value for empty input, or None to require a response.
+            offer_message (bool): Whether the UI may offer steering during an agent review.
 
         Returns:
-            object: Selected value, or False when the request retires without an answer.
+            object: Selected value or text, or False when the request retires without an answer.
 
         Raises:
             ProblemException: The source does not support asynchronous input.
@@ -463,6 +475,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
                 expired=expired,
                 intro=intro,
                 recorded_question=recorded_question,
+                default=default,
+                offer_message=offer_message,
             )
         if expired is not None and expired():
             return False
@@ -475,6 +489,8 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
             expired=expired,
             intro=intro,
             recorded_question=recorded_question,
+            default=default,
+            offer_message=offer_message,
         )
         if self._dispatch_async is None:
             if self._dispatch is not None:
@@ -507,11 +523,13 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         function: Callable[..., Any],
         message: str,
         *,
-        choices: Mapping[str, str],
-        index: Mapping[str, str],
+        choices: Mapping[str, str] | None,
+        index: Mapping[str, str] | None,
         expired: Callable[[], bool] | None,
         intro: str | None,
         recorded_question: str | None,
+        default: object | None,
+        offer_message: bool,
     ) -> InteractionCall:
         """Attach the same ownership and display context to either kind of dispatcher."""
         request = self._interaction_call(
@@ -523,6 +541,9 @@ class MailboxInteraction(Interaction, AsyncInteractionInput):
         request.expired = expired
         request.intro = intro
         request.recorded_question = recorded_question
+        request.offer_message = offer_message
+        if default is not None:
+            request.kwargs["default"] = default
         return request
 
     def confirm(self, message: str, *, default: bool = False) -> bool:

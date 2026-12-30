@@ -601,8 +601,9 @@ def test_mailbox_preserves_explicit_prompt_exit_terms(exit_commands):
     assert source.prompt.call_args.kwargs["exit_commands"] == exit_commands
 
 
-def test_scoped_question_presents_context_without_changing_adapter_input():
-    """Direct adapters receive the established prompt arguments and visible literal context."""
+@pytest.mark.parametrize("default", [None, "deny"])
+def test_scoped_question_presents_context_and_forwards_its_default(default):
+    """Direct adapters receive the prompt arguments and display literal context."""
     source = MagicMock(spec=ConsoleInteraction)
     source.prompt_context.side_effect = lambda text: Interaction.prompt_context(source, text)
     source.prompt.return_value = "deny"
@@ -612,6 +613,7 @@ def test_scoped_question_presents_context_without_changing_adapter_input():
         "index": {"deny": "N"},
         "expired": lambda: False,
         "intro": "Review\x07 context",
+        "default": default,
     }
 
     assert interaction.prompt_while("Continue?", **options) == "deny"
@@ -622,6 +624,7 @@ def test_scoped_question_presents_context_without_changing_adapter_input():
         choices=options["choices"],
         index=options["index"],
         exit_commands=None,
+        **({"default": default} if default is not None else {}),
     )
 
 

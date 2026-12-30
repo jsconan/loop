@@ -474,6 +474,8 @@ class ConsolePrompt:
     exit_commands: tuple[str, ...]
     is_user_command: Callable[[str], bool] | None
     scoped: bool
+    modal: bool
+    allow_message: bool
 
     def is_command(self, text: str) -> bool:
         """Match a submission against editor exits and conversation command syntax.
@@ -1100,9 +1102,6 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             asyncio.CancelledError: If the input task is cancelled.
             termios.error: If the terminal input boundary cannot be cleared for isolated input.
         """
-        edit = initial if isinstance(initial, EditDraft) else None
-        if edit is not None:
-            initial = edit.text
         prompt = self._prepare_prompt(
             message,
             completer,
@@ -1115,19 +1114,64 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             choice = prompt.choices[0]
             approved = await self.confirm_async(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
-        modal = message is not None or choices is not None or secret or prompt.scoped
+        return await self._prompt_async(prompt, default, secret=secret, initial=initial)
+
+    async def prompt_choice_or_message_async(
+        self,
+        message: str,
+        *,
+        choices: Iterable[str | ChoiceItem] | Mapping[object, str],
+        index: Iterable[str] | Mapping[object, str] | None = None,
+        default: object | None = None,
+        initial: str | None = None,
+    ) -> object | False:
+        """Read an approval choice or a literal message in the same terminal editor.
+
+        Args:
+            message (str): Question shown to the user.
+            choices (Iterable[str | ChoiceItem] | Mapping[object, str]): Selectable values.
+            index (Iterable[str] | Mapping[object, str] | None): Optional selection indexes.
+            default (object | None): Empty-input value, or None to require a response.
+            initial (str | None): Unsent draft to restore in the editor.
+
+        Returns:
+            object | False: An exact choice, a ``SteeringMessage`` containing other nonblank text,
+                or ``False`` on exit.
+
+        Raises:
+            ValueError: If choices or their selection indexes are invalid.
+            asyncio.CancelledError: If the input task is cancelled.
+            termios.error: If the terminal input boundary cannot be cleared for isolated input.
+        """
+        prompt = self._prepare_prompt(
+            message, None, None, choices, index, secret=False, allow_message=True
+        )
+        return await self._prompt_async(prompt, default, secret=False, initial=initial)
+
+    async def _prompt_async(
+        self,
+        prompt: ConsolePrompt,
+        default: object | None,
+        *,
+        secret: bool,
+        initial: str | None,
+    ) -> object | False:
+        """Read from the prepared async editor until a submission satisfies the prompt."""
+        edit = initial if isinstance(initial, EditDraft) else None
+        if edit is not None:
+            initial = edit.text
         output = self._terminal_output
         message = (
             partial(output.prompt_message, prompt)
-            if output is not None and not modal
+            if output is not None and not prompt.modal
             else prompt.message
         )
 
         while True:
-            if modal:
+            if prompt.modal:
                 await self.flush_output_async()
             with (
-                output.activity_prompt(None if modal else prompt.session.app)
+                output.activity_prompt(None if prompt.modal else prompt.session.app)
                 if output is not None
                 else nullcontext(),
                 output.defer_rendering() if secret and output is not None else nullcontext(),
@@ -1158,6 +1202,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         index: Iterable[str] | Mapping[object, str] | None,
         *,
         secret: bool,
+        allow_message: bool = False,
     ) -> ConsolePrompt:
         """Validate input choices and prepare their shared terminal presentation."""
         if index is not None and choices is None:
@@ -1173,17 +1218,25 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         } & set(exits):
             raise ValueError("selection indexes cannot conflict with exit commands.")
         intro = self._prompt_intro
-        session = self._choices_session if normalized_choices is not None else self._session
+        session = (
+            self._choices_session
+            if normalized_choices is not None or intro is not None
+            else self._session
+        )
         if normalized_choices is not None and completer is not None:
             raise ValueError("choices cannot be combined with a custom completer.")
-        conversation_prompt = message is None and normalized_choices is None
+        conversation_prompt = message is None and normalized_choices is None and intro is None
         message = "\nYou:" if message is None else str(message).rstrip()
         if intro is not None:
             message = render_terminal_text(message)
         with self._console:
             if intro is not None:
                 self.info(render_terminal_text(intro))
-            if normalized_choices is not None and len(normalized_choices) == 1:
+            if (
+                normalized_choices is not None
+                and len(normalized_choices) == 1
+                and not allow_message
+            ):
                 label = render_terminal_text(normalized_choices[0].name)
                 self.info(f"\nOnly one choice available: {label}")
             elif normalized_choices is not None:
@@ -1222,6 +1275,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             exit_commands=exits,
             is_user_command=self._is_user_command if conversation_prompt else None,
             scoped=intro is not None,
+            modal=not conversation_prompt or secret,
+            allow_message=allow_message,
         )
 
     def _compact_choice_prompt(self, message: str, choices: tuple[ChoiceItem, ...]) -> str | None:
@@ -1283,6 +1338,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             for choice in prompt.choices:
                 if normalized_input in (choice.index.casefold(), choice.name.casefold()):
                     return True, choice.value
+            if prompt.allow_message:
+                return True, SteeringMessage(text)
             self.warning("Select one of the listed choices by index or value.")
             return False, None
         return True, user_input
@@ -1326,16 +1383,17 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         history = buffer.history
         with (
             cls._editor_layout(session, prompt.message),
-            cls._isolated_editor_input(session) if secret or prompt.scoped else nullcontext(),
+            cls._isolated_editor_input(session)
+            if secret or prompt.scoped or prompt.allow_message
+            else nullcontext(),
+            prompt.completer.highlight_indexes(session)
+            if isinstance(prompt.completer, _ChoiceCompleter)
+            else nullcontext(),
         ):
-            if not secret:
+            if not (secret or prompt.allow_message or prompt.scoped and prompt.choices is None):
                 if isinstance(history, _ConversationHistory):
                     history.start_prompt(initial, prompt.is_command)
-                if isinstance(prompt.completer, _ChoiceCompleter):
-                    with prompt.completer.highlight_indexes(session):
-                        yield
-                else:
-                    yield
+                yield
                 return
 
             session_history = session.history

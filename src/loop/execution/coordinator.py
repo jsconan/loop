@@ -839,6 +839,7 @@ class CommandExecutionCoordinator:
                     ),
                     choices=choices,
                     index=index,
+                    offer_message=True,
                 )
                 if answer != "details":
                     if answer not in choices:

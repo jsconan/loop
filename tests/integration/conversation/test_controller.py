@@ -1715,6 +1715,79 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("correction", ["Please use the existing file.", " /exit  ", "m", "allow"])
+def test_scoped_tool_worker_can_send_a_message_from_an_approval(tmp_path, caplog, correction):
+    """Submit steering once from the same editor that owns the approval."""
+    decisions = []
+    received = []
+
+    def review_scope(context: ToolContext) -> str:
+        """Request approval from a synchronous callback running on a worker."""
+        answer = prompt_with_context(
+            context.interaction,
+            "Proceed?",
+            choices={"deny": "Deny", "allow": "Allow once"},
+            index={"deny": "N", "allow": "Y"},
+            default="deny",
+            expired=lambda: False,
+            intro="Review proposed change",
+            offer_message=True,
+        )
+        decisions.append(answer)
+        return str(answer)
+
+    async def scenario():
+        """Use native editors to redirect a worker review without leaking pasted keys."""
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            choices = PromptSession()
+            source = ConsoleInteraction(console=Console(file=StringIO()), choices_session=choices)
+            controller = SessionController(source)
+            permissions = PermissionManager(tmp_path)
+            interaction = ApprovalInteraction(controller.interaction, permissions)
+            registry = ToolRegistry(
+                (review_scope,),
+                interaction=interaction,
+                permission_manager=permissions,
+            )
+            opened = []
+
+            def answer(app):
+                """Paste the correction with unused typeahead when the review opens."""
+                if app.is_done or choices.message in opened:
+                    return
+                opened.append(choices.message)
+                if choices.message == "Proceed? ":
+                    assert not choices.default_buffer.text
+                    pipe.send_text(correction + "\ny\n")
+
+            choices.app.after_render += answer
+
+            async def conversation(receive):
+                """Finish only after the interrupted tool leaves input ownership."""
+                with controller.control.execution(async_owner=True):
+                    with pytest.raises(asyncio.CancelledError):
+                        await registry.call_async("review_scope", "{}")
+                    assert controller.control.interrupted
+                received.append(await receive(DummyCompleter()))
+
+            try:
+                async with asyncio.timeout(5):
+                    await controller.run_async(conversation)
+            finally:
+                registry.close()
+                permissions.close()
+            assert opened == ["Proceed? "]
+            assert list(choices.history.load_history_strings()) == []
+
+    asyncio.run(scenario())
+
+    assert decisions == []
+    assert received == [correction]
+    assert not any(
+        getattr(record, "error.type", None) == "tool.callback_failed" for record in caplog.records
+    )
+
+
 def test_scoped_approval_reads_a_fresh_choice_after_showing_details():
     """A pasted selection from the first review cannot answer the next view."""
 

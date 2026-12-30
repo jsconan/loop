@@ -290,6 +290,36 @@ def test_native_choice_accepts_an_arrow_without_waiting_for_a_redraw():
         )
 
 
+@pytest.mark.parametrize(
+    ("keys", "answer"),
+    [("y\n", "approve"), ("ALLOW ONCE\n", "approve"), ("  \n", "deny"), ("\x03", False)],
+)
+def test_native_mixed_prompt_preserves_choices_defaults_and_cancellation(keys, answer):
+    """Keep exact approvals and safe exits available in the editor that accepts messages."""
+
+    async def scenario():
+        """Wait for the approval editor to own native input before replying."""
+        with create_pipe_input() as pipe:
+            prompt = PromptSession(input=pipe, output=DummyOutput())
+            interaction = ConsoleInteraction(choices_session=prompt)
+            started = asyncio.Event()
+            prompt.app.pre_run_callables.append(started.set)
+            async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                pending = tasks.create_task(
+                    interaction.prompt_choice_or_message_async(
+                        "Allow this command?",
+                        choices={"deny": "Deny", "approve": "Allow once"},
+                        index=("N", "Y"),
+                        default="deny",
+                    ),
+                )
+                await started.wait()
+                pipe.send_text(keys)
+            return pending.result()
+
+    assert asyncio.run(scenario()) == answer
+
+
 @pytest.mark.parametrize("compact", [False, True])
 def test_native_scoped_choice_menu_keeps_review_labels_literal(compact):
     """Tab exposes complete literal labels from a compact review before the user types."""

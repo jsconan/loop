@@ -3348,6 +3348,7 @@ class PermissionManager:
             intro=intro,
             choices=choices,
             index=index,
+            offer_message=True,
         )
         return selected == "review" and self._complete_legacy_sandbox_read_review(revision)
 
@@ -3387,6 +3388,7 @@ class PermissionManager:
             choices=choices,
             index=index,
             operation="legacy sandbox read review",
+            offer_message=True,
         )
         if selected != "review":
             return False
@@ -4229,6 +4231,7 @@ class PermissionManager:
                 intro=intro,
                 choices=choices,
                 index=index,
+                offer_message=True,
             )
             if selected != "details":
                 break
@@ -4290,6 +4293,7 @@ class PermissionManager:
                 choices=choices,
                 index=index,
                 operation="sandbox command approval",
+                offer_message=True,
             )
             if selected != "details":
                 break
@@ -5290,6 +5294,7 @@ class PermissionManager:
                 choices=choices,
                 index=index,
                 expired=expired,
+                offer_message=True,
             )
             if selected != "details":
                 return (
@@ -5334,6 +5339,7 @@ class PermissionManager:
                 choices=choices,
                 index=index,
                 operation="permission approval",
+                offer_message=True,
             )
             if selected != "details":
                 return (

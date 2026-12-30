@@ -153,6 +153,7 @@ class InteractionCall:
         expired (Callable[[], bool] | None): Whether this particular input has lost its owner.
         intro (str | None): Context to display within the input owner's modal scope.
         recorded_question (str | None): Safe question text with enough context for the audit.
+        offer_message (bool): Whether the request allows the UI to offer agent steering.
     """
 
     function: Callable[..., Any]
@@ -167,6 +168,7 @@ class InteractionCall:
     expired: Callable[[], bool] | None = None
     intro: str | None = None
     recorded_question: str | None = None
+    offer_message: bool = False
 
 
 @dataclass

@@ -2,18 +2,50 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from loop import Interaction
-from loop.interaction import ConsoleInteraction, prompt_with_context, prompt_with_context_async
+from loop.interaction import (
+    AsyncInteractionInput,
+    ConsoleInteraction,
+    prompt_with_context,
+    prompt_with_context_async,
+)
 from loop.telemetry import RunStage, current_run_timing, measure_run, measure_stage
 
 
 def test_default_activity_is_optional_for_nonterminal_surfaces():
     """Custom output adapters can omit transient activity presentation."""
     assert Interaction.start_activity(Mock(spec=Interaction), tool_name="worker") is None
+
+
+def test_choice_or_message_preserves_choice_only_input_on_other_adapters():
+    """An adapter without a mixed editor still receives the original approval choices."""
+    adapter = Mock(spec=AsyncInteractionInput, prompt_async=AsyncMock(return_value="deny"))
+    choices = {"deny": "Deny", "approve": "Allow once"}
+    index = {"deny": "N", "approve": "Y"}
+
+    answer = asyncio.run(
+        AsyncInteractionInput.prompt_choice_or_message_async(
+            adapter,
+            "Proceed?",
+            choices=choices,
+            index=index,
+            default="deny",
+            initial="An unsent correction",
+        ),
+    )
+
+    assert answer == "deny"
+    adapter.prompt_async.assert_awaited_once_with(
+        "Proceed?",
+        choices=choices,
+        index=index,
+        default="deny",
+        exit_commands=None,
+    )
 
 
 def test_default_conversation_context_uses_the_supplied_surface():
@@ -105,6 +137,39 @@ def test_direct_scoped_prompt_excludes_user_wait_from_active_time(monkeypatch, a
     assert answer == "allow"
     assert timing.user_wait == 20.0
     assert timing.tools == timing.active_seconds == 3.0
+
+
+def test_async_scoped_prompt_relays_its_default_and_recorded_question():
+    """The scoped owner receives the empty-input policy and the question to record."""
+    interaction = SimpleNamespace(
+        prompt_async=AsyncMock(),
+        confirm_async=AsyncMock(),
+        prompt_while_async=AsyncMock(return_value="cancel"),
+    )
+    answer = asyncio.run(
+        prompt_with_context_async(
+            interaction,
+            "Replace?",
+            intro="Review the destination",
+            choices={"cancel": "No", "replace": "Yes"},
+            index={"cancel": "N", "replace": "Y"},
+            default="cancel",
+            recorded_question="Replace the selected output?",
+            operation="test write",
+        ),
+    )
+
+    assert answer == "cancel"
+    interaction.prompt_while_async.assert_awaited_once_with(
+        "Replace?",
+        intro="Review the destination",
+        choices={"cancel": "No", "replace": "Yes"},
+        index={"cancel": "N", "replace": "Y"},
+        default="cancel",
+        recorded_question="Replace the selected output?",
+        offer_message=False,
+    )
+    interaction.prompt_async.assert_not_awaited()
 
 
 @pytest.mark.parametrize("choice", [None, "exit", "unknown", []])

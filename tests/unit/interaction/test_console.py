@@ -861,7 +861,7 @@ def test_prompt_displays_shortcuts_or_full_choices(capsys, monkeypatch, mode):
 def test_choice_abbreviations_only_change_the_question_line(capsys, compact):
     """Keep full approval labels for selection and autocomplete even when compact labels fit."""
     session = Mock()
-    session.prompt_async = AsyncMock(return_value="Allow for this session")
+    session.prompt_async = AsyncMock(return_value="Session")
     choices = deepcopy(
         {
             "deny": "Deny",
@@ -879,14 +879,15 @@ def test_choice_abbreviations_only_change_the_question_line(capsys, compact):
     )
 
     result = asyncio.run(
-        interaction.prompt_async(
+        interaction.prompt_choice_or_message_async(
             "Allow this command?",
             choices=choices,
             index=("N", "Y", "S", "W", "U", "F"),
         )
     )
 
-    assert result == "session"
+    assert isinstance(result, SteeringMessage)
+    assert result == "Session"
     message = session.prompt_async.call_args.args[0]
     full_rows = capsys.readouterr().out
     if compact:
@@ -933,10 +934,12 @@ def test_prompt_displays_its_introduction_before_requesting_input(with_choices):
     """A described prompt publishes literal context and reuses the visible choice labels."""
     session = Mock()
     session.prompt.return_value = "y" if with_choices else "message"
+    history = InMemoryHistory()
+    session.history = session.default_buffer.history = history
     output = StringIO()
     interaction = ConsoleInteraction(
         console=Console(file=output, width=80, force_terminal=False),
-        session=session,
+        session=Mock(),
         choices_session=session,
     )
     labels = {"allow": "Allow", "deny": "Deny\x07 [red]:warning:[/red]"} if with_choices else None
@@ -953,6 +956,8 @@ def test_prompt_displays_its_introduction_before_requesting_input(with_choices):
                 CompleteEvent(completion_requested=True),
             )
             assert denial.display_text == expected_denial
+        else:
+            assert isinstance(session.default_buffer.history, DummyHistory)
         return "y" if with_choices else "message"
 
     session.prompt.side_effect = answer
@@ -963,6 +968,7 @@ def test_prompt_displays_its_introduction_before_requesting_input(with_choices):
             index={"allow": "Y", "deny": "N"} if with_choices else None,
         )
     assert result == ("allow" if with_choices else "message")
+    assert session.default_buffer.history is history
 
 
 def test_prompt_confirms_a_single_choice_without_opening_an_input_session(monkeypatch, capsys):
@@ -1398,6 +1404,36 @@ def test_prompt_async_restores_initial_editor_text():
         is_password=False,
         default="unfinished draft",
     )
+
+
+def test_choice_or_message_preserves_literal_input_after_a_draft_is_restored():
+    """An internal choice value typed as text stays literal and out of choice history."""
+    session = Mock()
+    history = InMemoryHistory()
+    session.history = session.default_buffer.history = history
+    correction = "  approve  "
+
+    async def read(_message, *, default, **_options):
+        """Observe the restored draft in an editor with history disabled."""
+        assert default == "Previous draft"
+        assert isinstance(session.default_buffer.history, DummyHistory)
+        return correction
+
+    session.prompt_async = AsyncMock(side_effect=read)
+
+    answer = asyncio.run(
+        ConsoleInteraction(choices_session=session).prompt_choice_or_message_async(
+            "Proceed?",
+            choices={"deny": "Deny", "approve": "Allow once"},
+            index=("N", "Y"),
+            initial="Previous draft",
+        ),
+    )
+
+    assert isinstance(answer, SteeringMessage)
+    assert answer == correction
+    assert session.default_buffer.history is history
+    assert list(history.load_history_strings()) == []
 
 
 @pytest.mark.parametrize(("error", "expected"), [(KeyboardInterrupt, ""), (EOFError, False)])

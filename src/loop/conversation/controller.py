@@ -2166,6 +2166,32 @@ class SessionController:
             request.result.set_exception(error)
         return True
 
+    async def _read_answer_async(self, request: InteractionCall, draft: str | None) -> object:
+        """Read a modal answer while the request still owns input."""
+        if self._interaction_revoked(request):
+            return None
+        with (
+            self._source.prompt_context(request.intro)
+            if request.intro is not None
+            else nullcontext()
+        ):
+            if request.kind == EVENT_CONFIRM:
+                return await self._input.confirm_async(*request.args, **request.kwargs)
+            if (
+                request.offer_message
+                and self._control.active
+                and (choices := request.kwargs.get("choices")) is not None
+                and not request.kwargs.get("secret", False)
+            ):
+                return await self._input.prompt_choice_or_message_async(
+                    *request.args,
+                    choices=choices,
+                    index=request.kwargs.get("index"),
+                    default=request.kwargs.get("default"),
+                    initial=draft,
+                )
+            return await self._input.prompt_async(*request.args, **request.kwargs)
+
     async def _answer_async(self) -> tuple[bool, object]:
         """Settle the pending request and return its answer before the caller releases ownership."""
         request = cast(InteractionCall, self._pending)
@@ -2183,39 +2209,34 @@ class SessionController:
                     return False, None
                 result = request.function(*request.args, **request.kwargs)
             else:
-
-                async def read_answer_async() -> object:
-                    """Enter the editor's scope only while its request owns input."""
-                    if self._interaction_revoked(request):
-                        return None
-                    function = (
-                        self._input.confirm_async
-                        if request.kind == EVENT_CONFIRM
-                        else self._input.prompt_async
-                    )
-                    with (
-                        self._source.prompt_context(request.intro)
-                        if request.intro is not None
-                        else nullcontext()
-                    ):
-                        return await function(*request.args, **request.kwargs)
-
-                answer_input = asyncio.create_task(read_answer_async())
-                self._answer_input = answer_input
                 loop = asyncio.get_running_loop()
 
                 def cancel_input(_future: Future) -> None:
                     """Close this editor if the request settles while it is still open."""
-                    if not answer_input.done():
-                        loop.call_soon_threadsafe(answer_input.cancel)
+                    reader = answer_input
+                    if reader is not None and not reader.done():
+                        loop.call_soon_threadsafe(reader.cancel)
 
                 request.result.add_done_callback(cancel_input)
-                if request.expired is not None:
-                    while not answer_input.done() and not self._interaction_revoked(request):
-                        await asyncio.wait((answer_input,), timeout=0.1)
-                result = await asyncio.shield(answer_input)
-                if self._interaction_revoked(request):
-                    return False, None
+                draft = None
+                while True:
+                    answer_input = asyncio.create_task(self._read_answer_async(request, draft))
+                    self._answer_input = answer_input
+                    if request.expired is not None:
+                        while not answer_input.done() and not self._interaction_revoked(request):
+                            await asyncio.wait((answer_input,), timeout=0.1)
+                    result = await asyncio.shield(answer_input)
+                    if self._interaction_revoked(request):
+                        return False, None
+                    if not (request.offer_message and isinstance(result, SteeringMessage)):
+                        break
+                    if await self.steer_async(result, self._source) is SteeringOutcome.QUEUE_FULL:
+                        draft = result
+                        continue
+                    if self._interaction_revoked(request):
+                        return False, None
+                    result = False
+                    break
             resolved_result = result
             answered = True
         except asyncio.CancelledError as error:

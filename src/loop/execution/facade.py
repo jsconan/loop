@@ -252,6 +252,7 @@ def _review_command_origin(
                 expired=expired,
                 intro=intro,
                 recorded_question=f"Allow access to {origin}?",
+                offer_message=True,
             )
             if answer == "details":
                 full = not full
