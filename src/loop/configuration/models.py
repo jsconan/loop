@@ -37,6 +37,7 @@ from ..models import (
 from ..utils import validate_timezone
 
 CONFIGURATION_VERSION = 1
+TRUSTED_EXECUTION_FIELDS = frozenset({"app.yolo", "app.allow_direct_host_execution"})
 
 
 def _validate_compaction_reserve(value: object) -> object:

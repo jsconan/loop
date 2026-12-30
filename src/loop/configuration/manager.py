@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 import tomlkit
 from filelock import FileLock
-from pydantic import SecretStr, TypeAdapter, ValidationError
+from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 from pydantic_core import PydanticCustomError
 from tomlkit.exceptions import TOMLKitError
 
@@ -30,6 +30,7 @@ from ..models import DEFAULT_REASONING_OPTION, CommandCapability, ModelPreferenc
 from ..utils import ensure_private_directory, open_selected_file
 from ..utils.path import has_extended_access_acl
 from .models import (
+    TRUSTED_EXECUTION_FIELDS,
     ApplicationSettings,
     BackendSettings,
     ConfigurationEntry,
@@ -143,6 +144,18 @@ _CONFIGURATION_ERROR_POLICY = {
         ),
     },
 }
+
+
+def configuration_error_detail(error: Exception) -> str:
+    """Describe configuration errors without disclosing raw settings.
+
+    Args:
+        error (Exception): Configuration parsing, validation, or storage failure.
+
+    Returns:
+        str: Sanitized detail with the relevant field or file position when available.
+    """
+    return safe_error_detail(error, ApplicationSettings, **_CONFIGURATION_ERROR_POLICY)
 
 
 @dataclass(frozen=True)
@@ -304,26 +317,31 @@ class ConfigurationManager:
                 verified.
         """
         with self._state_lock:
-            if environment is None:
-                environment = os.environ
-            candidate_environment = dict(environment)
-            self._retry_environment = candidate_environment
-            candidate_document = self._read_document()
-            candidate_workspace_document = self._read_workspace_document()
-            effective, sources = self._resolved(
-                candidate_document,
-                candidate_workspace_document,
-                candidate_environment,
+            return self._load(
+                os.environ if environment is None else environment,
+                self._session_values,
             )
-            self._document = candidate_document
-            self._workspace_document = candidate_workspace_document
-            self._environment = candidate_environment
-            self._effective = effective
-            self._sources = sources
-            self._defaults_only = False
-            self._recovery_files.clear()
-            self._recovery_saved.clear()
-            return effective
+
+    def _load(
+        self,
+        environment: Mapping[str, str],
+        session_values: dict[str, Any],
+    ) -> ApplicationSettings:
+        """Publish the new sources together only after the combined candidate validates."""
+        candidate_environment = dict(environment)
+        self._retry_environment = candidate_environment
+        document = self._read_document()
+        workspace_document = self._read_workspace_document()
+        values, sources = self._layered_values(document, workspace_document, candidate_environment)
+        effective = self._resolve_session(values, sources, session_values)
+        self._document = document
+        self._workspace_document = workspace_document
+        self._environment = candidate_environment
+        self._session_values = session_values
+        self._defaults_only = False
+        self._recovery_files.clear()
+        self._recovery_saved.clear()
+        return self._publish(effective, sources)
 
     def use_defaults(self) -> ApplicationSettings:
         """Use built-in settings for this process while protecting saved configuration.
@@ -515,11 +533,7 @@ class ConfigurationManager:
                 problem = Problem(
                     code="configuration.startup_failed",
                     title="Configuration loading failed",
-                    detail=safe_error_detail(
-                        error,
-                        ApplicationSettings,
-                        **_CONFIGURATION_ERROR_POLICY,
-                    ),
+                    detail=configuration_error_detail(error),
                     operation="startup",
                 )
                 log_problem(_LOGGER, problem, error)
@@ -586,7 +600,7 @@ class ConfigurationManager:
         return self._effective
 
     def reload(self, environment: Mapping[str, str] | None = None) -> ApplicationSettings:
-        """Reload the document and return a new validated settings snapshot.
+        """Reload saved configuration and discard session overrides after validation.
 
         Args:
             environment (Mapping[str, str] | None): Replacement environment override source. When
@@ -599,12 +613,9 @@ class ConfigurationManager:
             ValueError: If the reloaded configuration has ambiguous application sections or an
                 untrusted YOLO activation.
         """
-        source = (
-            (self._retry_environment if self._defaults_only else self._environment)
-            if environment is None
-            else environment
-        )
-        return self.load(source)
+        with self._state_lock:
+            source = self._retry_environment if self._defaults_only else self._environment
+            return self._load(source if environment is None else environment, {})
 
     @property
     def entries(self) -> tuple[ConfigurationEntry, ...]:
@@ -723,6 +734,7 @@ class ConfigurationManager:
         *,
         scope: Literal["user", "workspace"] = "workspace",
         before_save: Callable[[], None] | None = None,
+        apply_to_session: bool = False,
     ) -> ApplicationSettings:
         """Set one TOML value and return the validated effective configuration.
 
@@ -732,15 +744,22 @@ class ConfigurationManager:
             scope (Literal["user", "workspace"]): Durable destination. Defaults to workspace.
             before_save (Callable[[], None] | None): Optional trusted validation while the
                 destination lock is held, immediately before publication.
+            apply_to_session (bool): Honor the saved edit in the current session, replacing a
+                same-setting session override or adding one when another layer masks the value.
 
         Returns:
             ApplicationSettings: Validated configuration after the edit.
 
         Raises:
-            ValueError: If YOLO is assigned to workspace scope, given an ambiguous value, or
-                enabled from an untrusted destination.
+            OSError: If the selected configuration cannot be written.
+            ValueError: If the resulting settings cannot be used in the selected scope or session.
         """
-        return self._set_values({dotted_path: value}, scope, before_save)
+        return self._set_values(
+            {dotted_path: value},
+            scope,
+            before_save,
+            apply_to_session=apply_to_session,
+        )
 
     def set_model_preference(self, preference: ModelPreference) -> bool:
         """Save the model and effort together as the workspace preference.
@@ -774,30 +793,21 @@ class ConfigurationManager:
         values: Mapping[str, Any],
         scope: Literal["user", "workspace"],
         before_save: Callable[[], None] | None,
+        *,
+        apply_to_session: bool = False,
     ) -> ApplicationSettings:
-        """Validate and publish a single configuration document edit."""
+        """Stage one file edit and any requested session changes together."""
         with self._state_lock, self._lock_for(scope):
-            document = self._document_for_write(scope)
-            original = tomlkit.dumps(document)
-            recovering = self._defaults_only
-            try:
-                for dotted_path, value in values.items():
-                    self._set_document_value(document, scope, dotted_path, value)
-                self._validate_candidate()
-                if before_save is not None:
-                    before_save()
-                if self._defaults_only != recovering:
-                    raise ValueError("Configuration entered recovery during this save; retry it.")
-                self._save_scope(scope)
-            except BaseException:
-                if self._defaults_only == recovering:
-                    if scope == "workspace" and self._workspace_path is not None:
-                        self._workspace_document = tomlkit.parse(original)
-                    else:
-                        self._document = tomlkit.parse(original)
-                    self._resolve()
-                raise
-            return self._resolve()
+            document = self._read_for_write(scope)
+            for dotted_path, value in values.items():
+                self._set_document_value(document, scope, dotted_path, value)
+            return self._publish_file_edit(
+                scope,
+                document,
+                self._session_values.copy(),
+                preferred=values if apply_to_session else None,
+                before_save=before_save,
+            )
 
     def _set_document_value(
         self,
@@ -807,7 +817,7 @@ class ConfigurationManager:
         value: Any,
     ) -> None:
         """Apply one edit while retaining path validation and trusted execution guards."""
-        if dotted_path in {"app.yolo", "app.allow_direct_host_execution"}:
+        if dotted_path in TRUSTED_EXECUTION_FIELDS:
             if scope != "user":
                 raise ValueError(f"{dotted_path} can only be saved for the user or this session.")
             value = self._normalize_trusted_boolean(value, dotted_path)
@@ -847,15 +857,10 @@ class ConfigurationManager:
         """
         section, field = self._split_path(dotted_path)
         dotted_path = f"{section}.{field}"
-        if dotted_path in {"app.yolo", "app.allow_direct_host_execution"}:
+        if dotted_path in TRUSTED_EXECUTION_FIELDS:
             value = self._normalize_trusted_boolean(value, dotted_path)
-        previous = self._session_values.copy()
-        self._session_values[dotted_path] = value
-        try:
-            return self._resolve()
-        except Exception:
-            self._session_values = previous
-            raise
+        with self._state_lock:
+            return self._resolve(session_values={**self._session_values, dotted_path: value})
 
     def reset(
         self,
@@ -863,18 +868,22 @@ class ConfigurationManager:
         *,
         scope: Literal["user", "workspace"] = "workspace",
     ) -> ApplicationSettings:
-        """Reset one setting to its built-in default in the specified scope.
+        """Restore a user default or workspace inheritance for one live setting.
 
         Args:
             dotted_path (str): Dot-separated configuration field path.
             scope (Literal["user", "workspace"]): Scope to reset. Defaults to workspace.
 
         Returns:
-            ApplicationSettings: Validated settings after storing the default.
+            ApplicationSettings: Validated settings after the selected scope is reset.
+
+        Raises:
+            OSError: If the selected configuration cannot be written.
+            ValueError: If the field is unknown, disallowed in this scope, or fails validation.
         """
-        if scope == "workspace":
-            return self.unset(dotted_path, scope="workspace")
-        return self.set(dotted_path, self._default_value(dotted_path), scope=scope)
+        if scope == "workspace" and dotted_path in TRUSTED_EXECUTION_FIELDS:
+            raise ValueError("Workspace configuration cannot control trusted execution settings.")
+        return self._reset_file(scope, {dotted_path: self._default_value(dotted_path)})
 
     def reset_session(self, dotted_path: str) -> ApplicationSettings:
         """Reset one in-memory override to its built-in default.
@@ -892,7 +901,7 @@ class ConfigurationManager:
         *,
         scope: Literal["session", "user", "workspace"] = "workspace",
     ) -> ApplicationSettings:
-        """Reset every value in one configuration scope.
+        """Restore defaults or workspace inheritance and replace affected session overrides.
 
         Args:
             scope (Literal["session", "user", "workspace"]): Scope whose values are restored.
@@ -903,36 +912,51 @@ class ConfigurationManager:
 
         Raises:
             OSError: If a saved file changed during recovery or cannot be archived.
+            ValueError: If the resulting settings fail validation.
         """
+        defaults = self._field_defaults()
         if scope == "session":
-            self._session_values = {
-                entry.path: self._default_value(entry.path) for entry in self.entries
-            }
-            return self._resolve()
+            with self._state_lock:
+                return self._resolve(session_values=defaults)
         if scope == "workspace":
-            with self._state_lock, self._lock_for(scope):
-                self._workspace_document = tomlkit.document()
-                self._save_scope("workspace")
-            return self._resolve()
+            for path in TRUSTED_EXECUTION_FIELDS:
+                del defaults[path]
+        return self._reset_file(scope, defaults, all_fields=True)
+
+    def _reset_file(
+        self,
+        scope: Literal["user", "workspace"],
+        defaults: Mapping[str, object],
+        *,
+        all_fields: bool = False,
+        preserve_session: bool = False,
+    ) -> ApplicationSettings:
+        """Validate file and session changes together, then publish them after saving."""
         with self._state_lock, self._lock_for(scope):
-            self._document = self._document_for_write("user")
-            default_values = self._stored_defaults()
-            self._document["config_version"] = default_values["config_version"]
-            for section, settings in default_values.items():
-                if section == "config_version":
-                    continue
-                table = self._document.get(section)
-                if not isinstance(table, Mapping):
-                    table = tomlkit.table()
-                    self._document[section] = table
-                for field, value in settings.items():
-                    if value is None:
-                        if field in table:
-                            del table[field]
-                    else:
-                        table[field] = value
-            self._save_scope("user")
-        return self._resolve()
+            changed = True
+            if scope == "workspace" and all_fields:
+                document = tomlkit.document()
+            else:
+                document = self._read_for_write(scope)
+                if scope == "user":
+                    if all_fields:
+                        document["config_version"] = ApplicationSettings().config_version
+                    for path, value in defaults.items():
+                        self._set_document_value(document, scope, path, self._toml_values(value))
+                else:
+                    changed = self._remove_workspace_value(document, next(iter(defaults)))
+            session = {
+                path: value
+                for path, value in self._session_values.items()
+                if preserve_session or path not in defaults
+            }
+            return self._publish_file_edit(
+                scope,
+                document,
+                session,
+                preferred=defaults if scope == "user" and not preserve_session else None,
+                write=changed,
+            )
 
     def unset(
         self,
@@ -953,21 +977,30 @@ class ConfigurationManager:
             ValueError: If the field is not present.
         """
         if scope == "user":
-            return self.set(dotted_path, self._default_value(dotted_path), scope="user")
-        if dotted_path in {"app.yolo", "app.allow_direct_host_execution"}:
+            default = self._toml_values(self._default_value(dotted_path))
+            return self.set(dotted_path, default, scope="user")
+        if dotted_path in TRUSTED_EXECUTION_FIELDS:
             raise ValueError("Workspace configuration cannot control trusted execution settings.")
-        with self._state_lock, self._lock_for(scope):
-            section, field = self._split_path(dotted_path)
-            document = self._document_for_write(scope)
-            table = document.get(section)
-            if not isinstance(table, Mapping) or field not in table:
+        with self._state_lock, self._lock_for("workspace"):
+            document = self._read_for_write("workspace")
+            if not self._remove_workspace_value(document, dotted_path):
                 raise ValueError(f"Unknown configuration field '{dotted_path}'.")
-            del table[field]
-            if not table:
-                del document[section]
-            self._validate_candidate()
-            self._save_scope(scope)
-        return self._resolve()
+            return self._publish_file_edit("workspace", document, self._session_values.copy())
+
+    def _remove_workspace_value(
+        self,
+        document: tomlkit.TOMLDocument,
+        dotted_path: str,
+    ) -> bool:
+        """Remove a field from a sparse workspace document when present."""
+        section, field = self._split_path(dotted_path)
+        table = document.get(section)
+        if not isinstance(table, Mapping) or field not in table:
+            return False
+        del table[field]
+        if not table:
+            del document[section]
+        return True
 
     def unset_session(self, dotted_path: str) -> ApplicationSettings:
         """Remove one in-memory override and resolve lower-precedence sources.
@@ -983,10 +1016,12 @@ class ConfigurationManager:
         """
         section, field = self._split_path(dotted_path)
         dotted_path = f"{section}.{field}"
-        if dotted_path not in self._session_values:
-            raise ValueError(f"No session override exists for '{dotted_path}'.")
-        del self._session_values[dotted_path]
-        return self._resolve()
+        with self._state_lock:
+            session_values = self._session_values.copy()
+            if dotted_path not in session_values:
+                raise ValueError(f"No session override exists for '{dotted_path}'.")
+            del session_values[dotted_path]
+            return self._resolve(session_values=session_values)
 
     def unset_all(
         self,
@@ -1003,9 +1038,10 @@ class ConfigurationManager:
             ApplicationSettings: Effective configuration after the removal.
         """
         if scope == "session":
-            self._session_values.clear()
-            return self._resolve()
-        return self.reset_all(scope=scope)
+            with self._state_lock:
+                return self._resolve(session_values={})
+        defaults = self._field_defaults() if scope == "user" else {}
+        return self._reset_file(scope, defaults, all_fields=True, preserve_session=True)
 
     def save(self) -> Path:
         """Atomically save the current comment-preserving TOML document.
@@ -1224,24 +1260,68 @@ class ConfigurationManager:
         except (TOMLKitError, UnicodeDecodeError) as error:
             raise ConfigurationParseError(path, error) from None
 
-    def _document_for_write(self, scope: Literal["user", "workspace"]) -> tomlkit.TOMLDocument:
-        """Return recovery defaults or reload the requested durable document."""
+    def _read_for_write(self, scope: Literal["user", "workspace"]) -> tomlkit.TOMLDocument:
+        """Read a detached document while honoring the defaults recovery snapshot."""
         path = self._workspace_path if scope == "workspace" else self.path
         if self._defaults_only and path not in self._recovery_saved:
-            return self._workspace_document if scope == "workspace" else self._document
-        if scope == "workspace":
-            self._workspace_document = self._read_workspace_document()
-            return self._workspace_document
-        self._document = self._read_document()
-        return self._document
+            document = self._workspace_document if scope == "workspace" else self._document
+            return tomlkit.parse(tomlkit.dumps(document))
+        return self._read_workspace_document() if scope == "workspace" else self._read_document()
 
-    def _save_scope(self, scope: Literal["user", "workspace"]) -> Path:
+    def _publish_file_edit(
+        self,
+        scope: Literal["user", "workspace"],
+        document: tomlkit.TOMLDocument,
+        session: dict[str, Any],
+        *,
+        preferred: Mapping[str, object] | None = None,
+        before_save: Callable[[], None] | None = None,
+        write: bool = True,
+    ) -> ApplicationSettings:
+        """Validate staged layers and publish them after any required durable write."""
+        user = document if scope == "user" else self._document
+        workspace = document if scope == "workspace" else self._workspace_document
+        values, sources = self._layered_values(user, workspace, self._environment)
+        if preferred is not None:
+            for path, raw_value in preferred.items():
+                section, field = self._split_path(path)
+                adapter = _configuration_adapter(section, field)
+                value = adapter.validate_python(raw_value)
+                table = values.get(section, {})
+                # Replace an existing session value or override a higher-priority file or
+                # environment value that would otherwise hide this edit in the current process.
+                if path in session or value != (
+                    adapter.validate_python(table[field])
+                    if field in table
+                    else self._default_value(path)
+                ):
+                    session[path] = value
+        effective = self._resolve_session(values, sources, session)
+        if before_save is not None:
+            recovering = self._defaults_only
+            before_save()
+            if self._defaults_only != recovering:
+                raise ValueError("Configuration entered recovery during this save; retry it.")
+        if write:
+            self._save_scope(scope, document=document)
+        self._document = user
+        self._workspace_document = workspace
+        self._session_values = session
+        return self._publish(effective, sources)
+
+    def _save_scope(
+        self,
+        scope: Literal["user", "workspace"],
+        *,
+        document: tomlkit.TOMLDocument | None = None,
+    ) -> Path:
         """Persist one durable configuration scope."""
         path = self.path if scope == "user" else self._workspace_path
         if path is None:
             raise RuntimeError("Workspace path is not configured.")
         self._archive_recovery_file(path)
-        document = self._document if scope == "user" else self._workspace_document
+        if document is None:
+            document = self._document if scope == "user" else self._workspace_document
         if scope == "workspace" and not document:
             path.unlink(missing_ok=True)
         else:
@@ -1259,26 +1339,38 @@ class ConfigurationManager:
         path.parent.mkdir(mode=constants.PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
         return FileLock(path.with_name(f".{path.name}.lock"), mode=constants.PRIVATE_FILE_MODE)
 
-    def _resolve(self) -> ApplicationSettings:
+    def _resolve(self, *, session_values: dict[str, Any] | None = None) -> ApplicationSettings:
         """Resolve configured, environment, and session values into one snapshot."""
-        effective, sources = self._resolved(
+        if session_values is None:
+            session_values = self._session_values
+        values, sources = self._layered_values(
             self._document,
             self._workspace_document,
             self._environment,
         )
+        effective = self._resolve_session(values, sources, session_values)
+        self._session_values = session_values
+        return self._publish(effective, sources)
+
+    def _publish(
+        self,
+        effective: ApplicationSettings,
+        sources: dict[str, str],
+    ) -> ApplicationSettings:
+        """Publish validated values and provenance without exposing bypassed user settings."""
         if self._defaults_only and self.path not in self._recovery_saved:
             sources = {path: scope for path, scope in sources.items() if scope != "user"}
         self._effective = effective
         self._sources = sources
         return effective
 
-    def _resolved(
+    def _layered_values(
         self,
         document: tomlkit.TOMLDocument,
         workspace_document: tomlkit.TOMLDocument,
         environment: Mapping[str, str],
-    ) -> tuple[ApplicationSettings, dict[str, str]]:
-        """Return an effective snapshot and provenance without changing manager state."""
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Validate and merge the durable and environment layers before session overrides."""
         values = document.unwrap()
         self._validate_loaded_fields(values, str(self._path))
 
@@ -1313,11 +1405,20 @@ class ConfigurationManager:
                     backend_environment[field] = value
         if backend_environment:
             self._validate_loaded_fields({"backend": backend_environment}, "environment variables")
-        for path, value in self._session_values.items():
-            section, field = self._split_path(path)
-            section_values(section)[field] = value
+        return values, sources
+
+    @staticmethod
+    def _resolve_session(
+        values: dict[str, Any],
+        sources: dict[str, str],
+        session_values: Mapping[str, Any],
+    ) -> ApplicationSettings:
+        """Apply session precedence to the candidate and validate the combined settings."""
+        for path, value in session_values.items():
+            section, field = ConfigurationManager._split_path(path)
+            values.setdefault(section, {})[field] = value
             sources[path] = "session"
-        return ApplicationSettings.model_validate(values), sources
+        return ApplicationSettings.model_validate(values)
 
     @staticmethod
     def _validate_loaded_fields(values: dict, source: str) -> None:
@@ -1362,19 +1463,28 @@ class ConfigurationManager:
                         issues,
                     ) from None
 
-    def _validate_candidate(self) -> None:
-        """Validate the current file and retained higher-precedence values."""
-        self._resolve()
-
     @staticmethod
     def _default_value(dotted_path: str) -> object:
-        """Return and validate the built-in default for one configuration path."""
+        """Return the built-in default for one declared setting."""
         section, field = ConfigurationManager._split_path(dotted_path)
-        defaults = ApplicationSettings()
-        try:
-            return getattr(getattr(defaults, section), field)
-        except AttributeError as error:
-            raise ValueError(f"Unknown configuration field '{dotted_path}'.") from error
+        defaults = (
+            getattr(ApplicationSettings(), section)
+            if section in ApplicationSettings.model_fields
+            else None
+        )
+        if not isinstance(defaults, BaseModel) or field not in type(defaults).model_fields:
+            raise ValueError(f"Unknown configuration field '{dotted_path}'.")
+        return getattr(defaults, field)
+
+    @staticmethod
+    def _field_defaults() -> dict[str, Any]:
+        """Return the built-in values of the individually editable fields."""
+        return {
+            f"{section}.{field}": value
+            for section, table in ApplicationSettings().model_dump(mode="python").items()
+            if section != "config_version"
+            for field, value in table.items()
+        }
 
     @staticmethod
     def _choices(schema: Mapping[str, Any], definitions: Mapping[str, Any]) -> tuple[object, ...]:

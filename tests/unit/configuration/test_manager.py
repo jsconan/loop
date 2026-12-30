@@ -612,6 +612,28 @@ def test_sparse_workspace_reset_and_validation_cover_layer_edge_cases(tmp_path):
         manager.load()
 
 
+def test_workspace_reset_keeps_trusted_session_opt_outs(tmp_path):
+    """Only a scope authorized to control trusted execution may clear its session override."""
+    manager = ConfigurationManager(
+        tmp_path / "user" / "config.toml",
+        tmp_path / "project" / ".loop" / "config.toml",
+    )
+    manager.initialize()
+    manager.load({})
+    paths = ("app.yolo", "app.allow_direct_host_execution")
+    for path in paths:
+        manager.set(path, True, scope="user")
+        manager.set_session(path, False)
+        with pytest.raises(ValueError, match="Workspace configuration cannot control"):
+            manager.reset(path, scope="workspace")
+
+    manager.reset_all(scope="workspace")
+
+    assert manager.scoped_values("session") == dict.fromkeys(paths, False)
+    assert not manager.effective.app.yolo
+    assert not manager.effective.app.allow_direct_host_execution
+
+
 def test_single_path_manager_rejects_workspace_writes(tmp_path):
     """Managers without a workspace path reject writes to the workspace scope."""
     manager = ConfigurationManager(tmp_path / "config.toml")
@@ -1138,6 +1160,7 @@ def test_failed_settings_publication_discards_its_temporary_file(tmp_path, monke
     manager = ConfigurationManager(tmp_path / "config.toml")
     path = manager.initialize()
     manager.load({})
+    previous = manager.set_session("app.debug", False)
     original = path.read_bytes()
     existing = set(tmp_path.iterdir())
     attempted = []
@@ -1150,12 +1173,13 @@ def test_failed_settings_publication_discards_its_temporary_file(tmp_path, monke
 
     monkeypatch.setattr(Path, "replace", reject)
     with pytest.raises(OSError, match="publication failed"):
-        manager.set("app.debug", True, scope="user")
+        manager.set("app.debug", True, scope="user", apply_to_session=True)
 
     assert len(attempted) == 1 and b"debug = true" in attempted[0]
     assert set(tmp_path.iterdir()) == existing
     assert path.read_bytes() == original
-    assert manager.effective.app.debug is False
+    assert manager.effective is previous
+    assert manager.scoped_values("session") == {"app.debug": False}
 
 
 def test_manager_exposes_effective_values_sources_and_reload(tmp_path):
@@ -1213,8 +1237,8 @@ def test_single_file_provenance_matches_the_user_scope(tmp_path):
     assert manager.scoped_values("workspace") == {}
 
 
-def test_reload_reads_user_and_workspace_files_without_discarding_session_overrides(tmp_path):
-    """Reload resolves external user and workspace edits beneath session precedence."""
+def test_reload_reads_both_files_after_discarding_session_overrides(tmp_path):
+    """Reload resolves external user and workspace edits with a fresh session layer."""
     user_path = tmp_path / "config.toml"
     workspace_path = tmp_path / ".loop" / "config.toml"
     manager = ConfigurationManager(user_path, workspace_path)
@@ -1227,10 +1251,10 @@ def test_reload_reads_user_and_workspace_files_without_discarding_session_overri
 
     settings = manager.reload()
 
-    assert settings.app.debug is True
+    assert settings.app.debug is False
     assert settings.app.stream is False
     assert settings.app.temperature == 0.4
-    assert manager.source_for("app.debug") == "session"
+    assert manager.source_for("app.debug") == "default"
     assert manager.source_for("app.stream") == "user"
     assert manager.source_for("app.temperature") == "workspace"
 
@@ -1240,12 +1264,15 @@ def test_reload_keeps_the_prior_snapshot_when_external_configuration_is_invalid(
     manager = ConfigurationManager(tmp_path / "config.toml")
     manager.initialize()
     manager.load()
+    manager.set_session("app.stream", False)
     manager.path.write_text('[app]\ndebug = "invalid"\n', encoding="utf-8")
 
     with pytest.raises(ValidationError):
         manager.reload()
 
     assert manager.effective.app.debug is False
+    assert manager.effective.app.stream is False
+    assert manager.source_for("app.stream") == "session"
     assert manager.source_for("app.debug") == "user"
 
 
@@ -1300,6 +1327,35 @@ def test_reset_stores_default_and_missing_file_loads_defaults(tmp_path):
         manager.reset("backend.default_model", scope="user").backend.default_model
         == "nvidia/Qwen3.6-35B-A3B-NVFP4"
     )
+
+
+def test_user_reset_does_not_publish_when_the_atomic_save_fails(tmp_path, monkeypatch):
+    """Keep the old loaded and durable scopes when persisting a validated reset fails."""
+    user_path = tmp_path / "config.toml"
+    manager = ConfigurationManager(user_path)
+    manager.load({"DEFAULT_MODEL": "configured-endpoint-model"})
+    path = "backend.api_key"
+    manager.set(path, "saved-test-key", scope="user")
+    previous = manager.set_session(path, "session-test-key")
+    saved = user_path.read_bytes()
+
+    def reject(_source, _destination):
+        """Fail the atomic publication at the filesystem boundary."""
+        raise OSError("reset save failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", reject)
+        with pytest.raises(OSError, match="reset save failed"):
+            manager.reset(path, scope="user")
+
+    assert manager.effective is previous
+    assert manager.source_for(path) == "session"
+    assert user_path.read_bytes() == saved
+    assert (
+        manager.reset(path, scope="user").backend.api_key == ApplicationSettings().backend.api_key
+    )
+    assert manager.source_for(path) == "user"
+    assert manager.effective.backend.default_model == "configured-endpoint-model"
 
 
 def test_session_reset_overrides_environment_without_writing_the_file(tmp_path):
@@ -1359,12 +1415,14 @@ def test_reset_all_stores_defaults_in_each_scope(tmp_path):
     manager.set_session("app.stream", False)
 
     assert manager.reset_all(scope="session").app.stream is True
+    assert manager.source_for("app.stream") == "session"
     settings = manager.reset_all(scope="user")
     assert settings.app.debug is False
     assert settings.backend.api_key.get_secret_value() == "local-api-key"
     assert 'api_key = "local-api-key"' in manager.path.read_text(encoding="utf-8")
-    assert manager.source_for("app.debug") == "session"
-    assert manager.source_for("app.stream") == "session"
+    assert manager.source_for("app.debug") == "user"
+    assert manager.source_for("app.stream") == "user"
+    assert manager.scoped_values("session") == {}
 
 
 def test_file_reset_all_retains_comments_and_formatting(tmp_path):

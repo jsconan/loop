@@ -20,7 +20,7 @@ from ..completion import (
     CompletionValue,
     SchemaCompletionProviderRegistration,
 )
-from ..errors import Problem, log_problem, safe_error_detail
+from ..errors import Problem, log_problem
 from ..interaction import prompt_recovery_async, require_async_interaction
 from ..model_selection import (
     ModelSelectionError,
@@ -28,13 +28,19 @@ from ..model_selection import (
     validate_reasoning_async,
 )
 from ..models import CommandCapability
-from .manager import _CONFIGURATION_ERROR_POLICY, ApplicationSettings, ConfigurationManager
+from .manager import ConfigurationManager, configuration_error_detail
+from .models import TRUSTED_EXECUTION_FIELDS, ApplicationSettings
 
 if TYPE_CHECKING:
     from ..model_selection import ModelSelection
 
+_COMPACT_CHOICES_PATH = "app.compact_choices"
 _CONFIG_LOCK_POLL_SECONDS = 0.01
 _LOGGER = logging.getLogger(__name__)
+_DIRECT_EXECUTION_WARNING = (
+    "Host commands run unrestricted. With YOLO enabled, eligible host requests "
+    "run without a prompt; sandbox resource denials do not apply."
+)
 _YOLO_ACTIVATION_WARNING = (
     "Enabling YOLO: eligible requests will proceed without confirmation. "
     "The agent can request private data, change or delete files, "
@@ -168,6 +174,8 @@ class ConfigurationCommands:
     _configuration: ConfigurationManager
     _model_selection: ModelSelection | None
     _mutation_lock: Lock
+    _observed_settings: ApplicationSettings | None
+    _unapplied_paths: set[str]
     _apply: Callable[[str, ApplicationSettings], str]
     _apply_many: Callable[[tuple[str, ...], ApplicationSettings], Mapping[str, str]] | None
     _apply_async: Callable[[str, ApplicationSettings], Awaitable[str]] | None
@@ -198,6 +206,11 @@ class ConfigurationCommands:
         self._configuration = configuration
         self._model_selection = model_selection
         self._mutation_lock = Lock()
+        try:
+            self._observed_settings = configuration.effective
+        except RuntimeError:
+            self._observed_settings = None
+        self._unapplied_paths = set()
         self._apply = apply
         self._apply_many = apply_many
         self._apply_async = apply_async
@@ -479,23 +492,10 @@ class ConfigurationCommands:
         if action == "secret":
             await self._set_secret_async(context, path, value, scope)
             return
-        if action == "reset" and path is None:
-            selected_scope = await self._select_scope_async(context, scope)
-            if selected_scope is not None and await self._confirm_reset_async(
-                context,
-                path=None,
-                scope=selected_scope,
-                explicit_scope=scope is not None,
-            ):
-                async with self._mutation_async():
-                    await self._reset_all_async(context, selected_scope)
-            return
         if action == "reset":
             selected_scope = await self._select_scope_async(
                 context,
-                "session"
-                if path in {"app.yolo", "app.allow_direct_host_execution"} and scope is None
-                else scope,
+                "session" if path in TRUSTED_EXECUTION_FIELDS and scope is None else scope,
             )
             if selected_scope is not None and await self._confirm_reset_async(
                 context,
@@ -503,8 +503,16 @@ class ConfigurationCommands:
                 scope=selected_scope,
                 explicit_scope=scope is not None,
             ):
-                async with self._mutation_async():
-                    await self._reset_async(context, path, selected_scope)
+                try:
+                    async with self._mutation_async():
+                        if path is None:
+                            await self._reset_all_async(context, selected_scope)
+                        else:
+                            await self._reset_async(context, path, selected_scope)
+                except ValidationError as error:
+                    raise CommandArgumentError(configuration_error_detail(error)) from None
+                except (OSError, ValueError) as error:
+                    raise CommandArgumentError(str(error)) from error
             return
         if path is None:
             raise CommandArgumentError("The set operation requires a setting path.")
@@ -512,9 +520,7 @@ class ConfigurationCommands:
             raise CommandArgumentError("The set operation requires a value.")
         selected_scope = await self._select_scope_async(
             context,
-            "session"
-            if path in {"app.yolo", "app.allow_direct_host_execution"} and scope is None
-            else scope,
+            "session" if path in TRUSTED_EXECUTION_FIELDS and scope is None else scope,
         )
         if selected_scope is not None:
             async with self._mutation_async():
@@ -596,27 +602,29 @@ class ConfigurationCommands:
         context: CommandContext,
         scope: Literal["session", "user", "workspace"],
     ) -> None:
-        """Reset every setting in one selected scope to its built-in default."""
-        paths = tuple(entry.path for entry in self._configuration.entries)
+        """Reset one scope and publish the resulting live settings."""
+        paths = tuple(
+            entry.path
+            for entry in self._configuration.entries
+            if scope != "workspace" or entry.path not in TRUSTED_EXECUTION_FIELDS
+        )
+        apply = partial(self._apply_paths_async, context, paths)
+
         if scope == "session":
             settings = self._configuration.reset_all(scope=scope)
-            applied = await self._apply_effect_settled_async(
-                lambda: self._apply_paths_async(context, paths, settings),
-            )
-            statuses = set(applied.values())
+            applied = await self._apply_effect_settled_async(lambda: apply(settings))
         else:
             _, applied = await self._run_blocking_with_effect_async(
                 context,
                 self._configuration.reset_all,
-                lambda settings: self._apply_paths_async(context, paths, settings),
+                apply,
                 scope=scope,
             )
-            statuses = set(applied.values())
-        detail = ", ".join(sorted(statuses)) if statuses else "no overrides existed"
+        detail = ", ".join(sorted(set(applied.values())))
         context.interaction.info(f"Reset all configuration entries for {scope}: {detail}.")
 
     async def _reload_async(self, context: CommandContext) -> None:
-        """Reload disk configuration and apply only effective changes."""
+        """Reload saved configuration, replacing session overrides before runtime application."""
         while True:
             try:
                 async with self._mutation_async():
@@ -624,10 +632,10 @@ class ConfigurationCommands:
                     _, statuses = await self._run_blocking_with_effect_async(
                         context,
                         self._load_reload,
-                        lambda settings, prior=previous: self._apply_changes_async(
+                        partial(
+                            self._apply_reloaded_settings_async,
                             context,
-                            prior,
-                            settings,
+                            previous,
                         ),
                     )
                 break
@@ -636,11 +644,7 @@ class ConfigurationCommands:
                 problem = Problem(
                     code="configuration.reload_failed",
                     title="Configuration reload failed",
-                    detail=safe_error_detail(
-                        error,
-                        ApplicationSettings,
-                        **_CONFIGURATION_ERROR_POLICY,
-                    ),
+                    detail=configuration_error_detail(error),
                     operation="config.reload",
                 )
                 log_problem(_LOGGER, problem, error)
@@ -692,17 +696,28 @@ class ConfigurationCommands:
         except (OSError, ValueError) as error:
             raise ConfigurationReloadFailure(error) from error
 
-    async def _apply_changes_async(
+    async def _apply_reloaded_settings_async(
         self,
         context: CommandContext,
         previous: ApplicationSettings,
         current: ApplicationSettings,
     ) -> Mapping[str, str]:
-        """Apply only runtime settings whose effective values changed."""
+        """Apply effective changes from the freshly loaded settings to the runtime."""
+        self._observe_settings(previous)
         paths = self._changed_paths(previous, current)
-        if not previous.app.yolo and current.app.yolo:
+        paths = tuple(dict.fromkeys((*paths, *sorted(self._unapplied_paths))))
+        if "app.yolo" in paths and current.app.yolo:
             context.interaction.warning(_YOLO_ACTIVATION_WARNING)
+        if "app.allow_direct_host_execution" in paths and current.app.allow_direct_host_execution:
+            context.interaction.warning(_DIRECT_EXECUTION_WARNING)
         return await self._apply_paths_async(context, paths, current)
+
+    def _observe_settings(self, settings: ApplicationSettings) -> None:
+        """Track disk edits picked up by another operation until their owners receive them."""
+        previous = self._observed_settings
+        if previous is not None and previous is not settings:
+            self._unapplied_paths.update(self._changed_paths(previous, settings))
+        self._observed_settings = settings
 
     async def _apply_paths_async(
         self,
@@ -710,16 +725,36 @@ class ConfigurationCommands:
         paths: tuple[str, ...],
         settings: ApplicationSettings,
     ) -> Mapping[str, str]:
-        """Apply one set of paths using the callback matching the dispatch owner."""
+        """Apply display changes and authority reductions before other runtime work.
+
+        Paths without a returned status remain pending. A later reload retries them using the
+        newly resolved values even if neither configuration file changed.
+        """
+        self._observe_settings(settings)
+        self._unapplied_paths.update(paths)
+        statuses: dict[str, str] = {}
+        for path in paths:
+            if path == _COMPACT_CHOICES_PATH or (
+                path in TRUSTED_EXECUTION_FIELDS
+                and not getattr(settings.app, path.removeprefix("app."))
+            ):
+                statuses[path] = await self._apply_setting_async(context, path, settings)
+        paths = tuple(path for path in paths if path not in statuses)
         if not paths:
-            return {}
+            return statuses
         if context.execution_mode == "async" and self._apply_many_async is not None:
-            return await self._apply_many_async(paths, settings)
-        if self._apply_many is not None and not (
+            applied = await self._apply_many_async(paths, settings)
+        elif self._apply_many is not None and not (
             context.execution_mode == "async" and self._apply_async is not None
         ):
-            return self._apply_many(paths, settings)
-        return {path: await self._apply_setting_async(context, path, settings) for path in paths}
+            applied = self._apply_many(paths, settings)
+        else:
+            applied = {
+                path: await self._apply_setting_async(context, path, settings) for path in paths
+            }
+        self._unapplied_paths.difference_update(applied)
+        statuses.update(applied)
+        return statuses
 
     async def _apply_setting_async(
         self,
@@ -728,9 +763,14 @@ class ConfigurationCommands:
         settings: ApplicationSettings,
     ) -> str:
         """Apply one setting through the callback selected for its dispatch owner."""
+        self._observe_settings(self._configuration.effective)
+        self._unapplied_paths.add(path)
         if context.execution_mode == "async" and self._apply_async is not None:
-            return await self._apply_async(path, settings)
-        return self._apply(path, settings)
+            status = await self._apply_async(path, settings)
+        else:
+            status = self._apply(path, settings)
+        self._unapplied_paths.discard(path)
+        return status
 
     async def _run_blocking_with_effect_async[Result, Effect](
         self,
@@ -870,16 +910,13 @@ class ConfigurationCommands:
         context: CommandContext,
         path: str,
         value: str,
-        scope: str,
+        scope: Literal["session", "user", "workspace"],
         *,
         allow_secret: bool = False,
     ) -> None:
         """Validate, store, and apply one setting."""
         if path == "app.allow_direct_host_execution" and value.strip().lower() == "true":
-            context.interaction.warning(
-                "Host commands run unrestricted. With YOLO enabled, eligible host requests "
-                "run without a prompt; sandbox resource denials do not apply.",
-            )
+            context.interaction.warning(_DIRECT_EXECUTION_WARNING)
         if self._is_secret(path) and not allow_secret:
             raise CommandArgumentError(
                 "Use the secret operation to update secret configuration fields.",
@@ -915,12 +952,16 @@ class ConfigurationCommands:
                 _, status = await self._run_blocking_with_effect_async(
                     context,
                     self._configuration.set,
-                    lambda settings: self._apply_setting_async(context, path, settings),
+                    partial(self._apply_setting_async, context, path),
                     path,
                     value,
                     scope=scope,
+                    apply_to_session=True,
                 )
-        except (ValueError, ValidationError) as error:
+        except ValidationError as error:
+            # The original validation error can retain raw setting values.
+            raise CommandArgumentError(configuration_error_detail(error)) from None
+        except ValueError as error:
             raise CommandArgumentError(str(error)) from error
         context.interaction.info(f"Updated {path} for {scope}: {status}")
         if path == "app.yolo":
@@ -937,7 +978,7 @@ class ConfigurationCommands:
         self,
         context: CommandContext,
         path: str,
-        value: str | None,
+        value: str,
     ) -> str:
         """Publish an in-memory override and settle its live effect under the mutation lock."""
         settings = self._configuration.set_session(path, value)
@@ -957,9 +998,8 @@ class ConfigurationCommands:
         previous_runtime = previous.model_copy(
             update={"app": previous.app.model_copy(update={"yolo": was_active})},
         )
-        enabled = scope == "session" or self._configuration.source_for("app.yolo") != "session"
         candidate = previous.model_copy(
-            update={"app": previous.app.model_copy(update={"yolo": enabled or previous.app.yolo})},
+            update={"app": previous.app.model_copy(update={"yolo": True})},
         )
         try:
             status = await self._apply_setting_async(context, "app.yolo", candidate)
@@ -974,7 +1014,10 @@ class ConfigurationCommands:
                     True,
                     scope="user",
                     before_save=self._validate_yolo,
+                    apply_to_session=True,
                 )
+            self._observe_settings(self._configuration.effective)
+            self._unapplied_paths.discard("app.yolo")
             return status
         except BaseException as error:
             try:
@@ -1025,22 +1068,24 @@ class ConfigurationCommands:
             raise CommandArgumentError(f"Unknown configuration field '{path}'.")
         return entry.secret
 
-    async def _reset_async(self, context: CommandContext, path: str, scope: str) -> None:
+    async def _reset_async(
+        self,
+        context: CommandContext,
+        path: str,
+        scope: Literal["session", "user", "workspace"],
+    ) -> None:
         """Reset one selected-scope value and apply the resulting setting."""
-        try:
-            if scope == "session":
-                settings = self._configuration.reset_session(path)
-                status = await self._apply_effect_settled_async(
-                    lambda: self._apply_setting_async(context, path, settings),
-                )
-            else:
-                _, status = await self._run_blocking_with_effect_async(
-                    context,
-                    self._configuration.reset,
-                    lambda settings: self._apply_setting_async(context, path, settings),
-                    path,
-                    scope=scope,
-                )
-        except (ValueError, ValidationError) as error:
-            raise CommandArgumentError(str(error)) from error
+        if scope == "session":
+            settings = self._configuration.reset_session(path)
+            status = await self._apply_effect_settled_async(
+                lambda: self._apply_setting_async(context, path, settings),
+            )
+        else:
+            _, status = await self._run_blocking_with_effect_async(
+                context,
+                self._configuration.reset,
+                partial(self._apply_setting_async, context, path),
+                path,
+                scope=scope,
+            )
         context.interaction.info(f"Reset {path} for {scope}: {status}")

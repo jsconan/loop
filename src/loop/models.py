@@ -16,6 +16,7 @@ from jsonschema import FormatChecker, SchemaError
 from jsonschema.validators import validator_for
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from pydantic import ValidationError as PydanticValidationError
+from pydantic_core import PydanticCustomError
 
 from . import constants
 
@@ -85,7 +86,8 @@ def _validate_command_wait_cap(wait: float, info: ValidationInfo) -> float:
     # Standalone field adapters check ranges before configuration scopes are merged.
     maximum = info.data.get("command_max_wait_seconds") if info.data is not None else None
     if maximum is not None and wait > maximum:
-        raise ValueError(
+        raise PydanticCustomError(
+            "loop_command_wait_cap",
             f"tools.{info.field_name}={wait:g} cannot exceed "
             f"tools.command_max_wait_seconds={maximum:g}.",
         )

@@ -274,10 +274,10 @@ def test_yolo_command_defaults_to_session_and_displays_state_in_configuration_ta
     assert entry.value == "No"
     assert manager.handle_user_command("/config set app.yolo true scope=session")
     assert manager.handle_user_command("/config set app.yolo false scope=user")
-    assert configuration.effective.app.yolo is True
+    assert configuration.effective.app.yolo is False
     assert manager.handle_user_command("/config get app.yolo")
     entry = next(item for item in interaction.table.call_args.args[0] if item.path == "app.yolo")
-    assert entry.value == "Yes"
+    assert entry.value == "No"
     assert "YOLO active" not in " ".join(call.args[0] for call in interaction.info.call_args_list)
     assert manager.handle_user_command("/config set app.yolo false scope=workspace")
     assert "supports session and user" in interaction.report.call_args.args[0].detail
@@ -751,8 +751,8 @@ def test_cancelled_yolo_waiter_does_not_retain_the_mutation_lock(tmp_path, monke
     manager.close()
 
 
-def test_user_yolo_preapply_preserves_masking_session_override(tmp_path):
-    """Saving a user activation cannot override an active false session setting."""
+def test_user_yolo_activation_updates_a_masking_session_override(tmp_path):
+    """An explicit trusted activation replaces an earlier session opt-out after validation."""
     configuration = ConfigurationManager(tmp_path / "config" / "config.toml")
     configuration.initialize()
     configuration.load({})
@@ -762,8 +762,8 @@ def test_user_yolo_preapply_preserves_masking_session_override(tmp_path):
     manager = CommandManager(providers=(provider,), interaction=Mock(spec=ConsoleInteraction))
     assert manager.handle_user_command("/config set app.yolo true scope=user")
     assert configuration.saved_yolo is True
-    assert configuration.effective.app.yolo is False
-    assert apply.call_args.args[1].app.yolo is False
+    assert configuration.effective.app.yolo is True
+    assert apply.call_args.args[1].app.yolo is True
 
 
 def test_yolo_reload_cannot_activate_a_forbidden_saved_value(tmp_path):
@@ -816,8 +816,8 @@ def test_yolo_reload_warns_before_enabling_without_an_extra_confirmation(tmp_pat
 
 
 @pytest.mark.parametrize("transition", ["unchanged", "disable", "masked"])
-def test_yolo_reload_does_not_warn_without_activation(tmp_path, transition):
-    """Unchanged, disabled, and session-masked settings do not produce activation warnings."""
+def test_yolo_reload_warns_only_when_it_reveals_active_yolo(tmp_path, transition):
+    """Removing a session opt-out observes the trusted activation warning."""
     configuration = ConfigurationManager(tmp_path / "config" / "config.toml")
     configuration.initialize()
     if transition == "disable":
@@ -835,9 +835,42 @@ def test_yolo_reload_does_not_warn_without_activation(tmp_path, transition):
         interaction=interaction,
     )
     manager.call("config", "reload")
-    assert configuration.effective.app.yolo is False
-    interaction.warning.assert_not_called()
+    assert configuration.effective.app.yolo is (transition == "masked")
+    if transition == "masked":
+        assert "private data" in interaction.warning.call_args.args[0]
+    else:
+        interaction.warning.assert_not_called()
     manager.close()
+
+
+def test_reload_warns_before_revealing_trusted_host_execution(tmp_path):
+    """Warn before an explicit reload restores trusted saved host execution."""
+    configuration = ConfigurationManager(tmp_path / "config" / "config.toml")
+    configuration.initialize()
+    configuration.load({})
+    path = "app.allow_direct_host_execution"
+    configuration.set(path, True, scope="user")
+    configuration.set_session(path, False)
+    interaction = Mock(spec=ConsoleInteraction)
+    events = Mock()
+    events.attach_mock(interaction.warning, "warning")
+    apply = Mock(return_value="applied now")
+    events.attach_mock(apply, "apply")
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
+    )
+
+    try:
+        manager.call("config", "reload")
+    finally:
+        manager.close()
+
+    assert configuration.source_for(path) == "user"
+    assert configuration.effective.app.allow_direct_host_execution is True
+    assert [event[0] for event in events.mock_calls] == ["warning", "apply"]
+    assert "Host commands run unrestricted" in interaction.warning.call_args.args[0]
+    apply.assert_called_once_with(path, configuration.effective)
 
 
 def test_yolo_status_reports_managed_suppression(tmp_path):
@@ -1008,12 +1041,12 @@ def test_async_config_command_offloads_persistence_and_applies_on_owner(tmp_path
     apply_threads = []
     original_set = configuration.set
 
-    def wait_then_set(path, value, *, scope="user"):
+    def wait_then_set(path, value, *, scope="user", apply_to_session=False):
         """Pause persistence until the async owner gets a scheduling turn."""
         set_threads.append(get_ident())
         started.set()
         assert release.wait(timeout=5)
-        return original_set(path, value, scope=scope)
+        return original_set(path, value, scope=scope, apply_to_session=apply_to_session)
 
     def apply(path, settings):
         """Record the thread that applies the committed configuration snapshot."""
@@ -1215,11 +1248,11 @@ def test_async_config_cancellation_settles_persistence_and_owner_effect(tmp_path
     apply_threads = []
     original_set = configuration.set
 
-    def wait_then_set(path, value, *, scope="user"):
+    def wait_then_set(path, value, *, scope="user", apply_to_session=False):
         """Hold the file transaction until the test cancels its async command."""
         started.set()
         assert release.wait(timeout=5)
-        return original_set(path, value, scope=scope)
+        return original_set(path, value, scope=scope, apply_to_session=apply_to_session)
 
     def apply(_path, _settings):
         """Record that committed runtime state is applied on the async owner."""
@@ -1260,7 +1293,7 @@ def test_async_config_cancellation_preserves_cancel_when_persistence_fails(tmp_p
     started = Event()
     release = Event()
 
-    def fail_after_release(path, value, *, scope="user"):
+    def fail_after_release(path, value, *, scope="user", apply_to_session=False):
         """Fail the worker operation only after the command has been cancelled."""
         started.set()
         assert release.wait(timeout=1)
@@ -1511,6 +1544,168 @@ def test_config_set_applies_a_file_override(tmp_path):
     assert apply.called
 
 
+@pytest.mark.parametrize("path", ["app.compact_choices", "app.stream"])
+@pytest.mark.parametrize(
+    ("scope", "shadow", "reopened_value"),
+    [
+        ("session", None, True),
+        ("workspace", None, False),
+        ("user", None, False),
+        ("workspace", "session", False),
+        ("user", "session", False),
+        ("user", "workspace", True),
+    ],
+)
+def test_config_set_applies_every_scope(tmp_path, path, scope, shadow, reopened_value):
+    """Apply the selected setting in the current process while preserving saved scope precedence."""
+    user_path = tmp_path / "config.toml"
+    workspace_path = tmp_path / ".loop" / "config.toml"
+    configuration = ConfigurationManager(user_path, workspace_path)
+    configuration.load({})
+    if shadow == "session":
+        configuration.set_session(path, True)
+    elif shadow == "workspace":
+        configuration.set(path, True, scope="workspace")
+    apply = Mock()
+    apply_async = AsyncMock(return_value="applied now")
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply, apply_async=apply_async),),
+        interaction=interaction,
+    )
+
+    try:
+        asyncio.run(manager.call_async("config", f"set {path} off scope={scope}"))
+    finally:
+        manager.close()
+
+    assert configuration.get(path) is False
+    assert configuration.scoped_values(scope)[path] is False
+    assert configuration.source_for(path) == ("session" if shadow is not None else scope)
+    assert configuration.scoped_values("session").get(path) is (
+        False if shadow is not None or scope == "session" else None
+    )
+    reopened = ConfigurationManager(user_path, workspace_path)
+    reopened.load({})
+    assert reopened.get(path) is reopened_value
+    apply.assert_not_called()
+    apply_async.assert_awaited_once_with(path, configuration.effective)
+    interaction.info.assert_called_once_with(f"Updated {path} for {scope}: applied now")
+
+
+def test_config_set_applies_a_typed_value_over_the_environment_until_reload(tmp_path):
+    """Honor a saved edit immediately and restore environment precedence on reload."""
+    user_path = tmp_path / "config.toml"
+    workspace_path = tmp_path / ".loop" / "config.toml"
+    configuration = ConfigurationManager(user_path, workspace_path)
+    configuration.load({"LOOP_LOG_MAX_BYTES": "100000"})
+    path = "logging.max_bytes"
+    apply = Mock(return_value="applied now")
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=Mock(spec=ConsoleInteraction),
+    )
+
+    try:
+        manager.call("config", f"set {path} 340 scope=workspace")
+        assert configuration.get(path) == 340
+        assert configuration.source_for(path) == "session"
+        assert configuration.scoped_values("workspace")[path] == 340
+        apply.assert_called_once_with(path, configuration.effective)
+        manager.call("config", "reload")
+    finally:
+        manager.close()
+
+    assert configuration.get(path) == 100000
+    assert configuration.source_for(path) == "environment"
+    assert configuration.scoped_values("session") == {}
+
+
+def test_config_set_rejects_a_masked_value_that_invalidates_another_setting(tmp_path):
+    """Validate the edited value against the other live settings before committing either scope."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    cap = "tools.command_max_wait_seconds"
+    configuration.set(cap, 100, scope="user")
+    configuration.set_session(cap, 100)
+    previous = configuration.set_session("tools.command_default_initial_wait_seconds", 20)
+    saved = configuration.path.read_bytes()
+    interaction = Mock(spec=ConsoleInteraction)
+    apply = Mock()
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
+    )
+
+    try:
+        manager.call("config", f"set {cap} 5 scope=user")
+    finally:
+        manager.close()
+
+    assert configuration.effective is previous
+    assert configuration.path.read_bytes() == saved
+    apply.assert_not_called()
+    assert "cannot exceed" in interaction.report.call_args.args[0].detail
+
+
+def test_config_set_rejects_a_live_backend_conflict_without_disclosing_credentials(tmp_path):
+    """Keep the backend key private when validating a change over a session override."""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[backend]\napi_key = "synthetic-private-key"\nrepetition_max_pattern_size = 4096\n',
+        encoding="utf-8",
+    )
+    configuration = ConfigurationManager(path)
+    configuration.load({})
+    field = "backend.repetition_max_pattern_size"
+    configuration.set_session(field, 4096)
+    configuration.set_session("backend.repetition_min_pattern_size", 20)
+    interaction = Mock(spec=ConsoleInteraction)
+    apply = Mock()
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
+    )
+
+    try:
+        manager.call("config", f"set {field} 5 scope=user")
+    finally:
+        manager.close()
+
+    detail = interaction.report.call_args.args[0].detail
+    assert "Minimum repetition pattern size cannot exceed the maximum" in detail
+    assert "synthetic-private-key" not in detail
+    assert configuration.scoped_values("user")[field] == 4096
+    assert configuration.scoped_values("session")[field] == 4096
+    apply.assert_not_called()
+
+
+def test_config_set_invalid_compact_choices_preserves_the_active_display(tmp_path):
+    """A rejected durable setting leaves the current display and file intact."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    path = "app.compact_choices"
+    configuration.set(path, False, scope="user")
+    configuration.set_session(path, True)
+    saved = configuration.path.read_bytes()
+    apply = Mock()
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
+    )
+
+    try:
+        manager.call("config", f"set {path} invalid scope=user")
+    finally:
+        manager.close()
+
+    assert configuration.path.read_bytes() == saved
+    assert configuration.effective.app.compact_choices is True
+    apply.assert_not_called()
+    assert "must be a boolean" in interaction.report.call_args.args[0].detail
+
+
 def test_config_reload_applies_effective_user_and_workspace_changes(tmp_path):
     """Reload applies only changed effective paths after rereading both durable scopes."""
     user_path = tmp_path / "config.toml"
@@ -1539,6 +1734,147 @@ def test_config_reload_applies_effective_user_and_workspace_changes(tmp_path):
     interaction.info.assert_called_once_with(
         "Configuration reloaded: applied now: app.stream, app.debug.",
     )
+
+
+@pytest.mark.parametrize(
+    ("saved", "set_scope", "live", "edits", "expected", "source"),
+    [
+        pytest.param(
+            {"user": "false"},
+            "session",
+            False,
+            {"user": "true"},
+            True,
+            "user",
+            id="user-edited",
+        ),
+        pytest.param(
+            {"workspace": "true"},
+            "session",
+            True,
+            {"workspace": "false"},
+            False,
+            "workspace",
+            id="workspace-edited",
+        ),
+        pytest.param(
+            {"workspace": "true"},
+            "user",
+            False,
+            {"user": "true"},
+            True,
+            "workspace",
+            id="generated-session-override",
+        ),
+        pytest.param(
+            {"user": "true", "workspace": "false"},
+            "session",
+            False,
+            {"workspace": None},
+            True,
+            "user",
+            id="workspace-removed",
+        ),
+        pytest.param(
+            {"user": "true", "workspace": "false"},
+            "session",
+            False,
+            {"user": "false", "workspace": "true"},
+            True,
+            "workspace",
+            id="both-files-edited",
+        ),
+        pytest.param(
+            {},
+            "session",
+            False,
+            {"user": "true"},
+            True,
+            "user",
+            id="explicit-default-added",
+        ),
+        pytest.param(
+            {"user": "false"},
+            "session",
+            True,
+            {"user": "true"},
+            True,
+            "user",
+            id="already-live",
+        ),
+        pytest.param(
+            {"user": "true"},
+            "session",
+            False,
+            {"user": '"on"'},
+            True,
+            "user",
+            id="saved-choice-unchanged",
+        ),
+    ],
+)
+def test_config_reload_applies_saved_compact_choices(
+    tmp_path,
+    saved,
+    set_scope,
+    live,
+    edits,
+    expected,
+    source,
+):
+    """Reload the declared file precedence and discard session overrides in every case."""
+    user_path = tmp_path / "config.toml"
+    workspace_path = tmp_path / ".loop" / "config.toml"
+    workspace_path.parent.mkdir()
+    user_path.write_text("[app]\n", encoding="utf-8")
+    path = "app.compact_choices"
+    configuration = ConfigurationManager(user_path, workspace_path)
+    apply = AsyncMock(return_value="applied now")
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, Mock(), apply_async=apply),),
+        interaction=interaction,
+    )
+
+    def write_choices(values):
+        """Write or remove the selected configuration files from outside the active manager."""
+        for scope, value in values.items():
+            file = user_path if scope == "user" else workspace_path
+            if value is None:
+                file.unlink()
+            else:
+                file.write_text(f"[app]\ncompact_choices = {value}\n", encoding="utf-8")
+
+    async def dispatch():
+        """Set a session override, edit the saved choice, then reload through the command."""
+        await manager.call_async("config", f"set {path} {str(live).lower()} scope={set_scope}")
+        assert configuration.scoped_values("session")[path] is live
+        apply.reset_mock()
+        write_choices(edits)
+        await manager.call_async("config", "reload")
+
+    write_choices(saved)
+    configuration.load({})
+    configuration.set_session("app.debug", True)
+    try:
+        asyncio.run(dispatch())
+    finally:
+        manager.close()
+
+    assert configuration.effective.app.compact_choices is expected
+    assert configuration.source_for(path) == source
+    assert configuration.scoped_values("session") == {}
+    if expected is live:
+        apply.assert_awaited_once_with("app.debug", configuration.effective)
+        interaction.info.assert_called_with("Configuration reloaded: applied now: app.debug.")
+    else:
+        assert apply.await_args_list == [
+            call(path, configuration.effective),
+            call("app.debug", configuration.effective),
+        ]
+        interaction.info.assert_called_with(
+            f"Configuration reloaded: applied now: {path}, app.debug.",
+        )
 
 
 def test_config_reload_delegates_multiple_changes_to_the_batch_applicator(tmp_path):
@@ -1579,11 +1915,47 @@ def test_config_reload_reports_no_effective_change(tmp_path):
     interaction.info.assert_called_once_with("Configuration reloaded: no effective changes.")
 
 
+def test_config_reload_discards_session_overrides_without_disk_edits(tmp_path):
+    """Restore saved values across sections even when neither configuration file changed."""
+    user_path = tmp_path / "config.toml"
+    workspace_path = tmp_path / ".loop" / "config.toml"
+    configuration = ConfigurationManager(user_path, workspace_path)
+    configuration.load({})
+    configuration.set("app.debug", True, scope="user")
+    configuration.set("conversation.input_mode", "steer", scope="workspace")
+    saved = (user_path.read_bytes(), workspace_path.read_bytes())
+    apply = Mock(return_value="applied now")
+    interaction = Mock(spec=ConsoleInteraction)
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
+    )
+
+    try:
+        manager.call("config", "set app.debug false scope=session")
+        manager.call("config", "set conversation.input_mode queue scope=session")
+        apply.reset_mock()
+        manager.call("config", "reload")
+    finally:
+        manager.close()
+
+    effective = configuration.effective
+    assert effective.app.debug is True
+    assert effective.conversation.input_mode == "steer"
+    assert configuration.scoped_values("session") == {}
+    assert (user_path.read_bytes(), workspace_path.read_bytes()) == saved
+    assert apply.call_args_list == [
+        call("conversation.input_mode", effective),
+        call("app.debug", effective),
+    ]
+
+
 def test_config_reload_rejects_arguments_and_invalid_disk_content(tmp_path):
     """Reload rejects arguments and reports an invalid external file without applying it."""
     configuration = ConfigurationManager(tmp_path / "config.toml")
     configuration.initialize()
     configuration.load()
+    configuration.set_session("app.compact_choices", True)
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.return_value = "continue"
     manager = CommandManager(
@@ -1592,13 +1964,18 @@ def test_config_reload_rejects_arguments_and_invalid_disk_content(tmp_path):
     )
 
     manager.call("config", "reload app.debug")
-    configuration.path.write_text('[app]\ndebug = "invalid"\n', encoding="utf-8")
+    configuration.path.write_text(
+        '[app]\ncompact_choices = false\ndebug = "invalid"\n',
+        encoding="utf-8",
+    )
     manager.call("config", "reload")
 
     assert interaction.report.call_count == 2
     assert "does not accept arguments" in interaction.report.call_args_list[0].args[0].detail
     assert "app.debug" in interaction.report.call_args_list[1].args[0].detail
     assert configuration.effective.app.debug is False
+    assert configuration.effective.app.compact_choices is True
+    assert configuration.source_for("app.compact_choices") == "session"
 
 
 def test_config_reload_reports_invalid_secret_without_disclosing_it(tmp_path):
@@ -1801,6 +2178,7 @@ def test_config_secret_prompts_before_selecting_scope_and_applies_value(tmp_path
     """The secret form reads masked input before selecting its destination scope."""
     configuration = ConfigurationManager(tmp_path / ".loop" / "config.toml")
     configuration.load()
+    configuration.set_session("backend.api_key", "prior-session-key")
     apply = Mock(return_value="backend replaced")
     interaction = Mock(spec=ConsoleInteraction)
     interaction.prompt.side_effect = ["new-api-key", "user"]
@@ -1812,6 +2190,9 @@ def test_config_secret_prompts_before_selecting_scope_and_applies_value(tmp_path
     manager.call("config", "secret backend.api_key")
 
     assert configuration.effective.backend.api_key.get_secret_value() == "new-api-key"
+    assert (
+        configuration.scoped_values("user")["backend.api_key"].get_secret_value() == "new-api-key"
+    )
     assert interaction.prompt.call_args_list == [
         call("Enter backend.api_key:", secret=True),
         call(
@@ -1961,6 +2342,122 @@ def test_config_workspace_reset_reveals_user_value(tmp_path):
     assert not (tmp_path / "project" / ".loop" / "config.toml").exists()
 
 
+@pytest.mark.parametrize("scope", ["session", "user", "workspace"])
+@pytest.mark.parametrize("reset_all", [False, True], ids=("setting", "entire-scope"))
+def test_config_reset_applies_scope_after_session_override(tmp_path, scope, reset_all):
+    """Apply the selected reset across scopes, including a missing workspace override."""
+    user_path = tmp_path / "config.toml"
+    workspace_path = tmp_path / ".loop" / "config.toml"
+    configuration = ConfigurationManager(user_path, workspace_path)
+    configuration.load({})
+    path = "app.stream"
+    configuration.set(path, False, scope="user")
+    if scope == "user":
+        configuration.set(path, False, scope="workspace")
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.confirm.return_value = True
+    apply = Mock(return_value="applied now")
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
+    )
+    operation = "reset" if reset_all else f"reset {path}"
+
+    try:
+        manager.call("config", f"set {path} {str(scope == 'workspace').lower()} scope=session")
+        manager.call("config", "set app.debug true scope=session")
+        apply.reset_mock()
+        manager.call("config", f"{operation} scope={scope}")
+    finally:
+        manager.close()
+
+    effective = configuration.effective
+    assert effective.app.stream is (scope != "workspace")
+    assert effective.app.debug is (not reset_all)
+    assert configuration.source_for(path) == ("user" if scope == "workspace" else "session")
+    assert configuration.scoped_values("user")[path] is (scope == "user")
+    assert configuration.scoped_values("workspace").get(path) is (
+        False if scope == "user" else None
+    )
+    assert call(path, effective) in apply.call_args_list
+
+
+@pytest.mark.parametrize("reset_all", [False, True], ids=("setting", "entire-scope"))
+@pytest.mark.parametrize(
+    ("scope", "user", "workspace", "set_scope", "set_value", "source", "session"),
+    [
+        ("session", False, False, "session", False, "session", True),
+        ("workspace", True, True, "workspace", False, "user", None),
+        ("workspace", False, False, "workspace", True, "user", None),
+        ("workspace", True, None, "session", False, "user", None),
+        ("user", False, None, "user", False, "user", None),
+        ("user", False, False, "user", False, "session", True),
+    ],
+)
+def test_reset_compact_choices_applies_after_a_set_override(
+    tmp_path,
+    reset_all,
+    scope,
+    user,
+    workspace,
+    set_scope,
+    set_value,
+    source,
+    session,
+):
+    """Apply a single-field or whole-scope reset while preserving the other saved scopes."""
+    path = "app.compact_choices"
+    operation = "reset" if reset_all else f"reset {path}"
+    target = "all configuration entries" if reset_all else path
+    configuration = ConfigurationManager(
+        tmp_path / "config.toml",
+        tmp_path / ".loop" / "config.toml",
+    )
+    configuration.load({})
+    configuration.set(path, user, scope="user")
+    if workspace is not None:
+        configuration.set(path, workspace, scope="workspace")
+    configuration.set_session(path, not set_value)
+    configuration.set_session("app.debug", True)
+    apply = AsyncMock(return_value="applied now")
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.confirm_async.return_value = True
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, Mock(), apply_async=apply),),
+        interaction=interaction,
+    )
+
+    async def dispatch():
+        """Reset a display choice after a previous set populated the session override."""
+        await manager.call_async("config", f"set {path} {str(set_value).lower()} scope={set_scope}")
+        assert configuration.scoped_values("session")[path] is set_value
+        apply.reset_mock()
+        await manager.call_async("config", f"{operation} scope={scope}")
+
+    try:
+        asyncio.run(dispatch())
+    finally:
+        manager.close()
+
+    assert configuration.effective.app.compact_choices is (user if scope == "workspace" else True)
+    assert configuration.source_for(path) == source
+    assert configuration.scoped_values("session").get(path) is session
+    assert configuration.effective.app.debug is (not reset_all)
+    assert configuration.scoped_values("user")[path] is (True if scope == "user" else user)
+    assert configuration.scoped_values("workspace").get(path) is (
+        None if scope == "workspace" else workspace
+    )
+    interaction.confirm_async.assert_awaited_once_with(
+        f"Reset {target} for {scope}?",
+        default=False,
+    )
+    status = f"Reset {target} for {scope}: applied now"
+    interaction.info.assert_called_with(f"{status}." if reset_all else status)
+    assert [awaited for awaited in apply.await_args_list if awaited.args[0] == path] == [
+        call(path, configuration.effective),
+    ]
+
+
 def test_config_reset_all_and_validation_failures_leave_state_consistent(tmp_path):
     """Reset without a path clears every selected-scope override and invalid writes fail safely."""
     configuration = ConfigurationManager(tmp_path / ".loop" / "config.toml")
@@ -1979,6 +2476,131 @@ def test_config_reset_all_and_validation_failures_leave_state_consistent(tmp_pat
 
     assert configuration.effective.app.debug is False
     assert interaction.report.call_count == 1
+
+
+@pytest.mark.parametrize("operation", ["reset scope=user", "reload"])
+def test_config_applies_choice_display_when_another_runtime_effect_fails(tmp_path, operation):
+    """Publish the saved display change even if another reloaded or reset setting fails to apply."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    path = "app.compact_choices"
+    configuration.set(path, False, scope="user")
+    configuration.set_session(path, False)
+    if operation == "reload":
+        configuration.path.write_text(
+            "[app]\ncompact_choices = true\nstream = false\n",
+            encoding="utf-8",
+        )
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.confirm_async.return_value = True
+    apply = AsyncMock(return_value="applied now")
+    apply_many = AsyncMock(side_effect=RuntimeError("other runtime update failed"))
+    manager = CommandManager(
+        providers=(
+            ConfigurationCommands(
+                configuration,
+                Mock(),
+                apply_async=apply,
+                apply_many_async=apply_many,
+            ),
+        ),
+        interaction=interaction,
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="other runtime update failed"):
+            asyncio.run(manager.call_async("config", operation))
+    finally:
+        manager.close()
+
+    assert [awaited for awaited in apply.await_args_list if awaited.args[0] == path] == [
+        call(path, configuration.effective),
+    ]
+    assert configuration.scoped_values("user")[path] is True
+    assert configuration.source_for(path) == "user"
+    apply_many.assert_awaited_once()
+    interaction.info.assert_not_called()
+
+
+def test_config_reload_retries_failed_runtime_settings_without_disk_edits(tmp_path):
+    """Retry application after the new configuration was loaded but its runtime effect failed."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    configuration.set("app.stream", False, scope="user")
+    configuration.set_session("app.stream", True)
+    apply = Mock(side_effect=[RuntimeError("runtime update failed"), "applied now"])
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=Mock(spec=ConsoleInteraction),
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="runtime update failed"):
+            manager.call("config", "reload")
+        manager.call("config", "reload")
+    finally:
+        manager.close()
+
+    assert configuration.effective.app.stream is False
+    assert apply.call_args_list == [call("app.stream", configuration.effective)] * 2
+
+
+def test_config_reload_applies_an_external_edit_observed_during_an_unrelated_save(tmp_path):
+    """An unrelated save keeps disk edits and reload delivers them to the live owners."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    apply = Mock(return_value="applied now")
+    provider = ConfigurationCommands(configuration, apply)
+    interaction = Mock(spec=ConsoleInteraction)
+    writer = ConfigurationManager(configuration.path)
+    writer.load({})
+    writer.set("app.stream", False, scope="user")
+    writer.set("app.allow_direct_host_execution", True, scope="user")
+
+    manager = CommandManager(providers=(provider,), interaction=interaction)
+    try:
+        manager.call("config", "set app.debug true scope=user")
+        apply.assert_called_once_with("app.debug", configuration.effective)
+        interaction.warning.assert_not_called()
+        apply.reset_mock()
+        manager.call("config", "reload")
+    finally:
+        manager.close()
+
+    assert configuration.effective.app.stream is False
+    assert apply.call_args_list == [
+        call("app.allow_direct_host_execution", configuration.effective),
+        call("app.stream", configuration.effective),
+    ]
+    assert "Host commands run unrestricted" in interaction.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("command", ["reset app.debug scope=user", "reset scope=user"])
+def test_config_reset_redacts_validation_errors_from_a_saved_file(tmp_path, command):
+    """Both reset forms reject a malformed saved file without echoing its values."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    configuration.set_session("app.debug", True)
+    disk = '[backend]\nunsupported = "synthetic-private-value"\n'
+    configuration.path.write_text(disk, encoding="utf-8")
+    interaction = Mock(spec=ConsoleInteraction)
+    interaction.confirm.return_value = True
+    apply = Mock()
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
+    )
+    try:
+        manager.call("config", command)
+    finally:
+        manager.close()
+
+    detail = interaction.report.call_args.args[0].detail
+    assert "backend.<unknown>" in detail
+    assert "synthetic-private-value" not in detail
+    assert configuration.effective.app.debug is True
+    assert configuration.path.read_text(encoding="utf-8") == disk
+    apply.assert_not_called()
 
 
 def test_config_scope_picker_cancels_reset_all(tmp_path):
