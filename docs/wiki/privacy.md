@@ -13,7 +13,7 @@ Ignored and protected material must stay off remote routes while legitimate loca
 | Operational log and audit | Correlate lifecycle, duration, identifiers, decisions and sanitized failures. Keep command bodies, execution content and credentials out. Report operational problems once at the handling boundary, independently of telemetry. |
 | Model and count endpoints | Send prepared input only, excluding transport credentials from the model payload. Count requests can disclose content too. |
 | Trace | Can include exact prepared model input, results and tool content. Exclude transport credentials. Keep inherited correlation metadata scoped to nested work. |
-| Session, reports and terminal | Can contain sensitive content, paths, visible reasoning, results and echoed terminal input. Avoid secrets. [Secret prompts](conversation.md#secret-input) keep replies out of ordinary recall, but limited terminals can still display them. This protection does not extend to input sent to terminal programs. |
+| Session, reports and terminal | Can contain sensitive content, paths, visible reasoning, results and echoed terminal input. Avoid secrets. [Secret prompts](conversation.md#secret-input) keep replies out of display and recall. This protection does not extend to input sent to terminal programs. |
 
 ## Acceptance
 

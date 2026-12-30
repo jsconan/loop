@@ -373,3 +373,9 @@ Current owners · [Model assessment](../assessment.md) · [Instructions, mention
 Stable instruction labels left a second source of variation. Replaying a recorded command or attaching an identical snapshot still changed opaque identifiers and continuation cursors. The assessment began giving the model stable references with a fresh mapping to each trial's actual targets. This retained independent storage, policy checks and original receipts. A split preview could generate a new cursor after projection. Job listings and two-stream poll offers also carried references outside the single-cursor fields. Binding these at presentation and dispatch preserved the original byte boundaries without sharing a cache across trials. Automatic context also stopped disclosing disposable paths and adopted a common start instant so a calendar boundary could not change a repeat. Provider replies and explicit observations remained live.
 
 Current owners · [Model assessment](../assessment.md) · [Bounded evidence and continuations](../results.md) · [Configuration](../configuration.md)
+
+### Silent secret entry
+
+The terminal editor’s limited display mode wrote inserted characters directly even when password masking was requested and terminal echo was disabled. Checking the masking flag missed that path. Secret prompts moved to an isolated editor with no display output, while the console retained the question and scope choices. This removed length feedback on full terminals and kept one privacy rule for all terminal types. Regression checks compare the rendered transcript on submission and cancellation.
+
+Current owners · [Interactive control](../conversation.md) · [Settings and live changes](../configuration.md) · [Disclosure and diagnostics](../privacy.md)

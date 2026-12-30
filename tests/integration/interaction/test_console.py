@@ -14,6 +14,7 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.history import DummyHistory, FileHistory
 from prompt_toolkit.input import create_input, create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
 
@@ -46,6 +47,29 @@ async def submit_prompt(prompt, pipe, interaction, keys, **kwargs):
         await asyncio.gather(pending, return_exceptions=True)
 
 
+@pytest.mark.parametrize("term", ["dumb", "unknown", "xterm-256color"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_secret_input_never_reaches_terminal_output(monkeypatch, term, asynchronous, cancel):
+    """Exercise the default editor, including the limited terminal's per-key echo path."""
+    monkeypatch.setenv("TERM", term)
+    transcript = StringIO()
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=PlainTextOutput(transcript)),
+    ):
+        interaction = ConsoleInteraction()
+        pipe.send_text("private-value" + ("\x03" if cancel else "\r"))
+        if asynchronous:
+            answer = asyncio.run(interaction.prompt_async("Credential:", secret=True))
+        else:
+            answer = interaction.prompt("Credential:", secret=True)
+
+        assert answer == (False if cancel else "private-value")
+        assert transcript.getvalue() == "Credential: \r\n"
+        assert interaction.current_input() == ""
+
+
 def test_masked_native_prompt_cannot_read_or_write_chat_history(tmp_path):
     """A masked input cannot access chat history or send leftover keys to chat."""
     history_path = tmp_path / "prompts"
@@ -59,17 +83,10 @@ def test_masked_native_prompt_cannot_read_or_write_chat_history(tmp_path):
         interaction.replace_input_history(("Saved chat text",), is_user_command=recognize)
 
         async def scenario():
-            """Use the same native prompt session for masked and ordinary input."""
-            assert (
-                await submit_prompt(
-                    prompt,
-                    pipe,
-                    interaction,
-                    "\x1b[Afixture-secret\nunused-secret\n",
-                    secret=True,
-                )
-                == "fixture-secret"
-            )
+            """Use the same input stream for secret and ordinary submissions."""
+            pipe.send_text("\x1b[Afixture-secret\nunused-secret\n")
+            async with asyncio.timeout(5):
+                assert await interaction.prompt_async(secret=True) == "fixture-secret"
             recognize.assert_not_called()
             assert interaction.current_input() == ""
             assert await submit_prompt(prompt, pipe, interaction, "\x1b[A\n") == "Saved chat text"
@@ -79,9 +96,61 @@ def test_masked_native_prompt_cannot_read_or_write_chat_history(tmp_path):
     assert list(history.load_history_strings()) == ["Existing command"]
 
 
+@pytest.mark.parametrize("finish", [b"\r", b"\x03", b""])
+@pytest.mark.parametrize("partial", [b"\x1b[200~discard", b"\xc3"])
+def test_partial_secret_input_cannot_reach_the_next_terminal_editor(finish, partial):
+    """An unfinished paste or character cannot affect chat or a secret retry."""
+    master, slave = os.openpty()
+    try:
+        with os.fdopen(slave, "r", closefd=False) as stream:
+            terminal_input = create_input(stdin=stream)
+            output = DummyOutput()
+            prompt = PromptSession(input=terminal_input, output=output)
+            interaction = ConsoleInteraction(session=prompt, choices_session=prompt)
+            attempts = 0
+
+            def answer_question(text):
+                """Send input only after the terminal's secret invitation."""
+                nonlocal attempts
+                if text == "Key: ":
+                    attempts += 1
+                    if attempts == 1:
+                        first = b"private" + finish if finish else b"\r"
+                        os.write(master, first + partial)
+                    else:
+                        os.write(master, b"\x1b[200~valid\x1b[201~\r")
+
+            output.write = answer_question
+
+            async def scenario():
+                """Reuse the device after completion, cancellation or rejection."""
+                async with asyncio.timeout(5):
+                    answer = await interaction.prompt_async("Key:", secret=True)
+                    if not finish:
+                        assert answer == "valid"
+                        assert attempts == 2
+                    else:
+                        assert answer == ("private" if finish == b"\r" else False)
+                        prompt.app.pre_run_callables.append(
+                            lambda: os.write(master, b"\x1b[200~public\x1b[201~\r"),
+                        )
+                        assert await interaction.prompt_async("Next:") == "public"
+
+            asyncio.run(scenario())
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 @pytest.mark.parametrize("cancel", [False, True])
-def test_masked_native_prompt_defers_output_that_would_restore_terminal_echo(cancel):
+@pytest.mark.parametrize("term", ["dumb", "unknown", "xterm-256color"])
+def test_masked_native_prompt_defers_output_that_would_restore_terminal_echo(
+    monkeypatch,
+    cancel,
+    term,
+):
     """Keep the terminal in masked mode until input ends, then print queued output."""
+    monkeypatch.setenv("TERM", term)
     master, slave = os.openpty()
     try:
         with os.fdopen(slave, "r", closefd=False) as stream:
@@ -93,6 +162,16 @@ def test_masked_native_prompt_defers_output_that_would_restore_terminal_echo(can
             observed_echo = []
             original_write = output.write_raw
             initial_echo = bool(termios.tcgetattr(slave)[3] & termios.ECHO)
+            started = asyncio.Event()
+            write_question = output.write
+
+            def observe_question(text):
+                """Require echo suppression before the first invitation to type."""
+                assert not (termios.tcgetattr(slave)[3] & termios.ECHO)
+                write_question(text)
+                started.set()
+
+            output.write = observe_question
 
             def observe_write(text):
                 """Observe the native echo setting when the background notice is written."""
@@ -104,8 +183,6 @@ def test_masked_native_prompt_defers_output_that_would_restore_terminal_echo(can
 
             async def scenario():
                 """Queue output from a worker while the masked terminal is accepting input."""
-                started = asyncio.Event()
-                prompt.app.pre_run_callables.append(started.set)
                 with create_app_session(input=terminal_input, output=output):
                     async with interaction.conversation_context_async():
                         pending = asyncio.create_task(
@@ -114,6 +191,7 @@ def test_masked_native_prompt_defers_output_that_would_restore_terminal_echo(can
                         try:
                             async with asyncio.timeout(5):
                                 await started.wait()
+                                assert "Masked input" in transcript.getvalue()
                                 assert not (termios.tcgetattr(slave)[3] & termios.ECHO)
                                 await asyncio.to_thread(print, "Background notice", flush=True)
                                 await deliver_callbacks()
@@ -496,13 +574,13 @@ def test_cancelled_native_async_prompt_releases_input_for_the_next_prompt(secret
 
         async def scenario():
             """Cancel at native startup, then reuse the owned input session."""
-            started = asyncio.Event()
-            prompt.app.pre_run_callables.append(started.set)
             task = asyncio.create_task(
                 interaction.prompt_async("Unsubmitted question?", secret=secret),
             )
             try:
-                await started.wait()
+                async with asyncio.timeout(5):
+                    while "Unsubmitted question?" not in transcript.getvalue():
+                        await deliver_callbacks()
                 boundary = len(transcript.getvalue())
                 assert "Unsubmitted question?" in transcript.getvalue()
                 task.cancel()

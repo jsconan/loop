@@ -18,7 +18,7 @@ from contextlib import (
     suppress,
 )
 from contextvars import Context, ContextVar, copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
 from pprint import pformat
@@ -39,7 +39,9 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import AnyFormattedText
 from prompt_toolkit.history import DummyHistory, History, InMemoryHistory
+from prompt_toolkit.input import PipeInput
 from prompt_toolkit.input.typeahead import clear_typeahead
+from prompt_toolkit.input.vt100 import Vt100Input
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.output import DummyOutput, Output
@@ -468,6 +470,7 @@ class ConsolePrompt:
     """Keep validated prompt state shared by synchronous and asynchronous readers."""
 
     session: PromptSession[str]
+    secret_question_output: Output | None
     message: str
     completer: Completer | None
     choices: tuple[ChoiceItem, ...] | None
@@ -1015,7 +1018,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 Defaults to numeric indexes.
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
-            secret (bool): Whether to mask input and disable history. Defaults to ``False``.
+            secret (bool): Disable echo, completion and history. Defaults to ``False``.
 
         Returns:
             object | False: The selected value or entered message, or ``False`` when the user
@@ -1024,7 +1027,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         Raises:
             ValueError: If ``choices`` or ``index`` are invalid, or choices are used with a custom
                 ``completer``.
-            termios.error: If the terminal input boundary cannot be cleared for isolated input.
+            termios.error: If isolated input cannot be cleared or terminal echo stays enabled.
         """
         prompt = self._prepare_prompt(
             message,
@@ -1034,12 +1037,12 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             index,
             secret=secret,
         )
-        if prompt.choices is not None and len(prompt.choices) == 1:
+        if not secret and prompt.choices is not None and len(prompt.choices) == 1:
             choice = prompt.choices[0]
             approved = self.confirm(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
         while True:
-            with self._prompt_editor(prompt, secret=secret):
+            with self._prompt_editor(prompt):
                 try:
                     text = prompt.session.prompt(
                         prompt.message,
@@ -1052,6 +1055,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 accepted, value = self._prompt_value(prompt, text, default)
             if accepted:
                 return value
+            if secret:
+                prompt = replace(prompt, session=self._private_prompt_session(prompt.session))
 
     async def prompt_async(
         self,
@@ -1087,7 +1092,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 Defaults to numeric indexes.
             default (object | None): Value returned for empty input, or ``None`` to require
                 non-empty input. Defaults to ``None``.
-            secret (bool): Whether to mask input and disable history. Defaults to ``False``.
+            secret (bool): Disable echo, completion and history. Defaults to ``False``.
             initial (str | None): Initial editor text. A ``SteeringMessage`` stays literal while
                 its leading word stays the same. An ``EditDraft`` enables Ctrl+C to discard
                 the draft. Defaults to ``None``.
@@ -1100,7 +1105,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             ValueError: If ``choices`` or ``index`` are invalid, or choices are used with a custom
                 ``completer``.
             asyncio.CancelledError: If the input task is cancelled.
-            termios.error: If the terminal input boundary cannot be cleared for isolated input.
+            termios.error: If isolated input cannot be cleared or terminal echo stays enabled.
         """
         prompt = self._prepare_prompt(
             message,
@@ -1110,7 +1115,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             index,
             secret=secret,
         )
-        if prompt.choices is not None and len(prompt.choices) == 1:
+        if not secret and prompt.choices is not None and len(prompt.choices) == 1:
             choice = prompt.choices[0]
             approved = await self.confirm_async(f"Use '{choice.name}'?", default=False)
             return choice.value if approved else False
@@ -1181,7 +1186,7 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 if output is not None
                 else nullcontext(),
                 output.defer_rendering() if secret and output is not None else nullcontext(),
-                self._prompt_editor(prompt, secret=secret, initial=initial),
+                self._prompt_editor(prompt, initial=initial),
             ):
                 try:
                     text = await prompt.session.prompt_async(
@@ -1198,6 +1203,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 accepted, value = self._prompt_value(prompt, text, default)
             if accepted:
                 return value
+            if secret:
+                prompt = replace(prompt, session=self._private_prompt_session(prompt.session))
 
     def _prepare_prompt(
         self,
@@ -1245,6 +1252,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             ):
                 label = render_terminal_text(normalized_choices[0].name)
                 self.info(f"\nOnly one choice available: {label}")
+                if secret:
+                    message = f"Use '{label}'? [y/n] (n):"
             elif normalized_choices is not None:
                 displayed_choices = {
                     choice.value: render_terminal_text(choice.label)
@@ -1268,13 +1277,18 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                     self.info("\n".join(displayed_choices.values()))
                 else:
                     self.list(displayed_choices)
-                completer = (
-                    DummyCompleter()
-                    if secret
-                    else _ChoiceCompleter(normalized_choices, displayed_choices)
-                )
+                if not secret:
+                    completer = _ChoiceCompleter(normalized_choices, displayed_choices)
+        secret_question_output = None
+        if secret:
+            # The limited-terminal fallback writes inserted characters even in password mode.
+            # Keep all rendering, completion and clipboard state apart from the shared editor.
+            secret_question_output = session.output
+            session = self._private_prompt_session(session)
+            completer = DummyCompleter()
         return ConsolePrompt(
             session=session,
+            secret_question_output=secret_question_output,
             message=f"{message} " if message else "",
             completer=completer,
             choices=normalized_choices,
@@ -1283,6 +1297,20 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             scoped=intro is not None,
             modal=not conversation_prompt or secret,
             allow_message=allow_message,
+        )
+
+    @staticmethod
+    def _private_prompt_session(session: PromptSession[str]) -> PromptSession[str]:
+        """Use a fresh private editor and input parser for one secret attempt."""
+        editor_input = session.input
+        if isinstance(editor_input, Vt100Input) and not isinstance(editor_input, PipeInput):
+            # Pipe inputs own their raw-mode and typeahead behavior. Terminal parsers
+            # cannot discard an unfinished paste or partial character by flushing keys.
+            editor_input = Vt100Input(editor_input.stdin)
+        return PromptSession(
+            input=editor_input,
+            output=DummyOutput(),
+            history=DummyHistory(),
         )
 
     def _compact_choice_prompt(self, message: str, choices: tuple[ChoiceItem, ...]) -> str | None:
@@ -1322,6 +1350,14 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         default: object | None,
     ) -> tuple[bool, object]:
         """Interpret terminal input and report whether the prompt has been satisfied."""
+        if (
+            prompt.secret_question_output is not None
+            and prompt.choices is not None
+            and len(prompt.choices) == 1
+        ):
+            approved = self._confirmation_value(text, default=False)
+            return approved is not None, prompt.choices[0].value if approved else False
+
         user_input = text.strip()
         if not user_input:
             if default is not None:
@@ -1380,23 +1416,37 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         cls,
         prompt: ConsolePrompt,
         *,
-        secret: bool,
         initial: str | None = None,
     ) -> Generator[None]:
-        """Scope history and index highlighting to the active editor prompt."""
+        """Scope history, secret display and index highlighting to the active prompt."""
         session = prompt.session
+        if (output := prompt.secret_question_output) is not None:
+            # Disable terminal echo before inviting input, through the final typeahead flush.
+            with session.input.raw_mode(), cls._isolated_editor_input(session) as terminal:
+                if terminal is not None and termios.tcgetattr(terminal)[3] & termios.ECHO:
+                    raise termios.error("Cannot disable terminal echo for secret input.")
+                output.write(prompt.message)
+                output.flush()
+                try:
+                    yield
+                finally:
+                    session.default_buffer.reset()
+                    output.write("\r\n")
+                    output.flush()
+            return
+
         buffer = session.default_buffer
         history = buffer.history
         with (
             cls._editor_layout(session, prompt.message),
             cls._isolated_editor_input(session)
-            if secret or prompt.scoped or prompt.allow_message
+            if prompt.scoped or prompt.allow_message
             else nullcontext(),
             prompt.completer.highlight_indexes(session)
             if isinstance(prompt.completer, _ChoiceCompleter)
             else nullcontext(),
         ):
-            if not (secret or prompt.allow_message or prompt.scoped and prompt.choices is None):
+            if not (prompt.allow_message or prompt.scoped and prompt.choices is None):
                 if isinstance(history, _ConversationHistory):
                     history.start_prompt(initial, prompt.is_command)
                 yield
@@ -1902,29 +1952,36 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                     )
             except KeyboardInterrupt, EOFError:
                 return False
-            normalized_answer = answer.strip().casefold()
-            if not normalized_answer:
-                return default
-            if normalized_answer in ("y", "yes"):
-                return True
-            if normalized_answer in ("n", "no"):
-                return False
-            self._console.print(Confirm.validate_error_message, markup=True)
+            approved = self._confirmation_value(answer, default=default)
+            if approved is not None:
+                return approved
             await self.flush_output_async()
+
+    def _confirmation_value(self, answer: str, *, default: bool) -> bool | None:
+        """Interpret a confirmation without repeating the entered text on invalid input."""
+        normalized = answer.strip().casefold()
+        if not normalized:
+            return default
+        if normalized in ("y", "yes"):
+            return True
+        if normalized in ("n", "no"):
+            return False
+        self._console.print(Confirm.validate_error_message, markup=True)
+        return None
 
     @classmethod
     @contextmanager
-    def _isolated_editor_input(cls, session: PromptSession[str]) -> Generator[None]:
-        """Prevent a scoped or masked input from sharing keys with an adjacent editor."""
-        cls._discard_editor_typeahead(session)
+    def _isolated_editor_input(cls, session: PromptSession[str]) -> Generator[int | None]:
+        """Clear keys around one isolated prompt and yield its terminal descriptor, if any."""
+        terminal = cls._discard_editor_typeahead(session)
         try:
-            yield
+            yield terminal
         finally:
             cls._discard_editor_typeahead(session)
 
     @staticmethod
-    def _discard_editor_typeahead(session: PromptSession[str]) -> None:
-        """Clear the editor's buffered keys and any unread input on its terminal."""
+    def _discard_editor_typeahead(session: PromptSession[str]) -> int | None:
+        """Clear buffered keys and return the flushed terminal descriptor, if available."""
         editor_input = session.input
         clear_typeahead(editor_input)
         editor_input.flush_keys()
@@ -1932,9 +1989,11 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             descriptor = editor_input.fileno()
             terminal = os.isatty(descriptor)
         except NotImplementedError, OSError, TypeError, ValueError:
-            return
+            return None
         if terminal:
             termios.tcflush(descriptor, termios.TCIFLUSH)
+            return descriptor
+        return None
 
     @staticmethod
     def _discard_pending_terminal_input() -> None:

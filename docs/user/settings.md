@@ -34,9 +34,9 @@ A session reset applies defaults. A workspace reset removes overrides and inheri
 
 Check the [destination](README.md#choose-a-server) first. Use `OPENAI_API_KEY` from a trusted environment. Keep keys out of project files, shell history and chat.
 
-To change the key inside Loop, enter `/config secret backend.api_key` at `You:`. Wait for `Enter backend.api_key:`, type or paste the key and press Enter. Use a full terminal that supports password masking. Press Ctrl+C at the key prompt to cancel. Choose **S** at the scope prompt to keep the key out of saved settings files. A saved key is plain text in the selected file.
+To change the key inside Loop, enter `/config secret backend.api_key` at `You:`. Wait for `Enter backend.api_key:`, type or paste the key and press Enter. **The input stays blank**, even on limited terminals. Press Ctrl+C at the key prompt to cancel. Choose **S** at the scope prompt to keep the key out of saved settings files. A saved key is plain text in the selected file.
 
-On a limited terminal, use `OPENAI_API_KEY` from a trusted environment. Never type a key at the ordinary chat prompt. [Secret input](../wiki/conversation.md#secret-input)
+If Loop cannot disable terminal echo, use `OPENAI_API_KEY` from a trusted environment. Never type a key at the ordinary chat prompt. [Secret input](../wiki/conversation.md#secret-input)
 
 [All settings and defaults](../wiki/configuration.md#see-all-settings) · [Environment overrides](../wiki/configuration.md#environment-variables) · [Endpoint options](../wiki/providers.md#openai-compatible-endpoints)
 

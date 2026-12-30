@@ -165,7 +165,7 @@ During an active run you can inspect public settings and use [the allowed live e
 
 `/config set` applies the chosen value in the current workspace runtime for every supported scope. A user or workspace edit saves only to the selected file. Loop updates a session override for the setting if one already exists or if a higher-priority layer would mask the saved value. Session edits apply in memory within the workspace runtime. A successful reload or [runtime rebuild](workspace.md#location-controls) resolves the saved values in their usual order.
 
-`/config secret` uses [masked input](conversation.md#secret-input), then asks for a scope if needed. Cancelling leaves the stored value unchanged. Ordinary `get` and `set` operations reject secret fields.
+`/config secret` uses [silent input](conversation.md#secret-input), then asks for a scope if needed. Cancelling leaves the stored value unchanged. Ordinary `get` and `set` operations reject secret fields.
 
 For an ordinary reset with no scope, selecting a scope confirms the reset. With an explicit scope ask separately, defaulting to refusal. Cancelling leaves the settings alone. The two trusted fields bypass both questions when the scope is omitted. For example, `/config reset app.yolo` immediately applies the session default of false. Adding `scope=session` asks first. Neither form changes a saved user value.
 

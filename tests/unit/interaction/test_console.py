@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import termios
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
 from io import StringIO
@@ -20,10 +20,12 @@ from prompt_toolkit.completion import CompleteEvent, DummyCompleter
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import DummyHistory, InMemoryHistory
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input.vt100 import Vt100Input
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.output import Output
+from prompt_toolkit.output import DummyOutput, Output
 from prompt_toolkit.output.plain_text import PlainTextOutput
 from rich.cells import cell_len
 from rich.console import Console
@@ -365,11 +367,30 @@ def test_activity_terminal_failure_preserves_redirected_completion(caplog, when)
     assert "private terminal detail" not in caplog.text
 
 
+@pytest.fixture
+def secret_editor(monkeypatch):
+    """Observe the private prompt session separately from both caller-owned editors."""
+    editor = Mock()
+
+    def create(**options):
+        """Keep the supplied input and history while checking the output boundary."""
+        assert isinstance(options["output"], DummyOutput)
+        assert isinstance(options["history"], DummyHistory)
+        editor.history = editor.default_buffer.history = options["history"]
+        editor.input = options["input"]
+        editor.input.raw_mode = Mock(return_value=nullcontext())
+        return editor
+
+    monkeypatch.setattr(console_module, "PromptSession", create)
+    return editor
+
+
 @pytest.mark.parametrize("tty", [False, True])
 @pytest.mark.parametrize("secret", [False, True])
 def test_conversation_publishes_worker_and_console_output_before_reading_input(
     tty,
     secret,
+    secret_editor,
     monkeypatch,
 ):
     """Drain output before a review and keep completions off screen during masked input."""
@@ -412,7 +433,8 @@ def test_conversation_publishes_worker_and_console_output_before_reading_input(
             yield
 
         monkeypatch.setattr(console_module, "in_terminal", hold_terminal)
-        session.prompt_async = AsyncMock(side_effect=read)
+        reader = secret_editor if secret else session
+        reader.prompt_async = AsyncMock(side_effect=read)
         with create_app_session(output=output):
             async with interaction.conversation_context_async():
                 assert sys.stdout.fileno() == 42
@@ -437,7 +459,7 @@ def test_conversation_publishes_worker_and_console_output_before_reading_input(
                     try:
                         await deliver_callbacks()
                         await deliver_callbacks()
-                        session.prompt_async.assert_not_awaited()
+                        reader.prompt_async.assert_not_awaited()
                     finally:
                         release.set()
                         result = await review
@@ -791,24 +813,64 @@ def test_prompt_forwards_an_explicit_completer_to_the_prompt_session():
     assert session.prompt.call_args.kwargs["complete_in_thread"] is True
 
 
-def test_prompt_masks_sensitive_input():
-    """Sensitive prompts mask text and temporarily isolate the native history."""
+def test_prompt_masks_sensitive_input(secret_editor):
+    """Sensitive prompts use a silent editor without touching native history."""
     session = Mock()
     history = InMemoryHistory(["Previous input"])
     session.history = session.default_buffer.history = history
 
     def read_secret(*_args, **_kwargs):
         """Observe the prompt's history policy while it reads sensitive input."""
-        assert isinstance(session.default_buffer.history, DummyHistory)
-        assert session.history is session.default_buffer.history
+        assert isinstance(secret_editor.default_buffer.history, DummyHistory)
+        assert session.history is session.default_buffer.history is history
         return "secret"
 
-    session.prompt.side_effect = read_secret
-
-    assert ConsoleInteraction(session=session).prompt("API key:", secret=True) == "secret"
-    assert session.prompt.call_args.kwargs["is_password"] is True
+    secret_editor.prompt.side_effect = read_secret
+    interaction = ConsoleInteraction(session=session, choices_session=session)
+    assert interaction.prompt("API key:", secret=True) == "secret"
+    assert secret_editor.input is session.input
+    assert secret_editor.prompt.call_args.kwargs["is_password"] is True
     assert session.history is session.default_buffer.history is history
-    session.default_buffer.reset.assert_called_once_with()
+    session.prompt.assert_not_called()
+    secret_editor.default_buffer.reset.assert_called_once_with()
+    assert session.output.write.call_args_list == [call("API key: "), call("\r\n")]
+
+
+@pytest.mark.parametrize("echo", [False, True])
+def test_secret_prompt_requires_disabled_terminal_echo(monkeypatch, secret_editor, echo):
+    """Refuse an echoing TTY before displaying the question or consuming any secret."""
+    session = Mock()
+    stream = Mock(encoding="utf-8")
+    stream.fileno.return_value = 42
+    session.input = Vt100Input(stream)
+    interaction = ConsoleInteraction(session=session, choices_session=session)
+    monkeypatch.setattr(os, "isatty", lambda fd: fd == 42)
+    monkeypatch.setattr(termios, "tcflush", Mock())
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: [0, 0, 0, termios.ECHO if echo else 0])
+    if echo:
+        with pytest.raises(termios.error, match="Cannot disable terminal echo"):
+            interaction.prompt("Key:", secret=True)
+        session.output.write.assert_not_called()
+        secret_editor.prompt.assert_not_called()
+    else:
+        secret_editor.prompt.side_effect = KeyboardInterrupt
+        assert interaction.prompt("Key:", secret=True) is False
+        secret_editor.default_buffer.reset.assert_called_once_with()
+    assert secret_editor.input is not session.input
+    assert secret_editor.input.stdin is stream
+    assert termios.tcflush.call_args_list == [call(42, termios.TCIFLUSH)] * 2
+
+
+def test_secret_prompt_preserves_the_pipe_input_contract(secret_editor):
+    """Programmatic pipe input keeps its typeahead and raw-mode behavior."""
+    with create_pipe_input() as pipe:
+        session = Mock(input=pipe)
+        secret_editor.prompt.return_value = "secret"
+        assert (
+            ConsoleInteraction(session=session, choices_session=session).prompt("Key:", secret=True)
+            == "secret"
+        )
+        assert secret_editor.input is pipe
 
 
 @pytest.mark.parametrize(
@@ -1183,23 +1245,47 @@ def test_prompt_highlights_exact_indexes_only_in_its_active_editor(custom_bindin
     assert session.key_bindings is original_bindings
 
 
-def test_prompt_masks_choice_input_without_showing_its_selection():
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("reply", "expected"), [("yes", "only"), ("n", False), ("", False)])
+def test_secret_single_choice_uses_silent_confirmation(
+    secret_editor,
+    asynchronous,
+    reply,
+    expected,
+):
+    """The one-choice shortcut must not fall back to an echoing confirmation reader."""
+    session = Mock()
+    interaction = ConsoleInteraction(session=session, choices_session=session)
+    interaction.confirm = Mock(side_effect=AssertionError("Unmasked prompt"))
+    interaction.confirm_async = AsyncMock(side_effect=AssertionError("Unmasked prompt"))
+    if asynchronous:
+        secret_editor.prompt_async = AsyncMock(side_effect=["invalid", reply])
+        answer = asyncio.run(interaction.prompt_async(choices=["only"], secret=True))
+    else:
+        secret_editor.prompt.side_effect = ["invalid", reply]
+        answer = interaction.prompt(choices=["only"], secret=True)
+    assert answer == expected
+    writes = [call("Use 'only'? [y/n] (n): "), call("\r\n")]
+    assert session.output.write.call_args_list == writes * 2
+
+
+def test_prompt_masks_choice_input_without_showing_its_selection(secret_editor):
     """Masked choice prompts accept their indexes and keep the selection out of the menu."""
     session = Mock()
-    session.prompt.return_value = "y"
+    secret_editor.prompt.return_value = "y"
 
     assert (
-        ConsoleInteraction(choices_session=session).prompt(
+        ConsoleInteraction(session=session, choices_session=session).prompt(
             choices={"deny": "Deny", "approve": "Allow once"},
             index=("n", "y"),
             secret=True,
         )
         == "approve"
     )
-    options = session.prompt.call_args.kwargs
+    options = secret_editor.prompt.call_args.kwargs
     assert options["is_password"] is True
     assert list(options["completer"].get_completions(Document("allow"), CompleteEvent())) == []
-    session.app.before_render.add_handler.assert_called_once()
+    session.app.before_render.add_handler.assert_not_called()
 
 
 def test_prompt_fits_completion_space_to_the_visible_input_rows():
@@ -1357,15 +1443,15 @@ def test_prompt_returns_false_when_the_prompt_is_interrupted(error):
     assert ConsoleInteraction(session=session).prompt() is False
 
 
-def test_prompt_async_forwards_native_async_input_options():
-    """Async input preserves masking and completion without invoking blocking input."""
+def test_prompt_async_forwards_native_async_input_options(secret_editor):
+    """Async secret input keeps the caller’s completer away from the entered value."""
     session = Mock()
-    session.prompt_async = AsyncMock(return_value="  answer  \n")
+    secret_editor.prompt_async = AsyncMock(return_value="  answer  \n")
     completer = DummyCompleter()
 
     assert (
         asyncio.run(
-            ConsoleInteraction(session=session).prompt_async(
+            ConsoleInteraction(session=session, choices_session=session).prompt_async(
                 "Question:",
                 completer=completer,
                 secret=True,
@@ -1373,14 +1459,17 @@ def test_prompt_async_forwards_native_async_input_options():
         )
         == "answer"
     )
-    session.prompt_async.assert_awaited_once_with(
+    private = secret_editor.prompt_async.await_args.kwargs["completer"]
+    assert isinstance(private, DummyCompleter) and private is not completer
+    secret_editor.prompt_async.assert_awaited_once_with(
         "Question: ",
-        completer=completer,
+        completer=private,
         complete_in_thread=True,
         is_password=True,
         default="",
     )
-    session.prompt.assert_not_called()
+    secret_editor.prompt.assert_not_called()
+    session.prompt_async.assert_not_called()
 
 
 def test_prompt_async_restores_initial_editor_text():
