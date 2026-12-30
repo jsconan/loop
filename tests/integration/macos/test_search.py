@@ -204,11 +204,13 @@ def test_public_native_search_keeps_selected_files_isolated(
                     name="search_text",
                     path="$WORKSPACE_ROOT/" + name,
                     query="needle",
+                    regex=True,
                 ),
                 ("first", "second"),
             ),
         )
     assert all(value["ok"] for value in values), values
+    assert len(native_search_helper) == 2
     assert [value["result"]["matches"][0]["text"] for value in values] == [
         "first needle",
         "second needle",
