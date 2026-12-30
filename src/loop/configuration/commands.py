@@ -932,6 +932,7 @@ class ConfigurationCommands:
                         raise CommandArgumentError(str(error)) from error
                 context.interaction.warning(_YOLO_ACTIVATION_WARNING)
         try:
+            parsed = self._configuration.parse_set_value(path, value)
             if path == "app.yolo" and value.strip().lower() == "true":
                 was_active = (
                     self._yolo_active()
@@ -947,14 +948,14 @@ class ConfigurationCommands:
                         lambda: self._activate_yolo_async(context, scope, was_active, rollback),
                     )
             elif scope == "session":
-                status = await self._set_session_async(context, path, value)
+                status = await self._set_session_async(context, path, parsed)
             else:
                 _, status = await self._run_blocking_with_effect_async(
                     context,
                     self._configuration.set,
                     partial(self._apply_setting_async, context, path),
                     path,
-                    value,
+                    parsed,
                     scope=scope,
                     apply_to_session=True,
                 )
@@ -978,7 +979,7 @@ class ConfigurationCommands:
         self,
         context: CommandContext,
         path: str,
-        value: str,
+        value: object,
     ) -> str:
         """Publish an in-memory override and settle its live effect under the mutation lock."""
         settings = self._configuration.set_session(path, value)

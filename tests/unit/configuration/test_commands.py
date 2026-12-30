@@ -1680,6 +1680,59 @@ def test_config_set_rejects_a_live_backend_conflict_without_disclosing_credentia
     apply.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("path", "previous", "raw", "expected"),
+    [
+        ("tools.sandbox_environment", {"LABEL": "old"}, '{"LABEL":"new"}', {"LABEL": "new"}),
+        ("tools.sandbox_path_aliases", ("/previous",), '["/updated"]', ("/updated",)),
+    ],
+)
+def test_config_set_applies_json_collections(tmp_path, path, previous, raw, expected):
+    """Set values from the same structured schema used by durable configuration."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    configuration.set_session(path, previous)
+    apply = Mock(return_value="applied now")
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=Mock(spec=ConsoleInteraction),
+    )
+
+    try:
+        manager.call("config", f"set {path} '{raw}' scope=user")
+    finally:
+        manager.close()
+
+    assert configuration.scoped_values("user")[path] == expected
+    assert configuration.get(path) == expected
+    apply.assert_called_once_with(path, configuration.effective)
+
+
+def test_config_set_decodes_json_only_for_structured_fields(tmp_path):
+    """Keep JSON-looking text literal for scalar fields and reject malformed containers."""
+    configuration = ConfigurationManager(tmp_path / "config.toml")
+    configuration.load({})
+    configuration.set_session("tools.sandbox_environment", {"LABEL": "old"})
+    interaction = Mock(spec=ConsoleInteraction)
+    apply = Mock(return_value="applied now")
+    manager = CommandManager(
+        providers=(ConfigurationCommands(configuration, apply),),
+        interaction=interaction,
+    )
+
+    try:
+        manager.call("config", "set tools.sandbox_environment '{bad' scope=user")
+        manager.call("config", "set app.agent_name '[\"team\"]' scope=session")
+    finally:
+        manager.close()
+
+    assert configuration.effective.app.agent_name == '["team"]'
+    assert configuration.effective.tools.sandbox_environment == {"LABEL": "old"}
+    assert "requires a valid JSON object" in interaction.report.call_args.args[0].detail
+    assert not configuration.path.exists()
+    apply.assert_called_once_with("app.agent_name", configuration.effective)
+
+
 def test_config_set_invalid_compact_choices_preserves_the_active_display(tmp_path):
     """A rejected durable setting leaves the current display and file intact."""
     configuration = ConfigurationManager(tmp_path / "config.toml")

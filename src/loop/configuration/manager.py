@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import logging
 import os
 import stat
@@ -760,6 +761,30 @@ class ConfigurationManager:
             before_save,
             apply_to_session=apply_to_session,
         )
+
+    def parse_set_value(self, dotted_path: str, argument: str) -> object:
+        """Decode a structured command argument while preserving literal scalar values.
+
+        Args:
+            dotted_path (str): Known dot-separated configuration field path.
+            argument (str): User-entered text, including JSON for table or array fields.
+
+        Returns:
+            object: Scalar text or a decoded JSON container for subsequent validation.
+
+        Raises:
+            ValueError: If a structured argument contains malformed JSON.
+        """
+        if not argument.lstrip().startswith(("{", "[")):
+            return argument
+        section, field = self._split_path(dotted_path)
+        kind = _configuration_adapter(section, field).json_schema().get("type")
+        if kind not in {"array", "object"}:
+            return argument
+        try:
+            return json.loads(argument)
+        except json.JSONDecodeError:
+            raise ValueError(f"{dotted_path} requires a valid JSON {kind}.") from None
 
     def set_model_preference(self, preference: ModelPreference) -> bool:
         """Save the model and effort together as the workspace preference.

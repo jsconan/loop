@@ -169,7 +169,7 @@ PATH = "/path/to/installed/bash/bin:/usr/bin:/bin"
 
 Host account lookup and stock process pools start off on macOS. The agent can request an available service when the command needs it, and the owner reviews its effects in the prepared command approval. A previously enabled workspace service is included when an ordinary command invokes a recognized project launcher or build recipe. A saved verification task uses only the services in its owner-controlled definition. [Optional sandbox capabilities](permissions.md#optional-sandbox-capabilities).
 
-Edit the TOML file to supply a table for `tools.sandbox_environment` or an array for `tools.sandbox_path_aliases`. A saved verification task can supply its own `environment` object through `/verify save`. Use `{"output":"report.json"}` for a task-specific output path. Task entries override workspace entries of the same name.
+Use a TOML table or a quoted JSON object with `/config set tools.sandbox_environment`. For `tools.sandbox_path_aliases`, use a TOML array or a quoted JSON array with `/config set`. A saved verification task can supply its own `environment` object through `/verify save`. Use `{"output":"report.json"}` for a task-specific output path. Task entries override workspace entries of the same name.
 
 For installations with versioned directories, you can put a stable directory symlink on `PATH` and declare the exact symlink in `tools.sandbox_path_aliases`. The separate read scope must cover the current target. Loop revalidates bound search directories and executable identities at admission. If the install changes during approval, submit a fresh request after the upgrade.
 
