@@ -804,6 +804,41 @@ def test_conversation_input_mode_without_controller_is_saved_until_restart():
     ) == {"conversation.input_mode": "saved; restart required"}
 
 
+@pytest.mark.parametrize("mode", ["sync", "async", "reload", "async_reload"])
+def test_choice_display_changes_apply_to_the_active_console(dependencies, assembled, mode):
+    """Apply the startup preference and update the same console through live settings."""
+    workspace, paths, workspace_paths, defaults = assembled
+    settings = ApplicationSettings.model_validate({"app": {"compact_choices": False}})
+    console = Mock(spec=ConsoleInteraction, compact_choices=True)
+    dependencies["SessionManager"].return_value.session.events = ()
+    path = "app.compact_choices"
+
+    with ApplicationRuntime.create(
+        workspace,
+        paths,
+        workspace_paths,
+        settings,
+        Mock(),
+        Mock(),
+        console,
+    ) as runtime:
+        assert console.compact_choices is False
+        if mode == "sync":
+            status = runtime.apply_configuration(path, defaults)
+        elif mode == "async":
+            status = asyncio.run(runtime.apply_configuration_async(path, defaults))
+        elif mode == "reload":
+            status = runtime.apply_configuration_changes((path,), defaults)[path]
+        else:
+            status = asyncio.run(runtime.apply_configuration_changes_async((path,), defaults))[path]
+
+    assert status == "applied now"
+    assert console.compact_choices is True
+    active_loop = dependencies["Loop"].create_default.return_value
+    active_loop.apply_runtime_settings.assert_not_called()
+    active_loop.apply_runtime_settings_async.assert_not_called()
+
+
 @pytest.mark.parametrize("after_telemetry", [False, True])
 def test_create_closes_only_successfully_created_telemetry(
     dependencies,

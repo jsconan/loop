@@ -6,6 +6,7 @@ import os
 import sys
 import termios
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from functools import partial
 from io import StringIO
 from threading import get_ident
@@ -42,6 +43,7 @@ from loop import (
 from loop.interaction import AsyncInteractionInput, ConsoleInteraction, EditDraft
 from loop.interaction import console as console_module
 from loop.models import SteeringMessage, Usage
+from loop.utils import ChoiceLabel
 from tests.scheduling import deliver_callbacks
 
 
@@ -384,10 +386,9 @@ def test_conversation_publishes_worker_and_console_output_before_reading_input(
 
     async def read(message, **_options):
         """Accept only after the terminal already contains the full review."""
-        assert message == "Proceed? "
-        review_output = (
-            "Worker output\n\n[TOOL CALL]: example()\nReview context\n(N) Deny\n(Y) Allow\n"
-        )
+        assert message == ("Proceed? " if secret else "Proceed? [(N) Deny, (Y) Allow] ")
+        choices = "(N) Deny\n(Y) Allow\n" if secret else ""
+        review_output = f"Worker output\n\n[TOOL CALL]: example()\nReview context\n{choices}"
         assert rendered.getvalue() == review_output
         complete = interaction.start_activity(tool_name="other")
         complete(0.5, None)
@@ -810,34 +811,120 @@ def test_prompt_masks_sensitive_input():
     session.default_buffer.reset.assert_called_once_with()
 
 
-def test_prompt_displays_a_short_choice_list_and_returns_a_mapped_value_for_a_number(capsys):
-    """Short catalogs render vertically and return the key associated with a selected number."""
+@pytest.mark.parametrize(
+    "mode",
+    ["compact", "shorter", "narrow", "too_narrow", "full", "redirected", "dumb"],
+)
+def test_prompt_displays_shortcuts_or_full_choices(capsys, monkeypatch, mode):
+    """Keep labels visible when full choices are requested or cursor control is unavailable."""
     session = Mock()
     session.prompt.return_value = "2"
+    monkeypatch.setenv("TERM", "dumb" if mode == "dumb" else "xterm-256color")
+    if mode == "redirected":
+        session.app.output = PlainTextOutput(StringIO())
+    options = {"compact_choices": False} if mode == "full" else {}
+    width = {"shorter": 47, "narrow": 32, "too_narrow": 20}.get(mode, 80)
 
-    result = ConsoleInteraction(console=Console(width=80), choices_session=session).prompt(
-        "Select:",
+    result = ConsoleInteraction(
+        console=Console(width=width),
+        choices_session=session,
+        **options,
+    ).prompt(
+        "Select a choice:",
         choices={"first": "First choice", "second": "Second choice"},
     )
 
     assert result == "second"
-    output = capsys.readouterr().out
-    assert output.splitlines() == ["(1) First choice", "(2) Second choice"]
+    message = session.prompt.call_args.args[0]
+    output = capsys.readouterr().out.splitlines()
+    if mode == "compact":
+        assert message == "Select a choice: [(1) First choice, (2) Second choice] "
+        assert output == []
+    elif mode == "shorter":
+        assert message == "Select a choice: [1 First…, 2 Second…] "
+        assert output == []
+        completions = session.prompt.call_args.kwargs["completer"].get_completions(
+            Document("Second"),
+            CompleteEvent(),
+        )
+        assert [item.display_text for item in completions] == ["(2) Second choice"]
+    elif mode == "narrow":
+        assert message == "Select a choice: [1, 2] "
+        assert output == []
+    else:
+        assert message == "Select a choice: "
+        assert output == ["(1) First choice", "(2) Second choice"]
     assert "complete_while_typing" not in session.prompt.call_args.kwargs
 
 
-def test_prompt_displays_large_choice_catalogs_in_columns(capsys):
-    """Catalogs larger than nine choices retain the terminal-width-aware column layout."""
+@pytest.mark.parametrize("compact", [False, True])
+def test_choice_abbreviations_only_change_the_question_line(capsys, compact):
+    """Keep full approval labels for selection and autocomplete even when compact labels fit."""
+    session = Mock()
+    session.prompt_async = AsyncMock(return_value="Allow for this session")
+    choices = deepcopy(
+        {
+            "deny": "Deny",
+            "once": ChoiceLabel("Allow once", "Once"),
+            "session": ChoiceLabel("Allow for this session", "Session"),
+            "workspace": ChoiceLabel("Allow in this workspace", "Workspace"),
+            "user": ChoiceLabel("Allow for this user", "User"),
+            "details": ChoiceLabel("Show full scope", "Full"),
+        }
+    )
+    interaction = ConsoleInteraction(
+        choices_session=session,
+        compact_choices=compact,
+        console=Console(width=80),
+    )
+
+    result = asyncio.run(
+        interaction.prompt_async(
+            "Allow this command?",
+            choices=choices,
+            index=("N", "Y", "S", "W", "U", "F"),
+        )
+    )
+
+    assert result == "session"
+    message = session.prompt_async.call_args.args[0]
+    full_rows = capsys.readouterr().out
+    if compact:
+        assert (
+            message
+            == "Allow this command? [N Deny, Y Once, S Session, W Workspace, U User, F Full] "
+        )
+        assert not full_rows
+    else:
+        assert message == "Allow this command? "
+        assert "(S) Allow for this session\n" in full_rows
+    completer = session.prompt_async.call_args.kwargs["completer"]
+    (completion,) = completer.get_completions(Document("session"), CompleteEvent())
+    assert completion.display_text == "(S) Allow for this session"
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_prompt_displays_large_numbered_choice_catalogs(capsys, compact):
+    """Use a bounded range for compact numbered catalogs and columns in full mode."""
     session = Mock()
     session.prompt.return_value = "10"
     choices = [f"Choice {index}" for index in range(1, constants.COLUMNS_THRESHOLD + 2)]
 
-    assert ConsoleInteraction(console=Console(width=80), choices_session=session).prompt(
+    interaction = ConsoleInteraction(
+        console=Console(width=80),
+        choices_session=session,
+        compact_choices=compact,
+    )
+    assert interaction.prompt(
         choices=choices,
     ) == ("Choice 10")
 
     output = capsys.readouterr().out
-    assert "(1) Choice 1" in output
+    if compact:
+        assert session.prompt.call_args.args[0] == "\nYou: [1–10] "
+        assert output == ""
+    else:
+        assert "(1) Choice 1" in output
     assert len(output.splitlines()) < len(choices)
 
 
@@ -854,12 +941,12 @@ def test_prompt_displays_its_introduction_before_requesting_input(with_choices):
     )
     labels = {"allow": "Allow", "deny": "Deny\x07 [red]:warning:[/red]"} if with_choices else None
     expected_denial = "(N) Deny␇ [red]:warning:[/red]"
-    expected_choices = f"(Y) Allow\n{expected_denial}\n" if with_choices else ""
 
     def answer(message, **options):
         """Check the prelude is already visible when the editor starts."""
-        assert message == "Continue␇? "
-        assert output.getvalue() == f"Review␇ :warning: context\n{expected_choices}"
+        summary = f" [(Y) Allow, {expected_denial}]" if with_choices else ""
+        assert message == f"Continue␇?{summary} "
+        assert output.getvalue() == "Review␇ :warning: context\n"
         if with_choices:
             (denial,) = options["completer"].get_completions(
                 Document("De"),
@@ -929,7 +1016,7 @@ def test_prompt_uses_explicit_indexes_instead_of_automatic_numbers(capsys):
     )
 
     output = capsys.readouterr().out
-    assert output.splitlines()[:2] == ["(a) Approve", "(d) Deny"]
+    assert session.prompt.call_args.args[0] == "\nYou: [(a) Approve, (d) Deny] "
     assert "Warning: Select one of the listed choices by index or value." in output
     assert session.prompt.call_count == 2
 

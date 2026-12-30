@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NotRequired, ReadOnly, TypedDict
+from typing import Literal, NotRequired, ReadOnly, Self, TypedDict
 
 from pathspec import GitIgnoreSpec
 
@@ -11,6 +11,27 @@ type IgnoreRule = tuple[Path, GitIgnoreSpec]
 type IgnoreRules = dict[str, list[IgnoreRule]]
 type TextSearchCase = Literal["smart", "sensitive", "insensitive"]
 type RetainedSearchReference = Literal["stdout", "stderr", "result"]
+
+
+class ChoiceLabel(str):
+    """Keep a choice's full label and supply a shorter terminal display.
+
+    Args:
+        name (str): Full label used in menus and for exact input matching.
+        compact (str): Abbreviated display label for a narrow choice line.
+    """
+
+    __slots__ = ("compact",)
+    compact: str
+
+    def __new__(cls, name: str, compact: str) -> Self:
+        label = super().__new__(cls, name)
+        label.compact = compact
+        return label
+
+    def __getnewargs__(self) -> tuple[str, str]:
+        """Preserve both labels when copying the choice name."""
+        return str(self), self.compact
 
 
 @dataclass(frozen=True)

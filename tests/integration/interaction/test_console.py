@@ -290,8 +290,9 @@ def test_native_choice_accepts_an_arrow_without_waiting_for_a_redraw():
         )
 
 
-def test_native_scoped_choice_menu_keeps_review_labels_literal():
-    """Index browsing shows the same literal labels as the initial scoped review."""
+@pytest.mark.parametrize("compact", [False, True])
+def test_native_scoped_choice_menu_keeps_review_labels_literal(compact):
+    """Tab exposes complete literal labels from a compact review before the user types."""
     transcript = StringIO()
     output = Vt100_Output(transcript, lambda: Size(rows=8, columns=80), enable_cpr=False)
     renders = []
@@ -304,6 +305,7 @@ def test_native_scoped_choice_menu_keeps_review_labels_literal():
                 console=Console(file=transcript, width=80),
                 session=prompt,
                 choices_session=prompt,
+                compact_choices=compact,
             )
 
             def browse(app):
@@ -312,10 +314,10 @@ def test_native_scoped_choice_menu_keeps_review_labels_literal():
                     return
                 if not renders:
                     renders.append(transcript.getvalue())
-                    pipe.send_text("y")
+                    pipe.send_text("\t" if compact else "y")
                 elif len(renders) == 1 and app.current_buffer.complete_state is not None:
                     renders.append(transcript.getvalue())
-                    pipe.send_text("\x1b[A\n")
+                    pipe.send_text("\x03" if compact else "\x1b[A\n")
 
             prompt.app.after_render += browse
             with interaction.prompt_context("Review scope"):
@@ -326,10 +328,12 @@ def test_native_scoped_choice_menu_keeps_review_labels_literal():
                         index={"deny": "N", "allow": "Y"},
                     )
 
-    assert asyncio.run(scenario()) == "deny"
+    assert asyncio.run(scenario()) == (False if compact else "deny")
     initial, menu = renders
-    assert "(N) Deny␇ [red]:warning:[/red]" in initial
-    assert "(N) Deny␇ [red]:warning:[/red]" in menu[len(initial) :]
+    label = "(N) Deny␇ [red]:warning:[/red]"
+    assert label in initial
+    assert (f"Proceed? [{label}, (Y) Allow]" in initial) is compact
+    assert label in menu[len(initial) :]
 
 
 def test_sandbox_prompt_displays_details_only_when_requested(tmp_path):
@@ -342,6 +346,7 @@ def test_sandbox_prompt_displays_details_only_when_requested(tmp_path):
             choices_session=prompt,
             console=Console(file=output, width=200),
             markdown=False,
+            compact_choices=False,
         )
         manager = PermissionManager(tmp_path, interaction=interaction)
         request = SandboxRequest.create(

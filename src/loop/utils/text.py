@@ -109,7 +109,9 @@ def choice_items(
     items = (
         tuple(values.items())
         if isinstance(values, Mapping)
-        else tuple(value if isinstance(value, ChoiceItem) else str(value) for value in values)
+        else tuple(
+            value if isinstance(value, (str, ChoiceItem)) else str(value) for value in values
+        )
     )
     if not items:
         raise ValueError("choices cannot be empty.")

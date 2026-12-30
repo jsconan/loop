@@ -189,9 +189,12 @@ def test_session_reports_storage_overlap_before_preparing_workspace(monkeypatch)
     application.ApplicationMigration.assert_not_called()
 
 
-def test_run_application_async_closes_runtime(monkeypatch):
-    """The async entry point runs and closes its composed runtime directly."""
+@pytest.mark.parametrize("compact_choices", [False, True])
+def test_run_application_async_passes_settings_and_closes_runtime(monkeypatch, compact_choices):
+    """The entry point passes the loaded settings and terminal to the runtime owner."""
     interaction = Mock(spec=ConsoleInteraction)
+    settings = ApplicationSettings.model_validate({"app": {"compact_choices": compact_choices}})
+    application.ConfigurationManager.return_value.load.return_value = settings
     runtime = Mock()
     runtime.run_async = AsyncMock()
     runtime.close_async = AsyncMock()
@@ -205,6 +208,9 @@ def test_run_application_async_closes_runtime(monkeypatch):
 
     assert asyncio.run(application.run_application_async()) == 0
 
+    arguments = application.ApplicationRuntime.create.call_args.args
+    assert arguments[3] is settings
+    assert arguments[6] is interaction
     interaction.info.assert_called_once_with("Hello from loop!")
     runtime.run_async.assert_awaited_once_with()
     runtime.close_async.assert_awaited_once_with()

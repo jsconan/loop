@@ -1604,7 +1604,7 @@ def test_pending_approval_uses_native_confirmation_ui_and_preserves_the_draft():
 @pytest.mark.parametrize(("reply", "decision"), [("y", "allow"), ("n", "deny")])
 @pytest.mark.parametrize("rows", [6, 30])
 def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, decision, rows):
-    """Display intent and scope before the first prompt render, even on a quick reply."""
+    """Display intent, scope, and shortcuts before the editor accepts a quick reply."""
     transcript = StringIO()
     output = Vt100_Output(
         transcript,
@@ -1696,7 +1696,7 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
 
         assert answers == ["details", decision]
         assert len(first_renders) == 2
-        for first_render, toggle in zip(
+        for first_render, details in zip(
             first_renders,
             ("(F) Show full scope", "(R) Show reduced scope"),
             strict=True,
@@ -1709,7 +1709,8 @@ def test_scoped_approval_renders_a_complete_menu_before_restoring_chat(reply, de
             )
             assert 0 <= intent < scope < prompt
             assert "You:" not in rendered[scope:prompt]
-            assert f"(N) Deny\n(Y) Allow once\n{toggle}" in rendered[scope:prompt]
+            assert "Tab to browse" not in rendered
+            assert rendered[prompt:].startswith(f"{question} [(N) Deny, (Y) Allow once, {details}]")
 
     asyncio.run(scenario())
 

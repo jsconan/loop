@@ -60,6 +60,7 @@ agent_name = "Loop"
 stream = true
 debug = false
 startup_diagnostics = true
+compact_choices = true
 yolo = false
 compaction_mode = "append" # "append" | "prepend"
 # compaction_reserve_tokens = <unset>
@@ -138,6 +139,8 @@ Use `/config` to browse, inspect, change, or reset effective settings. Completio
 Reset behavior depends on the scope. At workspace scope, reset removes the override so the user setting applies. At user or session scope, reset restores the built-in default.
 
 Session settings apply only to the current Loop process and take precedence over environment and file values. A file value remains saved when an environment variable overrides it, so the saved value applies again when the variable is absent. Live settings, including logging and telemetry, apply to the next relevant operation. Startup diagnostics apply at startup. API-key input and configuration output are masked.
+
+`app.compact_choices` defaults to `true`. Interactive terminals put choices on the question line, trying shorter labels when the full labels are too wide and showing just the shortcuts when the shorter labels also exceed the available space. Press Tab for the full labels. Loop prints the full list if the shortcuts cannot fit, input is masked, or autocomplete is unavailable. Use `/config set app.compact_choices false scope=session` to always print the full list starting with the next prompt.
 
 The command settings name four separate durations. `tools.command_job_runtime_limit_seconds` sets the finite, positive deadline for the whole command, starting when the native process launches. `tools.command_default_initial_wait_seconds` sets the default wait for `run_command`, and `tools.command_default_poll_wait_seconds` sets the default wait for `poll_command_job`. Leaving them unset uses 30 and 60 seconds respectively, each bounded by `tools.command_max_wait_seconds`. This cap defaults to 180 seconds and may be configured from 0 through 3,600 seconds. Explicitly configured default waits must be finite, nonnegative, and within the cap. A wait of `0` returns immediately. A poll ends when its wait expires or the command completes, regardless of output arriving during the wait. Active context windows retain their command timings until the next context rebuild. Each job keeps the runtime limit it started with. Runtime limits that exceed the clock's ability to preserve the native preparation deadline are rejected.
 

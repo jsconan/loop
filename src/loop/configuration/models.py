@@ -139,6 +139,10 @@ class AppSettings(BaseModel):
         default=True,
         description="Check the configured backend and native sandbox before the first prompt.",
     )
+    compact_choices: bool = Field(
+        default=True,
+        description="Show choices on the question line and browse full labels with Tab.",
+    )
     allow_direct_host_execution: bool = Field(
         default=False,
         description="Allow separately approved unrestricted host commands; disabled by default.",

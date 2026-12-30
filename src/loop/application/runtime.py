@@ -19,7 +19,7 @@ from ..errors import Problem, log_problem
 from ..execution import CommandActivityEvent, CommandExecutionService
 from ..execution.sandbox import SandboxCommands
 from ..instructions import InstructionsManager
-from ..interaction import AsyncInteractionInput, Interaction
+from ..interaction import AsyncInteractionInput, ConsoleInteraction, Interaction
 from ..loop import Loop
 from ..permissions import (
     PermissionLoadFailure,
@@ -73,6 +73,7 @@ class ApplicationRuntime:
             acquisition order. Defaults to telemetry and optional logging cleanup.
         session_controller (SessionController | None): Optional responsive conversation owner.
             Defaults to the synchronous loop for interaction adapters without async input.
+        console (ConsoleInteraction | None): Active terminal adapter for live display settings.
     """
 
     _loop: Loop
@@ -83,6 +84,7 @@ class ApplicationRuntime:
     _cleanup_callbacks: list[Callable[[], object]]
     _closed: bool
     _session_controller: SessionController | None
+    _console: ConsoleInteraction | None
     _startup_check: Callable[[], Awaitable[None]] | None
 
     def __init__(
@@ -95,9 +97,11 @@ class ApplicationRuntime:
         telemetry_adapter: SQLiteTelemetryAdapter | None = None,
         cleanup_callbacks: list[Callable[[], object]] | None = None,
         session_controller: SessionController | None = None,
+        console: ConsoleInteraction | None = None,
     ) -> None:
         self._loop = loop
         self._session_controller = session_controller
+        self._console = console
         self._telemetry = telemetry
         self._telemetry_adapter = telemetry_adapter
         self._shutdown_timeout = shutdown_timeout
@@ -224,6 +228,9 @@ class ApplicationRuntime:
         """
         if workspace.id is None:
             raise ValueError("Application runtime requires an initialized workspace.")
+        console = interaction if isinstance(interaction, ConsoleInteraction) else None
+        if console is not None:
+            console.compact_choices = settings.app.compact_choices
         session_controller = (
             SessionController(interaction, input_mode=settings.conversation.input_mode)
             if isinstance(interaction, AsyncInteractionInput)
@@ -465,6 +472,7 @@ class ApplicationRuntime:
                 telemetry_adapter=telemetry_adapter,
                 cleanup_callbacks=cleanup_callbacks,
                 session_controller=session_controller,
+                console=console,
             )
             cleanup_callbacks[telemetry_close_index] = runtime._close_owned_telemetry
             if session_controller is not None:
@@ -601,8 +609,8 @@ class ApplicationRuntime:
         if self._refreshes_backend(path):
             self._replace_backend(settings)
             return "applied now"
-        if path == "conversation.input_mode":
-            return self._apply_conversation_input_mode(settings)
+        if (status := self._apply_interaction_setting(path, settings)) is not None:
+            return status
         return self._loop.apply_runtime_settings(path, settings)
 
     async def apply_configuration_async(self, path: str, settings: ApplicationSettings) -> str:
@@ -623,8 +631,8 @@ class ApplicationRuntime:
         if self._refreshes_backend(path):
             await self._replace_backend_async(settings)
             return "applied now"
-        if path == "conversation.input_mode":
-            return self._apply_conversation_input_mode(settings)
+        if (status := self._apply_interaction_setting(path, settings)) is not None:
+            return status
         return await self._loop.apply_runtime_settings_async(path, settings)
 
     def apply_configuration_changes(
@@ -735,12 +743,17 @@ class ApplicationRuntime:
         """Keep a deferred file projection separate from client refreshes."""
         return path.startswith("backend.") and path != "backend.file_input_mode"
 
-    def _apply_conversation_input_mode(self, settings: ApplicationSettings) -> str:
-        """Apply the configured plain-text route to the active session controller."""
-        if self._session_controller is None:
-            return "saved; restart required"
-        self._session_controller.input_mode = settings.conversation.input_mode
-        return "applied now"
+    def _apply_interaction_setting(self, path: str, settings: ApplicationSettings) -> str | None:
+        """Route input and display settings to the active interaction owners."""
+        if path == "conversation.input_mode":
+            if self._session_controller is None:
+                return "saved; restart required"
+            self._session_controller.input_mode = settings.conversation.input_mode
+            return "applied now"
+        if path == "app.compact_choices" and self._console is not None:
+            self._console.compact_choices = settings.app.compact_choices
+            return "applied now"
+        return None
 
     def _replace_backend(self, settings: ApplicationSettings) -> None:
         """Track a replacement backend before publishing it to the active loop."""

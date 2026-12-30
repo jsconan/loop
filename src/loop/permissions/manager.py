@@ -55,6 +55,7 @@ from ..sandbox_catalog import (
 )
 from ..telemetry import telemetry_audit, telemetry_error, telemetry_trace_event
 from ..utils import (
+    ChoiceLabel,
     PathReference,
     VirtualPath,
     YAMLError,
@@ -4531,15 +4532,22 @@ class PermissionManager:
         full: bool,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Offer only the lifetimes available for approval of this exact command scope."""
-        choices = {"deny": "Deny", "approve": "Allow once"}
+        choices = {"deny": "Deny", "approve": ChoiceLabel("Allow once", "Once")}
         index = {"deny": "N", "approve": "Y"}
         if not fresh_only:
-            choices["session"] = "Allow for this session"
+            choices["session"] = ChoiceLabel("Allow for this session", "Session")
             index["session"] = "S"
             if self._user_configuration_path is not None:
-                choices.update(workspace="Allow in this workspace", user="Allow for this user")
+                choices.update(
+                    workspace=ChoiceLabel("Allow in this workspace", "Workspace"),
+                    user=ChoiceLabel("Allow for this user", "User"),
+                )
                 index.update(workspace="W", user="U")
-        choices["details"] = "Show reduced scope" if full else "Show full scope"
+        choices["details"] = (
+            ChoiceLabel("Show reduced scope", "Less")
+            if full
+            else ChoiceLabel("Show full scope", "Full")
+        )
         index["details"] = "R" if full else "F"
         return choices, index
 
@@ -5362,18 +5370,25 @@ class PermissionManager:
         Returns:
             tuple[dict[str, str], dict[str, str]]: Choice labels and keyboard shortcuts by key.
         """
-        choices = {ApprovalChoice.DENY: "Deny", ApprovalChoice.ONCE: "Allow once"}
+        choices = {
+            ApprovalChoice.DENY: "Deny",
+            ApprovalChoice.ONCE: ChoiceLabel("Allow once", "Once"),
+        }
         index = {ApprovalChoice.DENY: "N", ApprovalChoice.ONCE: "Y"}
         if not fresh_only:
-            choices[ApprovalChoice.SESSION] = "Allow for this session"
+            choices[ApprovalChoice.SESSION] = ChoiceLabel("Allow for this session", "Session")
             index[ApprovalChoice.SESSION] = "S"
         if not fresh_only and self._configuration_path is not None:
-            choices[ApprovalChoice.WORKSPACE] = "Allow in this workspace"
+            choices[ApprovalChoice.WORKSPACE] = ChoiceLabel("Allow in this workspace", "Workspace")
             index[ApprovalChoice.WORKSPACE] = "W"
         if not fresh_only and self._user_configuration_path is not None:
-            choices[ApprovalChoice.USER] = "Always allow for this user"
+            choices[ApprovalChoice.USER] = ChoiceLabel("Always allow for this user", "User")
             index[ApprovalChoice.USER] = "U"
-        choices["details"] = "Show reduced scope" if full else "Show full scope"
+        choices["details"] = (
+            ChoiceLabel("Show reduced scope", "Less")
+            if full
+            else ChoiceLabel("Show full scope", "Full")
+        )
         index["details"] = "R" if full else "F"
         return choices, index
 

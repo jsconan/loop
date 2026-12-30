@@ -42,9 +42,9 @@ from prompt_toolkit.history import DummyHistory, History, InMemoryHistory
 from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bindings
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.output import Output
+from prompt_toolkit.output import DummyOutput, Output
 from prompt_toolkit.output.plain_text import PlainTextOutput
-from prompt_toolkit.utils import get_cwidth
+from prompt_toolkit.utils import get_cwidth, is_dumb_terminal
 from rich.columns import Columns
 from rich.console import Console
 from rich.constrain import Constrain
@@ -68,6 +68,7 @@ from ..models import (
 )
 from ..utils import (
     ChoiceItem,
+    ChoiceLabel,
     choice_items,
     format_tool_call_arguments,
     render_terminal_text,
@@ -734,8 +735,11 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             with selectable choices. Defaults to a new session.
         markdown (bool): Whether to render model output as Markdown.
             Defaults to ``RENDER_MARKDOWN``.
+        compact_choices (bool): Whether to show choices on the question line when the terminal
+            supports autocomplete and the choices fit. Defaults to ``True``.
     """
 
+    compact_choices: bool
     _console: Console
     _session: PromptSession[str]
     _supplied_history: History | None
@@ -756,7 +760,9 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
         session: PromptSession[str] | None = None,
         choices_session: PromptSession[str] | None = None,
         markdown: bool = constants.RENDER_MARKDOWN,
+        compact_choices: bool = True,
     ) -> None:
+        self.compact_choices = compact_choices
         self._console = console or Console()
         self._session = session or PromptSession()
         if session is None:
@@ -999,8 +1005,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 prompt. Defaults to ``"q"``.
             choices (Iterable[str | ChoiceItem] | Mapping[object, str] | None): Optional selectable
                 values. Mapping keys are returned while their values are displayed and accepted as
-                input. One choice is confirmed directly, two through nine are shown as a numbered
-                list, and larger catalogs are arranged in columns. Defaults to ``None``.
+                input. One choice is confirmed directly. Multiple choices appear inline or as a
+                full list according to terminal support and configuration. Defaults to ``None``.
             index (Iterable[str] | Mapping[object, str] | None): Optional selection indexes to
                 display alongside each choice. In an unmasked list, an exact index highlights its
                 row in the full menu. Arrow keys move the selection and Enter submits it.
@@ -1071,8 +1077,8 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                 prompt. Defaults to ``"q"``.
             choices (Iterable[str | ChoiceItem] | Mapping[object, str] | None): Optional selectable
                 values. Mapping keys are returned while their values are displayed and accepted as
-                input. One choice is confirmed directly, two through nine are shown as a numbered
-                list, and larger catalogs are arranged in columns. Defaults to ``None``.
+                input. One choice is confirmed directly. Multiple choices appear inline or as a
+                full list according to terminal support and configuration. Defaults to ``None``.
             index (Iterable[str] | Mapping[object, str] | None): Optional selection indexes to
                 display alongside each choice. In an unmasked list, an exact index highlights its
                 row in the full menu. Arrow keys move the selection and Enter submits it.
@@ -1166,12 +1172,14 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             choice.index.casefold() for choice in normalized_choices
         } & set(exits):
             raise ValueError("selection indexes cannot conflict with exit commands.")
-        session = self._session
-        if normalized_choices is not None:
-            session = self._choices_session
-            if completer is not None:
-                raise ValueError("choices cannot be combined with a custom completer.")
         intro = self._prompt_intro
+        session = self._choices_session if normalized_choices is not None else self._session
+        if normalized_choices is not None and completer is not None:
+            raise ValueError("choices cannot be combined with a custom completer.")
+        conversation_prompt = message is None and normalized_choices is None
+        message = "\nYou:" if message is None else str(message).rstrip()
+        if intro is not None:
+            message = render_terminal_text(message)
         with self._console:
             if intro is not None:
                 self.info(render_terminal_text(intro))
@@ -1185,7 +1193,17 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                     else choice.label
                     for choice in normalized_choices
                 }
-                if len(normalized_choices) >= constants.COLUMNS_THRESHOLD:
+                compact_message = None
+                if (
+                    self.compact_choices
+                    and not secret
+                    and not isinstance(session.app.output, (PlainTextOutput, DummyOutput))
+                    and not is_dumb_terminal()
+                ):
+                    compact_message = self._compact_choice_prompt(message, normalized_choices)
+                if compact_message is not None:
+                    message = compact_message
+                elif len(normalized_choices) >= constants.COLUMNS_THRESHOLD:
                     self.columns(displayed_choices)
                 elif intro is not None:
                     self.info("\n".join(displayed_choices.values()))
@@ -1196,12 +1214,6 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
                     if secret
                     else _ChoiceCompleter(normalized_choices, displayed_choices)
                 )
-        conversation_prompt = message is None and normalized_choices is None
-        if message is None:
-            message = "\nYou:"
-        message = str(message).rstrip()
-        if intro is not None:
-            message = render_terminal_text(message)
         return ConsolePrompt(
             session=session,
             message=f"{message} " if message else "",
@@ -1211,6 +1223,36 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
             is_user_command=self._is_user_command if conversation_prompt else None,
             scoped=intro is not None,
         )
+
+    def _compact_choice_prompt(self, message: str, choices: tuple[ChoiceItem, ...]) -> str | None:
+        """Fit full labels, short labels, or shortcuts while leaving room for the cursor."""
+        summaries = [", ".join(choice.label for choice in choices)]
+        short = [self._short_choice_name(choice.name) for choice in choices]
+        if len({name.casefold() for name in short}) == len(choices):
+            summaries.append(
+                ", ".join(f"{choice.index} {name}" for choice, name in zip(choices, short)),
+            )
+        if len(choices) >= constants.COLUMNS_THRESHOLD and all(
+            choice.index == str(number) for number, choice in enumerate(choices, 1)
+        ):
+            summaries.append(f"1–{len(choices)}")
+        else:
+            summaries.append(", ".join(choice.index for choice in choices))
+        width = self._console.width
+        for summary in summaries:
+            summary = render_terminal_text(summary).replace("\n", "␊")
+            compact = f"{message} [{summary}]" if message else f"[{summary}]"
+            if get_cwidth(compact.rsplit("\n", 1)[-1]) + 1 < width:
+                return compact
+        return None
+
+    @staticmethod
+    def _short_choice_name(name: str) -> str:
+        """Use a supplied abbreviation or elide text after the initial whole word."""
+        if isinstance(name, ChoiceLabel):
+            return name.compact
+        words = name.split(maxsplit=1)
+        return f"{words[0]}…" if len(words) == 2 else name
 
     def _prompt_value(
         self,
