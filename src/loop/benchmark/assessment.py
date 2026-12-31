@@ -12,7 +12,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
 from typing import TextIO
 
-from ..configuration import ApplicationSettings, AppSettings
+from ..backend import BackendError, OpenAIBackend
+from ..configuration import ApplicationSettings, AppSettings, BackendSettings
 from ..interaction import Interaction, write_user_file_async
 from ..models import ModelPreference
 from ..utils import (
@@ -54,6 +55,8 @@ async def run_benchmark_async(
 ) -> bool:
     """Run the model assessment and display a concise score.
 
+    Announce an explicit choice at startup. Consult the catalog for an implicit choice.
+
     Args:
         settings (ApplicationSettings): Effective provider and conversation settings.
         interaction (Interaction): Terminal output for progress and the report.
@@ -86,6 +89,16 @@ async def run_benchmark_async(
     )
     if not selected or not selected.strip():
         raise ValueError("A model identifier is required for the benchmark.")
+    started_at = utc_now()
+    target = _report_target(working_directory, output, format) if export else None
+    announced = (
+        model if model is not None else await _catalog_model_async(settings.backend, selected)
+    )
+    if announced is not None:
+        selected = announced
+        label = render_terminal_text(" ".join(selected.splitlines()))
+        interaction.info(f"Running Loop's model assessment with {label}.")
+    await interaction.flush_output_async()
     request = BenchmarkRequest(
         settings=ApplicationSettings(
             backend=settings.backend,
@@ -99,11 +112,8 @@ async def run_benchmark_async(
             context=settings.context,
         ),
         repeats=repeats,
-        started_at=utc_now(),
+        started_at=started_at,
     )
-    target = _report_target(working_directory, output, format) if export else None
-    interaction.info(f"Running Loop's model assessment with {render_terminal_text(selected)}.")
-    await interaction.flush_output_async()
     scratch = TemporaryDirectory(prefix="loop-benchmark-")
     with _cleanup_after(scratch.cleanup, "Could not remove benchmark scratch files."):
         root = Path(scratch.name)
@@ -176,6 +186,27 @@ async def run_benchmark_async(
         report["critical_passing"] == report["critical_total"]
         and not report["infrastructure_errors"]
     )
+
+
+async def _catalog_model_async(backend: BackendSettings, selected: str) -> str | None:
+    """Confirm an advertised model or use a sole advertised replacement for a stale preference."""
+    discovery = OpenAIBackend(
+        base_url=backend.base_url,
+        api_key=backend.api_key.get_secret_value(),
+        max_retries=0,
+    )
+    try:
+        models = {model.id for model in await discovery.get_models_async() if model.id.strip()}
+    except BackendError:
+        return None
+    finally:
+        await discovery.close_async()
+    if selected in models:
+        return selected
+    if len(models) == 1:
+        [model] = models
+        return model
+    return None
 
 
 def _report_secondary_failure(failure: BaseException, detail: str, error: Exception) -> None:

@@ -157,7 +157,7 @@ def test_benchmark_path_completion_preserves_filenames_with_an_equals_sign(
 
 @pytest.mark.parametrize("format", [None, "markdown", "json"])
 def test_benchmark_command_dispatches_user_arguments_and_active_selection(monkeypatch, format):
-    """The registered command uses the live preference and scopes override to its run."""
+    """Dispatch the exact completed model ID as a run-only override of the live preference."""
     settings = ApplicationSettings(app=AppSettings(model="saved"))
     configuration = Mock(effective=settings)
     preference = ModelPreference(model="active", reasoning_effort="low")
@@ -167,17 +167,20 @@ def test_benchmark_command_dispatches_user_arguments_and_active_selection(monkey
     working_directory = Path("startup")
     provider = BenchmarkCommands(configuration, lambda: preference, lambda: working_directory)
     [registration] = provider.get_commands()
-    manager = CommandManager()
-    manager.register_provider(provider)
+    selection = Mock(spec=ModelSelection)
+    selection.available.return_value = [ModelInfo(id="active"), ModelInfo(id="team/alternate.v2")]
+    manager = CommandManager(providers=(ModelCommands(selection), provider))
+    completer = CompletionManager((manager.completion_adapter,))
 
     async def invoke():
         """Resolve the command through the same parser as terminal input."""
-        command = (
-            '/benchmark model=alternate output="test results" export=false details=true repeats=10'
-        )
+        command = '/benchmark output="test results" export=false details=true repeats=10'
         if format is not None:
             command += f" format={format}"
-        await manager.handle_user_command_async(command, interaction)
+        command += " model=team/alt"
+        [choice] = completer.get_completions(Document(command), CompleteEvent())
+        submitted = command[: len(command) + choice.start_position] + choice.text
+        await manager.handle_user_command_async(submitted, interaction)
 
     try:
         working_directory = Path("current")
@@ -191,7 +194,7 @@ def test_benchmark_command_dispatches_user_arguments_and_active_selection(monkey
         interaction,
         working_directory=Path("current"),
         preference=preference,
-        model="alternate",
+        model="team/alternate.v2",
         output=Path("test results"),
         repeats=10,
         export=False,

@@ -9,10 +9,19 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import SecretStr
 
+from loop.backend import BackendConnectionError
 from loop.benchmark import assessment, run_benchmark_async
 from loop.benchmark.metrics import summarize_assessment, summarize_cases, task_token_counts
 from loop.configuration import ApplicationSettings, AppSettings, BackendSettings
-from loop.models import ModelPreference
+from loop.models import ModelInfo, ModelPreference
+
+
+@pytest.fixture(autouse=True)
+def catalog(monkeypatch):
+    """Keep every assessment's model discovery on a disposable provider boundary."""
+    discovery = Mock(get_models_async=AsyncMock(return_value=[]), close_async=AsyncMock())
+    monkeypatch.setattr(assessment, "OpenAIBackend", Mock(return_value=discovery))
+    return discovery
 
 
 @pytest.mark.parametrize(
@@ -249,6 +258,83 @@ def test_assessment_isolates_settings_and_keeps_model_override_local(
         interaction.info.assert_any_call(f"Report saved to {file}")
     else:
         assert not list(work.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("listed", "override", "target", "announcement"),
+    [
+        (
+            ["currently-loaded"],
+            None,
+            "currently-loaded",
+            "Running Loop's model assessment with currently-loaded.",
+        ),
+        (["saved", "other"], None, "saved", "Running Loop's model assessment with saved."),
+        (
+            ["saved", "team/alternate.v2"],
+            "team/alternate.v2",
+            "team/alternate.v2",
+            "Running Loop's model assessment with team/alternate.v2.",
+        ),
+        (["currently-loaded"], "alias", "alias", "Running Loop's model assessment with alias."),
+        (None, "explicit", "explicit", "Running Loop's model assessment with explicit."),
+        (["one", "two"], None, "saved", None),
+        (None, None, "saved", None),
+    ],
+)
+def test_assessment_announces_the_catalog_target_before_launch(
+    monkeypatch,
+    tmp_path,
+    catalog,
+    listed,
+    override,
+    target,
+    announcement,
+):
+    """Announce explicit choices immediately and resolve implicit choices from the catalog."""
+    settings = ApplicationSettings(app=AppSettings(model="saved"))
+    interaction = Mock(flush_output_async=AsyncMock())
+    if listed is None:
+        catalog.get_models_async.side_effect = BackendConnectionError(
+            "Catalog unavailable",
+            provider="fixture",
+            operation="list_models",
+        )
+    else:
+        catalog.get_models_async.return_value = [ModelInfo(id=model) for model in listed]
+    worker = Mock(returncode=1, communicate=AsyncMock())
+
+    async def launch(*args, **kwargs):
+        """Check that discovery is settled and the startup model is visible before spawning."""
+        if override is None:
+            catalog.get_models_async.assert_awaited_once_with()
+            catalog.close_async.assert_awaited_once_with()
+        else:
+            catalog.get_models_async.assert_not_awaited()
+            catalog.close_async.assert_not_awaited()
+        interaction.flush_output_async.assert_awaited_once_with()
+        if announcement is None:
+            interaction.info.assert_not_called()
+        else:
+            interaction.info.assert_called_once_with(announcement)
+        return worker
+
+    monkeypatch.setattr(assessment.asyncio, "create_subprocess_exec", launch)
+
+    with pytest.raises(RuntimeError, match=r"worker could not complete its report \(status 1\)"):
+        asyncio.run(
+            run_benchmark_async(
+                settings,
+                interaction,
+                working_directory=tmp_path,
+                model=override,
+                export=False,
+            ),
+        )
+
+    request = json.loads(worker.communicate.await_args.args[0])
+    assert request["settings"]["app"]["model"] == target
+    assert settings.app.model == "saved"
 
 
 def test_assessment_falls_back_to_backend_default_and_reports_worker_failure(monkeypatch, tmp_path):

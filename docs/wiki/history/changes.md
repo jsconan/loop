@@ -382,6 +382,6 @@ Current owners · [Interactive control](../conversation.md) · [Settings and liv
 
 ### Observed models in benchmark reports
 
-The benchmark initially labelled scores and exports using a saved model ID that could differ from the current deployment. The score and filename use identities from committed benchmark responses. Mixed results receive a shared label and results without a verified provider ID identify the model as unreported.
+The benchmark initially labelled progress and exports using a saved model ID that could differ from the current deployment. Startup adopted the provider catalog for implicit choices and uses the sole advertised model when an implicit preference is stale. An explicit ID is announced immediately and sent to the worker as supplied. The score and filename use identities from committed benchmark responses. Mixed results receive a shared label and results without a verified provider ID identify the model as unreported.
 
 Current owners · [Model assessment](../assessment.md)
