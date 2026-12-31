@@ -420,7 +420,7 @@ The retained Linux generation uses a protected, nonwritable `management.json` of
 | `policies` | Namespace to profile to artifact name. |
 | `compiled`, `source` | Names in the bound artifact inventory. |
 
-Keep the receiver beside the record. Check the directory tree against the record, artifacts, local lock and reservation paths and their parent directories. Reject unknown entries or more than 256 entries. Partial reads for checked retirement can retain original identities of missing owned files. Require the exact shared locks even then. Never admit a launch from a partial inventory.
+Keep the receiver beside the record. Check the directory tree against the record, artifacts, local lock and reservation paths and their parent directories. Build the expected parent set once and check the deadline during the live walk. Reject unknown entries or more than 256 entries. Partial reads for checked retirement can retain original identities of missing owned files. Require the exact shared locks even then. Never admit a launch from a partial inventory.
 
 ### Listener and services
 

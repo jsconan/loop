@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -11,10 +12,18 @@ from loop.execution.sandbox.linux import records as linux_records
 from .helpers import publish
 
 
-@pytest.mark.parametrize("change", ["unchanged", "bytes", "ancestor", "unrecognized"])
+@pytest.mark.parametrize(
+    "change", ["unchanged", "bytes", "ancestor", "unrecognized", "nested-extra"]
+)
 def test_admitted_generation_revalidates_its_own_original_authority(installation, change):
-    """Reusing a received snapshot still rejects later record, inode, or directory changes."""
-    record, _ = installation
+    """Revalidate bound nested files and reject later changes to the exact inventory."""
+    record, arguments = installation
+    nested = record.parent / "runtime" / "loop"
+    nested.mkdir(parents=True)
+    artifact = nested / "support.py"
+    artifact.write_bytes(b"# retained support")
+    artifact.chmod(0o444)
+    arguments[-1]["runtime/loop/support.py"] = linux_host.bind_host_file(artifact)
     publish(installation)
     installed, authority = linux_records.read_generation(record)
     if change == "unchanged":
@@ -30,10 +39,35 @@ def test_admitted_generation_revalidates_its_own_original_authority(installation
         record.parent.symlink_to(original, target_is_directory=True)
         expected = "generation ancestry changed"
     else:
-        (record.parent / "unexpected").write_bytes(b"unrecognized")
+        parent = nested if change == "nested-extra" else record.parent
+        (parent / "unexpected").write_bytes(b"unrecognized")
         expected = "Unknown private management inventory"
     with pytest.raises(ValueError, match=expected):
         linux_records.revalidate_admitted_generation(installed, authority, float("inf"))
+
+
+def test_admitted_generation_checks_deadline_during_live_inventory(installation, monkeypatch):
+    """Stop the directory walk when authority verification runs past its deadline."""
+    record, _ = installation
+    publish(installation)
+    installed, authority = linux_records.read_generation(record)
+    now = 0.0
+
+    def entries(root, pattern):
+        """Advance the clock between two authorized entries in the live walk."""
+        nonlocal now
+        assert root == record.parent
+        assert pattern == "*"
+        yield record
+        now = 2.0
+        yield installed.helper.path
+        pytest.fail("Inventory walk continued past its deadline.")
+
+    monkeypatch.setattr(Path, "rglob", entries)
+    monkeypatch.setattr(linux_records.time, "monotonic", lambda: now)
+
+    with pytest.raises(TimeoutError, match="Native installation record deadline expired"):
+        linux_records.revalidate_admitted_generation(installed, authority, deadline=1.0)
 
 
 @pytest.fixture

@@ -78,19 +78,20 @@ def _validate_private_inventory(
     deadline: float | None,
 ) -> None:
     """Reject unexpected names below the protected generation record."""
-    expected = {record, *(bound.path for bound in installed.artifacts.values())}
+    root = record.parent
+    expected = {root, record, *(bound.path for bound in installed.artifacts.values())}
     expected.update(
         bound.path
         for bound in (installed.lock, installed.compiler_lock, installed.config.reservation)
-        if bound.path.is_relative_to(record.parent)
+        if bound.path.is_relative_to(root)
     )
-    expected.update(
-        parent
-        for path in tuple(expected)
-        for parent in path.parents
-        if parent.is_relative_to(record.parent)
-    )
-    for count, path in enumerate(record.parent.rglob("*"), 1):
+    for path in tuple(expected):
+        parent = path.parent
+        if parent not in expected and parent.is_relative_to(root):
+            while parent not in expected:
+                expected.add(parent)
+                parent = parent.parent
+    for count, path in enumerate(root.rglob("*"), 1):
         _check_deadline(deadline)
         if count > MAX_NATIVE_INSTALLATION_ENTRIES or path not in expected:
             raise ValueError("Unknown private management inventory; authority retained.")

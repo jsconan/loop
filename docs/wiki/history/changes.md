@@ -397,3 +397,9 @@ Current owners · [Model access and wire protocols](../providers.md)
 Elapsed time, storage and token measurements were formatted separately in each report. A shared formatter introduced decimal scaling and time units at presentation, kept exact measurements in structured records, and carried rounding across unit boundaries. Incomplete storage totals gained a partial marker so rounding a displayed measurement cannot imply a guaranteed lower bound.
 
 Current owners · [Usage and exports](../reports.md) · [Installation and recovery](../maintenance.md) · [Model assessment](../assessment.md)
+
+### Less work in isolated unit runs
+
+Linux generation inventory validation began collecting each expected parent once before verifying the same live tree.
+
+Current owners · [Native confinement](../isolation.md)
