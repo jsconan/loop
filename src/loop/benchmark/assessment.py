@@ -7,6 +7,7 @@ import re
 import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
 from typing import TextIO
@@ -21,7 +22,13 @@ from ..utils import (
     settle_future_async,
     utc_now,
 )
-from .models import REPORT_EXTENSIONS, BenchmarkFormat, BenchmarkRepeats, BenchmarkRequest
+from .models import (
+    REPORT_EXTENSIONS,
+    BenchmarkFormat,
+    BenchmarkRepeats,
+    BenchmarkRequest,
+    report_model_label,
+)
 from .render import render_markdown, show_report
 
 _WORKER = """
@@ -65,7 +72,7 @@ async def run_benchmark_async(
         bool: Whether every critical trial passed and there were no infrastructure errors.
 
     Raises:
-        OSError: If the worker cannot start, the report cannot be written, or files cannot be removed.
+        OSError: If worker launch, report publication, or scratch cleanup fails.
         ValueError: If the model, repeat count, report, or destination format is invalid.
         RuntimeError: If the worker, its cleanup, or publication of a partial report fails.
         asyncio.CancelledError: If the invoking task cancels the assessment.
@@ -94,7 +101,7 @@ async def run_benchmark_async(
         repeats=repeats,
         started_at=utc_now(),
     )
-    target = _report_target(working_directory, output, request, format) if export else None
+    target = _report_target(working_directory, output, format) if export else None
     interaction.info(f"Running Loop's model assessment with {render_terminal_text(selected)}.")
     await interaction.flush_output_async()
     scratch = TemporaryDirectory(prefix="loop-benchmark-")
@@ -116,7 +123,13 @@ async def run_benchmark_async(
             }
         published = None
         if target is not None:
-            path, selected_format = target
+            directory, filename, selected_format = target
+            if filename is None:
+                filename = _report_filename(
+                    report_model_label(report),
+                    request.started_at,
+                    selected_format,
+                )
 
             async def write_async(destination: Path, overwrite: bool) -> None:
                 """Settle a partial report write without shielding the destination prompt."""
@@ -138,7 +151,7 @@ async def run_benchmark_async(
             try:
                 published = await write_user_file_async(
                     interaction,
-                    path,
+                    directory / filename,
                     write_async,
                     directory=working_directory,
                 )
@@ -195,26 +208,29 @@ def _cleanup_after(cleanup: Callable[[], None], description: str) -> Generator[N
 def _report_target(
     directory: Path,
     output: Path | None,
-    request: BenchmarkRequest,
     format: BenchmarkFormat | None,
-) -> tuple[Path, BenchmarkFormat]:
-    """Resolve the destination and select its report format."""
+) -> tuple[Path, str | None, BenchmarkFormat]:
+    """Resolve the destination directory, explicit filename, and report format."""
     if output is not None:
         directory /= output.expanduser()
         inferred = REPORT_EXTENSIONS.get(directory.suffix.casefold())
         if inferred is not None and not directory.is_dir():
             if format is not None and format != inferred:
                 raise ValueError(f"Report extension {directory.suffix!r} does not match {format}.")
-            return directory.absolute(), inferred
-    selected = format or "markdown"
-    extension = ".md" if selected == "markdown" else ".json"
-    stamp = request.started_at.strftime("%Y%m%dT%H%M%SZ")
+            return directory.parent.absolute(), directory.name, inferred
+    return directory.absolute(), None, format or "markdown"
+
+
+def _report_filename(model: str, started_at: datetime, format: BenchmarkFormat) -> str:
+    """Build the automatic filename from the benchmark's model label."""
+    extension = ".md" if format == "markdown" else ".json"
+    stamp = started_at.strftime("%Y%m%dT%H%M%SZ")
     suffix = f"-{stamp}{extension}"
     # Fit the model label within the filesystem's portable filename byte limit.
     budget = 255 - len("benchmark-") - len(suffix)
-    safe_model = re.sub(r"[^\w.-]+", "-", request.settings.app.model or "").strip(".-")
+    safe_model = re.sub(r"[^\w.-]+", "-", model).strip(".-")
     name = safe_model.encode()[:budget].decode("utf-8", errors="ignore") or "model"
-    return (directory / f"benchmark-{name}{suffix}").absolute(), selected
+    return f"benchmark-{name}{suffix}"
 
 
 def _export(

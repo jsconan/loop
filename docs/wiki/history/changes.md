@@ -379,3 +379,9 @@ Current owners · [Model assessment](../assessment.md) · [Bounded evidence and 
 The terminal editor’s limited display mode wrote inserted characters directly even when password masking was requested and terminal echo was disabled. Checking the masking flag missed that path. Secret prompts moved to an isolated editor with no display output, while the console retained the question and scope choices. This removed length feedback on full terminals and kept one privacy rule for all terminal types. Regression checks compare the rendered transcript on submission and cancellation.
 
 Current owners · [Interactive control](../conversation.md) · [Settings and live changes](../configuration.md) · [Disclosure and diagnostics](../privacy.md)
+
+### Observed models in benchmark reports
+
+The benchmark initially labelled scores and exports using a saved model ID that could differ from the current deployment. The score and filename use identities from committed benchmark responses. Mixed results receive a shared label and results without a verified provider ID identify the model as unreported.
+
+Current owners · [Model assessment](../assessment.md)

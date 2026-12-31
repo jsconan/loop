@@ -2,6 +2,7 @@
 
 from ..interaction import Interaction
 from ..utils import render_terminal_text
+from .models import report_model_label
 
 _MARKDOWN_ESCAPES = str.maketrans(
     {character: f"&#{ord(character)};" for character in r"&<>[]\|`*_~"},
@@ -53,10 +54,16 @@ def render_markdown(report: dict) -> str:
     Returns:
         str: Markdown report with repeated trials grouped by case.
     """
+    identity = report.get("model_identity", {})
+    tested = identity.get("tested_models", [])
     lines = [
         "# Loop benchmark",
         "",
-        f"- **Model** {_markdown_text(report['model'])}",
+        f"- **Model** {_markdown_text(report_model_label(report))}",
+    ]
+    if tested != [report["model"]]:
+        lines.append(f"- **Requested model** {_markdown_text(report['model'])}")
+    lines += [
         f"- **Endpoint** {_markdown_text(report['endpoint'] or '—')}",
         f"- **Started** {_markdown_text(report['started_at'])}",
     ]
@@ -71,12 +78,13 @@ def render_markdown(report: dict) -> str:
             lines += ["", f"**Worker diagnostic** {_markdown_text(diagnostic)}"]
         return "\n".join(lines) + "\n"
 
-    for key, label in (
-        ("reported_models", "Reported models"),
-        ("deployment_fingerprints", "Deployment fingerprints"),
-    ):
-        if values := report["model_identity"][key]:
-            lines.append(f"- **{label}** {_markdown_text(', '.join(values))}")
+    if len(tested) > 1:
+        lines.append(f"- **Tested models** {_markdown_text(', '.join(tested))}")
+    reported = identity["reported_models"]
+    if reported and reported != tested:
+        lines.append(f"- **Reported models** {_markdown_text(', '.join(reported))}")
+    if fingerprints := identity["deployment_fingerprints"]:
+        lines.append(f"- **Deployment fingerprints** {_markdown_text(', '.join(fingerprints))}")
     streaming = "on" if report["streaming"] else "off"
     effort = _markdown_text(report["reasoning_effort"] or "unset")
     lines += [
@@ -197,13 +205,14 @@ def show_report(report: dict, interaction: Interaction, *, details: bool = False
     average = summary["task_averages"]
     rates = summary["throughput"]
     cache = summary["cache"]
-    model = report["model"]
+    label = render_terminal_text(" ".join(report_model_label(report).splitlines()))
     interaction.info(
-        f"Benchmark score  {_percent(report['score'])}  ·  {render_terminal_text(model)}",
+        f"Benchmark score  {_percent(report['score'])}  ·  {label}",
     )
-    served = report["model_identity"]["reported_models"]
-    if served and served != [model]:
-        interaction.info(f"Service reported {render_terminal_text(', '.join(served))}")
+    tested = report["model_identity"]["tested_models"]
+    if len(tested) > 1:
+        models = render_terminal_text(" ".join(", ".join(tested).splitlines()))
+        interaction.info(f"Tested models {models}")
     interaction.info(
         f"Passed {report['passing']}/{report['total']}  ·  "
         f"Critical {report['critical_passing']}/{report['critical_total']}  ·  "

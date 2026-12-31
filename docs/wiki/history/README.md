@@ -49,7 +49,7 @@ Periods group related decisions and implementation changes. They do not assert r
 ### Measurement and output
 
 - **[Usage and exports](../reports.md)** — [Control without accidental dispatch](changes.md#control-without-accidental-dispatch), [Operational visibility](changes.md#operational-visibility), [Rewind and version boundaries](changes.md#rewind-and-version-boundaries), [Receipts and interactive history](changes.md#receipts-and-interactive-history), [One backend and measured capacity](changes.md#one-backend-and-measured-capacity), [Evidence based assessment](changes.md#evidence-based-assessment), [Timing and titles](changes.md#timing-and-titles), [Interaction at the point of action](changes.md#interaction-at-the-point-of-action)
-- **[Model assessment](../assessment.md)** — [Evidence based assessment](changes.md#evidence-based-assessment), [Linux search in private workers](changes.md#linux-search-in-private-workers), [Stable instruction labels across trials](changes.md#stable-instruction-labels-across-trials), [Repeatable assessment inputs](changes.md#repeatable-assessment-inputs)
+- **[Model assessment](../assessment.md)** — [Evidence based assessment](changes.md#evidence-based-assessment), [Linux search in private workers](changes.md#linux-search-in-private-workers), [Stable instruction labels across trials](changes.md#stable-instruction-labels-across-trials), [Repeatable assessment inputs](changes.md#repeatable-assessment-inputs), [Observed models in benchmark reports](changes.md#observed-models-in-benchmark-reports)
 
 ### Development
 

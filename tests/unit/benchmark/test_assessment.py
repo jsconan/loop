@@ -16,9 +16,29 @@ from loop.models import ModelPreference
 
 
 @pytest.mark.parametrize(
-    ("preference", "override", "model", "effort", "output", "format", "filename", "passed"),
+    (
+        "preference",
+        "override",
+        "model",
+        "effort",
+        "output",
+        "format",
+        "reported",
+        "filename",
+        "passed",
+    ),
     [
-        (None, None, "saved", "medium", None, None, "benchmark-saved-20260101T000000Z.md", True),
+        (
+            None,
+            None,
+            "saved",
+            "medium",
+            None,
+            None,
+            ["team/live-model.v2"],
+            "benchmark-team-live-model.v2-20260101T000000Z.md",
+            True,
+        ),
         (
             ModelPreference(model="active", reasoning_effort="low"),
             None,
@@ -26,11 +46,32 @@ from loop.models import ModelPreference
             "low",
             None,
             "json",
-            "benchmark-active-20260101T000000Z.json",
+            ["deployed-a", "deployed-b"],
+            "benchmark-multiple-models-20260101T000000Z.json",
             True,
         ),
-        (ModelPreference(model="active"), "alternate", "alternate", None, None, None, None, False),
-        (None, "Report", "Report", "medium", Path("result.json"), None, "result.json", True),
+        (
+            ModelPreference(model="active"),
+            "alternate",
+            "alternate",
+            None,
+            None,
+            None,
+            [],
+            None,
+            False,
+        ),
+        (
+            None,
+            "Report",
+            "Report",
+            "medium",
+            Path("result.json"),
+            None,
+            ["deployed"],
+            "result.json",
+            True,
+        ),
         (
             None,
             "Report",
@@ -38,6 +79,7 @@ from loop.models import ModelPreference
             "medium",
             Path("report.MARKDOWN"),
             "markdown",
+            ["Report"],
             "report.MARKDOWN",
             True,
         ),
@@ -48,10 +90,21 @@ from loop.models import ModelPreference
             "medium",
             Path("results.json"),
             None,
-            "results.json/benchmark-team-model.v1-20260101T000000Z.md",
+            [],
+            "results.json/benchmark-model-unreported-20260101T000000Z.md",
             True,
         ),
-        (None, "...", "...", "medium", None, "json", "benchmark-model-20260101T000000Z.json", True),
+        (
+            None,
+            "...",
+            "...",
+            "medium",
+            None,
+            "json",
+            ["..."],
+            "benchmark-model-20260101T000000Z.json",
+            True,
+        ),
     ],
 )
 def test_assessment_isolates_settings_and_keeps_model_override_local(
@@ -63,10 +116,11 @@ def test_assessment_isolates_settings_and_keeps_model_override_local(
     effort,
     output,
     format,
+    reported,
     filename,
     passed,
 ):
-    """Keep run settings scoped and export only the requested report format and filename."""
+    """Scope settings and apply observed model names to automatic report destinations."""
     settings = ApplicationSettings(
         app=AppSettings(model="saved", reasoning_effort="medium", yolo=True),
         backend=BackendSettings(api_key=SecretStr("private-key")),
@@ -99,7 +153,11 @@ def test_assessment_isolates_settings_and_keeps_model_override_local(
         "reasoning_effort": effort,
         "repeats": 10,
         "cache_conditions": "Inherited cache state",
-        "model_identity": {"reported_models": [], "deployment_fingerprints": []},
+        "model_identity": {
+            "reported_models": reported,
+            "tested_models": reported,
+            "deployment_fingerprints": [],
+        },
         "critical_passing": int(passed),
         "critical_total": 1,
         "passing": int(passed),
@@ -195,6 +253,7 @@ def test_assessment_isolates_settings_and_keeps_model_override_local(
 
 def test_assessment_falls_back_to_backend_default_and_reports_worker_failure(monkeypatch, tmp_path):
     """A missing explicit selection uses the endpoint default and errors remain visible."""
+    settings = ApplicationSettings(backend=BackendSettings(default_model="endpoint-default"))
     interaction = Mock(flush_output_async=AsyncMock())
     worker = Mock(returncode=1, communicate=AsyncMock())
     monkeypatch.setattr(
@@ -205,13 +264,14 @@ def test_assessment_falls_back_to_backend_default_and_reports_worker_failure(mon
 
     with pytest.raises(RuntimeError, match=r"worker could not complete its report \(status 1\)"):
         asyncio.run(
-            run_benchmark_async(ApplicationSettings(), interaction, working_directory=tmp_path),
+            run_benchmark_async(settings, interaction, working_directory=tmp_path),
         )
 
     submitted = json.loads(worker.communicate.await_args.args[0])
-    assert submitted["settings"]["app"]["model"] == ApplicationSettings().backend.default_model
+    assert submitted["settings"]["app"]["model"] == "endpoint-default"
     assert submitted["repeats"] is None
     [partial] = tmp_path.glob("benchmark-*.md")
+    assert partial.name.startswith("benchmark-model-unreported-")
     document = partial.read_text(encoding="utf-8")
     assert "## Assessment incomplete" in document
     assert "worker could not complete its report (status 1)." in document

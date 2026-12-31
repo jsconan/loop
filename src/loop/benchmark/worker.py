@@ -5,6 +5,7 @@ import json
 import shutil
 import sys
 import traceback
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from glob import escape
@@ -38,7 +39,7 @@ from ..permissions import (
     ProcessBoundary,
     ProcessTarget,
 )
-from ..session.models import RunCompletedEvent, ToolExecutionStartedEvent
+from ..session.models import ResponsePersisted, RunCompletedEvent, ToolExecutionStartedEvent
 from ..tooling import dispatch_tool_arguments
 from ..utils.content import cached_path
 from ..utils.trial import TRIAL_INPUTS, TrialInputs
@@ -392,6 +393,7 @@ async def _trial_async(
     case: Case,
     selected: ApplicationSettings,
     report: dict,
+    observe_response: Callable[[ResponsePersisted], None],
 ) -> None:
     """Run each case in a fresh application profile and retain observations on every exit."""
     trace = None
@@ -488,15 +490,16 @@ async def _trial_async(
                     previous_start = len(trace)
                     for turn in case.turns:
                         start = len(trace)
-                        action, failure = await _action_async(
-                            loop,
-                            interaction,
-                            trace,
-                            turn.prompt,
-                            compaction_calls=compaction_calls,
-                            previous_start=previous_start,
-                            start=start,
-                        )
+                        with manager.observe_responses(observe_response):
+                            action, failure = await _action_async(
+                                loop,
+                                interaction,
+                                trace,
+                                turn.prompt,
+                                compaction_calls=compaction_calls,
+                                previous_start=previous_start,
+                                start=start,
+                            )
                         previous_start = start
                         report["actions"].append(action)
                         if failure:
@@ -556,6 +559,14 @@ async def _run_async(request: BenchmarkRequest, output: Path, assets: Path, suit
     """Retain all repeats and compute weighted and critical pass counts."""
     repeats = suite.repeats if request.repeats is None else request.repeats
     (output / "blobs").mkdir(parents=True)
+    tested_models: set[str] = set()
+
+    def observe_response(event: ResponsePersisted) -> None:
+        """Retain the provider model from each completed benchmark response."""
+        model = event.response.model
+        if model:
+            tested_models.add(model)
+
     reports = []
     started = perf_counter()
     for repeat in range(1, repeats + 1):
@@ -576,7 +587,15 @@ async def _run_async(request: BenchmarkRequest, output: Path, assets: Path, suit
             trial_started = perf_counter()
             try:
                 with TRIAL_INPUTS.set(TrialInputs(case.id, request.started_at)):
-                    await _trial_async(directory, assets, suite, case, request.settings, report)
+                    await _trial_async(
+                        directory,
+                        assets,
+                        suite,
+                        case,
+                        request.settings,
+                        report,
+                        observe_response,
+                    )
                 report["tokens"] = task_token_counts(report["actions"], report["compaction_calls"])
             except Exception as error:  # noqa: BLE001 - retain each infrastructure failure.
                 report["infrastructure_error"] = f"{type(error).__name__}: {error}"
@@ -594,7 +613,7 @@ async def _run_async(request: BenchmarkRequest, output: Path, assets: Path, suit
         output / "report.json",
         {
             **request.report_header(),
-            "model_identity": _model_identity(reports),
+            "model_identity": {**_model_identity(reports), "tested_models": sorted(tested_models)},
             "temperature": suite.temperature,
             "suite_sha256": sha256((assets / "suite.json").read_bytes()).hexdigest(),
             "cache_conditions": _CACHE_CONDITIONS,

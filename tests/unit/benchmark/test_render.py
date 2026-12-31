@@ -16,15 +16,23 @@ from loop.interaction import ConsoleInteraction
 
 @pytest.mark.parametrize("details", [False, True])
 @pytest.mark.parametrize("available", [False, True])
-@pytest.mark.parametrize("reported_models", [[], ["selected"], ["selected-revision"]])
-def test_score_and_metrics_fit_a_narrow_terminal(details, available, reported_models):
-    """Both cache counts and the score appear without a default per-trial matrix."""
+@pytest.mark.parametrize(
+    ("reported_models", "label"),
+    [
+        ([], "model unreported"),
+        (["selected"], "selected"),
+        (["selected-revision"], "selected-revision"),
+        (["revision-a", "revision-b"], "multiple models"),
+    ],
+)
+def test_score_and_metrics_fit_a_narrow_terminal(details, available, reported_models, label):
+    """Show observed model identity and metrics without a default per-trial matrix."""
     buffer = StringIO()
     estimate = {"tokens_per_second": 25, "estimated": True} if available else None
     measured = {"tokens_per_second": 11.5, "estimated": False} if available else None
     report = {
         "model": "selected",
-        "model_identity": {"reported_models": reported_models},
+        "model_identity": {"tested_models": reported_models},
         "score": 2 / 3,
         "passing": 1,
         "total": 2,
@@ -84,10 +92,9 @@ def test_score_and_metrics_fit_a_narrow_terminal(details, available, reported_mo
         )
         show_report(report, interaction, details=details)
     screen = buffer.getvalue()
-    assert "Benchmark score  66.67%" in screen
-    assert ("Service reported selected-revision" in screen) is (
-        reported_models == ["selected-revision"]
-    )
+    assert f"Benchmark score  66.67%  ·  {label}" in screen
+    assert "Requested model selected" not in screen
+    assert ("Tested models revision-a, revision-b" in screen) is (label == "multiple models")
     assert "Passed 1/2" in screen and "Critical 1/1" in screen
     assert "Avg task 1.25 s  ·  2.00 turns  ·  1.00 tools" in screen
     assert "Prior prompt cache" in screen and "Total input cache" in screen
@@ -109,7 +116,14 @@ def test_score_and_metrics_fit_a_narrow_terminal(details, available, reported_mo
 
 
 @pytest.mark.parametrize("breakdown", [True, False])
-def test_markdown_groups_repeats_and_shows_observed_case_metrics(breakdown):
+@pytest.mark.parametrize(
+    ("reported_models", "label"),
+    [
+        (["model-revision"], "model-revision"),
+        (["revision-a", "revision-b"], "multiple models"),
+    ],
+)
+def test_markdown_groups_repeats_and_shows_observed_case_metrics(breakdown, reported_models, label):
     """Render case outcomes and real metrics while treating dynamic text as literal."""
     prefill = {"tokens_per_second": 60, "source": "client estimate", "seconds": 2}
     action = {
@@ -179,7 +193,8 @@ def test_markdown_groups_repeats_and_shows_observed_case_metrics(breakdown):
         "endpoint": "https://service.test/v1",
         "started_at": "2026-01-01T00:00:00+00:00",
         "model_identity": {
-            "reported_models": ["model-revision"],
+            "reported_models": ["auxiliary", *reported_models],
+            "tested_models": reported_models,
             "deployment_fingerprints": ["revision-1"],
         },
         "streaming": False,
@@ -204,7 +219,12 @@ def test_markdown_groups_repeats_and_shows_observed_case_metrics(breakdown):
     html = MarkdownIt().enable("table").render(document)
 
     assert "## Score 40%" in document and "**Critical passed** 1/2" in document
-    assert "**Reported models** model-revision" in document
+    assert f"- **Model** {label}\n" in document
+    assert "- **Requested model** model&#60;img src=x&#62; # injected\n" in document
+    assert ("- **Tested models** revision-a, revision-b\n" in document) is (
+        label == "multiple models"
+    )
+    assert "- **Reported models** auxiliary, " + ", ".join(reported_models) in document
     assert "**Deployment fingerprints** revision-1" in document
     assert "Temperature 0.625" in document
     assert "Reasoning effort low · Streaming off" in document

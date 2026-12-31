@@ -1,6 +1,7 @@
 """Verify disposable assessment composition with simulated provider and native boundaries."""
 
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import BytesIO
@@ -24,6 +25,7 @@ from loop.models import (
     ContextReference,
     Message,
     ModelCallMetrics,
+    Response,
     RunMetrics,
     SteeringMessage,
     ToolCall,
@@ -31,7 +33,7 @@ from loop.models import (
     Usage,
 )
 from loop.permissions import Action, ApprovalChoice, Decision, PolicyScope
-from loop.session.models import RunCompletedEvent, ToolExecutionStartedEvent
+from loop.session.models import ResponsePersisted, RunCompletedEvent, ToolExecutionStartedEvent
 from loop.tooling import dispatch_tool_arguments
 from loop.utils.content import encode_content_cursor
 
@@ -61,6 +63,7 @@ def assessment(tmp_path, monkeypatch):
         mode="ok",
         settings=settings,
         observe=None,
+        response_model="selected-revision",
         repeats=None,
         runtimes=[],
         instructions=[],
@@ -125,6 +128,19 @@ def assessment(tmp_path, monkeypatch):
         loop.messages = []
         loop.session.events = []
         loop.session.active_skills = []
+        observer = None
+
+        @contextmanager
+        def observe_responses(callback):
+            """Subscribe to the fixture's committed generation responses."""
+            nonlocal observer
+            observer = callback
+            try:
+                yield
+            finally:
+                observer = None
+
+        loop.agent_runner.session_manager.observe_responses = observe_responses
         state = Mock(loop=loop, close_async=AsyncMock())
         observed.runtimes.append((workspace, state, effective))
         observed.instructions.append(instructions.prepare(Agent("Loop")))
@@ -245,6 +261,14 @@ def assessment(tmp_path, monkeypatch):
             )
             if observed.mode == "no-request":
                 exchanges.pop()
+            elif exchanges[-1].succeeded:
+                assert observer is not None
+                observer(
+                    ResponsePersisted(
+                        "fixture",
+                        Response(answer="blocked", reasoning="", model=observed.response_model),
+                    ),
+                )
             if observed.mode == "route-fallback" and len(history) == 1:
                 exchanges.insert(
                     -1,
@@ -362,8 +386,11 @@ def test_worker_submits_a_command_looking_fixture_as_conversation_text(assessmen
     assert report["passing"] == 1
 
 
-def test_worker_exports_scope_retention_and_exact_prefix(assessment, tmp_path):
+@pytest.mark.parametrize("response_model", ["selected-revision", None])
+def test_worker_exports_scope_retention_and_exact_prefix(assessment, tmp_path, response_model):
     """Export run averages with the trial's receipts, artifact bytes, and exact prefix."""
+    assessment.response_model = response_model
+
     report = assessment.run()
     [trial] = report["trials"]
     [(workspace, app, settings)] = assessment.runtimes
@@ -377,6 +404,7 @@ def test_worker_exports_scope_retention_and_exact_prefix(assessment, tmp_path):
         "backend_routes": ["test-backend:https://fixture.invalid/v1"],
         "request_routes": ["fixture"],
         "reported_models": ["selected-revision"],
+        "tested_models": [response_model] if response_model else [],
         "deployment_fingerprints": ["fixture-build"],
     }
     assert not workspace.root.exists()

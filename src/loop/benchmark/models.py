@@ -52,3 +52,19 @@ class BenchmarkRequest(BaseModel):
             "streaming": self.settings.app.stream,
             "started_at": self.started_at.isoformat(),
         }
+
+
+def report_model_label(report: dict) -> str:
+    """Choose the model label for a benchmark score and automatic report name.
+
+    Args:
+        report (dict): Completed or incomplete assessment with its observations.
+
+    Returns:
+        str: The sole tested model reported by the provider or a label for multiple or
+            unreported models.
+    """
+    tested = report.get("model_identity", {}).get("tested_models", [])
+    if len(tested) > 1:
+        return "multiple models"
+    return tested[0] if tested else "model unreported"
