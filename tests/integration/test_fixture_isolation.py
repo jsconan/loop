@@ -32,6 +32,9 @@ def test_native_directory_permits_owned_output_and_refuses_unowned_sibling(nativ
         (("--integration",), {"LOOP_NATIVE_LINUX_TEST": "installed"}, False, "runtime"),
         (("--integration",), {}, True, "shared"),
         (("--integration",), {}, True, "configured"),
+        (("tests/unit", "-n", "1"), {}, True, "system-temporary"),
+        (("tests/unit", "-n", "1"), {}, True, "short-parent-acl"),
+        (("tests/unit", "-n", "1"), {}, True, "custom-temporary"),
     ],
 )
 def test_launcher_uses_private_environment_and_report(
@@ -44,8 +47,8 @@ def test_launcher_uses_private_environment_and_report(
     """Preserve isolated inputs, scratch, and reports across native and ordinary runs."""
     project = tmp_path / "source"
     tests = project / "tests"
-    integration = tests / "integration"
-    integration.mkdir(parents=True)
+    suite = tests / ("unit" if arguments[0] == "tests/unit" else "integration")
+    suite.mkdir(parents=True)
     launcher = tests / "run_checks.py"
     shutil.copyfile(Path(__file__).resolve().parents[1] / "run_checks.py", launcher)
     report = tmp_path / "outside-report"
@@ -55,14 +58,60 @@ def test_launcher_uses_private_environment_and_report(
     if scratch == "shared":
         runtime.chmod(0o755)
     configured = str(tmp_path) if scratch == "configured" else None
-    expected_parent = Path(os.environ["TMPDIR"]).resolve() if scratch == "temporary" else runtime
-    uses_expected_parent = scratch == "temporary" or (
+    account_default = scratch in {"system-temporary", "short-parent-acl"}
+    inherited_temporary = account_default or scratch in {"temporary", "custom-temporary"}
+    temporary_parent = Path(os.environ["TMPDIR"]).resolve()
+    expected_parent = temporary_parent if inherited_temporary else runtime
+    launcher_arguments = [str(launcher)]
+    if account_default and sys.platform == "darwin":
+        account_root = tmp_path / "account-temp"
+        temporary_parent = account_root / "ab" / "account" / "T"
+        temporary_parent.mkdir(mode=0o700, parents=True)
+        acl_probe = ""
+        if scratch == "short-parent-acl":
+            parent_with_acl = tmp_path / "acl-parent"
+            parent_with_acl.mkdir(mode=0o700)
+            subprocess.run(
+                [
+                    "/bin/chmod",
+                    "+a",
+                    "user:nobody allow read,search,directory_inherit",
+                    str(parent_with_acl),
+                ],
+                check=True,
+                timeout=5,
+            )
+            acl_probe = str(parent_with_acl)
+            expected_parent = temporary_parent
+        else:
+            expected_parent = Path("/private/tmp")
+        launcher_arguments = [
+            "-c",
+            (
+                "import runpy, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "main = runpy.run_path(sys.argv[1])['_main']\n"
+                "main.__globals__['_DARWIN_TEMP_ROOT'] = Path(sys.argv[2])\n"
+                "if sys.argv[3]:\n"
+                "    original = subprocess.run\n"
+                "    def probe(args, **kwargs):\n"
+                "        if args[0] == '/bin/ls':\n"
+                "            args = [*args[:-1], sys.argv[3]]\n"
+                "        return original(args, **kwargs)\n"
+                "    subprocess.run = probe\n"
+                "raise SystemExit(main(sys.argv[4:]))\n"
+            ),
+            str(launcher),
+            str(account_root),
+            acl_probe,
+        ]
+    uses_expected_parent = inherited_temporary or (
         sys.platform == "linux"
         and scratch == "runtime"
         and not native_opt_in
         and not (os.statvfs(runtime).f_flag & os.ST_NOEXEC)
     )
-    (integration / "test_owned_environment.py").write_text(
+    (suite / "test_owned_environment.py").write_text(
         "import os\n"
         "from pathlib import Path\n"
         "\n"
@@ -88,14 +137,18 @@ def test_launcher_uses_private_environment_and_report(
         "XDG_RUNTIME_DIR": str(runtime),
         **native_opt_in,
     }
-    if scratch != "temporary":
+    if inherited_temporary:
+        environment["TMPDIR"] = str(temporary_parent)
+        environment.pop("TEMP", None)
+        environment.pop("TMP", None)
+    else:
         for name in ("TMPDIR", "TEMP", "TMP"):
             environment.pop(name, None)
     if configured is not None:
         environment["LOOP_TEST_SCRATCH_ROOT"] = configured
 
     result = subprocess.run(
-        [sys.executable, "-I", "-B", str(launcher), *arguments],
+        [sys.executable, "-I", "-B", *launcher_arguments, *arguments],
         cwd=project,
         env=environment,
         capture_output=True,

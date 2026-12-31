@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 _PROJECT = Path(__file__).resolve().parents[1]
+_DARWIN_TEMP_ROOT = Path("/private/var/folders")
 _RUNNER_INPUTS = (
     "PATH",
     "COVERAGE_CORE",
@@ -120,6 +121,56 @@ def temporary_test_directory(
     return tempfile.TemporaryDirectory(prefix=prefix)
 
 
+def _short_macos_test_directory() -> tempfile.TemporaryDirectory[str] | None:
+    """Prefer a short private child when macOS supplied the inherited temporary directory."""
+    inherited = os.environ.get("TMPDIR")
+    if not inherited or any(os.environ.get(name) for name in ("TEMP", "TMP")):
+        return None
+    parent = Path("/private/tmp")
+    try:
+        temporary = Path(inherited)
+        if temporary.is_relative_to("/var/folders"):
+            temporary = Path("/private") / temporary.relative_to("/")
+        components = temporary.relative_to(_DARWIN_TEMP_ROOT).parts
+        if len(components) != 3 or components[-1] != "T":
+            return None
+        account = temporary.stat()
+        details = parent.stat()
+        if (
+            temporary.resolve(strict=True) == temporary
+            and stat.S_ISDIR(account.st_mode)
+            and account.st_uid == os.getuid()
+            and stat.S_IMODE(account.st_mode) == 0o700
+            and parent.resolve(strict=True) == parent
+            and stat.S_ISDIR(details.st_mode)
+            and details.st_uid == 0
+            and details.st_mode & stat.S_ISVTX
+            and _macos_directory_has_no_acl(parent)
+        ):
+            return tempfile.TemporaryDirectory(prefix="loop-checks-", dir=parent)
+    except OSError, ValueError, subprocess.SubprocessError:
+        pass
+    return None
+
+
+def _macos_directory_has_no_acl(path: Path) -> bool:
+    """Require a complete listing without ACL entries before creating a private child."""
+    listing = subprocess.run(
+        ["/bin/ls", "-lde", str(path)],
+        env={"LC_ALL": "C"},
+        capture_output=True,
+        check=True,
+        timeout=2,
+    )
+    mode, _, _ = listing.stdout.partition(b" ")
+    return (
+        not listing.stderr
+        and mode.startswith(b"d")
+        and not mode.endswith(b"+")
+        and listing.stdout.count(b"\n") == 1
+    )
+
+
 def _coverage_path(root: Path) -> Path:
     """Keep coverage in launcher scratch or a fresh Loop-owned output destination."""
     output = os.environ.get("LOOP_OUTPUT_DIR")
@@ -189,7 +240,14 @@ def _main(arguments: list[str]) -> int:
     inputs = {name: os.environ[name] for name in _RUNNER_INPUTS if name in os.environ}
     host_fixtures = any(name.startswith(("LOOP_NATIVE_", "LOOP_MACOS_EGRESS_")) for name in inputs)
     prefer_runtime = not (native or host_fixtures or "LOOP_TEST_SCRATCH_ROOT" in inputs)
-    with temporary_test_directory("loop-checks-", prefer_runtime=prefer_runtime) as directory:
+    scratch = (
+        _short_macos_test_directory()
+        if sys.platform == "darwin" and prefer_runtime and arguments[:1] == ["tests/unit"]
+        else None
+    )
+    if scratch is None:
+        scratch = temporary_test_directory("loop-checks-", prefer_runtime=prefer_runtime)
+    with scratch as directory:
         root = Path(directory).resolve(strict=True)
         environment = _environment(root, inputs)
         report = root / "native.xml"
