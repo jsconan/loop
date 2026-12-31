@@ -62,6 +62,77 @@ def test_selection_initializes_from_its_input_or_backend_default():
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("capacity", [65_535, 65_536, 65_537, None, False, 0, -1])
+def test_deferred_startup_warns_once_for_a_known_small_window(asynchronous, capacity):
+    """First model work warns only below the threshold and reuses the initial lookup."""
+    interaction = Mock(spec=Interaction)
+    service = backend(
+        get_context_window=Mock(return_value=capacity),
+        get_context_window_async=AsyncMock(return_value=capacity),
+    )
+    selection = ModelSelection(
+        service,
+        SessionManager(),
+        interaction=interaction,
+        defer_initial_metadata=True,
+    )
+    interaction.warning.assert_not_called()
+
+    for _ in range(2):
+        if asynchronous:
+            asyncio.run(selection.resolve_initial_metadata_async())
+        else:
+            selection.resolve_initial_metadata()
+
+    assert service.get_context_window.call_count == int(not asynchronous)
+    assert service.get_context_window_async.await_count == int(asynchronous)
+    if capacity == 65_535:
+        interaction.warning.assert_called_once_with(
+            "Model 'default' has a context window of 65,535 tokens, below 65,536 tokens.",
+        )
+    else:
+        interaction.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_selection_warns_again_after_switching_away_from_a_small_model(asynchronous):
+    """Warn when a small target becomes active and suppress repeats for the same target."""
+    interaction = Mock(spec=Interaction)
+    capacities = {"default": 65_536, "small": 32_768}
+    service = backend(
+        get_context_window=Mock(side_effect=capacities.get),
+        get_context_window_async=AsyncMock(side_effect=capacities.get),
+    )
+    selection = ModelSelection(service, SessionManager(), interaction=interaction)
+    warning = "Model 'small' has a context window of 32,768 tokens, below 65,536 tokens."
+
+    for model in ("small", "small", "default", "small"):
+        if asynchronous:
+            asyncio.run(selection.select_async(model))
+        else:
+            selection.select(model)
+
+    assert selection.effective == "small"
+    assert selection.context_window == 32_768
+    assert interaction.warning.call_args_list == [call(warning), call(warning)]
+
+
+def test_context_warning_ignores_capacity_from_a_previous_target():
+    """Late replies from an old model or backend cannot warn for the selected target."""
+    interaction = Mock(spec=Interaction)
+    original = backend(get_context_window=Mock(return_value=65_536))
+    current = backend(get_context_window=Mock(return_value=65_536))
+    selection = ModelSelection(original, SessionManager(), interaction=interaction)
+    selection.backend = current
+    selection.select("current")
+
+    selection.warn_small_context_window(original, "current", 32_768)
+    selection.warn_small_context_window(current, "default", 32_768)
+
+    interaction.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("has_saved_preference", [False, True])
 def test_deferred_startup_restores_provider_metadata_once(asynchronous, has_saved_preference):
     """Restore local preferences without discovery, then validate them before model work."""
@@ -135,6 +206,8 @@ def test_restore_matches_saved_reasoning_without_rewriting_the_preference(outcom
         else None
     )
     service = backend(
+        get_context_window=Mock(return_value=65_536),
+        get_context_window_async=AsyncMock(return_value=65_536),
         get_models=Mock(return_value=[info], side_effect=error),
         get_models_async=AsyncMock(return_value=[info], side_effect=error),
         reasoning_efforts=Mock(return_value=info.reasoning_efforts),
@@ -446,12 +519,14 @@ def test_workspace_save_failure_keeps_the_session_choice_and_warns(asynchronous)
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_failed_session_save_does_not_change_the_workspace_preference(asynchronous, monkeypatch):
-    """A session refusal prevents publishing the choice to the app or the next request."""
+    """A session refusal prevents publishing the choice or warning about its capacity."""
     store = MemorySessionStore()
     sessions = SessionManager(session_store=store)
     sessions.add_user_message("A saved conversation")
     writer = Mock(return_value=True)
-    selection = ModelSelection(backend(), sessions, on_select=writer)
+    interaction = Mock(spec=Interaction)
+    selection = ModelSelection(backend(), sessions, on_select=writer, interaction=interaction)
+    interaction.warning.reset_mock()
     monkeypatch.setattr(store, "save", Mock(side_effect=OSError("private session path")))
 
     with pytest.raises(ProblemException) as failure:
@@ -464,6 +539,7 @@ def test_failed_session_save_does_not_change_the_workspace_preference(asynchrono
     assert sessions.session.model_preference is None
     assert selection.effective == "default"
     writer.assert_not_called()
+    interaction.warning.assert_not_called()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -768,7 +844,9 @@ def test_selection_prepares_context_before_persisting_a_model(asynchronous):
     service = backend()
     session = SessionManager()
     persist = Mock()
-    selection = ModelSelection(service, session, on_select=persist)
+    interaction = Mock(spec=Interaction)
+    selection = ModelSelection(service, session, on_select=persist, interaction=interaction)
+    interaction.warning.reset_mock()
     error = BackendConnectionError("offline", provider="test", operation="context")
     service.get_context_window.side_effect = error
     service.get_context_window_async.side_effect = error
@@ -780,6 +858,7 @@ def test_selection_prepares_context_before_persisting_a_model(asynchronous):
             selection.select("new")
 
     persist.assert_not_called()
+    interaction.warning.assert_not_called()
     assert selection.effective == session.model == "default"
 
 

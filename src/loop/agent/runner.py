@@ -1283,6 +1283,12 @@ class AgentRunner:
             response.assignment = assignment
         stored, executable = self._prepare_response_tools(response)
         self._session_manager.add_response(stored)
+        if target is not None:
+            self._model_selection.warn_small_context_window(
+                backend,
+                requested_model,
+                assignment.context_window,
+            )
         return executable
 
     async def _persist_response_async(self, response: Response) -> Response:
@@ -1299,6 +1305,12 @@ class AgentRunner:
             response.assignment = assignment
         stored, executable = self._prepare_response_tools(response)
         await self._session_manager.add_response_async(stored)
+        if target is not None:
+            self._model_selection.warn_small_context_window(
+                backend,
+                requested_model,
+                assignment.context_window,
+            )
         return executable
 
     @staticmethod

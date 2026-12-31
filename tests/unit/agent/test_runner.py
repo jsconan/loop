@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock
+from unittest.mock import call as mock_call
 
 import pytest
 from openai.types.responses import ResponseFunctionToolCall
@@ -2373,6 +2374,47 @@ def test_explicit_absence_or_own_deletion_allows_intentional_recreation(tmp_path
         assert results["absence"]["problem"]["code"] == "filesystem.path_missing"
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_runner_warns_when_a_reply_resolves_a_small_context_window(asynchronous, tmp_path):
+    """Keep the completed reply and report capacity first learned from its served model."""
+    interaction = MagicMock(spec=Interaction)
+    interaction.response_context.side_effect = nullcontext
+    capacities = {"alias": None, "served-model": 32_768}
+    service = model_backend(
+        default_model="alias",
+        get_context_window=Mock(side_effect=capacities.get),
+        get_context_window_async=AsyncMock(side_effect=capacities.get),
+    )
+    result = ResponseCompleted(
+        items=(Message(role="assistant", content="Completed."),),
+        model="served-model",
+    )
+    service.get_response.side_effect = lambda **kwargs: iter((result,))
+
+    async def respond(**kwargs):
+        """Return a completed reply from the provider's resolved model."""
+        yield result
+
+    service.get_response_async = Mock(side_effect=respond)
+    loop = Loop.create_default(service, interaction=interaction, working_directory=tmp_path)
+    runner = loop.agent_runner
+    sessions = runner.session_manager
+    interaction.warning.assert_not_called()
+
+    for text in ("First prompt.", "Second prompt."):
+        sessions.add_user_message(text)
+        run = asyncio.run(runner.run_async()) if asynchronous else runner.run()
+        assert run.turns == 1
+
+    assert sessions.model == "served-model"
+    assert sessions.context_window == 32_768
+    assert service.get_response.call_count == (0 if asynchronous else 2)
+    assert service.get_response_async.call_count == (2 if asynchronous else 0)
+    interaction.warning.assert_called_once_with(
+        "Model 'alias' has a context window of 32,768 tokens, below 65,536 tokens.",
+    )
+
+
 def test_runner_returns_the_first_final_response():
     """A response without tool calls completes one logical agent run."""
     response = Response(answer="done", reasoning="")
@@ -4322,7 +4364,12 @@ def test_refused_compaction_continues_only_when_generation_fits(tmp_path, asynch
     compact = backend.compact_async if asynchronous else backend.compact
     dispatch = backend.get_response_async if asynchronous else backend.get_response
     compact.assert_called_once()
-    interaction.warning.assert_called_once_with("The provider refused the context summary.")
+    assert interaction.warning.call_args_list == [
+        mock_call(
+            "Model 'default-model' has a context window of 8,192 tokens, below 65,536 tokens.",
+        ),
+        mock_call("The provider refused the context summary."),
+    ]
     interaction.confirm.assert_not_called()
     assert not loop.session.compactions
     assert loop.session.messages[: len(history)] == history

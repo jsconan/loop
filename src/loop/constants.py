@@ -46,6 +46,7 @@ SESSION_TITLE_CONTEXT_MAX_CHARS = 500
 SESSION_TITLE_MAX_WORDS = 6
 DEFAULT_AGENT_MAX_TURNS = 25
 DEFAULT_COMPACTION_MODE = "append"
+MINIMUM_CONTEXT_WINDOW_TOKENS = 65_536  # Advisory threshold for conversation models.
 
 # Structured-output resilience defaults
 DEFAULT_STRUCTURED_OUTPUT_MODE = "auto"

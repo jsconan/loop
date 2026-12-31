@@ -385,3 +385,9 @@ Current owners · [Interactive control](../conversation.md) · [Settings and liv
 The benchmark initially labelled progress and exports using a saved model ID that could differ from the current deployment. Startup adopted the provider catalog for implicit choices and uses the sole advertised model when an implicit preference is stale. An explicit ID is announced immediately and sent to the worker as supplied. The score and filename use identities from committed benchmark responses. Mixed results receive a shared label and results without a verified provider ID identify the model as unreported.
 
 Current owners · [Model assessment](../assessment.md)
+
+### Small context window advisory
+
+The model selector already resolved deployment capacity for budgeting. Small windows now get a human-facing advisory when selected or first resolved. Capacity learned from a completed reply uses the same notice. Reusing the existing metadata keeps the warning independent of provider operations and request budgeting.
+
+Current owners · [Model access and wire protocols](../providers.md)

@@ -30,6 +30,7 @@ For plain text that changes direction after the current operation finishes, set 
 ## Models and context
 
 - `/models` lists available models. `/check` checks the current selection. `/model` shows it. `/model <id>` changes it and tries to save the model and reasoning preference for the workspace. A different `LOOP_MODEL` keeps the change local to the conversation.
+- Loop warns when it discovers that the selected model's effective context window is below 65,536 tokens (64K). You can continue using it. A configured ceiling can lower the effective window. [Selection rules](../wiki/providers.md#model-and-effort-commands)
 - `/reasoning`, `/effort` and `/thinking` show the preference. Use Tab to find supported values. `/reasoning default` lets the provider choose. `/model <id> <effort>` selects both. [Selection rules](../wiki/providers.md#model-and-effort-commands)
 - `/compact` requests a smaller model window while idle. Your saved transcript remains available. A summary can miss details. Reattach important facts when needed. [Window limits](../wiki/context.md)
 - `/usage last` shows the latest completed run and measured request. Try `/usage session <id>`, `/usage overall` or `/usage all`. A tilde marks an estimate. [Metric definitions](../wiki/reports.md)
