@@ -43,7 +43,7 @@ from ..session import (
     SessionManager,
 )
 from ..telemetry import RunStage, measure_stage, telemetry_activity, telemetry_error
-from ..utils import PathHolder, PathReference, new_uuid, utc_now
+from ..utils import PathHolder, PathReference, format_tokens, new_uuid, utc_now
 from .planning import (
     CompactionLimitError,
     PortableBatch,
@@ -1583,9 +1583,8 @@ class ContextCompaction:
             input_tokens_before=checkpoint.input_tokens_before,
             input_tokens_after=checkpoint.input_tokens_after,
         )
-        self._interaction.info(
-            f"Compacted session context to an estimated {checkpoint.input_tokens_after:,} tokens.",
-        )
+        estimate = format_tokens(checkpoint.input_tokens_after)
+        self._interaction.info(f"Compacted session context to an estimated {estimate} tokens.")
 
     def _empty_result(self) -> bool:
         """Report an empty result without replacing the previous checkpoint."""

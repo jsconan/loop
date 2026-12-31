@@ -139,8 +139,8 @@ def test_status_preserves_installation_and_workspace_output_when_user_usage_is_p
         assert status["storage"]["workspace"]["complete"] is True
     else:
         assert "Sandbox [ready]" in rendered
-        assert "User storage  at least 4,096 bytes" in rendered
-        assert "Workspace storage  2,048 bytes" in rendered
+        assert "User storage  4.1 kB (partial)" in rendered
+        assert "Workspace storage  2.05 kB" in rendered
         assert "Session storage identity changed at old␍scratch." in rendered
         assert "\r" not in rendered
         assert "available with loop status --json" in rendered

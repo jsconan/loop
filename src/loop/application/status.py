@@ -5,7 +5,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ..execution.sandbox import SandboxHealth
-from ..utils import render_terminal_text
+from ..utils import format_bytes, render_terminal_text
 from .installation import Installation
 from .maintenance import StoragePlan
 from .paths import ApplicationPaths
@@ -60,8 +60,8 @@ def status_lines(report: dict) -> Iterator[str]:
     for name, path in report["directories"].items():
         yield f"{name.capitalize()}  {path!r}"
     for scope, usage in report["storage"].items():
-        qualifier = "" if usage["complete"] else "at least "
-        yield f"{scope.capitalize()} storage  {qualifier}{usage['allocated_bytes']:,} bytes"
+        qualifier = "" if usage["complete"] else " (partial)"
+        yield f"{scope.capitalize()} storage  {format_bytes(usage['allocated_bytes'])}{qualifier}"
         warnings = usage.get("warnings", ())
         for warning in warnings[:_STATUS_WARNINGS_SHOWN]:
             yield f"  {render_terminal_text(warning)}"

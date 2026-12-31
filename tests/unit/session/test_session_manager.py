@@ -575,7 +575,7 @@ def test_manager_replays_visible_session_items_in_durable_order():
         call.user("question"),
         call.reasoning("thought"),
         call.tool_call("search", '{"query":"term"}'),
-        call.info("Compacted session context from 12,345 to 678 tokens."),
+        call.info("Compacted session context from 12.34k to 678 tokens."),
         call.answer("answer"),
     ]
 

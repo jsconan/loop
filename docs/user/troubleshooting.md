@@ -4,7 +4,7 @@
 
 If your shell can’t find `loop`, check the [installer and executable directory](README.md#install-and-connect). To open a conversation, run `loop`.
 
-For diagnostics in a terminal, use `loop status` and `loop doctor --offline`. At `You:`, use `/app dirs`, `/app status` and `/app doctor offline=true`. Omit the offline option when ready to contact your configured endpoint.
+For diagnostics in a terminal, use `loop status` and `loop doctor --offline`. At `You:`, use `/app dirs`, `/app status` and `/app doctor offline=true`. Omit the offline option when ready to contact your configured endpoint. Storage totals use decimal units in the terminal. Use `loop status --json` for exact allocated byte counts.
 
 Compare `/app dirs` with `loop status --json` before repairing anything. Host commands can select different directories when `LOOP_CONFIG_HOME`, `LOOP_DATA_HOME` or `LOOP_STATE_HOME` comes only from `.env`. Export matching paths in your shell and recheck.
 

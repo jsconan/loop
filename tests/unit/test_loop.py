@@ -1783,7 +1783,7 @@ def test_run_reports_each_attached_reference_and_local_remainder(tmp_path):
 
     assert [call.args[0] for call in interaction.info.call_args_list[:2]] == [
         "Attached complete.py: 5 bytes.",
-        "Attached large.py: 5 of 100 bytes; additional content stays local until read.",
+        "Attached large.py: 5 bytes of 100 bytes. Additional content stays local until read.",
     ]
 
 
@@ -3603,7 +3603,7 @@ def test_run_async_handles_skill_priorities_and_attached_reference_sizes(tmp_pat
     )
     assert interaction.info.call_args_list[:2] == [
         call("Attached small.txt: 4 bytes."),
-        call("Attached large.txt: 2 of 4 bytes; additional content stays local until read."),
+        call("Attached large.txt: 2 bytes of 4 bytes. Additional content stays local until read."),
     ]
 
 

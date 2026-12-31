@@ -22,7 +22,7 @@ from ..interaction import (
     write_user_file_async,
 )
 from ..models import ModelPreference, UsageSummary
-from ..utils import is_sqlite_storage_path, render_terminal_text
+from ..utils import format_tokens, is_sqlite_storage_path, render_terminal_text
 from ..workspace import Workspace
 from .exporter import SessionExportFormat, export_session
 from .models import (
@@ -761,8 +761,11 @@ class SessionCommands:
     def _format_context(tokens: int, context_window: int | None) -> str:
         """Format current context occupancy with capacity when it is known."""
         if context_window is None:
-            return f"{tokens:,} tokens (capacity unknown)"
-        return f"{tokens:,} / {context_window:,} tokens ({tokens / context_window:.1%})"
+            return f"{format_tokens(tokens)} tokens (capacity unknown)"
+        return (
+            f"{format_tokens(tokens)} / {format_tokens(context_window)} tokens "
+            f"({tokens / context_window:.1%})"
+        )
 
 
 def _default_export_path(session: Session, format: SessionExportFormat) -> Path:

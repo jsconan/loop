@@ -12,6 +12,7 @@ from ..commands import CommandArgumentError, CommandContext, CommandRegistration
 from ..completion import CommandCompletion, CompletionProviderRegistration, CompletionValue
 from ..errors import Problem, ProblemException, log_problem
 from ..models import DEFAULT_REASONING_OPTION, ModelInfo, ReasoningConfiguration, ReasoningEffort
+from ..utils import format_tokens
 from .selection import ModelSelection, ModelSelectionError
 
 _LOGGER = logging.getLogger(__name__)
@@ -158,7 +159,7 @@ class ModelCommands:
         return tuple(
             CompletionValue(
                 model.id,
-                f"{model.context_window:,} tokens"
+                f"{format_tokens(model.context_window)} tokens"
                 if model.context_window is not None
                 else "Not reported",
             )
@@ -226,7 +227,7 @@ class ModelCommands:
                 SimpleNamespace(
                     id=model.id,
                     context_window=(
-                        f"{model.context_window:,} tokens"
+                        f"{format_tokens(model.context_window)} tokens"
                         if model.context_window is not None
                         else "Not reported"
                     ),

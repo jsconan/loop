@@ -1,7 +1,7 @@
 """Present benchmark results in the terminal and in Markdown reports."""
 
 from ..interaction import Interaction
-from ..utils import render_terminal_text
+from ..utils import format_duration, format_tokens, render_terminal_text
 from .models import report_model_label
 
 _MARKDOWN_ESCAPES = str.maketrans(
@@ -19,9 +19,19 @@ def _percent(value: float | None) -> str:
     return number.rstrip("0").rstrip(".") + "%"
 
 
-def _number(value: float | None, *, decimals: int = 2) -> str:
+def _number(value: float | None) -> str:
     """Display an average or mark an unavailable measurement."""
-    return f"{value:,.{decimals}f}" if value is not None else "—"
+    return f"{value:,.2f}" if value is not None else "—"
+
+
+def _duration(value: float | None) -> str:
+    """Display a measured duration if available."""
+    return format_duration(value) if value is not None else "—"
+
+
+def _tokens(value: float | None) -> str:
+    """Display a measured average token count if available."""
+    return format_tokens(value) if value is not None else "—"
 
 
 def _speed(sample: dict | None) -> str:
@@ -29,7 +39,7 @@ def _speed(sample: dict | None) -> str:
     if sample is None:
         return "—"
     prefix = "~" if sample["estimated"] else ""
-    return f"{prefix}{sample['tokens_per_second']:,.1f}"
+    return f"{prefix}{format_tokens(sample['tokens_per_second'], decimals=1)}"
 
 
 def _trial_errors(trial: dict) -> list[str]:
@@ -101,7 +111,7 @@ def render_markdown(report: dict) -> str:
             f"**Infrastructure errors** {report['infrastructure_errors']}"
         ),
         (
-            f"- **Elapsed** {_number(report['elapsed_seconds'])} s · "
+            f"- **Elapsed** {format_duration(report['elapsed_seconds'])} · "
             f"**Repeats per case** {report['repeats']}"
         ),
     ]
@@ -132,7 +142,7 @@ def render_markdown(report: dict) -> str:
     ]
     tasks = [
         (
-            "| Case | Passed | Errors | Avg time (s) | Avg turns / tools | "
+            "| Case | Passed | Errors | Avg time | Avg turns / tools | "
             "Avg tokens in / out / thinking | Avg generated tokens | In / out ratio |"
         ),
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -148,13 +158,14 @@ def render_markdown(report: dict) -> str:
         average = summary["task_averages"]
         rates = summary["throughput"]
         cache = summary["cache"]
+        completion = _duration(average["completion_seconds"])
         tasks.append(
-            f"| {case} | {passed}/{total} | {errors} | {_number(average['completion_seconds'])} | "
+            f"| {case} | {passed}/{total} | {errors} | {completion} | "
             f"{_number(average['model_turns'])} / {_number(average['tool_calls'])} | "
-            f"{_number(average['input_tokens'], decimals=0)} / "
-            f"{_number(average['non_thinking_output_tokens'], decimals=0)} / "
-            f"{_number(average['thinking_tokens'], decimals=0)} | "
-            f"{_number(average['output_tokens'], decimals=0)} | "
+            f"{_tokens(average['input_tokens'])} / "
+            f"{_tokens(average['non_thinking_output_tokens'])} / "
+            f"{_tokens(average['thinking_tokens'])} | "
+            f"{_tokens(average['output_tokens'])} | "
             f"{_number(summary['input_output_ratio'])} |",
         )
         performance.append(
@@ -218,22 +229,23 @@ def show_report(report: dict, interaction: Interaction, *, details: bool = False
         f"Critical {report['critical_passing']}/{report['critical_total']}  ·  "
         f"Errors {report['infrastructure_errors']}",
     )
+    elapsed = format_duration(report["elapsed_seconds"], decimals=1)
     interaction.info(
-        f"Run {report['elapsed_seconds']:.1f} s  ·  {summary['model_turns']} turns  ·  "
+        f"Run {elapsed}  ·  {summary['model_turns']} turns  ·  "
         f"{summary['tools_proposed']}/{summary['tools_dispatched']} tools (proposed/run)",
     )
     interaction.info(
-        f"Avg task {_number(average['completion_seconds'])} s  ·  "
+        f"Avg task {_duration(average['completion_seconds'])}  ·  "
         f"{_number(average['model_turns'])} turns  ·  {_number(average['tool_calls'])} tools",
     )
     interaction.info(
-        f"Avg tokens/task {_number(average['input_tokens'], decimals=0)} in  ·  "
-        f"{_number(average['non_thinking_output_tokens'], decimals=0)} out  ·  "
-        f"{_number(average['thinking_tokens'], decimals=0)} thinking",
+        f"Avg tokens/task {_tokens(average['input_tokens'])} in  ·  "
+        f"{_tokens(average['non_thinking_output_tokens'])} out  ·  "
+        f"{_tokens(average['thinking_tokens'])} thinking",
     )
     interaction.info(
         f"Input/output ratio {_number(summary['input_output_ratio'])}  ·  "
-        f"Avg generated/task {_number(average['output_tokens'], decimals=0)}",
+        f"Avg generated/task {_tokens(average['output_tokens'])}",
     )
     interaction.info(
         f"Speed (tok/s)  Prefill {_speed(rates['prefill'])}  ·  "

@@ -143,7 +143,7 @@ def test_model_request_separates_measured_provider_speed_from_request_throughput
 @pytest.mark.parametrize(
     ("cached", "input_speed"),
     [
-        (0, "~4,800.0 tok/s (TTFT)"),
+        (0, "~4.8k tok/s (TTFT)"),
         (1195, "~20.0 tok/s (TTFT)"),
         (1200, "fully cached"),
         (1201, "unavailable"),
@@ -184,10 +184,31 @@ def test_model_request_uses_counts_deducible_from_reported_totals(usage, prefill
 
     _, tokens, _, speed = format_model_call_metrics(metrics, model_label="model")
 
-    assert tokens == (
-        f"Tokens: 1,200 input · 80 output · {usage.cached_tokens:,} cached · 1,280 total"
-    )
+    assert tokens == "Tokens: 1.2k input · 80 output · 1.2k cached · 1.28k total"
     assert speed == f"Speed: Prefill: {prefill} · Decode: unavailable · E2E output 40.0 tok/s"
+
+
+def test_run_stats_render_long_intervals_and_keep_exact_metrics():
+    """Show readable elapsed time and usage while retaining numeric measurement data."""
+    call = ModelCallMetrics(duration_seconds=356, time_to_first_chunk_seconds=60.125)
+    metrics = RunMetrics(
+        active_duration_seconds=361,
+        model_duration_seconds=356,
+        tool_duration_seconds=5,
+        message_count=2,
+        item_count=2,
+        model_calls=(call,),
+        context_tokens=125000,
+        context_window=256000,
+    )
+    original = metrics.model_dump()
+
+    report = format_run_metrics(metrics, model_label="sample")
+
+    assert report[0] == "Model: sample · Context: 125k / 256k tokens"
+    assert "Time: Measured 6min 1s · Request 5min 56s · First token 1min 0.125s" in report
+    assert "Stages: 5min 56s model · 5.00s tools" in report
+    assert metrics.model_dump() == original
 
 
 def test_model_request_reports_below_resolution_for_a_near_full_cache_replay():
@@ -261,7 +282,7 @@ def test_run_stats_weight_client_rates_and_average_observed_latencies():
     assert time == "Time: Measured 8.00s · Average request 2.000s · Average first token 0.500s"
     assert stages == "Stages: 8.00s model"
     assert speed == (
-        "Speed: Prefill: ~1,366.7 tok/s (TTFT) · Decode: ~50.0 tok/s · E2E output 25.0 tok/s"
+        "Speed: Prefill: ~1.37k tok/s (TTFT) · Decode: ~50.0 tok/s · E2E output 25.0 tok/s"
     )
 
 
@@ -351,7 +372,7 @@ def test_run_stats_keep_provider_and_client_phase_rates_distinct():
     *_, speed = format_run_metrics(run, model_label="model")
 
     assert speed == (
-        "Speed: Prefill: 4,000.0 tok/s, ~200.0 tok/s (TTFT) · "
+        "Speed: Prefill: 4k tok/s, ~200.0 tok/s (TTFT) · "
         "Decode: 60.0 tok/s, ~40.0 tok/s · E2E output 25.0 tok/s"
     )
 
@@ -385,9 +406,7 @@ def test_run_prefill_pools_adjusted_counts_and_intervals_without_raw_ttft():
 
     *_, speed = format_run_metrics(metrics, model_label="model")
 
-    assert speed == (
-        "Speed: Prefill: ~1,750.0 tok/s · Decode: ~100.0 tok/s · E2E output 51.0 tok/s"
-    )
+    assert speed == ("Speed: Prefill: ~1.75k tok/s · Decode: ~100.0 tok/s · E2E output 51.0 tok/s")
 
 
 @pytest.mark.parametrize(

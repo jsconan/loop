@@ -5,7 +5,14 @@ from pathlib import Path
 from typing import Any
 
 from .. import constants
-from ..utils import YAMLError, find_project_root, first_ignored_path, is_path_ignored, load_yaml
+from ..utils import (
+    YAMLError,
+    find_project_root,
+    first_ignored_path,
+    format_bytes,
+    is_path_ignored,
+    load_yaml,
+)
 from .models import (
     AgentInstructionsSource,
     InstructionBudgetExceededError,
@@ -223,7 +230,7 @@ def load_agents_instructions(
     content = "\n\n".join(content for _, content in discovered)
     if len(content.encode("utf-8")) > max_bytes:
         sources = ", ".join(
-            f"'{path}' ({len(body.encode('utf-8'))} bytes)" for path, body in discovered
+            f"'{path}' ({format_bytes(len(body.encode('utf-8')))})" for path, body in discovered
         )
         raise InstructionBudgetExceededError(
             f"Applicable AGENTS instructions exceed the {max_bytes}-byte limit. "

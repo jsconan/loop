@@ -74,8 +74,11 @@ __all__ = [
     "find_project_root",
     "first_ignored_path",
     "fit_tool_text_page",
+    "format_bytes",
     "format_content_diff",
     "format_content_preview",
+    "format_duration",
+    "format_tokens",
     "format_tool_call_arguments",
     "get_binary",
     "has_extended_access_acl",
@@ -251,6 +254,7 @@ from .process import (
     render_terminal_text,
     supervise_process,
 )
+from .quantities import format_bytes, format_duration, format_tokens
 from .rotating_file import PrivateRotatingTextFile
 from .search import (
     MAX_STREAM_QUERY_CHARS,

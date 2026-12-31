@@ -2181,7 +2181,7 @@ def test_tool_result_displays_local_file_content_with_source_and_line_numbers(ca
         {
             "path": "src/example.py",
             "content": "first\nsecond\n",
-            "size_bytes": 40,
+            "size_bytes": 950505472,
             "start_byte": 10,
             "end_byte": 23,
             "included_bytes": 13,
@@ -2199,19 +2199,20 @@ def test_tool_result_displays_local_file_content_with_source_and_line_numbers(ca
     )
 
     output = capsys.readouterr().out
-    assert "src/example.py · bytes 10–23 of 40 · truncated (lines)" in output
+    assert "src/example.py · bytes 10–23 · total 950.51 MB · truncated (lines)" in output
     assert "3 first" in output
     assert "4 second" in output
 
 
-def test_tool_result_displays_cached_content_with_source_and_handle(capsys):
-    """Fetched and cached bounded content show their origin, handle, and body."""
+@pytest.mark.parametrize(("size", "total"), [(12, "12 bytes"), (None, "None")])
+def test_tool_result_displays_cached_content_with_source_and_handle(capsys, size, total):
+    """Cached content keeps its origin, handle, and body even without a numeric total."""
     result = json.dumps(
         {
             "handle": "content-123",
             "source": "https://my-host.local/article.txt",
             "content": "article body",
-            "size_bytes": 12,
+            "size_bytes": size,
             "start_byte": 0,
             "end_byte": 12,
             "included_bytes": 12,
@@ -2225,7 +2226,8 @@ def test_tool_result_displays_cached_content_with_source_and_handle(capsys):
     )
 
     output = capsys.readouterr().out
-    assert "https://my-host.local/article.txt · bytes 0–12 of 12 · handle content-123" in output
+    assert f"https://my-host.local/article.txt · bytes 0–12 · total {total} · handle" in output
+    assert "content-123" in output
     assert "article body" in output
 
 
@@ -2406,7 +2408,7 @@ def test_run_metrics_have_a_complete_console_presentation(capsys, recorded_calls
 
     request = " · Request 2.000s" if recorded_calls else ""
     assert capsys.readouterr().out == (
-        "Model: served-model · Context: 18,432 / 262,144 tokens\n"
+        "Model: served-model · Context: 18.43k / 262.14k tokens\n"
         f"Run: {'1 model call' if recorded_calls else '0 model calls'}\n"
         "Tokens: 100 input · 20 output · 40 cached · 5 reasoning · 120 total\n"
         f"Time: Measured 2.50s{request}\n"

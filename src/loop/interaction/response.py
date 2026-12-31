@@ -16,6 +16,7 @@ from ..models import (
     TokenTiming,
     UsageSummary,
 )
+from ..utils import format_duration, format_tokens
 from .interaction import InteractionOutput
 
 
@@ -77,7 +78,7 @@ def format_run_metrics(metrics: RunMetrics, *, model_label: str) -> list[str]:
         operations = [(metrics.turn_count, "turn"), (len(metrics.tools), "tool call")]
     if metrics.compaction_count is not None:
         operations.append((metrics.compaction_count, "compaction"))
-    elapsed = f"{metrics.active_duration_seconds:.2f}s"
+    elapsed = format_duration(metrics.active_duration_seconds)
     time = f"Completion {elapsed} active" if metrics.timing is not None else f"Measured {elapsed}"
     stages = _format_stages(
         metrics.timing,
@@ -135,7 +136,7 @@ def format_usage_summary(
             f"Token records: {metrics.sessions_with_usage:,} of {metrics.sessions:,} sessions",
         )
     elapsed = (
-        f"Recorded active {metrics.active_seconds:.2f}s"
+        f"Recorded active {format_duration(metrics.active_seconds)}"
         if metrics.active_seconds is not None
         else ""
     )
@@ -173,16 +174,17 @@ def format_model_call_metrics(metrics: ModelCallMetrics, *, model_label: str) ->
     Returns:
         list[str]: Model, token usage, request timing, and recorded generation settings.
     """
-    timing = f"Time: Request {metrics.duration_seconds:.3f}s"
+    timing = f"Time: Request {format_duration(metrics.duration_seconds, decimals=3)}"
     if first_output := _first_output(metrics):
         timing += f" · {first_output}"
     if prefill := metrics.measured_prefill:
-        timing += f" · Prefill {prefill.seconds:.3f}s"
+        timing += f" · Prefill {format_duration(prefill.seconds, decimals=3)}"
     generation = metrics.generation_timing
     if generation is not None and generation.decode is not None:
-        timing += f" · Decode {generation.decode.seconds:.3f}s"
+        timing += f" · Decode {format_duration(generation.decode.seconds, decimals=3)}"
     if metrics.stream_timing is not None:
-        timing += f" · Output stream {metrics.stream_timing.seconds:.3f}s"
+        stream_duration = format_duration(metrics.stream_timing.seconds, decimals=3)
+        timing += f" · Output stream {stream_duration}"
     lines = [
         f"Model: {model_label}",
         f"Tokens: {_format_tokens(metrics.usage.available_counts()) or 'unavailable'}",
@@ -203,8 +205,8 @@ def _format_model_context(
     calls: tuple[ModelCallMetrics, ...],
 ) -> str:
     """Show the model, last request's reasoning, and measured context occupancy."""
-    used = f"{context_tokens:,}" if context_tokens is not None else "?"
-    capacity = f"{context_window:,}" if context_window is not None else "?"
+    used = format_tokens(context_tokens) if context_tokens is not None else "?"
+    capacity = format_tokens(context_window) if context_window is not None else "?"
     context = f"Model: {model_label}"
     if calls:
         requested, submitted = _reasoning_values(calls[-1])
@@ -245,7 +247,8 @@ def _format_run_time(elapsed: str, calls: tuple[ModelCallMetrics, ...]) -> str:
     times = [elapsed] if elapsed else []
     if calls:
         label = "Average request" if len(calls) > 1 else "Request"
-        times.append(f"{label} {mean(call.duration_seconds for call in calls):.3f}s")
+        request_seconds = mean(call.duration_seconds for call in calls)
+        times.append(f"{label} {format_duration(request_seconds, decimals=3)}")
     first = [
         call.time_to_first_chunk_seconds
         for call in calls
@@ -253,7 +256,7 @@ def _format_run_time(elapsed: str, calls: tuple[ModelCallMetrics, ...]) -> str:
     ]
     if first:
         label = "Average first token" if len(first) > 1 else "First token"
-        times.append(f"{label} {mean(first):.3f}s")
+        times.append(f"{label} {format_duration(mean(first), decimals=3)}")
     return f"Time: {' · '.join(times)}" if times else ""
 
 
@@ -271,7 +274,9 @@ def _format_stages(timing: RunTiming | None, *, model: float = 0, tools: float =
             ("Loop overhead", timing.overhead),
             ("user wait (excluded)", timing.user_wait),
         )
-    details = " · ".join(f"{seconds:.2f}s {label}" for label, seconds in stages if seconds >= 0.005)
+    details = " · ".join(
+        f"{format_duration(seconds)} {label}" for label, seconds in stages if seconds >= 0.005
+    )
     return f"Stages: {details}" if details else ""
 
 
@@ -302,7 +307,7 @@ def _reasoning_values(metrics: ModelCallMetrics) -> tuple[str | None, str | None
 def _format_tokens(counts: dict[str, int]) -> str:
     """Format available provider counts, including counts reported as zero."""
     return " · ".join(
-        f"{value:,} {label}"
+        f"{format_tokens(value)} {label}"
         for label in ("input", "output", "cached", "reasoning", "total")
         if (value := counts.get(f"{label}_tokens")) is not None
     )
@@ -311,7 +316,7 @@ def _format_tokens(counts: dict[str, int]) -> str:
 def _first_output(metrics: ModelCallMetrics) -> str:
     """Format client-observed first output only when a streamed chunk was seen."""
     seconds = metrics.time_to_first_chunk_seconds
-    return f"First token {seconds:.3f}s" if seconds is not None else ""
+    return f"First token {format_duration(seconds, decimals=3)}" if seconds is not None else ""
 
 
 def _format_rate(
@@ -329,7 +334,7 @@ def _format_rate(
         return None
     if not isfinite(rate):
         return None
-    return f"{'~' if estimated else ''}{rate:,.1f} tok/s"
+    return f"{'~' if estimated else ''}{format_tokens(rate, decimals=1)} tok/s"
 
 
 def _request_throughput(
@@ -407,4 +412,4 @@ def _phase_rate(timings: list[TokenTiming], *, estimated: bool = False) -> str:
     if not isfinite(seconds):
         return ""
     weighted = sum(rate * (duration / seconds) for duration, rate in samples)
-    return f"{'~' if estimated else ''}{weighted:,.1f} tok/s"
+    return f"{'~' if estimated else ''}{format_tokens(weighted, decimals=1)} tok/s"

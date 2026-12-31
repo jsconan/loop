@@ -153,6 +153,8 @@ For ordinary generations the observer marks HTTP 200 without a decoded provider 
 
 ### Task and request metrics
 
+The terminal and Markdown summaries use [compact display units](reports.md#display-units). JSON carries numeric measurements for comparisons.
+
 Compute each case summary across its repeats and the overall summary across all trials using the same rules. Score weights affect only the score. A task is one trial. An action is one submitted turn. Keep judge work outside both task counts and request rates.
 
 - **Calls.** Use [saved metrics](reports.md#saved-metrics), including arithmetically recoverable counts. For `output_tokens` use the generated total, falling back to provider decode tokens. For `thinking_tokens` use reported reasoning, treating a missing breakdown as zero only for zero output. A reasoning count above known output makes the split unknown. Subtract thinking from output for `non_thinking_output_tokens` only when both are known. Client estimates can supply rates but never reported counts.

@@ -35,6 +35,7 @@ from .model_selection import ModelCommands, ModelSelection
 from .models import (
     AgentRunStopReason,
     CompactionMode,
+    ContextReference,
     ConversationItem,
     ModelPreference,
     ReasoningEffort,
@@ -52,7 +53,13 @@ from .session import (
 )
 from .telemetry import telemetry_activity
 from .tooling import ToolCommands, ToolRegistry
-from .utils import PathHolder, PathReference, find_project_root, has_running_event_loop
+from .utils import (
+    PathHolder,
+    PathReference,
+    find_project_root,
+    format_bytes,
+    has_running_event_loop,
+)
 from .workspace import Workspace
 
 _LOGGER = logging.getLogger(__name__)
@@ -967,18 +974,7 @@ class Loop:
                     continue
                 try:
                     with self._session_manager.next_message_span():
-                        for reference in context:
-                            included = reference.included_bytes
-                            size = reference.size_bytes
-                            if included < size:
-                                self._interaction.info(
-                                    f"Attached {reference.label}: {included} of {size} bytes"
-                                    "; additional content stays local until read.",
-                                )
-                            else:
-                                self._interaction.info(
-                                    f"Attached {reference.label}: {included} bytes.",
-                                )
+                        self._report_attachments(context)
                         recovering = self._session_manager.recovery_pending
                         self._session_manager.add_user_message(
                             user_input,
@@ -1109,18 +1105,7 @@ class Loop:
                     continue
                 try:
                     with self._session_manager.next_message_span():
-                        for reference in context:
-                            included = reference.included_bytes
-                            size = reference.size_bytes
-                            if included < size:
-                                self._interaction.info(
-                                    f"Attached {reference.label}: {included} of {size} bytes"
-                                    "; additional content stays local until read.",
-                                )
-                            else:
-                                self._interaction.info(
-                                    f"Attached {reference.label}: {included} bytes.",
-                                )
+                        self._report_attachments(context)
                         recovering = self._session_manager.recovery_pending
                         await self._session_manager.add_user_message_async(
                             user_input,
@@ -1144,6 +1129,16 @@ class Loop:
                         await self._clear_skill_catalog_priorities_async()
 
         self._interaction.conversation_ended()
+
+    def _report_attachments(self, references: tuple[ContextReference, ...]) -> None:
+        """Show how much of each resolved attachment will accompany the input."""
+        for reference in references:
+            included = format_bytes(reference.included_bytes)
+            message = f"Attached {reference.label}: {included}"
+            if reference.included_bytes < reference.size_bytes:
+                total = format_bytes(reference.size_bytes)
+                message += f" of {total}. Additional content stays local until read"
+            self._interaction.info(f"{message}.")
 
     @asynccontextmanager
     async def _session_name_task_scope_async(self) -> AsyncGenerator[None]:

@@ -57,6 +57,7 @@ from ..utils import (
     encode_content_cursor,
     ensure_private_directory,
     filesystem_uuid,
+    format_tokens,
     get_binary,
     new_uuid,
     open_private_directory,
@@ -779,7 +780,10 @@ class SessionManager:
                 before = compaction.input_tokens_before
                 after = compaction.input_tokens_after
                 if before is not None and after is not None and before != after:
-                    output.info(f"Compacted session context from {before:,} to {after:,} tokens.")
+                    output.info(
+                        f"Compacted session context from {format_tokens(before)} "
+                        f"to {format_tokens(after)} tokens.",
+                    )
                 else:
                     output.info("Compacted session context.")
                 continue

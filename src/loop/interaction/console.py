@@ -72,6 +72,8 @@ from ..utils import (
     ChoiceItem,
     ChoiceLabel,
     choice_items,
+    format_bytes,
+    format_duration,
     format_tool_call_arguments,
     render_terminal_text,
     settle_future_async,
@@ -265,7 +267,7 @@ class _TerminalOutput:
         elif key in self._activities:
             del self._activities[key]
             name = "Model" if tool_name is None else tool_name
-            elapsed = f"{duration_seconds:.2f}s"
+            elapsed = format_duration(duration_seconds)
             if failure is None:
                 status = f"{name} finished in {elapsed}"
             else:
@@ -1834,7 +1836,9 @@ class ConsoleInteraction(Interaction, AsyncInteractionInput):
 
     def _display_content_metadata(self, value: dict[str, Any], *, identifier: str) -> None:
         """Write bounded-content metadata before its separately rendered body."""
-        range_text = f"bytes {value['start_byte']}–{value['end_byte']} of {value['size_bytes']}"
+        size = value["size_bytes"]
+        total = format_bytes(size) if type(size) is int else str(size)
+        range_text = f"bytes {value['start_byte']}–{value['end_byte']} · total {total}"
         metadata = Text(identifier, style="bold cyan")
         metadata.append(f" · {range_text}", style="dim")
         if value["truncated"]:

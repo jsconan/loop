@@ -134,12 +134,12 @@ def test_usage_command_selects_read_only_report_scopes(command, headings):
         elif heading == "Session usage":
             assert "Totals: 1 session · 1 completed run · 1 model turn" in section
             assert "Reported tokens: 400 input · 40 output · 300 cached" in section
-            assert "Model: current · Context: 440 / 32,768 tokens" in section
+            assert "Model: current · Context: 440 / 32.77k tokens" in section
             assert (
                 "Stages: 2.00s model · 0.10s Loop overhead · 10.00s user wait (excluded)" in section
             )
         elif heading == "Last completed run":
-            assert ("Context: 440 / 32,768 tokens" in section) == (command != "/usage all")
+            assert ("Context: 440 / 32.77k tokens" in section) == (command != "/usage all")
             assert "Request 2.000s · First token 0.250s" in section
         elif heading == "Last model request":
             assert "Time: Request 2.000s · First token 0.250s" in section
@@ -198,7 +198,7 @@ def test_usage_last_reuses_the_saved_calibration_in_both_reports():
 
     report = interaction.info.call_args.args[0]
     assert "Time: Request 0.500s · First token 0.138s" in report
-    assert report.count("Speed: Prefill: ~1,000.0 tok/s · Decode: ~300.0 tok/s") == 2
+    assert report.count("Speed: Prefill: ~1k tok/s · Decode: ~300.0 tok/s") == 2
     assert (manager.session.serialize(), manager.session.revision) == before
 
 
@@ -714,7 +714,7 @@ def test_session_command_and_sessions_show_display_current_operational_state(rep
         "ID": active.id,
         "Name": "Active topic",
         "Model": "next-model" if report_effort else "served-model",
-        "Context": "1,234 / 8,192 tokens (15.1%)",
+        "Context": "1.23k / 8.19k tokens (15.1%)",
         **({"Reasoning": "deep-v2"} if report_effort else {}),
         "Conversation items": 1,
         "Compactions": 0,

@@ -233,7 +233,7 @@ def test_check_and_models_commands_handle_an_async_backend_paginator():
         [
             SimpleNamespace(
                 id="model-a",
-                context_window="65,536 tokens",
+                context_window="65.54k tokens",
                 reasoning_efforts="Not reported",
             ),
         ],

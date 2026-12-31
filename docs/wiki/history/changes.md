@@ -391,3 +391,9 @@ Current owners · [Model assessment](../assessment.md)
 The model selector already resolved deployment capacity for budgeting. Small windows now get a human-facing advisory when selected or first resolved. Capacity learned from a completed reply uses the same notice. Reusing the existing metadata keeps the warning independent of provider operations and request budgeting.
 
 Current owners · [Model access and wire protocols](../providers.md)
+
+### Readable report quantities
+
+Elapsed time, storage and token measurements were formatted separately in each report. A shared formatter introduced decimal scaling and time units at presentation, kept exact measurements in structured records, and carried rounding across unit boundaries. Incomplete storage totals gained a partial marker so rounding a displayed measurement cannot imply a guaranteed lower bound.
+
+Current owners · [Usage and exports](../reports.md) · [Installation and recovery](../maintenance.md) · [Model assessment](../assessment.md)

@@ -19,7 +19,7 @@ from markdown_it import MarkdownIt
 
 from ..interaction import format_model_call_metrics, format_run_metrics, format_usage_summary
 from ..models import Message, ModelCallMetrics, Reasoning, ResponseMetadata, ToolCall, ToolResult
-from ..utils import as_utc, content_digest, is_sqlite_storage_path, utc_now
+from ..utils import as_utc, content_digest, format_duration, is_sqlite_storage_path, utc_now
 from ..workspace import Workspace
 from .models import (
     CompactionEvent,
@@ -251,7 +251,7 @@ def _render_markdown(session: Session, metadata: dict[str, str]) -> str:
                 )
                 if requested is not None and event.created_at >= requested.created_at:
                     seconds = (event.created_at - requested.created_at).total_seconds()
-                    lines.append(f"Interactive wait: {seconds:.3f}s")
+                    lines.append(f"Interactive wait: {format_duration(seconds, decimals=3)}")
                 if event.selection is not None:
                     lines.extend(("Selected:", "", _code_block(event.selection)))
                 elif event.outcome == "answered":
@@ -263,7 +263,7 @@ def _render_markdown(session: Session, metadata: dict[str, str]) -> str:
             outcome = "succeeded" if event.succeeded else "failed"
             lines.append(
                 f"- Tool execution {_inline_code(event.call_id)}: "
-                f"{event.duration_seconds:.3f}s · {outcome}",
+                f"{format_duration(event.duration_seconds, decimals=3)} · {outcome}",
             )
             lines.append("")
         elif isinstance(event, RunCompletedEvent):

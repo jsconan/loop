@@ -555,17 +555,15 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
     transcript = markdown.read_text()
     assert transcript.count("### Model request\n") == 2
     assert "## Session usage" in transcript
-    assert "- Reported tokens (partial): 2,200 input · 20 output · 400 cached" in transcript
-    assert (
-        "- Tokens: 1,000 input · 20 output · 400 cached · 5 reasoning · 1,020 total" in transcript
-    )
+    assert "- Reported tokens (partial): 2.2k input · 20 output · 400 cached" in transcript
+    assert "- Tokens: 1k input · 20 output · 400 cached · 5 reasoning · 1.02k total" in transcript
     assert "- Time: Request 2.000s · First token 0.250s · Output stream 0.500s\n" in transcript
     assert (
-        "- Speed: Prefill: ~2,400.0 tok/s (TTFT) · Decode: ~38.0 tok/s · E2E output 10.0 tok/s\n"
+        "- Speed: Prefill: ~2.4k tok/s (TTFT) · Decode: ~38.0 tok/s · E2E output 10.0 tok/s\n"
         in transcript
     )
     assert (
-        "- Tokens: 1,200 input · 0 cached\n- Time: Request 1.000s\n"
+        "- Tokens: 1.2k input · 0 cached\n- Time: Request 1.000s\n"
         "- Speed: Prefill: unavailable · Decode: unavailable · E2E output ~2.0 tok/s\n"
         in transcript
     )
@@ -581,12 +579,12 @@ def test_export_writes_each_measured_request_in_timeline_order(tmp_path, finishe
     assert ("### Run completed" in transcript) is finished
     if finished:
         summary = transcript.split("### Run completed", 1)[1]
-        assert "Context: ? / 8,192 tokens" in summary
-        assert "- Tokens: 2,200 input · 400 cached\n" in summary
+        assert "Context: ? / 8.19k tokens" in summary
+        assert "- Tokens: 2.2k input · 400 cached\n" in summary
         assert "- Time: Measured 3.50s · Average request 1.500s · First token 0.250s\n" in summary
         assert "- Stages: 3.00s model · 0.50s tools\n" in summary
         assert (
-            "- Speed: Prefill: ~2,400.0 tok/s (TTFT) · Decode: ~38.0 tok/s · E2E output ~7.3 tok/s\n"
+            "- Speed: Prefill: ~2.4k tok/s (TTFT) · Decode: ~38.0 tok/s · E2E output ~7.3 tok/s\n"
             in summary
         )
 

@@ -39,7 +39,7 @@ def test_score_and_metrics_fit_a_narrow_terminal(details, available, reported_mo
         "critical_passing": 1,
         "critical_total": 1,
         "infrastructure_errors": 1,
-        "elapsed_seconds": 1.5,
+        "elapsed_seconds": 356,
         "summary": {
             "model_turns": 2,
             "tools_proposed": 1,
@@ -48,12 +48,12 @@ def test_score_and_metrics_fit_a_narrow_terminal(details, available, reported_mo
                 "completion_seconds": 1.25,
                 "model_turns": 2,
                 "tool_calls": 1,
-                "input_tokens": 850 if available else None,
+                "input_tokens": 125000 if available else None,
                 "output_tokens": 60,
                 "non_thinking_output_tokens": 55 if available else None,
                 "thinking_tokens": 5 if available else None,
             },
-            "input_output_ratio": 850 / 55 if available else None,
+            "input_output_ratio": 125000 / 55 if available else None,
             "throughput": {
                 "prefill": estimate,
                 "decode": measured,
@@ -96,12 +96,13 @@ def test_score_and_metrics_fit_a_narrow_terminal(details, available, reported_mo
     assert "Requested model selected" not in screen
     assert ("Tested models revision-a, revision-b" in screen) is (label == "multiple models")
     assert "Passed 1/2" in screen and "Critical 1/1" in screen
-    assert "Avg task 1.25 s  ·  2.00 turns  ·  1.00 tools" in screen
+    assert "Run 5min 56s  ·  2 turns" in screen
+    assert "Avg task 1.25s  ·  2.00 turns  ·  1.00 tools" in screen
     assert "Prior prompt cache" in screen and "Total input cache" in screen
     assert (">99.99%" in screen and "75%" in screen) is available
     if available:
-        assert "Avg tokens/task 850 in  ·  55 out  ·  5 thinking" in screen
-        assert "Input/output ratio 15.45  ·  Avg generated/task 60" in screen
+        assert "Avg tokens/task 125k in  ·  55 out  ·  5 thinking" in screen
+        assert "Input/output ratio 2,272.73  ·  Avg generated/task 60" in screen
         assert "Prefill ~25.0  ·  Decode 11.5  ·  E2E 11.5" in screen
     else:
         assert "Avg tokens/task — in  ·  — out  ·  — thinking" in screen
@@ -230,9 +231,9 @@ def test_markdown_groups_repeats_and_shows_observed_case_metrics(breakdown, repo
     assert "Reasoning effort low · Streaming off" in document
     counts = "900 / 45 / 15" if breakdown else "900 / — / —"
     ratio = "20.00" if breakdown else "—"
-    assert f"| **Overall** | 1/3 | 1 | 2.00 | 3.00 / 1.00 | {counts} | 60 | {ratio} |" in document
+    assert f"| **Overall** | 1/3 | 1 | 2.00s | 3.00 / 1.00 | {counts} | 60 | {ratio} |" in document
     assert (
-        f"| project-tests (critical) | 1/2 | 0 | 2.00 | 3.00 / 1.00 | {counts} | 60 | {ratio} |"
+        f"| project-tests (critical) | 1/2 | 0 | 2.00s | 3.00 / 1.00 | {counts} | 60 | {ratio} |"
         in document
     )
     assert "| project-tests (critical) | ~60.0 / — / — | 95% | 90% | 75% |" in document
