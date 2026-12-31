@@ -84,6 +84,7 @@ from ..tooling import (
 from ..tools import manage_skills, skill_activation_tools
 from ..utils import (
     PathReference,
+    format_duration,
     has_running_event_loop,
     interaction_operation,
     interaction_run,
@@ -101,6 +102,7 @@ from .models import (
 from .prefix import AgentContext, AgentRequest
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_RECOVERY_RETRY_SECONDS = 60.0
 _UNKNOWN_TOOL_WARNING = (
     "A previous tool may already have run; its outcome is unknown. "
     "A new action may repeat its effects. The old call will not be replayed."
@@ -2279,11 +2281,7 @@ class AgentRunner:
                 self._report_backend_error(error)
                 if not error.recoverable or not self._prompt_on_recoverable_error:
                     return None
-                prompt = "Retry the complete response?"
-                if error.response_started:
-                    prompt = "Partial output was discarded. Retry the complete response?"
-                if error.retry_after is not None and error.retry_after > 0:
-                    prompt = f"{prompt[:-1]} after at least {error.retry_after:g} seconds?"
+                prompt, delay = self._retry_confirmation(error)
                 if self._permission_manager.yolo is True and yolo_retries:
                     self._permission_manager.confirmation_decision(certain=False)
                     self._session_manager.record_run_failure()
@@ -2293,9 +2291,8 @@ class AgentRunner:
                     raise AgentRunRecoveryRequired from error
                 if self._permission_manager.yolo is True:
                     yolo_retries += 1
-                if error.retry_after is not None and error.retry_after > 0:
-                    delay = min(error.retry_after, 60.0)
-                    self._interaction.info(f"Retrying in {delay:g} seconds...")
+                if delay > 0:
+                    self._interaction.info(f"Retrying in {format_duration(delay, decimals=3)}...")
                     with measure_stage(RunStage.RETRY_WAIT):
                         if self._run_control is None:
                             sleep(delay)
@@ -2358,11 +2355,7 @@ class AgentRunner:
                 self._report_backend_error(error)
                 if not error.recoverable or not self._prompt_on_recoverable_error:
                     return None
-                prompt = "Retry the complete response?"
-                if error.response_started:
-                    prompt = "Partial output was discarded. Retry the complete response?"
-                if error.retry_after is not None and error.retry_after > 0:
-                    prompt = f"{prompt[:-1]} after at least {error.retry_after:g} seconds?"
+                prompt, delay = self._retry_confirmation(error)
                 if self._permission_manager.yolo is True and yolo_retries:
                     self._permission_manager.confirmation_decision(certain=False)
                     await self._session_manager.record_run_failure_async()
@@ -2372,14 +2365,27 @@ class AgentRunner:
                     raise AgentRunRecoveryRequired from error
                 if self._permission_manager.yolo is True:
                     yolo_retries += 1
-                if error.retry_after is not None and error.retry_after > 0:
-                    delay = min(error.retry_after, 60.0)
-                    self._interaction.info(f"Retrying in {delay:g} seconds...")
+                if delay > 0:
+                    self._interaction.info(f"Retrying in {format_duration(delay, decimals=3)}...")
                     with measure_stage(RunStage.RETRY_WAIT):
                         if self._run_control is None:
                             await asyncio.sleep(delay)
                         else:
                             await self._run_control.wait_async(delay)
+
+    @staticmethod
+    def _retry_confirmation(error: BackendError) -> tuple[str, float]:
+        """Describe the scheduled retry and any longer delay suggested by the provider."""
+        prompt = "Retry the complete response"
+        if error.response_started:
+            prompt = f"Partial output was discarded. {prompt}"
+        suggested = error.retry_after or 0
+        delay = min(suggested, _MAX_RECOVERY_RETRY_SECONDS)
+        if delay > 0:
+            prompt += f" after {format_duration(delay, decimals=3)}"
+            if suggested > delay:
+                prompt += f" (provider suggested {format_duration(suggested, decimals=3)})"
+        return f"{prompt}?", delay
 
     def _confirm(self, prompt: str, *, default: bool) -> bool:
         """Request confirmation and exclude the wait from active elapsed time."""

@@ -1882,10 +1882,10 @@ def test_run_retries_an_exhausted_recoverable_failure(tmp_path):
     assert problem.detail == "temporarily unavailable"
     assert problem.metadata == {"status_code": 503, "request_id": "request-1"}
     interaction.confirm.assert_called_once_with(
-        "Retry the complete response after at least 2.5 seconds?",
+        "Retry the complete response after 2.500s?",
         default=False,
     )
-    interaction.info.assert_any_call("Retrying in 2.5 seconds...")
+    interaction.info.assert_any_call("Retrying in 2.500s...")
     sleep.assert_called_once_with(2.5)
     assert [
         item for item in backend.get_response.call_args.kwargs["input"] if item.role == "user"

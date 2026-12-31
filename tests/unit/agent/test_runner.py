@@ -4760,8 +4760,18 @@ def test_model_request_timing_uses_first_output_and_terminal_receipt(
     )
 
 
-def test_runner_async_recovery_waits_with_async_confirmation_and_control(tmp_path):
-    """Retry-after recovery uses native async confirmation and the cancellable wait API."""
+@pytest.mark.parametrize(
+    ("retry_after", "delay", "duration", "prompt_duration"),
+    [(2.5, 2.5, "2.500s", "2.500s"), (356, 60, "1min", "1min (provider suggested 5min 56s)")],
+)
+def test_runner_async_recovery_waits_with_async_confirmation_and_control(
+    tmp_path,
+    retry_after,
+    delay,
+    duration,
+    prompt_duration,
+):
+    """Describe the cancellable wait and keep any longer provider suggestion visible."""
     runner = file_runner(tmp_path, Mock())
     interaction = MagicMock(spec=ConsoleInteraction)
     interaction.confirm_async = AsyncMock(return_value=True)
@@ -4775,7 +4785,7 @@ def test_runner_async_recovery_waits_with_async_confirmation_and_control(tmp_pat
                 "private failure",
                 provider="test",
                 operation="query",
-                retry_after=2.5,
+                retry_after=retry_after,
                 response_started=True,
             ),
             completed,
@@ -4786,11 +4796,12 @@ def test_runner_async_recovery_waits_with_async_confirmation_and_control(tmp_pat
 
     assert result is completed
     interaction.confirm_async.assert_awaited_once_with(
-        "Partial output was discarded. Retry the complete response after at least 2.5 seconds?",
+        f"Partial output was discarded. Retry the complete response after {prompt_duration}?",
         default=False,
     )
     interaction.confirm.assert_not_called()
-    runner._run_control.wait_async.assert_awaited_once_with(2.5)
+    interaction.info.assert_any_call(f"Retrying in {duration}...")
+    runner._run_control.wait_async.assert_awaited_once_with(delay)
     assert runner.query_async.await_count == 2
 
 
@@ -4844,7 +4855,7 @@ def test_runner_async_recovery_waits_without_a_run_control(tmp_path, monkeypatch
 
     assert result is completed
     interaction.confirm_async.assert_awaited_once_with(
-        "Retry the complete response after at least 3 seconds?",
+        "Retry the complete response after 3.000s?",
         default=False,
     )
     interaction.confirm.assert_not_called()
