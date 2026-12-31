@@ -331,17 +331,25 @@ def isolated_native_accounts_and_acls(unit_patch, isolated_environment):
         ),
     )
     unit_patch.setattr(pwd, "getpwnam", forbidden_resource)
+
+    def no_extended_acl(*args):
+        """Return the Darwin no-ACL result without recording calls."""
+
+    def unexpected_acl_access(*args):
+        """Reject inspection of an ACL that the default fixture never returned."""
+        raise AssertionError("The default test filesystem has no ACL entries.")
+
     native = SimpleNamespace(
-        acl_get_fd_np=Mock(return_value=None),
-        acl_get_entry=Mock(),
-        acl_free=Mock(),
+        acl_get_fd_np=no_extended_acl,
+        acl_get_entry=unexpected_acl_access,
+        acl_free=unexpected_acl_access,
     )
     unit_patch.setattr(
         "loop.utils.path.ctypes",
         SimpleNamespace(
             **{
                 **vars(ctypes),
-                "CDLL": Mock(return_value=native),
+                "CDLL": lambda *args, **kwargs: native,
                 "get_errno": lambda: errno.ENOENT,
             },
         ),
@@ -549,11 +557,15 @@ def isolated_private_path_classifier(unit_patch, case_root, private_path_binding
     from loop.permissions.protection import is_hard_resource, is_protected_external_read
 
     original = is_protected_external_read
+    root_parts = case_root.parts
+    root_length = len(root_parts)
+    logical_root = Path("/test-fixture")
 
     def logical(path):
         """Map an owned case path without changing outside identities or private children."""
-        if path.is_relative_to(case_root):
-            return Path("/test-fixture") / path.relative_to(case_root)
+        parts = path.parts
+        if parts[:root_length] == root_parts:
+            return logical_root.joinpath(*parts[root_length:])
         return path
 
     def classify(path):
