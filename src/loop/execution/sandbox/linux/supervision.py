@@ -28,6 +28,7 @@ from .admission import GenerationAdmission, admission_group
 from .constants import CGROUP_PROCS_FILENAME, NATIVE_CANCEL_FRAME
 
 if TYPE_CHECKING:
+    from .audit import AuditDenials
     from .egress import NetworkBroker
 
 _CLEANUP_SECONDS = 1.0
@@ -155,6 +156,7 @@ def supervise_payload(
     output_observer: Callable[[str, str], None] | None = None,
     send_lock: threading.Lock | None = None,
     terminal_master: int | None = None,
+    audit: AuditDenials | None = None,
 ) -> ProcessCapture:
     """Capture an owned namespace launcher and verify that no admitted descendants remain.
 
@@ -177,6 +179,7 @@ def supervise_payload(
         output_observer (Callable[[str, str], None] | None): Bounded process output receiver.
         send_lock (threading.Lock | None): Shared output/control socket writer lock.
         terminal_master (int | None): Receiver-owned PTY master for bounded interactive controls.
+        audit (AuditDenials | None): Attempt-local audit capture closed before cgroup cleanup.
 
     Returns:
         ProcessCapture: Common typed output/exit result after verified descendant absence.
@@ -378,6 +381,8 @@ def supervise_payload(
             **({"output_observer": output_observer} if output_observer else {}),
             **({"reader": read_pty} if terminal_master is not None else {}),
         )
+    if audit is not None:
+        audit.finish(result)
     cleanup_deadline = time.monotonic() + _CLEANUP_SECONDS
     while True:
         current = admission_group(config)

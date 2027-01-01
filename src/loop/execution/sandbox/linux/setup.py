@@ -26,6 +26,7 @@ from ....constants import (
 )
 from ....utils.json import load_unique_json
 from .admission import GenerationAdmission
+from .audit import AUDIT_ARTIFACT
 from .catalog import runtime_catalog, setup_import_snapshot
 from .constants import (
     COMPILER_LOCK_FILENAME,
@@ -230,6 +231,7 @@ def install_reviewed(
     ):
         raise ValueError("Invalid reviewed setup identity or action.")
     output_view = OUTPUT_VIEW_FILENAME in contents
+    denial_audit = AUDIT_ARTIFACT in contents
     executables = {RECEIVER_FILENAME, UNINSTALLER_FILENAME, "helper"}
     if PYTHON_LAUNCHER_FILENAME in contents:
         executables.add(PYTHON_LAUNCHER_FILENAME)
@@ -275,6 +277,7 @@ def install_reviewed(
                             ),
                             reservation,
                             output_view=output_view,
+                            denial_audit=denial_audit,
                         ),
                         lock,
                         compiler,
@@ -318,6 +321,7 @@ def install_reviewed(
         placeholder,
         placeholder,
         output_view=output_view,
+        denial_audit=denial_audit,
     )
     slice_sources = config.unit_sources()
     if not {PYTHON_LAUNCHER_FILENAME, PYTHON_PATH_FILENAME} <= contents.keys():
@@ -382,6 +386,7 @@ def install_reviewed(
                 placeholder,
                 original_reservation,
                 output_view=output_view,
+                denial_audit=denial_audit,
             ),
             lock,
             compiler,
@@ -418,6 +423,7 @@ def install_reviewed(
         staged[placeholder.path.name],
         reservation,
         output_view=output_view,
+        denial_audit=denial_audit,
     )
     install_generation(config, lock, compiler, catalog, executables, sources, source, deadline)
 

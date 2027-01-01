@@ -357,6 +357,26 @@ def test_supervise_payload_preserves_typed_capture_after_kernel_cleanup(scope, s
     scope.sleep.assert_not_called()
 
 
+def test_supervise_payload_closes_audit_before_cgroup_cleanup(scope):
+    """An audit worker must leave before the receiver attests that it is alone."""
+    members = scope.group / "cgroup.procs"
+    members.write_bytes(b"42\n97\n")
+    audit = Mock()
+    audit.finish.side_effect = lambda _: members.write_bytes(b"42\n")
+
+    assert (
+        linux_supervision.supervise_payload(
+            scope.process,
+            scope.config,
+            50,
+            audit=audit,
+        )
+        is scope.capture
+    )
+    audit.finish.assert_called_once_with(scope.capture)
+    scope.sleep.assert_not_called()
+
+
 @pytest.mark.parametrize("error", [ValueError("unsafe membership"), OSError("lost kernel view")])
 def test_supervise_payload_cleans_owned_launcher_on_initial_refusal(scope, error):
     """Failure before supervision still terminates and drains the owned launcher."""

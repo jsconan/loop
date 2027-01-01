@@ -50,6 +50,7 @@ from ..contracts import (
 )
 from ..diagnostics import PERMISSION_FAILURE
 from .alias_hints import AliasDirectoryHints, LinkWitness, review_scope
+from .audit import DENIAL_RECORDS_PREFIX, MAX_CANDIDATES, MAX_DIAGNOSTIC
 from .catalog import runtime_sources_match
 from .commands import LinuxSandboxCommands
 from .constants import (
@@ -63,7 +64,7 @@ from .constants import (
     SELECTED_DIRECTORY_NAME,
     SYSTEMCTL_PATH,
 )
-from .diagnostics import DENIAL_RECORDS_PREFIX, LinuxDenialObserver
+from .diagnostics import LinuxDenialObserver
 from .host import (
     NATIVE_LOCK_SEEDS,
     bind_host_file,
@@ -79,6 +80,7 @@ from .paths import prepare_paths, require_temporary_hardlink_root
 from .receiver_python import installed_python
 from .records import read_generation
 from .runtime import (
+    NativeAuditUnavailable,
     NativeFeatureUnavailable,
     NativeRepairRequired,
     exchange_installed_request,
@@ -169,6 +171,7 @@ class LinuxNativeBackend:
         self.supports_live_origin_review = False
         self._supports_temporary_hardlinks = False
         self._supports_filesystem_hardlinks = False
+        self._supports_kernel_denials = False
         self._alias_requirement = None
 
     def qualification_layout(self) -> QualificationProbeLayout:
@@ -243,10 +246,10 @@ class LinuxNativeBackend:
         self,
         observed: str,
     ) -> tuple[tuple[tuple[str, bool], ...], str]:
-        """Return bounded unclassified journal records without claiming a startup baseline.
+        """Return bounded Linux denial records without claiming a startup baseline.
 
         Args:
-            observed (str): Bounded observations produced by the local journal observer.
+            observed (str): Bounded observations from the receiver audit channel or journal.
 
         Returns:
             tuple[tuple[tuple[str, bool], ...], str]: Records and false startup-match flags,
@@ -260,8 +263,11 @@ class LinuxNativeBackend:
             return (), "unavailable"
         if (
             not isinstance(values, list)
-            or not 1 <= len(values) <= 4
-            or any(not isinstance(value, str) or not value or len(value) > 500 for value in values)
+            or not 1 <= len(values) <= MAX_CANDIDATES
+            or any(
+                not isinstance(value, str) or not value or len(value) > MAX_DIAGNOSTIC
+                for value in values
+            )
         ):
             return (), "unavailable"
         return tuple((value, False) for value in values), "unavailable"
@@ -685,6 +691,7 @@ class LinuxNativeBackend:
             self.supports_live_origin_review,
             self._supports_temporary_hardlinks,
             self._supports_filesystem_hardlinks,
+            self._supports_kernel_denials,
         ) = installed_optional_support(self._record)
         if write_files:
             self.capabilities |= {SandboxCapability.WRITE_FILES}
@@ -773,6 +780,7 @@ class LinuxNativeBackend:
             )
 
         try:
+            use_kernel_denials = self._supports_kernel_denials and request.cleanup_proof
             transport_request = request
             if request.backend_options or request.hardlink_sources:
                 if (
@@ -793,7 +801,7 @@ class LinuxNativeBackend:
                         SandboxOutcome.UNSUPPORTED,
                         detail="Shared dependency scope is unavailable.",
                     )
-                transport_request = replace(request, backend_options=())
+                transport_request = replace(transport_request, backend_options=())
             if review_origin is not None:
                 transport_request = replace(transport_request, review_egress=True)
             if request.scratch_root is not None:
@@ -810,11 +818,16 @@ class LinuxNativeBackend:
                         ),
                     ),
                 )
-            payload = (
-                replace(transport_request, stream_output=True).to_wire()
-                if output_observer is not None
-                else transport_request.to_wire()
-            )
+            if output_observer is not None:
+                transport_request = replace(transport_request, stream_output=True)
+            if use_kernel_denials:
+                try:
+                    payload = replace(transport_request, kernel_denials=True).to_wire()
+                except ValueError:
+                    # Preserve the original wire limit for a request without optional evidence.
+                    use_kernel_denials = False
+            if not use_kernel_denials:
+                payload = transport_request.to_wire()
         except ValueError:
             return CommandProcessResult(
                 SandboxOutcome.INVALID,
@@ -846,15 +859,32 @@ class LinuxNativeBackend:
                     approved_revision,
                     **({"review_origin": review_origin} if review_origin is not None else {}),
                 )
-            if cancellation_event is not None and cancellation_event.is_set():
-                return CommandProcessResult(SandboxOutcome.CANCELLED)
-            response = exchange_installed_request(
-                self._record,
-                payload,
-                request.deadline,
-                **exchange_arguments,
-            )
+            while True:
+                if cancellation_event is not None and cancellation_event.is_set():
+                    return CommandProcessResult(SandboxOutcome.CANCELLED)
+                try:
+                    response = exchange_installed_request(
+                        self._record,
+                        payload,
+                        request.deadline,
+                        **exchange_arguments,
+                    )
+                except NativeAuditUnavailable:
+                    if not use_kernel_denials:
+                        raise
+                    # The installed receiver changed after qualification. Preflight sent no bytes.
+                    self._supports_kernel_denials = use_kernel_denials = False
+                    payload = transport_request.to_wire()
+                else:
+                    break
             result = CommandProcessResult.from_wire(response, request.attempt_id)
+            if (
+                use_kernel_denials
+                and result.diagnostic_source == "linux-kernel-audit"
+                and result.outcome is SandboxOutcome.COMPLETED
+                and result.cleanup_verified is True
+            ):
+                return result
             if (
                 result.diagnostic_status != "unknown"
                 or result.diagnostic_source != "unknown"

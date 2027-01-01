@@ -2396,6 +2396,54 @@ def test_concurrent_kernel_denial_does_not_cross_attempts(installation, public, 
     )
 
 
+def test_receiver_kernel_audit_isolates_overlapping_attempts(
+    installation,
+    public,
+    native_directory,
+    monkeypatch,
+):
+    """The installed channel corroborates only its own denial without journal access."""
+    from loop.execution.sandbox.linux import diagnostics
+
+    backend, generation = installation
+    _interaction, workspace, _generation = public
+    monkeypatch.setattr(diagnostics, "_journal_program", lambda: None)
+    denied = replace(
+        native_request(
+            backend,
+            workspace,
+            native_directory(Path("/tmp")),
+            "printf x > denied-ready; while test ! -f other-ready; do sleep 0.01; done; "
+            '/usr/bin/python3 -c \'import os; assert "LOOP_NATIVE_AUDIT_FD" not in os.environ; '
+            'os.listdir("/")\'',
+        ),
+        cleanup_proof=True,
+    )
+    other = replace(
+        native_request(
+            backend,
+            workspace,
+            native_directory(Path("/tmp")),
+            "printf x > other-ready; while test ! -f denied-ready; do sleep 0.01; done; "
+            "printf '/: Permission denied\\n' >&2; exit 1",
+        ),
+        cleanup_proof=True,
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        denied_future = executor.submit(backend.run, denied)
+        other_future = executor.submit(backend.run, other)
+        denied_result, other_result = denied_future.result(), other_future.result()
+
+    assert denied_result.exit_code == other_result.exit_code == 1
+    assert denied_result.cleanup_verified is other_result.cleanup_verified is True
+    assert denied_result.diagnostic_source == "linux-kernel-audit", denied_result
+    candidates, _ = backend.classify_denial_candidates(denied_result.observed_denial)
+    assert ("apparmor-open /", False) in candidates
+    assert other_result.diagnostic_source == "unknown"
+    assert not other_result.observed_denial
+    require_drained(generation)
+
+
 @pytest.mark.parametrize("exit_code", [7, 127])
 def test_effectful_native_denial_is_not_replayed(
     public,
@@ -2431,7 +2479,7 @@ def test_effectful_native_denial_is_not_replayed(
     assert diagnostics["collection"] in {"available", "unknown", "unavailable"}
     assert bool(diagnostics["denial_candidates"]) == (diagnostics["collection"] == "available")
     if diagnostics["collection"] == "available":
-        assert diagnostics["source"] == "linux-kernel-journal"
+        assert diagnostics["source"] in {"linux-kernel-audit", "linux-kernel-journal"}
     assert all(
         "Operation not permitted" not in item["observation"] and item["attribution"] == "unknown"
         for item in diagnostics["denial_candidates"]
@@ -7777,7 +7825,7 @@ def test_installed_request_cancels_and_drains_admitted_source(
     native_directory,
     detached_descendant,
 ):
-    """An explicit cancellation byte stops running source and detached namespace descendants."""
+    """Cancellation drains the running source, detached descendants and audit worker."""
     backend, generation = installation
     workspace = public[1]
     scratch = native_directory(Path("/tmp"))
@@ -7794,7 +7842,10 @@ def test_installed_request_cancels_and_drains_admitted_source(
         if detached_descendant
         else "printf ready; printf started > cancellation-marker; sleep 30"
     )
-    request = native_request(backend, workspace, scratch, source, seconds=30)
+    request = replace(
+        native_request(backend, workspace, scratch, source, seconds=30),
+        cleanup_proof=True,
+    )
     cancelled = threading.Event()
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(backend.run, request, cancellation_event=cancelled)
@@ -7810,6 +7861,7 @@ def test_installed_request_cancels_and_drains_admitted_source(
             assert time.monotonic() - started < 5
             assert result.outcome is SandboxOutcome.CANCELLED, result
             assert result.stdout == "ready" and result.exit_code is None
+            assert result.cleanup_verified is True
             require_drained(generation)
         finally:
             cancelled.set()
@@ -8121,7 +8173,7 @@ def test_installed_process_death_drains_its_running_command(
     environment_patch,
     victim,
 ):
-    """Receiver or launcher death drains the owned namespace without losing effect status."""
+    """Receiver or launcher death drains an audit-enabled attempt and preserves effect status."""
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         pytest.skip("Receiver identity qualification requires Linux pidfd signaling")
     backend, generation = installation
@@ -8142,15 +8194,18 @@ def test_installed_process_death_drains_its_running_command(
         "time.sleep(12)\n"
     )
     source = f"{shlex.quote(str(_SYSTEM_PYTHON))} -I -c {shlex.quote(payload)} {shlex.quote(nonce)}"
-    request = native_request(backend, workspace, scratch, source, seconds=25)
+    request = replace(
+        native_request(backend, workspace, scratch, source, seconds=25),
+        cleanup_proof=True,
+    )
     record = NATIVE_INSTALLATION_DIRECTORY / "management.json"
     installed, _ = read_generation(record)
     scope = Path("/sys/fs/cgroup") / ("loopgen_" + generation + ".slice")
     code = (
-        "from pathlib import Path;import json,sys;"
-        "from loop.execution.sandbox.linux.backend import LinuxNativeBackend;"
+        "import json,sys;"
+        "from loop.execution.sandbox import select_sandbox_backend;"
         "from loop.execution.sandbox.contracts import SandboxRequest;"
-        "r=LinuxNativeBackend(Path(sys.argv[1])).run("
+        "r=select_sandbox_backend().run("
         "SandboxRequest.from_wire(sys.stdin.buffer.read()));"
         "print(json.dumps({'outcome':r.outcome.value,'exit_code':r.exit_code,"
         "'possible_effects':r.possible_effects,"
@@ -8159,7 +8214,7 @@ def test_installed_process_death_drains_its_running_command(
     )
     require_drained(generation)
     client = subprocess.Popen(
-        _isolated_source_python(code, str(record)),
+        _isolated_source_python(code),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -8219,6 +8274,10 @@ def test_installed_process_death_drains_its_running_command(
             parent = int(process.joinpath("stat").read_text().rsplit(") ", 1)[1].split()[1])
             if parent != receiver:
                 return False
+            status = process.joinpath("status").read_text()
+            uid = os.getuid()
+            if re.search(rf"^Uid:\s+{uid}\s+{uid}\s+{uid}\s+{uid}$", status, re.MULTILINE) is None:
+                return False
             executable = process / "exe"
             device, inode = installed.helper.identity[:2]
             try:
@@ -8226,7 +8285,6 @@ def test_installed_process_death_drains_its_running_command(
             except PermissionError:
                 if not _LAUNCHER_STAT_OPT_IN:
                     raise
-                assert process.stat().st_uid == os.getuid()
                 assert str(pid) in file.read_text().splitlines()
                 identity = subprocess.run(
                     [

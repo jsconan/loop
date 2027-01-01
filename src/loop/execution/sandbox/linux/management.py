@@ -1709,6 +1709,7 @@ def install_generation(
         published["slice_unit"],
         config.reservation,
         output_view=config.output_view,
+        denial_audit=config.denial_audit,
     )
     files = {role: published[role] for role in ("receiver", "socket_unit", "service_unit")}
     installed = provision_receipt(

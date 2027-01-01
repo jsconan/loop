@@ -84,6 +84,7 @@ $(stage)/workspace_view/view-%:
 	zig cc -target $(target_$*)-linux-musl $(cflags) -O2 -DSYS_fchmodat2=452 \
 		-I "$@.libfuse/fuse/include" -I "$@.libfuse/build" \
 		"$(CURDIR)/workspace_view/view.c" "$(CURDIR)/workspace_view/dispatch.c" \
+		"$(CURDIR)/workspace_view/audit.c" \
 		"$@.libfuse/build/lib/libfuse3.a" -pthread -ldl -static -s -o "$@"
 	chmod 755 "$@"
 

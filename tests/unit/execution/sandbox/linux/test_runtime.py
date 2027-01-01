@@ -324,6 +324,9 @@ def test_wire_negotiation_accepts_real_supported_roundtrips(installation, tmp_pa
         "proxy-feature",
         "temporary-feature",
         "filesystem-feature",
+        "kernel-denials-feature",
+        "kernel-denials-field",
+        "kernel-denials-schema",
     ],
 )
 def test_installed_optional_support_requires_authenticated_fields_and_features(
@@ -345,8 +348,12 @@ def test_installed_optional_support_requires_authenticated_fields_and_features(
             "proxy-feature": b'    "mediated-egress-v1",\n',
             "temporary-feature": b'    "private-temporary-hardlink-sources-v1",\n',
             "filesystem-feature": b'    "filesystem-hardlink-sources-v1",\n',
+            "kernel-denials-feature": b'    "receiver-kernel-denials-v1",\n',
+            "kernel-denials-field": b'    "kernel_denials",\n',
+            "kernel-denials-schema": b"NATIVE_RESULT_SCHEMAS = (1, 2)",
         }[missing]
-        source = artifact.path.read_bytes().replace(declaration, b"")
+        replacement = b"NATIVE_RESULT_SCHEMAS = (1,)" if missing == "kernel-denials-schema" else b""
+        source = artifact.path.read_bytes().replace(declaration, replacement)
         artifact.path.chmod(0o644)
         artifact.path.write_bytes(source)
         artifact.path.chmod(0o444)
@@ -359,6 +366,13 @@ def test_installed_optional_support_requires_authenticated_fields_and_features(
         missing not in {"artifact", "origin-field", "origin-feature", "proxy-feature"},
         missing not in {"artifact", "temporary-feature"},
         missing not in {"artifact", "filesystem-feature"},
+        missing
+        not in {
+            "artifact",
+            "kernel-denials-feature",
+            "kernel-denials-field",
+            "kernel-denials-schema",
+        },
     )
     if missing in {"wire-field", "identities", "feature"}:
         installed = SimpleNamespace(artifacts=arguments[-1])
@@ -408,6 +422,10 @@ def test_installed_optional_support_requires_authenticated_fields_and_features(
         "local-feature",
         "live-output-feature",
         "hard-policy-feature",
+        "kernel-denials",
+        "kernel-denials-feature",
+        "kernel-denials-schema",
+        "kernel-denials-legacy-compact",
         "protected-host-feature",
     ],
 )
@@ -429,6 +447,7 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
         b'    "stream_output",\n'
         b'    "runtime_timeout",\n'
         b'    "cleanup_proof",\n'
+        b'    "kernel_denials",\n'
         b'    "terminal",\n'
         b'    "local_network",\n'
         b'    "hard_denied_paths",\n'
@@ -519,9 +538,9 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
             b"NATIVE_REQUEST_SCHEMAS = (2,)",
         )
     if case in {"new-result-schema", "unsupported-result"}:
-        versions = b"(1, 2)" if case == "new-result-schema" else b"(1, 3)"
+        versions = b"(1,)" if case == "new-result-schema" else b"(1, 3)"
         source = source.replace(
-            b"NATIVE_RESULT_SCHEMAS = (1,)",
+            b"NATIVE_RESULT_SCHEMAS = (1, 2)",
             b"NATIVE_RESULT_SCHEMAS = " + versions,
         )
     if case == "unknown-field":
@@ -572,8 +591,23 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
         source = source.replace(b'    "hardlink-sources-v2",\n', b"")
     if case == "hard-policy-feature":
         source = source.replace(b'    "native-hard-policy-v1",\n', b"")
+    if case.startswith("kernel-denials"):
+        envelope["request"].update(kernel_denials=True, cleanup_proof=True)
+        if case == "kernel-denials-feature":
+            source = source.replace(b'    "receiver-kernel-denials-v1",\n', b"")
+        if case == "kernel-denials-schema":
+            source = source.replace(
+                b"NATIVE_RESULT_SCHEMAS = (1, 2)", b"NATIVE_RESULT_SCHEMAS = (1,)"
+            )
+        if case == "kernel-denials-legacy-compact":
+            envelope["schema"] = 2
+            envelope["request"].pop("execution_source", None)
+            source = source.replace(
+                b"NATIVE_REQUEST_SCHEMAS = (1, 2)", b"NATIVE_REQUEST_SCHEMAS = (1,)"
+            )
+            source = source.replace(b'    "kernel_denials",\n', b"")
     if case == "undeclared":
-        source = source.replace(b"NATIVE_RESULT_SCHEMAS = (1,)", b"OLD_RESULT_SCHEMAS = (1,)")
+        source = source.replace(b"NATIVE_RESULT_SCHEMAS = (1, 2)", b"OLD_RESULT_SCHEMAS = (1, 2)")
     if case == "ambiguous":
         source += b"\nNATIVE_RESULT_SCHEMAS = (1,)\n"
     if case == "unrelated-declaration":
@@ -600,11 +634,17 @@ def test_wire_negotiation_rejects_unsupported_requests_before_transport(
         "alias-not-needed",
         "alias-identical",
         "unrelated-declaration",
+        "kernel-denials",
     }:
         assert linux_runtime.exchange_installed_request(record, payload, 50) == b"response"
         transport.assert_called_once_with(arguments[0], receipt, payload, 50)
     else:
-        with pytest.raises(linux_runtime.NativeFeatureUnavailable):
+        error = (
+            linux_runtime.NativeAuditUnavailable
+            if case.startswith("kernel-denials-")
+            else linux_runtime.NativeFeatureUnavailable
+        )
+        with pytest.raises(error):
             linux_runtime.exchange_installed_request(record, payload, 50)
         transport.assert_not_called()
 
@@ -2097,6 +2137,39 @@ def test_installed_execution_streams_only_payload_output_after_verified_entry(
         b"O2" + (24).to_bytes(4, "big") + b"warningoverflowdiscarded",
         b"O1" + (5).to_bytes(4, "big") + b"hello",
     ]
+
+
+@pytest.mark.parametrize("entered", [False, True])
+def test_installed_execution_attaches_audit_only_after_verified_payload_entry(
+    execution,
+    monkeypatch,
+    entered,
+):
+    """Retain projected audit evidence only on the entered payload's cleaned-up completion."""
+    state = execution
+    state.request.cleanup_proof = state.request.kernel_denials = True
+    audit = Mock(observed="apparmor-open /bad")
+    take_channel = Mock(return_value=audit)
+    monkeypatch.setattr(linux_runtime.AuditDenials, "take_channel", take_channel)
+    state.supervisor.return_value = replace(
+        state.capture, stdout=state.capture.stdout if entered else ""
+    )
+
+    result = linux_runtime.execute_installed_request(
+        state.generation,
+        state.request,
+        b"snapshot",
+        state.connection,
+    )
+
+    state.supervisor.assert_called_once()
+    assert state.supervisor.call_args.kwargs["audit"] is audit
+    take_channel.assert_called_once_with(requested=True)
+    audit.close.assert_called_once_with()
+    assert result.cleanup_verified is True
+    assert result.outcome is (SandboxOutcome.COMPLETED if entered else SandboxOutcome.INVALID)
+    assert result.observed_denial == (audit.observed if entered else "")
+    assert result.diagnostic_source == ("linux-kernel-audit" if entered else "unknown")
 
 
 def test_installed_execution_owns_terminal_master_and_attests_ready(execution, monkeypatch):

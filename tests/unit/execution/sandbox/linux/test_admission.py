@@ -189,6 +189,7 @@ def test_output_registration_uses_the_same_managed_service(admission):
         ("uid", True),
         ("gid", 0),
         ("gid", True),
+        ("denial_audit", True),
         ("receiver", Path("/bad path")),
         ("receiver", Path("/../receiver")),
         ("slice_unit", SimpleNamespace(path=Path("/wrong.slice"))),
@@ -230,6 +231,23 @@ def test_receive_request_attests_before_reading_and_revalidates(admission):
     assert admission.config.slice_unit.open_verified.call_count == 2
     assert admission.connection.settimeout.call_args.args == (5,)
     admission.connection.__exit__.assert_called_once()
+
+
+def test_receive_request_attests_audit_capability_only_for_reviewed_dispatcher(admission):
+    """The audit capability is part of the exact root launch envelope and attestation."""
+    config = linux_admission.GenerationAdmission(
+        **(vars(admission.config) | {"output_view": True, "denial_audit": True}),
+    )
+    admission.config = config
+    for name, data in config.unit_sources().items():
+        admission.records["/installed/" + name] = data.encode()
+
+    assert receive(admission) == b"abc"
+    service = admission.attest.call_args.args[1]["loopgen_owned@1.service"]
+    assert service["CapabilityBoundingSet"] == (
+        "cap_setgid cap_setuid cap_setpcap cap_sys_admin cap_audit_read"
+    )
+    assert "workspace-view dispatch 1000 1000" in service["ExecStart"]
 
 
 def test_receive_request_refuses_changed_service_before_reading(admission):

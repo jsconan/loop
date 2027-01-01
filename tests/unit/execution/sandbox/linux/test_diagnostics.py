@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from loop.execution.sandbox.linux import diagnostics
+from loop.execution.sandbox.linux.audit import DENIAL_RECORDS_PREFIX
 
 
 class CapturedThread:
@@ -354,7 +355,7 @@ def test_journal_noise_cannot_evict_a_bound_attempt_denial(observation, duplicat
 
     assert status == "available"
     if duplicates:
-        assert json.loads(candidate.removeprefix(diagnostics.DENIAL_RECORDS_PREFIX)) == [
+        assert json.loads(candidate.removeprefix(DENIAL_RECORDS_PREFIX)) == [
             "apparmor-open /outside/file",
             "apparmor-open /outside/other",
         ]
@@ -613,7 +614,7 @@ def test_deduplicates_and_bounds_multiple_candidates(observation):
     candidate, status = run_observer(observation, b"".join(lines))
     assert status == "available"
     assert len(candidate) <= 2000
-    records = json.loads(candidate.removeprefix(diagnostics.DENIAL_RECORDS_PREFIX))
+    records = json.loads(candidate.removeprefix(DENIAL_RECORDS_PREFIX))
     assert len(records) <= 4
     assert len(records) == len(set(records))
     assert records[-1].startswith("apparmor-open /outside/39")

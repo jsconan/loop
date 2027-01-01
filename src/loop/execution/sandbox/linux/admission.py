@@ -73,6 +73,7 @@ class GenerationAdmission:
         recorded_units (tuple[HostFile, HostFile, HostFile] | None): Authenticated slice, socket,
             and service bindings recovered for retirement from a complete installation record.
         python_launcher (bool): Whether the generation has the protected Python launcher.
+        denial_audit (bool): Dispatcher can open the per-attempt kernel audit subscription.
     """
 
     generation: str
@@ -84,6 +85,7 @@ class GenerationAdmission:
     output_view: bool = False
     recorded_units: tuple[HostFile, HostFile, HostFile] | None = None
     python_launcher: bool = True
+    denial_audit: bool = False
 
     def unit_sources(self) -> dict[str, str]:
         """Render fixed socket, ordinary service template and protected generation slice.
@@ -111,6 +113,7 @@ class GenerationAdmission:
             or not isinstance(self.gid, int)
             or isinstance(self.gid, bool)
             or self.gid <= 0
+            or (self.denial_audit and not self.output_view)
             or re.fullmatch(r"/[A-Za-z0-9_./-]+", str(self.receiver)) is None
             or ".." in self.receiver.parts
         ):
@@ -138,6 +141,8 @@ class GenerationAdmission:
         capabilities = "CAP_SETUID CAP_SETGID CAP_SETPCAP"
         if self.output_view:
             capabilities += " CAP_SYS_ADMIN"
+        if self.denial_audit:
+            capabilities += " CAP_AUDIT_READ"
         return {
             prefix + SYSTEMD_SLICE_UNIT_SUFFIX: (
                 f"[Unit]\nDescription={constants.APP_DISPLAY_NAME} protected generation\n[Slice]\n"
@@ -360,6 +365,11 @@ def receive_request(
         .split("\n", 1)[0]
     )
     executable = command.split(" ", 1)[0]
+    capabilities = "cap_setgid cap_setuid cap_setpcap"
+    if config.output_view:
+        capabilities += " cap_sys_admin"
+    if config.denial_audit:
+        capabilities += " cap_audit_read"
     attest_units(
         files,
         {
@@ -388,11 +398,7 @@ def receive_request(
                 "KillSignal": "9",
                 "SendSIGKILL": "yes",
                 "MemoryPressureWatch": "off",
-                "CapabilityBoundingSet": (
-                    "cap_setgid cap_setuid cap_setpcap cap_sys_admin"
-                    if config.output_view
-                    else "cap_setgid cap_setuid cap_setpcap"
-                ),
+                "CapabilityBoundingSet": capabilities,
             },
         },
         deadline,

@@ -10,6 +10,7 @@ from .... import constants
 from ....constants import MAX_NATIVE_INSTALLATION_ENTRIES
 from ....utils.json import load_unique_json
 from .admission import GenerationAdmission
+from .audit import AUDIT_ARTIFACT
 from .constants import (
     INITIAL_USER_NAMESPACE_UID_MAP,
     MANAGEMENT_RECORD_NAME,
@@ -274,6 +275,7 @@ def read_generation(
         if partial and not boot_recovery
         else None,
         python_launcher=PYTHON_LAUNCHER_FILENAME in value["artifacts"],
+        denial_audit=AUDIT_ARTIFACT in value["artifacts"],
     )
     config.unit_sources()
     if receiver.path.parent != record.parent:

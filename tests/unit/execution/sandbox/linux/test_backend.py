@@ -219,6 +219,7 @@ def test_backend_qualification_uses_installed_run_contract(
             live_review,
             temporary_support,
             True,
+            False,
         ),
     )
     monkeypatch.setattr(linux, "installed_optional_support", support)
@@ -774,7 +775,7 @@ def test_linux_backend_proposes_only_available_temporary_metadata(
     monkeypatch.setattr(
         linux,
         "installed_optional_support",
-        lambda _: (True, True, False, True, filesystem_support),
+        lambda _: (True, True, False, True, filesystem_support, False),
     )
     request = SandboxRequest.create(
         source=":",
@@ -984,6 +985,123 @@ def test_backend_marks_cleanup_only_after_authenticated_receiver_result(backend)
     )
     linux.exchange_installed_request.return_value = uncertain.to_wire(request.attempt_id)
     assert backend.run(request).cleanup_verified is None
+
+
+@pytest.mark.parametrize(
+    "case", ["verified", "no-proof", "not-opted-in", "cancelled", "wire-limit"]
+)
+def test_backend_accepts_only_negotiated_kernel_audit(backend, tmp_path, monkeypatch, case):
+    """Only a completed and cleaned-up attempt can use the installed source."""
+    request = SandboxRequest.create(
+        source=":",
+        cwd=tmp_path,
+        workspace=tmp_path,
+        read_roots=(),
+        write_roots=(),
+        network=False,
+        environment={"PATH": "/usr/bin:/bin"},
+        policy_version="linux-v1",
+        deadline=20,
+        workspace_id="fixture",
+        cleanup_proof=True,
+    )
+    backend._supports_kernel_denials = case != "not-opted-in"
+    result = CommandProcessResult(
+        SandboxOutcome.CANCELLED if case == "cancelled" else SandboxOutcome.COMPLETED,
+        exit_code=None if case == "cancelled" else 1,
+        observed_denial="apparmor-open /x",
+        diagnostic_status="available",
+        diagnostic_source="linux-kernel-audit",
+        cleanup_verified=None if case == "no-proof" else True,
+    )
+    if case == "wire-limit":
+        cached = SandboxRequest.to_wire
+
+        def encode(request):
+            """Simulate a valid request with no remaining wire room for the optional flag."""
+            if request.kernel_denials:
+                raise ValueError("Sandbox request snapshot exceeds the admission bound.")
+            return cached(request)
+
+        monkeypatch.setattr(SandboxRequest, "to_wire", encode)
+        result = replace(
+            result, observed_denial="", diagnostic_status="unknown", diagnostic_source="unknown"
+        )
+    linux.exchange_installed_request.return_value = result.to_wire(
+        request.attempt_id,
+        include_cleanup_proof=True,
+    )
+
+    actual = backend.run(request)
+
+    sent = SandboxRequest.from_wire(linux.exchange_installed_request.call_args.args[1])
+    assert sent.kernel_denials is (case not in {"not-opted-in", "wire-limit"})
+    if case in {"verified", "wire-limit"}:
+        assert actual == result
+    else:
+        assert actual.outcome is SandboxOutcome.INVALID
+
+
+@pytest.mark.parametrize("cancelled_during_preflight", [False, True])
+def test_backend_uses_legacy_receipt_after_preflight_refuses_only_audit(
+    backend,
+    tmp_path,
+    cancelled_during_preflight,
+):
+    """A compatible receiver replacement drops passive evidence before a single command send."""
+    request = SandboxRequest.create(
+        source=":",
+        cwd=tmp_path,
+        workspace=tmp_path,
+        read_roots=(),
+        write_roots=(),
+        network=False,
+        environment={"PATH": "/usr/bin:/bin"},
+        policy_version="linux-v1",
+        deadline=20,
+        workspace_id="fixture",
+        cleanup_proof=True,
+    )
+    backend._supports_kernel_denials = True
+    completed = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0, cleanup_verified=True)
+    receipt = completed.to_wire(request.attempt_id, include_cleanup_proof=True)
+    exchange = linux.exchange_installed_request
+    cancellation = Event()
+
+    def respond(_record, payload, _deadline, **_kwargs):
+        """The older receiver accepts the approved request without the passive audit option."""
+        if SandboxRequest.from_wire(payload).kernel_denials:
+            if cancelled_during_preflight:
+                cancellation.set()
+            raise linux.NativeAuditUnavailable("old receiver")
+        return receipt
+
+    exchange.side_effect = respond
+
+    result = backend.run(request, cancellation_event=cancellation)
+    repeated = backend.run(request)
+
+    assert repeated == completed and repeated.cleanup_verified is True
+    sent = [SandboxRequest.from_wire(call.args[1]) for call in exchange.call_args_list]
+    if cancelled_during_preflight:
+        assert result.outcome is SandboxOutcome.CANCELLED and not result.possible_effects
+        assert sent == [replace(request, kernel_denials=True), request]
+    else:
+        assert result == completed and result.cleanup_verified is True
+        assert sent == [replace(request, kernel_denials=True), request, request]
+
+
+def test_backend_refuses_audit_preflight_failure_for_a_plain_request(backend):
+    """Only a preflight refusal of an actual audit offer permits another serialization."""
+    request = _command_request(scratch_root=None, ingress_port=None, terminal=False, deadline=20)
+    request.to_wire.return_value = b"plain request"
+    exchange = linux.exchange_installed_request
+    exchange.side_effect = linux.NativeAuditUnavailable("unexpected audit preflight refusal")
+
+    result = backend.run(request)
+
+    assert result.outcome is SandboxOutcome.UNSUPPORTED
+    exchange.assert_called_once()
 
 
 def test_backend_requires_approving_authority_for_mediated_egress(backend):

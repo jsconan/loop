@@ -465,3 +465,11 @@ Current owner · [Command execution and lifecycle](../jobs.md)
 The kernel's rate-limited log can omit AppArmor denials that still reach the audit multicast stream. Loop reads both transports when the host journal provides them. Duplicate records and activity from other attempts no longer displace the bound attempt's distinct observations.
 
 Current owner · [Command execution and lifecycle](../jobs.md)
+
+### Attempt-local Linux kernel audit
+
+The host journal can miss AppArmor denials when the audit socket is inactive and printk suppresses records. The installed Loop dispatcher now binds a per-attempt multicast subscriber, which sends only that receiver's bounded path denial candidates after discarding its privileges. It preserves journal observation for receivers without this evidence and uses the existing host approval gate.
+
+The dispatcher revokes audit-read authority before it starts any children. The subscriber stays open after local queue loss so later denials can still be collected. An unavailable mailbox or a compatible receiver replacement leaves ordinary execution available and journal evidence is still checked independently.
+
+Current owners · [Native confinement](../isolation.md#linux-attempt-audit) · [Command execution and lifecycle](../jobs.md)

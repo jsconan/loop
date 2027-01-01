@@ -78,9 +78,9 @@ NATIVE_REQUEST_FEATURES = (
     "hardlink-sources-v2",
     "private-temporary-hardlink-sources-v1",
     "filesystem-hardlink-sources-v1",
+    "receiver-kernel-denials-v1",
 )
-NATIVE_RESULT_SCHEMAS = (1,)
-# The client may decode more result schemas than this retained receiver can emit.
+NATIVE_RESULT_SCHEMAS = (1, 2)
 NATIVE_ACCEPTED_RESULT_SCHEMAS = (1, 2)
 NATIVE_POLICY_CAPABILITIES = ("linux-native-v1", "unix-host-isolation-v1")
 NATIVE_REQUEST_OPTIONAL_FIELDS = (
@@ -91,6 +91,7 @@ NATIVE_REQUEST_OPTIONAL_FIELDS = (
     "stream_output",
     "runtime_timeout",
     "cleanup_proof",
+    "kernel_denials",
     "terminal",
     "local_network",
     "hard_denied_paths",
@@ -134,6 +135,7 @@ NATIVE_REQUEST_FIELDS = (
     "stream_output",
     "runtime_timeout",
     "cleanup_proof",
+    "kernel_denials",
     "terminal",
     "local_network",
     "hard_denied_paths",
@@ -457,6 +459,7 @@ class SandboxRequest:
             retains the original single absolute deadline for direct backend callers.
         cleanup_proof (bool): Request an authenticated receiver verdict after its concrete
             descendant-membership check.
+        kernel_denials (bool): Linux transport opt-in for attempt-scoped receiver audit evidence.
         terminal (bool): Request one receiver-owned pseudo-terminal for the command's standard
             streams; ordinary commands keep separate pipes.
         local_network (bool): Permit attempt-local loopback when the platform qualifies it.
@@ -522,6 +525,7 @@ class SandboxRequest:
     forbidden_backend_options: tuple[str, ...] = ()
     hardlink_source_identities: tuple[DirectoryIdentity, ...] = ()
     review_egress: bool = False
+    kernel_denials: bool = False
 
     @property
     def hardlink_sources(self) -> tuple[Path, ...]:
@@ -1238,6 +1242,8 @@ class SandboxRequest:
         """
         if self.backend_options:
             raise ValueError("The receiver cannot enforce optional sandbox authorities.")
+        if self.kernel_denials and not self.cleanup_proof:
+            raise ValueError("Receiver audit evidence requires a cleanup verdict.")
         if not is_finite_deadline(self.deadline) or not self.paths_are_current():
             raise ValueError("Sandbox request authority is stale or its deadline is invalid.")
         value = asdict(self)
@@ -1263,6 +1269,8 @@ class SandboxRequest:
             del value["runtime_timeout"]
         if not self.cleanup_proof:
             del value["cleanup_proof"]
+        if not self.kernel_denials:
+            del value["kernel_denials"]
         if not self.terminal:
             del value["terminal"]
         if self.local_network:
@@ -1353,6 +1361,7 @@ class SandboxRequest:
         value.setdefault("stream_output", False)
         value.setdefault("runtime_timeout", None)
         value.setdefault("cleanup_proof", False)
+        value.setdefault("kernel_denials", False)
         value.setdefault("terminal", False)
         value.setdefault("local_network", True)
         value.setdefault("hard_denied_paths", [])
@@ -1378,6 +1387,7 @@ class SandboxRequest:
                 "stream_output",
                 "review_egress",
                 "cleanup_proof",
+                "kernel_denials",
                 "terminal",
                 "local_network",
             )
@@ -1482,7 +1492,11 @@ class SandboxRequest:
             if len(set(paths)) != len(paths):
                 raise ValueError("Duplicate hardlink source.")
             restored = restored.with_backend_options((), paths)
-        restored = replace(restored, attempt_id=text["attempt_id"])
+        restored = replace(
+            restored,
+            attempt_id=text["attempt_id"],
+            kernel_denials=value["kernel_denials"],
+        )
         canonical = json.dumps(
             envelope,
             ensure_ascii=True,
@@ -1675,8 +1689,8 @@ class CommandProcessResult:
             safe to display in a host approval prompt.
         diagnostic_status (Literal["unknown", "available", "unavailable"]): Availability of
             local denial collection, independently of whether a denial was observed.
-        diagnostic_source (Literal["unknown", "macos-kernel-log", "linux-kernel-journal"]):
-            Provenance of an observed denial, or unknown when no source is established.
+        diagnostic_source (Literal): Provenance of an observed denial from a platform log or
+            an authenticated Linux receiver audit channel, or unknown without evidence.
         cleanup_verified (bool | None): Authenticated receiver evidence that its concrete
             cgroup membership check established descendant absence, or unknown when absent.
 
@@ -1695,7 +1709,9 @@ class CommandProcessResult:
     possible_effects: bool = False
     failure_context: str = "Native sandbox execution could not start."
     diagnostic_status: Literal["unknown", "available", "unavailable"] = "unknown"
-    diagnostic_source: Literal["unknown", "macos-kernel-log", "linux-kernel-journal"] = "unknown"
+    diagnostic_source: Literal[
+        "unknown", "macos-kernel-log", "linux-kernel-journal", "linux-kernel-audit"
+    ] = "unknown"
     cleanup_verified: bool | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
@@ -1711,6 +1727,7 @@ class CommandProcessResult:
             "unknown",
             "macos-kernel-log",
             "linux-kernel-journal",
+            "linux-kernel-audit",
         }:
             raise ValueError("Invalid sandbox diagnostic source.")
         if self.diagnostic_source != "unknown" and not self.observed_denial:

@@ -278,6 +278,19 @@ def test_cleanup_proof_is_optional_exact_boolean_on_request_wire(tmp_path):
             SandboxRequest.from_wire(json.dumps(payload).encode())
 
 
+def test_request_kernel_audit_opt_in_requires_cleanup(tmp_path):
+    """The receiver can attest audit evidence only alongside the cleanup verdict."""
+    baseline = request(tmp_path)
+    with pytest.raises(ValueError, match="requires a cleanup verdict"):
+        replace(baseline, kernel_denials=True).to_wire()
+    enabled = replace(baseline, cleanup_proof=True, kernel_denials=True)
+    assert SandboxRequest.from_wire(enabled.to_wire()) == enabled
+    payload = json.loads(enabled.to_wire())
+    payload["request"]["kernel_denials"] = "true"
+    with pytest.raises(ValueError, match="boolean authority"):
+        SandboxRequest.from_wire(json.dumps(payload).encode())
+
+
 def test_interactive_terminal_is_an_exact_optional_request_capability(tmp_path):
     """Only a negotiated Boolean request can ask a receiver to allocate an owned PTY."""
     approved = request(tmp_path, terminal=True)

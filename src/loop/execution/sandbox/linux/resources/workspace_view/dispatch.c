@@ -1,5 +1,7 @@
 /* Register backing files on one authenticated FUSE connection. */
 #define _GNU_SOURCE
+#include "audit.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -39,17 +41,19 @@ struct backing_map {
 #define MAILBOX(syscall_number, descriptor) \
     EQUAL((syscall_number), 0, 4), LOAD(args[0]), EQUAL((descriptor), 0, 1), ALLOW, REFUSE
 
-static int restrict_process(int mailbox, uint32_t device)
-{
 #if defined(__aarch64__)
-    const uint32_t arch = AUDIT_ARCH_AARCH64;
+#define NATIVE_ARCH AUDIT_ARCH_AARCH64
 #elif defined(__x86_64__)
-    const uint32_t arch = AUDIT_ARCH_X86_64;
+#define NATIVE_ARCH AUDIT_ARCH_X86_64
 #else
 #error Unsupported FUSE registrar architecture
 #endif
+#define START_FILTER LOAD(arch), EQUAL(NATIVE_ARCH, 1, 0), RESULT(SECCOMP_RET_KILL_PROCESS), LOAD(nr)
+
+static int restrict_process(int mailbox, uint32_t device)
+{
     struct sock_filter rules[] = {
-        LOAD(arch), EQUAL(arch, 1, 0), RESULT(SECCOMP_RET_KILL_PROCESS), LOAD(nr),
+        START_FILTER,
         MAILBOX(SYS_recvmsg, mailbox), MAILBOX(SYS_write, mailbox),
         EQUAL(SYS_fstat, 0, 1), ALLOW,
         EQUAL(SYS_close, 0, 1), ALLOW,
@@ -71,6 +75,76 @@ static int assume_identity(uid_t uid, gid_t gid)
            setresgid(gid, gid, gid) || setresuid(uid, uid, uid) ||
            syscall(SYS_capset, &version, permissions) ||
            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+}
+
+static int restrict_audit(int source, int channel)
+{
+    struct sock_filter rules[] = {
+        START_FILTER,
+        MAILBOX(SYS_recvmsg, source), MAILBOX(SYS_read, channel), MAILBOX(SYS_write, channel),
+        EQUAL(SYS_ppoll, 0, 1), ALLOW,
+        EQUAL(SYS_clock_gettime, 0, 1), ALLOW,
+        EQUAL(SYS_exit_group, 0, 1), ALLOW, REFUSE,
+    };
+    const struct sock_fprog program = {.len = sizeof rules / sizeof *rules, .filter = rules};
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program);
+}
+
+static int drop_audit_privileges(void)
+{
+    const int capabilities[] = {CAP_SETGID, CAP_SETUID, CAP_SETPCAP, CAP_SYS_ADMIN};
+    const struct __user_cap_header_struct version = {.version = _LINUX_CAPABILITY_VERSION_3};
+    const struct __user_cap_data_struct permissions[2] = {{0}, {0}};
+    /* Retain root ownership of the process so its raw descriptor is never exposed to the UID. */
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) || setgroups(0, NULL))
+        return -1;
+    for (size_t i = 0; i < sizeof capabilities / sizeof *capabilities; ++i)
+        if (prctl(PR_CAPBSET_DROP, capabilities[i], 0, 0, 0))
+            return -1;
+    return (int)syscall(SYS_capset, &version, permissions);
+}
+
+static int revoke_audit_read(void)
+{
+    struct __user_cap_header_struct version = {.version = _LINUX_CAPABILITY_VERSION_3};
+    struct __user_cap_data_struct permissions[2];
+    if (prctl(PR_CAPBSET_DROP, CAP_AUDIT_READ, 0, 0, 0) ||
+        syscall(SYS_capget, &version, permissions))
+        return -1;
+    struct __user_cap_data_struct *word = &permissions[CAP_AUDIT_READ / 32];
+    const uint32_t mask = ~(1U << (CAP_AUDIT_READ % 32));
+    word->effective &= mask;
+    word->permitted &= mask;
+    word->inheritable &= mask;
+    return (int)syscall(SYS_capset, &version, permissions);
+}
+
+static int start_denial_audit(int source, const struct audit_scope *scope)
+{
+    if (source < 0)
+        return -1;
+    int channels[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, channels)) {
+        close(source);
+        return -1;
+    }
+    const pid_t parent = getpid();
+    const pid_t worker = fork();
+    if (!worker) {
+        if (dup3(source, 0, O_CLOEXEC) < 0 || dup3(channels[1], 1, O_CLOEXEC) < 0 ||
+            syscall(SYS_close_range, 2, ~0U, 0) || drop_audit_privileges() ||
+            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+            prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent || restrict_audit(0, 1))
+            _exit(70);
+        serve_denial_audit(0, 1, scope);
+    }
+    close(source);
+    close(channels[1]);
+    if (worker < 0 || fcntl(channels[0], F_SETFD, 0)) {
+        close(channels[0]);
+        return -1;
+    }
+    return channels[0];
 }
 
 static int accept_request(int mailbox, char buffer[5], int *descriptor)
@@ -179,6 +253,12 @@ static int dispatch(const char *uid_text, const char *gid_text)
         return 64;
     memcpy(basename, "/loop-python", sizeof "/loop-python");
 
+    struct audit_scope scope = {0};
+    const int source = open_denial_audit(&scope);
+    if (revoke_audit_read())
+        return 70;
+    const int audit = start_denial_audit(source, &scope);
+
     int mailboxes[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, mailboxes))
         return 70;
@@ -198,7 +278,7 @@ static int dispatch(const char *uid_text, const char *gid_text)
     close(mailboxes[1]);
     if (fcntl(mailboxes[0], F_SETFD, 0))
         return 70;
-    char uid_argument[32], gid_argument[32], descriptor[48];
+    char uid_argument[32], gid_argument[32], descriptor[48], audit_descriptor[48];
     snprintf(uid_argument, sizeof uid_argument, "--reuid=%u", uid);
     snprintf(gid_argument, sizeof gid_argument, "--regid=%u", gid);
     snprintf(descriptor, sizeof descriptor, "LOOP_NATIVE_REGISTRATION_FD=%d", mailboxes[0]);
@@ -206,7 +286,10 @@ static int dispatch(const char *uid_text, const char *gid_text)
         "/usr/bin/setpriv", uid_argument, gid_argument, "--clear-groups", "--bounding-set=-all",
         "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", receiver, "receiver", NULL,
     };
-    char *const environment[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", descriptor, NULL};
+    snprintf(audit_descriptor, sizeof audit_descriptor, "LOOP_NATIVE_AUDIT_FD=%d", audit);
+    char *const environment[] = {
+        "PATH=/usr/bin:/bin", "LC_ALL=C", descriptor, audit < 0 ? NULL : audit_descriptor, NULL,
+    };
     execve(arguments[0], arguments, environment);
     return 70;
 }

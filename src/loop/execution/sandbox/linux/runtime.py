@@ -48,6 +48,7 @@ from ..constants import (
 from ..contracts import CommandProcessResult, SandboxOutcome, SandboxRequest
 from . import constants as linux_constants
 from .admission import admission_group, receive_request
+from .audit import AUDIT_FEATURE, AuditDenials
 from .compiler import PAYLOAD_COMPILER_DESCRIPTOR_HEADROOM, CompilationCancelled, compile_payload
 from .constants import (
     BOOT_FILENAME,
@@ -137,6 +138,10 @@ class NativeRepairRequired(ValueError):
 
 class NativeFeatureUnavailable(ValueError):
     """Identify a request that the authenticated installed wire contract cannot support."""
+
+
+class NativeAuditUnavailable(NativeFeatureUnavailable):
+    """Identify an optional audit request refused before any bytes are sent."""
 
 
 def _has_unix_isolation(installed, deadline: float | None) -> bool:
@@ -296,6 +301,15 @@ def _require_wire_capabilities(installed, payload: bytes, deadline: float | None
         raise NativeFeatureUnavailable(
             "Linux sandbox request wire format is unavailable.",
         ) from error
+    # Omitting the optional audit field can also let a compact request fit the old schema.
+    if (
+        schema in (1, 2)
+        and envelope["request"].get("kernel_denials") is True
+        and not _supports_kernel_denials(capabilities)
+    ):
+        raise NativeAuditUnavailable(
+            "Installed Linux sandbox cannot report receiver audit evidence."
+        )
     if schema not in (1, 2) or schema not in capabilities["NATIVE_REQUEST_SCHEMAS"]:
         raise NativeFeatureUnavailable(
             "Installed Linux sandbox cannot support this request schema.",
@@ -392,16 +406,25 @@ def _supports_hardlink_sources(capabilities: Mapping[str, tuple]) -> bool:
     )
 
 
-def installed_optional_support(record: Path) -> tuple[bool, bool, bool, bool, bool]:
+def _supports_kernel_denials(capabilities: Mapping[str, tuple]) -> bool:
+    """Require both the passive request option and its typed result declaration."""
+    return (
+        "kernel_denials" in capabilities["NATIVE_REQUEST_OPTIONAL_FIELDS"]
+        and AUDIT_FEATURE in capabilities["NATIVE_REQUEST_FEATURES"]
+        and 2 in capabilities["NATIVE_RESULT_SCHEMAS"]
+    )
+
+
+def installed_optional_support(record: Path) -> tuple[bool, bool, bool, bool, bool, bool]:
     """Identify optional features recorded by the authenticated receiver.
 
     Args:
         record (Path): Original protected installation management record.
 
     Returns:
-        tuple[bool, bool, bool, bool, bool]: Support for exact file writes, account hardlink
+        tuple[bool, bool, bool, bool, bool, bool]: Support for exact file writes, account hardlink
             accounting, in-command origin review, private temporary hardlink accounting, and
-            filesystem hardlink accounting.
+            filesystem hardlink accounting, followed by receiver audit evidence.
     """
     try:
         installed, _ = read_generation(record)
@@ -417,9 +440,10 @@ def installed_optional_support(record: Path) -> tuple[bool, bool, bool, bool, bo
             and _TEMPORARY_HARDLINK_SOURCES_FEATURE in capabilities["NATIVE_REQUEST_FEATURES"],
             _supports_hardlink_sources(capabilities)
             and _FILESYSTEM_HARDLINK_SOURCES_FEATURE in capabilities["NATIVE_REQUEST_FEATURES"],
+            _supports_kernel_denials(capabilities),
         )
     except OSError, ValueError:
-        return False, False, False, False, False
+        return False, False, False, False, False, False
 
 
 def _require_runtime_revision(installed, *, deadline: float | None = None) -> None:
@@ -680,6 +704,11 @@ def execute_installed_request(
         mask.open_verified(deadline=request.deadline) as empty_mask,
         ExitStack() as prepared_paths,
     ):
+        audit = AuditDenials.take_channel(
+            requested=request.kernel_denials and request.cleanup_proof
+        )
+        if audit is not None:
+            pins.callback(audit.close)
         output = writer = publication = None
         guarded = False
         registration_env = os.environ.get(REGISTRATION_FD_ENVIRONMENT_VARIABLE)
@@ -1183,6 +1212,7 @@ def execute_installed_request(
                     **({"terminal_master": master} if request.terminal else {}),
                     **({"mediator": broker} if broker is not None else {}),
                     **({"send_lock": output_lock} if output_lock is not None else {}),
+                    **({"audit": audit} if audit is not None else {}),
                     **(
                         {"output_observer": publish_output} if request.stream_output is True else {}
                     ),
@@ -1243,6 +1273,7 @@ def execute_installed_request(
         )
     else:
         detail = ""
+    observed = audit.observed if audit is not None and outcome is SandboxOutcome.COMPLETED else ""
     return CommandProcessResult(
         outcome,
         exit_code=captured.exit_code if outcome is SandboxOutcome.COMPLETED else None,
@@ -1255,6 +1286,9 @@ def execute_installed_request(
         if captured.stderr_discarded is None
         else captured.stderr_discarded + error_extra,
         detail=detail,
+        observed_denial=observed,
+        diagnostic_status="available" if observed else "unknown",
+        diagnostic_source="linux-kernel-audit" if observed else "unknown",
         possible_effects=True,
         cleanup_verified=True,
         failure_context="Native trusted setup did not establish command entry."

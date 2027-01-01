@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import shlex
@@ -17,6 +16,7 @@ from pathlib import Path
 
 from ....constants import NATIVE_UNIT_PREFIX
 from ....utils.json import load_unique_json
+from .audit import MAX_CANDIDATES, MAX_DIAGNOSTIC, encode_denials
 from .constants import CGROUP_ROOT
 from .host import HostFile, bind_host_file
 
@@ -37,9 +37,6 @@ _MAX_CGROUP_PROCESS_BYTES = 4096
 _IDENTITY_ATTEMPTS = 20
 _IDENTITY_RETRY_SECONDS = 0.025
 _MAX_SEARCH_DIRECTORIES = 128
-_MAX_DIAGNOSTIC = 500
-_MAX_CANDIDATES = 4
-DENIAL_RECORDS_PREFIX = "\x1eLOOP_LINUX_DENIALS:"
 _PROFILE = re.compile(r"payload_[a-f0-9]{64}_([a-f0-9]{48})\Z")
 _OPERATION = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 
@@ -226,8 +223,8 @@ def _journal_record(
         elif operation == "mkdir":
             resource = resource.rstrip("/") or "/"
         record = f"apparmor-{operation} {resource}"
-        if len(record) > _MAX_DIAGNOSTIC:
-            record = record[: _MAX_DIAGNOSTIC - 1] + "…"
+        if len(record) > MAX_DIAGNOSTIC:
+            record = record[: MAX_DIAGNOSTIC - 1] + "…"
         return profile.group(1), record
     except ValueError, KeyError, TypeError:
         return None
@@ -403,20 +400,5 @@ class LinuxDenialObserver:
                 pass
         with self._condition:
             candidates = tuple(record for suffix, record in self._events if suffix == self._group)
-        candidates = tuple(dict.fromkeys(candidates))[-_MAX_CANDIDATES:]
-        if len(candidates) > 1:
-            candidate = DENIAL_RECORDS_PREFIX + json.dumps(
-                candidates,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            while len(candidate) > 2000:
-                candidates = candidates[1:]
-                candidate = DENIAL_RECORDS_PREFIX + json.dumps(
-                    candidates,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-        else:
-            candidate = candidates[0] if candidates else ""
+        candidate = encode_denials(candidates[-MAX_CANDIDATES:])
         return candidate, "available" if candidate else "unknown"
