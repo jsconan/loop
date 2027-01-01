@@ -362,6 +362,7 @@ class ApplicationRuntime:
                 yolo=settings.app.yolo,
                 allow_direct_host_execution=settings.app.allow_direct_host_execution,
                 allow_direct_host_fallback=settings.app.allow_direct_host_fallback,
+                yolo_auto_approve_host_fallback=settings.app.yolo_auto_approve_host_fallback,
             )
             cls._track_close(permission_manager, cleanup_callbacks)
             permission_manager.require_policy_ready()
@@ -388,6 +389,11 @@ class ApplicationRuntime:
                     "without confirmation. Explicit host commands require the separate trusted "
                     f"{CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH} setting and run unrestricted when enabled.",
                 )
+                if permission_manager.yolo_auto_approve_host_fallback_enabled:
+                    active_interaction.warning(
+                        "Automatic YOLO host fallback is active. Eligible sandbox failures "
+                        "can trigger an unrestricted host retry without prompting.",
+                    )
             elif settings.app.yolo:
                 active_interaction.warning(
                     "The saved YOLO setting is inactive because administrator policy prohibits "

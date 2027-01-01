@@ -647,6 +647,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
                 "yolo": True,
                 "allow_direct_host_execution": True,
                 "allow_direct_host_fallback": False,
+                "yolo_auto_approve_host_fallback": True,
                 "stream": False,
                 "max_agent_turns": 7,
                 "prompt_on_recoverable_error": False,
@@ -672,6 +673,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
         "app.debug",
         "app.yolo",
         "app.allow_direct_host_execution",
+        "app.yolo_auto_approve_host_fallback",
         "app.stream",
         "app.max_agent_turns",
         "app.prompt_on_recoverable_error",
@@ -690,8 +692,10 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
     ):
         assert loop.apply_runtime_settings(path, settings) == "applied now"
     assert loop.permission_manager.direct_host_execution_enabled
+    assert loop.permission_manager.yolo_auto_approve_host_fallback_enabled
     assert loop.apply_runtime_settings("app.allow_direct_host_fallback", settings) == "applied now"
     assert loop.permission_manager.host_fallback_revision() is None
+    assert not loop.permission_manager.yolo_auto_approve_host_fallback_enabled
     assert loop.permission_manager.direct_host_execution_enabled
     assert loop.apply_runtime_settings("telemetry.batch_size", settings) == (
         "saved; restart required"

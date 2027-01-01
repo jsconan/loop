@@ -20,6 +20,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .. import constants
+from ..configuration import CONFIG_YOLO_HOST_FALLBACK_PATH
 from ..interaction import ActivityCompletion, Interaction, notify_activity, prompt_with_context
 from ..permissions import (
     Action,
@@ -908,6 +909,11 @@ class CommandExecutionCoordinator:
             source.startswith(("rule:", "managed:human:")) for source in host_policy.sources
         )
         fresh_approval = offer.harness_review or policy_requests_fresh_approval
+        automatic_fallback = (
+            offer.harness_review
+            and not policy_requests_fresh_approval
+            and self._permissions.yolo_auto_approve_host_fallback_enabled
+        )
         reusable = (
             offer.failure is not None
             and offer.failure.outcome in {SandboxOutcome.UNAVAILABLE, SandboxOutcome.DENIED}
@@ -961,6 +967,11 @@ class CommandExecutionCoordinator:
                 source="fresh_input_unavailable",
             )
             return None
+        elif automatic_fallback:
+            answer = "yolo_host_fallback"
+            self._interaction.warning(
+                f"{offer.warning}\nApproved by trusted {CONFIG_YOLO_HOST_FALLBACK_PATH}.",
+            )
         else:
             warning = offer.warning
             if not (reusable or grantable):
@@ -1003,6 +1014,8 @@ class CommandExecutionCoordinator:
             allowed_answers.add("trusted")
         if self._permissions.yolo and offer.failure is None and not fresh_approval:
             allowed_answers.add("yolo")
+        if automatic_fallback:
+            allowed_answers.add("yolo_host_fallback")
         if grantable:
             allowed_answers.update({"trust_session", "trust_workspace", "trust_user"})
         if answer not in allowed_answers:
@@ -1114,7 +1127,9 @@ class CommandExecutionCoordinator:
             )
             self._record_host_boundary("host_command.stale", offer)
             return None
-        approval_source = answer if answer in {"rule", "trusted", "yolo"} else "interactive"
+        approval_source = (
+            answer if answer in {"rule", "trusted", "yolo", "yolo_host_fallback"} else "interactive"
+        )
         telemetry_audit(
             "host_command.approved",
             workspace_id=offer.request.workspace_id,
@@ -1162,6 +1177,9 @@ class CommandExecutionCoordinator:
                     host_output.output_directory(scratch),
                 )
                 host_request = replace(host_request, environment=tuple(environment.items()))
+            automatic_authority_current = (
+                not automatic_fallback or self._permissions.yolo_auto_approve_host_fallback_enabled
+            )
             legacy_retry_current = (
                 offer.failure is None
                 or offer.harness_review
@@ -1173,6 +1191,7 @@ class CommandExecutionCoordinator:
                 or admission_revision != final_revision
                 or os.environ.get("PATH") != ambient_path
                 or not current_request.paths_are_current()
+                or not automatic_authority_current
                 or not legacy_retry_current
             ):
                 self._record_host_boundary("host_command.stale", offer)

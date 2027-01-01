@@ -32,6 +32,7 @@ from .manager import ConfigurationManager, configuration_error_detail
 from .models import (
     CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH,
     CONFIG_COMPACT_CHOICES_PATH,
+    CONFIG_YOLO_HOST_FALLBACK_PATH,
     CONFIG_YOLO_PATH,
     TRUSTED_EXECUTION_FIELDS,
     ApplicationSettings,
@@ -42,15 +43,22 @@ if TYPE_CHECKING:
 
 _CONFIG_LOCK_POLL_SECONDS = 0.01
 _LOGGER = logging.getLogger(__name__)
-_DIRECT_EXECUTION_WARNING = (
-    "Host commands run unrestricted. With YOLO enabled, eligible host requests "
-    "run without a prompt; sandbox resource denials do not apply."
-)
+_HOST_EXECUTION_WARNINGS = {
+    CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH: (
+        "Host commands run unrestricted. With YOLO enabled, eligible host requests "
+        "run without a prompt; sandbox resource denials do not apply."
+    ),
+    CONFIG_YOLO_HOST_FALLBACK_PATH: (
+        "With YOLO and host fallback active, eligible sandbox failures can trigger an "
+        "unrestricted host retry without prompting. Retrying may repeat effects."
+    ),
+}
 _YOLO_ACTIVATION_WARNING = (
     "YOLO is being enabled. Eligible requests will proceed without confirmation. "
     "The agent can request private data, change or delete files, and use networks. "
     f"Explicit host commands require {CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH}. "
-    "Harness host fallback always requires fresh approval. "
+    f"With host fallback and {CONFIG_YOLO_HOST_FALLBACK_PATH} enabled, eligible sandbox "
+    "failures can trigger an unrestricted host retry without prompting. "
     "Hard policy denies and unavailable enforcement still apply."
 )
 
@@ -713,11 +721,9 @@ class ConfigurationCommands:
         paths = tuple(dict.fromkeys((*paths, *sorted(self._unapplied_paths))))
         if CONFIG_YOLO_PATH in paths and current.app.yolo:
             context.interaction.warning(_YOLO_ACTIVATION_WARNING)
-        if (
-            CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH in paths
-            and current.app.allow_direct_host_execution
-        ):
-            context.interaction.warning(_DIRECT_EXECUTION_WARNING)
+        for path, warning in _HOST_EXECUTION_WARNINGS.items():
+            if path in paths and getattr(current.app, path.removeprefix("app.")):
+                context.interaction.warning(warning)
         return await self._apply_paths_async(context, paths, current)
 
     def _observe_settings(self, settings: ApplicationSettings) -> None:
@@ -879,9 +885,10 @@ class ConfigurationCommands:
             if not entries:
                 context.interaction.info(f"No public settings in {scope} scope.")
                 return
-        requested = self._configuration.effective.app.yolo
+        app = self._configuration.effective.app
+        requested = app.yolo
         active = requested
-        if scoped is None and path in (None, CONFIG_YOLO_PATH):
+        if scoped is None and path in (None, CONFIG_YOLO_PATH, CONFIG_YOLO_HOST_FALLBACK_PATH):
             active = self._yolo_active() if self._yolo_active is not None else requested
         displayed_entries = []
         for entry in entries:
@@ -894,6 +901,11 @@ class ConfigurationCommands:
                     value = "No (blocked by administrator policy)"
                 else:
                     value = "Yes" if active else "No"
+            elif scoped is None and entry.path == CONFIG_YOLO_HOST_FALLBACK_PATH and value:
+                if not app.allow_direct_host_fallback:
+                    value = "Yes (host fallback is disabled)"
+                else:
+                    value = "Yes" if active else "Yes (inactive while YOLO is off)"
             elif isinstance(value, bool):
                 value = "Yes" if value else "No"
             elif isinstance(value, str):
@@ -923,8 +935,8 @@ class ConfigurationCommands:
         allow_secret: bool = False,
     ) -> None:
         """Validate, store, and apply one setting."""
-        if path == CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH and value.strip().lower() == "true":
-            context.interaction.warning(_DIRECT_EXECUTION_WARNING)
+        if path in _HOST_EXECUTION_WARNINGS and value.strip().lower() == "true":
+            context.interaction.warning(_HOST_EXECUTION_WARNINGS[path])
         if self._is_secret(path) and not allow_secret:
             raise CommandArgumentError(
                 "Use the secret operation to update secret configuration fields.",

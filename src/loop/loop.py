@@ -24,6 +24,7 @@ from .completion import (
 from .configuration import (
     CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH,
     CONFIG_ALLOW_DIRECT_HOST_FALLBACK_PATH,
+    CONFIG_YOLO_HOST_FALLBACK_PATH,
     CONFIG_YOLO_PATH,
     ApplicationSettings,
     ContextSettings,
@@ -523,6 +524,10 @@ class Loop:
             )
         elif path == CONFIG_YOLO_PATH:
             self.permission_manager.set_yolo(settings.app.yolo)
+        elif path == CONFIG_YOLO_HOST_FALLBACK_PATH:
+            self.permission_manager.set_yolo_auto_approve_host_fallback(
+                settings.app.yolo_auto_approve_host_fallback,
+            )
         elif path == "app.stream":
             self._agent_runner.stream = settings.app.stream
         elif path == "app.max_agent_turns":

@@ -429,6 +429,12 @@ The output guard walked the same temporary directory ancestors for each mutation
 
 Current owners · [Development](../development.md)
 
+### Trusted opt-in for automatic host fallback
+
+YOLO kept the one-time host prompt for eligible sandbox failures. A separate trusted setting now lets the foreground job owner settle an eligible fallback automatically while YOLO is active. The setting starts off, and policy and job ownership still govern each retry.
+
+Current owners · [Command scope and host access](../scope.md) · [Command execution and lifecycle](../jobs.md) · [Settings and live changes](../configuration.md)
+
 ### Independent harness fallback switch
 
 Ordinary command failures used to suggest a separate host request when that tool was available. Loop now keeps the retry decision with the harness and returns sandbox evidence when a fallback cannot proceed. The trusted fallback switch starts on and can disable this path independently of the explicit host tool.

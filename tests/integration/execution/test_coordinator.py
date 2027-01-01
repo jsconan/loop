@@ -151,6 +151,7 @@ def test_sandboxed_tool_requests_fresh_host_fallback_with_direct_tool_hidden(tmp
     manager = PermissionManager(tmp_path)
     if answer == "yolo_fallback_disabled":
         manager.set_yolo(True)
+        manager.set_yolo_auto_approve_host_fallback(True)
     if answer in {"fallback_disabled", "yolo_fallback_disabled"}:
         manager.set_direct_host_fallback(False)
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
@@ -291,6 +292,7 @@ def test_sandboxed_tool_keeps_protected_targets_and_native_services_in_scope(tmp
         scope=PolicyScope.SESSION,
     )
     manager.set_yolo(True)
+    manager.set_yolo_auto_approve_host_fallback(True)
     interaction = Mock(spec=Interaction)
     interaction.supports_fresh_host_approval = True
     interaction.prompt_async = AsyncMock(return_value="approve")

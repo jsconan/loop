@@ -310,10 +310,23 @@ def test_command_audit_copy_preserves_correlation_without_repeating_host_audit(
     assert copied["payload"] == {"session_id": "session", "tool_name": "run_command"}
 
 
-def test_trusted_persistent_yolo_is_announced_before_runtime_use(dependencies, assembled):
+@pytest.mark.parametrize("automatic_fallback", [False, True])
+def test_trusted_persistent_yolo_is_announced_before_runtime_use(
+    dependencies,
+    assembled,
+    automatic_fallback,
+):
     """Startup activates trusted no-prompt policy and visibly names its configuration source."""
     workspace, paths, workspace_paths, settings = assembled
-    settings = settings.model_copy(update={"app": settings.app.model_copy(update={"yolo": True})})
+    settings = settings.model_copy(
+        update={
+            "app": settings.app.model_copy(
+                update={"yolo": True, "yolo_auto_approve_host_fallback": automatic_fallback},
+            ),
+        },
+    )
+    permissions = dependencies["PermissionManager"]
+    permissions.return_value.yolo_auto_approve_host_fallback_enabled = automatic_fallback
     configuration = Mock()
     configuration.source_for.return_value = "user"
     interaction = Mock()
@@ -328,8 +341,13 @@ def test_trusted_persistent_yolo_is_announced_before_runtime_use(dependencies, a
         interaction,
     )
 
-    assert dependencies["PermissionManager"].call_args.kwargs["yolo"] is True
-    assert "YOLO mode is active (source: user)" in interaction.warning.call_args.args[0]
+    assert permissions.call_args.kwargs["yolo"] is True
+    assert permissions.call_args.kwargs["yolo_auto_approve_host_fallback"] is automatic_fallback
+    warnings = [call.args[0] for call in interaction.warning.call_args_list]
+    assert any("YOLO mode is active (source: user)" in warning for warning in warnings)
+    assert (
+        any("Automatic YOLO host fallback is active" in w for w in warnings) is automatic_fallback
+    )
     runtime.close()
 
 

@@ -310,23 +310,26 @@ def test_command_yields_once_and_can_be_cancelled_without_replay(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("yolo", "answer"),
+    ("yolo", "automatic_fallback", "answer"),
     [
-        (False, "approve"),
-        (False, "deny"),
-        (True, "approve"),
-        (True, "deny"),
-        (True, "yolo"),
-        (True, "disable_fallback"),
-        (False, "capacity"),
+        (False, False, "approve"),
+        (False, False, "deny"),
+        (True, False, "approve"),
+        (True, False, "deny"),
+        (True, False, "yolo"),
+        (False, True, "approve"),
+        (True, True, "automatic"),
+        (True, True, "disable_fallback"),
+        (False, False, "capacity"),
     ],
 )
 def test_detached_host_fallback_uses_fresh_owner_interaction(
     tmp_path,
     yolo,
+    automatic_fallback,
     answer,
 ):
-    """Require fresh consent from the live owner, including during YOLO."""
+    """Require the live owner and either fresh consent or the explicit YOLO opt-in."""
     release_sandbox = Event()
     release_slots = Event()
     backend = Mock()
@@ -349,6 +352,8 @@ def test_detached_host_fallback_uses_fresh_owner_interaction(
     )
     sessions = SessionManager()
     permissions = PermissionManager(tmp_path, yolo=yolo)
+    if automatic_fallback:
+        permissions.set_yolo_auto_approve_host_fallback(True)
     permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     permissions.bind_temporary_directory(sessions.temporary_directory)
     service = CommandExecutionService(backend, host)
@@ -443,9 +448,11 @@ def test_detached_host_fallback_uses_fresh_owner_interaction(
             assert not final["result"].get("host_approval_pending")
             reviewer.prompt_async.assert_not_awaited()
             host.run_host_command.assert_not_called()
+        elif answer == "automatic":
+            reviewer.prompt_async.assert_not_awaited()
         else:
             reviewer.prompt_async.assert_awaited_once()
-        if answer in {"approve", "capacity"}:
+        if answer in {"approve", "automatic", "capacity"}:
             assert final["ok"], final
             assert final["result"]["boundary"] == "host"
             assert final["result"]["exit_code"] == 0
@@ -454,6 +461,8 @@ def test_detached_host_fallback_uses_fresh_owner_interaction(
             request = host.run_host_command.call_args.args[0]
             assert request.source == ":"
             assert request.cwd == tmp_path
+            if answer == "automatic":
+                assert "app.yolo_auto_approve_host_fallback" in reviewer.warning.call_args.args[0]
         elif answer != "disable_fallback":
             assert final["problem"]["code"] == "tool.denied"
             host.run_host_command.assert_not_called()
@@ -466,16 +475,19 @@ def test_detached_host_fallback_uses_fresh_owner_interaction(
 
 
 @pytest.mark.parametrize(
-    ("yolo", "answer"),
+    ("yolo", "opt_in", "answer"),
     [
-        (False, "approve"),
-        (True, "deny"),
+        (False, False, "approve"),
+        (False, True, "approve"),
+        (True, False, "deny"),
+        (True, True, None),
     ],
 )
 def test_agent_command_reviews_host_fallback_after_handoff(
     tmp_path,
     monkeypatch,
     yolo,
+    opt_in,
     answer,
 ):
     """Keep host review in the original agent tool call after the native job hands off."""
@@ -497,7 +509,7 @@ def test_agent_command_reviews_host_fallback_after_handoff(
     host = Mock()
     host.run_host_command.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     sessions = SessionManager()
-    permissions = PermissionManager(tmp_path, yolo=yolo)
+    permissions = PermissionManager(tmp_path, yolo=yolo, yolo_auto_approve_host_fallback=opt_in)
     permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     permissions.bind_temporary_directory(sessions.temporary_directory)
     reviewer = Mock(spec=Interaction, supports_fresh_host_approval=True)
@@ -526,7 +538,10 @@ def test_agent_command_reviews_host_fallback_after_handoff(
                 ),
             ),
         )
-        reviewer.prompt_async.assert_awaited_once()
+        if answer is None:
+            reviewer.prompt_async.assert_not_awaited()
+        else:
+            reviewer.prompt_async.assert_awaited_once()
         if answer == "deny":
             assert final["problem"]["code"] == "tool.denied"
             host.run_host_command.assert_not_called()

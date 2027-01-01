@@ -340,6 +340,8 @@ class PermissionManager:
         allow_direct_host_execution (bool): Trusted host eligibility, disabled by default.
         allow_direct_host_fallback (bool): Trusted harness retry eligibility, enabled by default.
         yolo (bool): Trusted no-prompt mode active at construction, including policy loading.
+        yolo_auto_approve_host_fallback (bool): Trusted opt-in for automatic harness-owned host
+            retries during YOLO, disabled by default.
         recorder (PermissionRecorder | None): Default sink for authorization observations.
         configuration (PermissionConfiguration | None): Explicit policy instead of the local file;
             unavailable when durable policy namespaces are configured.
@@ -410,6 +412,7 @@ class PermissionManager:
     _allow_direct_host_execution: bool
     _allow_direct_host_fallback: bool
     _yolo: bool
+    _yolo_auto_approve_host_fallback: bool
     _yolo_generation: int
     _yolo_suspensions: list[int | None]
     _managed_policy_store: ManagedPolicyStore
@@ -439,6 +442,7 @@ class PermissionManager:
         yolo: bool = False,
         allow_direct_host_execution: bool = False,
         allow_direct_host_fallback: bool = True,
+        yolo_auto_approve_host_fallback: bool = False,
         recorder: PermissionRecorder | None = None,
         configuration: PermissionConfiguration | None = None,
         presets: Iterable[PermissionPreset] | None = None,
@@ -465,6 +469,7 @@ class PermissionManager:
         self._allow_direct_host_execution = allow_direct_host_execution
         self._allow_direct_host_fallback = allow_direct_host_fallback
         self._yolo = yolo
+        self._yolo_auto_approve_host_fallback = yolo_auto_approve_host_fallback
         self._yolo_generation = 0
         self._yolo_suspensions = []
         self._managed_policy_store = managed_policy_store or ManagedPolicyStore()
@@ -838,6 +843,39 @@ class PermissionManager:
             if self._yolo:
                 self._managed_current_error()
             return self._yolo_active()
+
+    @property
+    def yolo_auto_approve_host_fallback_enabled(self) -> bool:
+        """Report whether the trusted host fallback opt-in is active.
+
+        Returns:
+            bool: Whether the fallback gate, automatic opt-in and effective YOLO are enabled.
+        """
+        with self._policy_lock:
+            return (
+                self._allow_direct_host_fallback
+                and self._yolo_auto_approve_host_fallback
+                and self.yolo
+            )
+
+    def set_yolo_auto_approve_host_fallback(self, enabled: bool) -> None:
+        """Apply a trusted opt-in and invalidate pending host fallback decisions.
+
+        Args:
+            enabled (bool): Whether the user allows automatic fallback during YOLO.
+
+        Raises:
+            OSError: An active policy transition could not be verified.
+        """
+        with self._policy_lock:
+            if self._yolo_auto_approve_host_fallback == enabled:
+                return
+            # Withdraw immediately and publish new authority only after the transition settles.
+            self._yolo_auto_approve_host_fallback = False
+            with self.policy_update():
+                self._policy_revision += 1
+            self._yolo_auto_approve_host_fallback = enabled
+        telemetry_audit("permission.yolo_host_fallback_changed", enabled=enabled)
 
     def _yolo_active(self) -> bool:
         """Read the mode after the owner has checked protected policy."""

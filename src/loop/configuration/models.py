@@ -41,12 +41,14 @@ CONFIG_COMPACT_CHOICES_PATH = "app.compact_choices"
 CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH = "app.allow_direct_host_execution"
 CONFIG_ALLOW_DIRECT_HOST_FALLBACK_PATH = "app.allow_direct_host_fallback"
 CONFIG_YOLO_PATH = "app.yolo"
+CONFIG_YOLO_HOST_FALLBACK_PATH = "app.yolo_auto_approve_host_fallback"
 
 TRUSTED_EXECUTION_FIELDS = frozenset(
     {
         CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH,
         CONFIG_ALLOW_DIRECT_HOST_FALLBACK_PATH,
         CONFIG_YOLO_PATH,
+        CONFIG_YOLO_HOST_FALLBACK_PATH,
     },
 )
 
@@ -169,6 +171,12 @@ class AppSettings(BaseModel):
         default=False,
         description="Approve eligible requests without confirmation; "
         "host commands can bypass the sandbox.",
+        json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
+    )
+    yolo_auto_approve_host_fallback: bool = Field(
+        default=False,
+        description="With YOLO active, "
+        "approve eligible sandbox failures for a one-time host retry.",
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
     compaction_mode: CompactionMode = Field(

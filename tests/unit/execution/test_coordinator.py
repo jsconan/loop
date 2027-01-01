@@ -126,6 +126,7 @@ def test_harness_host_fallback_binds_one_fresh_approval(tmp_path, monkeypatch, c
         workspace,
         managed_policy_store=store,
         yolo=change in {"yolo", "yolo_forbid_host"},
+        yolo_auto_approve_host_fallback=change == "yolo_forbid_host",
     )
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
     if change == "default_host_path":
@@ -236,6 +237,117 @@ def test_harness_host_fallback_binds_one_fresh_approval(tmp_path, monkeypatch, c
         assert interaction.prompt.call_count == int(change.startswith("late_"))
         host.run_host_command.assert_not_called()
     assert service.retry_host_command(attempt.offer, attempt.offer.request) is None
+    manager.close()
+
+
+@pytest.mark.parametrize("restriction", ["user_ask", "user_deny", "managed_ask"])
+def test_yolo_host_fallback_opt_in_respects_explicit_host_policy(tmp_path, restriction):
+    """Automatic fallback leaves explicit host asks and denials in force."""
+    host_tool = "request_host_command"
+    managed_rules = (
+        ({"id": "host-review", "action": "process.execute", "decision": "ask", "tool": host_tool},)
+        if restriction == "managed_ask"
+        else ()
+    )
+    manager = PermissionManager(
+        tmp_path,
+        yolo=True,
+        yolo_auto_approve_host_fallback=True,
+        managed_policy_store=managed_store(tmp_path, rules=managed_rules),
+    )
+    source = "printf ok"
+    if restriction != "managed_ask":
+        manager.add_rule(
+            PermissionRule(
+                tool=host_tool,
+                tool_exact=True,
+                action=Action.PROCESS_EXECUTE,
+                decision=Decision.ASK if restriction == "user_ask" else Decision.DENY,
+                target=ProcessTarget.shell(
+                    source,
+                    cwd=str(tmp_path),
+                    boundary=ProcessBoundary.HOST,
+                ),
+            ),
+            scope=PolicyScope.SESSION,
+        )
+    bound = trusted_request(tmp_path, manager, source, read_roots=(), write_roots=())
+    backend, host = Mock(), Mock()
+    backend.run.return_value = CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+    host.run_host_command.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+    interaction = Mock(spec=Interaction, supports_fresh_host_approval=True)
+    interaction.prompt.return_value = "deny"
+    service = CommandExecutionCoordinator(backend, host, manager, interaction)
+    attempt = service.run_sandboxed(
+        bound,
+        "run_command",
+        host_fallback=lambda _request, _result: "Corroborated native failure.",
+    )
+    assert attempt.offer is not None
+    interaction.prompt.reset_mock()
+
+    result = service.retry_host_command(attempt.offer, attempt.offer.request)
+
+    assert result is None
+    host.run_host_command.assert_not_called()
+    if restriction == "user_ask":
+        interaction.prompt.assert_called_once()
+        assert set(interaction.prompt.call_args.kwargs["choices"]) == {"approve", "deny", "details"}
+    else:
+        interaction.prompt.assert_not_called()
+    manager.close()
+
+
+@pytest.mark.parametrize("phase", ["policy_evaluation", "admission"])
+def test_yolo_host_fallback_rechecks_opt_in_and_policy_revision(tmp_path, monkeypatch, phase):
+    """A newly enabled option cannot revive a stale offer, and withdrawal stops admission."""
+    manager = PermissionManager(
+        tmp_path,
+        yolo=True,
+        yolo_auto_approve_host_fallback=phase == "admission",
+    )
+    bound = trusted_request(tmp_path, manager, "printf ok", read_roots=(), write_roots=())
+    backend, host = Mock(), Mock()
+    backend.run.return_value = CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+    interaction = Mock(spec=Interaction, supports_fresh_host_approval=True)
+    service = CommandExecutionCoordinator(backend, host, manager, interaction)
+    attempt = service.run_sandboxed(
+        bound,
+        "run_command",
+        host_fallback=lambda _request, _result: "Corroborated native failure.",
+    )
+    assert attempt.offer is not None
+    evaluate = manager.evaluate_with_revision
+
+    def enable_during_evaluation(operations, *, host_fallback=False):
+        """Enable the option between identity validation and host policy evaluation."""
+        if host_fallback:
+            manager.set_yolo_auto_approve_host_fallback(True)
+        return evaluate(operations, host_fallback=host_fallback)
+
+    def withdraw_before_admission():
+        """Withdraw approval while a mediated lease fails to acknowledge its pause."""
+        _, revision = manager.evaluate_with_revision(())
+        lease = Mock()
+        lease.pause.return_value = False
+        lease.revoke_revision.return_value = True
+        manager.bind_egress(revision, lease)
+        with pytest.raises(OSError, match="admission pause is uncertain"):
+            manager.set_yolo_auto_approve_host_fallback(False)
+        return True
+
+    if phase == "policy_evaluation":
+        monkeypatch.setattr(manager, "evaluate_with_revision", enable_during_evaluation)
+
+    result = service.retry_host_command(
+        attempt.offer,
+        attempt.offer.request,
+        on_authorized=withdraw_before_admission if phase == "admission" else None,
+    )
+
+    assert result is None
+    interaction.prompt.assert_not_called()
+    host.run_host_command.assert_not_called()
     manager.close()
 
 

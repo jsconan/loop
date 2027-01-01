@@ -480,11 +480,30 @@ def test_failed_scratch_cleanup_blocks_admission_and_can_be_retried(tmp_path, mo
     assert len(attempts) == 2
 
 
+def test_automatic_host_fallback_follows_effective_yolo_and_setting_changes(tmp_path):
+    """Keep the opt-in dormant without active YOLO and preserve revisions on repeated settings."""
+    manager = PermissionManager(tmp_path)
+    manager.set_yolo_auto_approve_host_fallback(True)
+    _, revision = manager.evaluate_with_revision(())
+    assert not manager.yolo_auto_approve_host_fallback_enabled
+
+    manager.set_yolo_auto_approve_host_fallback(True)
+    assert manager.evaluate_with_revision(())[1] == revision
+    with manager.suspend_yolo_decisions():
+        manager.set_yolo(True)
+        assert not manager.yolo_auto_approve_host_fallback_enabled
+    assert manager.yolo_auto_approve_host_fallback_enabled
+    manager.set_yolo_auto_approve_host_fallback(False)
+    assert not manager.yolo_auto_approve_host_fallback_enabled
+    manager.close()
+
+
 def test_host_fallback_gate_is_independent_of_the_explicit_host_tool(tmp_path):
     """Disabling the harness retry withdraws its revision and any automatic authority."""
     manager = PermissionManager(
         tmp_path,
         yolo=True,
+        yolo_auto_approve_host_fallback=True,
         allow_direct_host_execution=True,
     )
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
@@ -500,6 +519,7 @@ def test_host_fallback_gate_is_independent_of_the_explicit_host_tool(tmp_path):
         ),
     )
     assert manager.host_fallback_revision() == manager.evaluate_with_revision(())[1]
+    assert manager.yolo_auto_approve_host_fallback_enabled
 
     manager.set_direct_host_fallback(False)
     denied, revision = manager.evaluate_with_revision(operations, host_fallback=True)
@@ -507,6 +527,7 @@ def test_host_fallback_gate_is_independent_of_the_explicit_host_tool(tmp_path):
 
     assert manager.host_fallback_revision() is None
     assert manager.evaluate_with_revision(())[1] == revision
+    assert not manager.yolo_auto_approve_host_fallback_enabled
     assert denied.decision is Decision.DENY
     assert denied.sources == ("boundary:host_fallback_disabled",)
     assert manager.evaluate(operations).decision is Decision.ALLOW

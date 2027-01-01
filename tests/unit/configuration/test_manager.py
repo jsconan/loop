@@ -624,6 +624,7 @@ def test_workspace_reset_keeps_trusted_session_opt_outs(tmp_path):
         "app.yolo",
         "app.allow_direct_host_execution",
         "app.allow_direct_host_fallback",
+        "app.yolo_auto_approve_host_fallback",
     )
     for path in paths:
         manager.set(path, True, scope="user")
@@ -637,6 +638,7 @@ def test_workspace_reset_keeps_trusted_session_opt_outs(tmp_path):
     assert not manager.effective.app.yolo
     assert not manager.effective.app.allow_direct_host_execution
     assert not manager.effective.app.allow_direct_host_fallback
+    assert not manager.effective.app.yolo_auto_approve_host_fallback
 
 
 def test_single_path_manager_rejects_workspace_writes(tmp_path):
@@ -1977,22 +1979,26 @@ def test_environment_repetition_pair_cannot_be_hidden_by_session_value(tmp_path)
     assert "environment variables" in error.value.title
 
 
-def test_host_gate_is_trusted_session_or_private_user_configuration(tmp_path):
+@pytest.mark.parametrize(
+    "field",
+    ["allow_direct_host_execution", "yolo_auto_approve_host_fallback"],
+)
+def test_host_gate_is_trusted_session_or_private_user_configuration(tmp_path, field):
     """Workspace and environment settings cannot activate unrestricted execution."""
     path = tmp_path / "user" / "config.toml"
     workspace = tmp_path / "workspace" / ".loop" / "config.toml"
     workspace.parent.mkdir(parents=True)
     manager = ConfigurationManager(path, workspace_path=workspace)
     manager.initialize()
-    manager.load({"APP_ALLOW_DIRECT_HOST_EXECUTION": "true"})
-    key = "app.allow_direct_host_execution"
-    assert not manager.effective.app.allow_direct_host_execution
+    manager.load({f"APP_{field.upper()}": "true", f"APP__{field.upper()}": "true"})
+    key = f"app.{field}"
+    assert not getattr(manager.effective.app, field)
     assert manager.source_for(key) == "user"
     with pytest.raises(ValueError, match="user or this session"):
         manager.set(key, True, scope="workspace")
     with pytest.raises(ValueError, match="Workspace configuration"):
         manager.unset(key, scope="workspace")
-    workspace.write_text("[app]\nallow_direct_host_execution = true\n")
+    workspace.write_text(f"[app]\n{field} = true\n")
     with pytest.raises(ValueError, match="Workspace configuration"):
         manager.reload({})
     workspace.write_text("")
@@ -2000,12 +2006,12 @@ def test_host_gate_is_trusted_session_or_private_user_configuration(tmp_path):
     with pytest.raises(ValueError, match="true or false"):
         manager.set_session(key, "1")
     manager.set_session(key, True)
-    assert manager.effective.app.allow_direct_host_execution
+    assert getattr(manager.effective.app, field)
     assert manager.source_for(key) == "session"
     manager.set(key, True, scope="user")
     manager.set_session(key, False)
-    assert not manager.effective.app.allow_direct_host_execution
-    assert ConfigurationManager(path).load({}).app.allow_direct_host_execution
+    assert not getattr(manager.effective.app, field)
+    assert getattr(ConfigurationManager(path).load({}).app, field)
     path.chmod(0o644)
     with pytest.raises(ValueError, match="owner-controlled"):
         ConfigurationManager(path).load({})

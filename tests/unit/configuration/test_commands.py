@@ -809,6 +809,7 @@ def test_yolo_reload_warns_before_enabling_without_an_extra_confirmation(tmp_pat
     assert events[0][0] == "warning"
     assert "private data" in events[0][1]
     assert "Explicit host commands require app.allow_direct_host_execution" in events[0][1]
+    assert "With host fallback and app.yolo_auto_approve_host_fallback enabled" in events[0][1]
     assert events[1] == ("apply", "app.yolo")
     interaction.prompt.assert_not_called()
     interaction.confirm.assert_not_called()
@@ -2903,8 +2904,12 @@ def test_config_reload_reports_reset_failure_before_next_action(tmp_path, monkey
     )
 
 
-def test_host_setting_warns_and_applies_without_an_in_request_enable_flow(tmp_path):
-    """Trusted configuration explicitly enables the host gate and discloses YOLO's reach."""
+@pytest.mark.parametrize(
+    "field",
+    ["allow_direct_host_execution", "yolo_auto_approve_host_fallback"],
+)
+def test_host_setting_warns_and_applies_without_an_in_request_enable_flow(tmp_path, field):
+    """Trusted configuration explicitly enables each host setting and warns about its reach."""
     configuration = ConfigurationManager(tmp_path / "config" / "config.toml")
     configuration.initialize()
     configuration.load({})
@@ -2914,13 +2919,22 @@ def test_host_setting_warns_and_applies_without_an_in_request_enable_flow(tmp_pa
         providers=(ConfigurationCommands(configuration, apply),),
         interaction=interaction,
     )
-    assert commands.handle_user_command("/config set app.allow_direct_host_execution true")
-    assert configuration.effective.app.allow_direct_host_execution
-    assert configuration.source_for("app.allow_direct_host_execution") == "session"
+    path = f"app.{field}"
+    assert commands.handle_user_command(f"/config set {path} true")
+    assert getattr(configuration.effective.app, field)
+    assert configuration.source_for(path) == "session"
     assert "YOLO" in interaction.warning.call_args.args[0]
     assert "unrestricted" in interaction.warning.call_args.args[0]
     apply.assert_called_once()
     interaction.prompt.assert_not_called()
+    if field == "yolo_auto_approve_host_fallback":
+        assert commands.handle_user_command(f"/config get {path}")
+        [entry] = interaction.table.call_args.args[0]
+        assert entry.value == "Yes (inactive while YOLO is off)"
+        assert commands.handle_user_command("/config set app.allow_direct_host_fallback false")
+        assert commands.handle_user_command(f"/config get {path}")
+        [entry] = interaction.table.call_args.args[0]
+        assert entry.value == "Yes (host fallback is disabled)"
 
 
 @pytest.mark.parametrize("scope", ["user", "workspace", "session"])
