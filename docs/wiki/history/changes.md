@@ -404,6 +404,19 @@ The macOS account temporary path repeated long ancestor walks for disposable fil
 
 Current owners · [Development](../development.md) · [Native confinement](../isolation.md)
 
+### Host review for integration checks
+
+Integration fixtures on macOS and Linux needed system temporary directories even without native opt-in. macOS native qualification also needed its own sandbox and disposable volume. The launcher checks the temporary-directory prerequisite once before starting pytest. The first workflow used a separate host tool and a trusted opt-in. Direct calls share the agent's host policy precheck, and the macOS backend explains an OS refusal to initialize Seatbelt.
+
+Ordinary project checks began using the sandbox command path. A foreground failure with corroborating evidence could ask for fresh host consent within the same invocation. The host offer preserves user and administrator policy, and the initial waiter owns the review. The opt-in still controls the model-visible direct-host tool. An unconditional retry would make incidental failures eligible and repeat effects without a separate human decision.
+
+Current owners · [Command scope and host access](../scope.md) · [Command execution and lifecycle](../jobs.md) · [Commands and completion](../commands.md) · [Native confinement](../isolation.md) · [Development](../development.md)
+
+### Foreground review after job handoff
+
+The initial wait can expire before an eligible denial arrives. The owning foreground poll now claims the same offer using its own interaction. The offer retains no expired input authority, and observing a completed attempt does not authorize a retry. The Linux integration launcher also checks the root descriptor needed by its host mount-inventory fixture before starting the suite.
+
+Current owners · [Command execution and lifecycle](../jobs.md) · [Command scope and host access](../scope.md) · [Development](../development.md)
 
 ### Volatile Linux command runtime
 

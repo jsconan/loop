@@ -210,3 +210,97 @@ def test_launcher_uses_private_environment_and_report(
     assert "1 passed" in result.stdout
     assert report.read_text(encoding="utf-8") == "original"
     assert not list(runtime.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("platform", "parent", "name", "target"),
+    [
+        ("darwin", "/private/tmp", "macOS", "--integration"),
+        ("darwin", "/private/tmp", "macOS", "--native"),
+        ("linux", "/tmp", "Linux", "--integration"),
+    ],
+)
+def test_launcher_explains_integration_scratch_denial(tmp_path, platform, parent, name, target):
+    """Report the shared fixture prerequisite before starting pytest under a restricted parent."""
+    launcher = Path(__file__).resolve().parents[1] / "run_checks.py"
+    script = """
+import errno
+import runpy
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+def temporary_directory(*args, **kwargs):
+    if kwargs.get("dir") == parent:
+        raise PermissionError(errno.EACCES, "fixture parent refused", str(parent / "lt-probe"))
+    return original(*args, **kwargs)
+
+original = tempfile.TemporaryDirectory
+platform, parent = sys.argv[1], Path(sys.argv[2])
+sys.argv = sys.argv[3:]
+with (
+    patch.object(sys, "platform", platform),
+    patch.object(tempfile, "TemporaryDirectory", temporary_directory),
+    patch.object(subprocess, "run", side_effect=AssertionError("pytest started")),
+):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, platform, parent, str(launcher), target],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert (
+        f"{name} integration fixtures require writable directories under {parent}" in result.stderr
+    )
+    assert f"{parent}/lt-probe" in result.stderr
+    assert "continue a pending host approval on the same job" in result.stderr
+    assert "pytest started" not in result.stderr
+
+
+def test_launcher_explains_linux_root_descriptor_denial(tmp_path):
+    """Fail before pytest when private /tmp works but mount inventory cannot open its root."""
+    launcher = Path(__file__).resolve().parents[1] / "run_checks.py"
+    script = """
+import errno
+import os
+import runpy
+import subprocess
+import sys
+from unittest.mock import patch
+
+original = os.open
+def open_file(path, flags, *args, **kwargs):
+    if path == "/" and flags & os.O_DIRECTORY:
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+    return original(path, flags, *args, **kwargs)
+
+sys.argv = [sys.argv[1], "--integration"]
+with (
+    patch.object(sys, "platform", "linux"),
+    patch.object(os, "open", open_file),
+    patch.object(subprocess, "run", side_effect=AssertionError("pytest started")),
+):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(launcher)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "require a readable filesystem root descriptor" in result.stderr
+    assert "Permission denied: '/'" in result.stderr
+    assert "continue a pending host approval on the same job" in result.stderr
+    assert "pytest started" not in result.stderr

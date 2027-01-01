@@ -83,6 +83,14 @@ Use the isolated launcher from the prepared environment in a terminal or editor 
 
 Add `--cov=loop --cov-report=term-missing:skip-covered` to check the full unit suite with strict coverage in one run. For a test report in Loop, run the launcher directly with the prepared interpreter and a read-only checkout. It writes to private scratch. If the interpreter or dependencies are unavailable, report the blocker and preserve the existing environment.
 
+For ordinary integration checks requested in Loop, use the same prepared interpreter with a read-only checkout. This runs the suite selected by `make test-integration` without invoking an installer.
+
+```sh
+.venv/bin/python -I -B tests/run_checks.py --integration
+```
+
+An eligible sandbox prerequisite failure can request a separate host approval. Continue waiting on the same job if Loop returns a handle. [Host fallback](../docs/wiki/scope.md#harness-owned-host-fallback)
+
 The Make targets use the prepared environment through `uv --no-cache run --no-sync` and import Loop from `src/`. Coverage reports are printed to the terminal and the database is removed with launcher scratch. Within Loop, set `COVERAGE_FILE` to a fresh file directly inside `LOOP_OUTPUT_DIR` to keep the database as an attempt artifact.
 
 Ordinary test runs refuse hosts with existing administrator-policy paths. Use the separate owned administrator-policy fixtures described in [administrator policy fixtures](#administrator-policy-fixtures) for policy integration checks.
@@ -112,6 +120,12 @@ UV_OFFLINE=1 COVERAGE_FILE="$LOOP_OUTPUT_DIR/.coverage" make test-unit
 For a lint wrapper that uses Ruff, set `RUFF_CACHE_DIR="$LOOP_OUTPUT_DIR/ruff-cache"` in the same way. Parallel coverage workers create suffixed databases alongside `COVERAGE_FILE`. For per-test attribution, pass `--cov-context=test` to the launcher's unit coverage invocation. Set `COVERAGE_CORE=ctrace` if you need to select the C tracer explicitly. The test output guard permits the active coverage session’s exact SQLite data file while each test’s other outputs stay in its own scratch.
 
 Keep test-created private names such as a synthetic `.env` in fresh Loop-owned session scratch. Hard private-name denials also apply in separately approved external directories. Quote scratch paths so the same command works when both private namespaces contain spaces.
+
+### Running integration checks from Loop
+
+Ask a standalone Loop session to run the integration tests. Loop starts with the documented `make test-integration` target. If its sandbox blocks a qualifying fixture operation, Loop [asks for a one-time host run](../docs/user/settings.md#run-a-project-check). Review the exact command and working directory.
+
+On macOS and Linux, `make test-integration` checks that the shared fixture temporary parent can hold an owned directory before starting pytest. Some fixtures use that system parent even when the launcher has separate private scratch. Linux integration also checks that the launcher can open a root directory descriptor for the mount inventory. macOS native qualification checks the same prerequisite, initializes Seatbelt and attaches its disposable volume. On Linux, native qualification requires the [installed sandbox and its fixtures](#native-linux-test-setup). Run `make test-native` separately to qualify the native boundary. The terminal that launched Loop must have the applicable OS and fixture permissions. Report the skips from the ordinary suite separately from tests that ran.
 
 ### Model environment and clock
 

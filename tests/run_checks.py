@@ -10,6 +10,11 @@ from pathlib import Path
 
 _PROJECT = Path(__file__).resolve().parents[1]
 _DARWIN_TEMP_ROOT = Path("/private/var/folders")
+_DARWIN_SHORT_TEMP_ROOT = Path("/private/tmp")
+_HOST_FIXTURE_GUIDANCE = (
+    "In Loop, continue a pending host approval on the same job. Outside Loop, run from a "
+    "terminal with the required host access."
+)
 _RUNNER_INPUTS = (
     "PATH",
     "COVERAGE_CORE",
@@ -133,7 +138,7 @@ def _short_macos_test_directory() -> tempfile.TemporaryDirectory[str] | None:
     inherited = os.environ.get("TMPDIR")
     if not inherited or any(os.environ.get(name) for name in ("TEMP", "TMP")):
         return None
-    parent = Path("/private/tmp")
+    parent = _DARWIN_SHORT_TEMP_ROOT
     try:
         temporary = Path(inherited)
         if temporary.is_relative_to("/var/folders"):
@@ -244,6 +249,32 @@ def _main(arguments: list[str]) -> int:
     if sys.version_info < (3, 14):  # noqa: UP036 - handle direct use with an old interpreter
         raise SystemExit("Loop's test launcher requires Python 3.14 or later.")
     native = arguments == ["--native"]
+    integration = arguments == ["--integration"]
+    system_temp = None
+    if sys.platform == "darwin" and (integration or native):
+        system_temp = ("macOS", _DARWIN_SHORT_TEMP_ROOT)
+    elif sys.platform == "linux" and integration:
+        system_temp = ("Linux", Path("/tmp"))
+    if system_temp is not None:
+        platform, parent = system_temp
+        try:
+            with tempfile.TemporaryDirectory(prefix="lt", dir=parent):
+                pass
+        except OSError as error:
+            raise SystemExit(
+                f"{platform} integration fixtures require writable directories under "
+                f"{parent}. The setup probe reported {error}. "
+                f"{_HOST_FIXTURE_GUIDANCE}",
+            ) from error
+    if sys.platform == "linux" and integration:
+        try:
+            os.close(os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
+        except OSError as error:
+            raise SystemExit(
+                f"Linux integration fixtures require a readable filesystem root descriptor. "
+                f"The setup probe reported {error}. "
+                f"{_HOST_FIXTURE_GUIDANCE}",
+            ) from error
     inputs = {name: os.environ[name] for name in _RUNNER_INPUTS if name in os.environ}
     host_fixtures = any(name.startswith(("LOOP_NATIVE_", "LOOP_MACOS_EGRESS_")) for name in inputs)
     prefer_runtime = not (native or host_fixtures or "LOOP_TEST_SCRATCH_ROOT" in inputs)
@@ -277,7 +308,7 @@ def _main(arguments: list[str]) -> int:
         selected = arguments
         if native:
             selected = _native_arguments(environment, report)
-        elif arguments == ["--integration"]:
+        elif integration:
             selected = ("tests/integration",)
             if not host_fixtures:
                 selected += ("-n", "auto", "--maxprocesses=4")
