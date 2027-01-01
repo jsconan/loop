@@ -213,7 +213,13 @@ def test_backend_qualification_uses_installed_run_contract(
     run = Mock(return_value=expected)
     monkeypatch.setattr(backend, "run", run)
     support = Mock(
-        return_value=(write_file_support, shared_dependencies, live_review, temporary_support),
+        return_value=(
+            write_file_support,
+            shared_dependencies,
+            live_review,
+            temporary_support,
+            True,
+        ),
     )
     monkeypatch.setattr(linux, "installed_optional_support", support)
     probe = Mock(spec=SandboxRequest)
@@ -745,11 +751,13 @@ def test_new_linux_backend_validates_a_saved_review_witness(backend, tmp_path, m
 
 
 @pytest.mark.parametrize("root", ["available", "missing", "unsafe"])
+@pytest.mark.parametrize("filesystem_support", [False, True])
 def test_linux_backend_proposes_only_available_temporary_metadata(
     backend,
     tmp_path,
     monkeypatch,
     root,
+    filesystem_support,
 ):
     """Offer the extra source only when the authenticated receiver and root support it."""
     workspace, scratch, temporary = (tmp_path / role for role in ("project", "scratch", "temp"))
@@ -758,11 +766,16 @@ def test_linux_backend_proposes_only_available_temporary_metadata(
     if root != "missing":
         temporary.mkdir()
     monkeypatch.setattr(linux, "temporary_hardlink_sources", lambda *_: (temporary,))
+    monkeypatch.setattr(linux, "filesystem_hardlink_sources", lambda *_: (Path("/"),))
     validator = Mock(side_effect=ValueError("unsafe")) if root == "unsafe" else Mock()
     monkeypatch.setattr(linux, "require_temporary_hardlink_root", validator)
     monkeypatch.setattr(linux, "runtime_read_roots", lambda: ())
     monkeypatch.setattr(linux, "prepare_paths", Mock(side_effect=linux.IncompleteHardlinkAliases()))
-    monkeypatch.setattr(linux, "installed_optional_support", lambda _: (True, True, False, True))
+    monkeypatch.setattr(
+        linux,
+        "installed_optional_support",
+        lambda _: (True, True, False, True, filesystem_support),
+    )
     request = SandboxRequest.create(
         source=":",
         cwd=workspace,
@@ -778,9 +791,11 @@ def test_linux_backend_proposes_only_available_temporary_metadata(
     )
     backend.complete_qualification(request)
 
-    assert backend.inferred_options(request) == {
-        "shared_dependencies": (temporary,) if root == "available" else (),
-    }
+    expected = (
+        *((temporary,) if root == "available" else ()),
+        *((Path("/"),) if filesystem_support else ()),
+    )
+    assert backend.inferred_options(request) == {"shared_dependencies": expected}
     assert validator.call_count == int(root != "missing")
 
 

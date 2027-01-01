@@ -4,7 +4,9 @@ system = ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
 
 [options.shared_dependencies]
 automatic = true
+metadata_only = true
 label = "Read-only access to hard-linked files"
-notice = "Loop checks file names and identities in approved directories under your account home or in your private directories under /tmp. It skips protected paths. Verified shared files are read-only and accessible through the command's existing paths."
+notice = "Loop checks file names and identities for existing links to files in the command's scope. It starts with your account and private temporary directories, then checks matching filesystem metadata within the approved bounds if needed. Protected paths are excluded. The process sees verified shared files read-only through its existing paths."
 hardlink_source = "."
 temporary_hardlink_source = "/tmp"
+filesystem_hardlink_source = "/"

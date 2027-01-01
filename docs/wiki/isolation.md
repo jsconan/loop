@@ -253,6 +253,7 @@ Policy capabilities are `linux-native-v1` and `unix-host-isolation-v1`. A capabi
 | `sandbox-exact-write-files-v1` | Support both optional exact write paths and their identities. |
 | `hardlink-sources-v2` | Verify shared dependencies with the optional hardlink source identities. |
 | `private-temporary-hardlink-sources-v1` | Support private temporary hardlink sources. |
+| `filesystem-hardlink-sources-v1` | Verify matching hardlink names outside the account and private temporary directories using approved metadata-only sources. |
 
 Check supported schemas, required and optional keys and the corresponding features together. Refuse an incompatible plan before launch. A receiver accepting an optional key without its enforcing feature cannot satisfy the request.
 

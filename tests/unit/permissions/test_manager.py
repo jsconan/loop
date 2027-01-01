@@ -1689,7 +1689,7 @@ def test_temporary_metadata_proposal_respects_hard_limits_and_denials(tmp_path, 
     monkeypatch.setattr(
         manager_module,
         "hardlink_source_paths",
-        lambda names, include_temporary=False: (
+        lambda names, include_temporary=False, **_options: (
             ((account, temporary) if include_temporary else (account,)) if name in names else ()
         ),
     )

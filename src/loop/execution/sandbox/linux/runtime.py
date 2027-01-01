@@ -116,6 +116,7 @@ _SOCKET_FAMILY_FEATURE = "NATIVE_SCOPED_SOCKET_FAMILIES_V1"
 _EXACT_WRITE_FILES_FEATURE = "sandbox-exact-write-files-v1"
 _HARDLINK_SOURCES_FEATURE = "hardlink-sources-v2"
 _TEMPORARY_HARDLINK_SOURCES_FEATURE = "private-temporary-hardlink-sources-v1"
+_FILESYSTEM_HARDLINK_SOURCES_FEATURE = "filesystem-hardlink-sources-v1"
 _WIRE_ARTIFACT = f"{PACKAGE_ARTIFACT_PREFIX}execution/sandbox/contracts.py"
 _WIRE_DECLARATIONS = frozenset(
     {
@@ -391,15 +392,16 @@ def _supports_hardlink_sources(capabilities: Mapping[str, tuple]) -> bool:
     )
 
 
-def installed_optional_support(record: Path) -> tuple[bool, bool, bool, bool]:
+def installed_optional_support(record: Path) -> tuple[bool, bool, bool, bool, bool]:
     """Identify optional features recorded by the authenticated receiver.
 
     Args:
         record (Path): Original protected installation management record.
 
     Returns:
-        tuple[bool, bool, bool, bool]: Support for exact file writes, account hardlink accounting,
-            in-command origin review, and private temporary hardlink accounting.
+        tuple[bool, bool, bool, bool, bool]: Support for exact file writes, account hardlink
+            accounting, in-command origin review, private temporary hardlink accounting, and
+            filesystem hardlink accounting.
     """
     try:
         installed, _ = read_generation(record)
@@ -413,9 +415,11 @@ def installed_optional_support(record: Path) -> tuple[bool, bool, bool, bool]:
             ),
             _supports_hardlink_sources(capabilities)
             and _TEMPORARY_HARDLINK_SOURCES_FEATURE in capabilities["NATIVE_REQUEST_FEATURES"],
+            _supports_hardlink_sources(capabilities)
+            and _FILESYSTEM_HARDLINK_SOURCES_FEATURE in capabilities["NATIVE_REQUEST_FEATURES"],
         )
     except OSError, ValueError:
-        return False, False, False, False
+        return False, False, False, False, False
 
 
 def _require_runtime_revision(installed, *, deadline: float | None = None) -> None:

@@ -323,6 +323,7 @@ def test_wire_negotiation_accepts_real_supported_roundtrips(installation, tmp_pa
         "origin-feature",
         "proxy-feature",
         "temporary-feature",
+        "filesystem-feature",
     ],
 )
 def test_installed_optional_support_requires_authenticated_fields_and_features(
@@ -343,6 +344,7 @@ def test_installed_optional_support_requires_authenticated_fields_and_features(
             "origin-feature": b'    "live-origin-review-v1",\n',
             "proxy-feature": b'    "mediated-egress-v1",\n',
             "temporary-feature": b'    "private-temporary-hardlink-sources-v1",\n',
+            "filesystem-feature": b'    "filesystem-hardlink-sources-v1",\n',
         }[missing]
         source = artifact.path.read_bytes().replace(declaration, b"")
         artifact.path.chmod(0o644)
@@ -352,10 +354,11 @@ def test_installed_optional_support_requires_authenticated_fields_and_features(
     publish(installation)
 
     assert linux_runtime.installed_optional_support(record) == (
-        missing in {None, "origin-field", "origin-feature", "proxy-feature", "temporary-feature"},
+        missing not in {"wire-field", "identities", "feature", "artifact"},
         missing != "artifact",
-        missing in {None, "wire-field", "identities", "feature", "temporary-feature"},
+        missing not in {"artifact", "origin-field", "origin-feature", "proxy-feature"},
         missing not in {"artifact", "temporary-feature"},
+        missing not in {"artifact", "filesystem-feature"},
     )
     if missing in {"wire-field", "identities", "feature"}:
         installed = SimpleNamespace(artifacts=arguments[-1])

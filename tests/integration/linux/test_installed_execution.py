@@ -2476,6 +2476,55 @@ def test_public_external_python_library_runs_from_a_hardlinked_read_root(
 
 
 @pytest.mark.parametrize("public_workspace_root", ["home"], indirect=True)
+def test_native_external_package_link_is_executable_without_mounting_the_store(
+    installation,
+    public,
+    native_directory,
+):
+    """Keep package executables linked to an external store within their visible sandbox scope."""
+    from loop.sandbox_catalog import hardlink_source_paths
+
+    backend, generation = installation
+    workspace = public[1]
+    scratch = native_directory(Path("/tmp"))
+    store = native_directory(Path("/var/tmp"))
+    if store.stat().st_dev != workspace.stat().st_dev:
+        pytest.skip("External package store and workspace need the same filesystem")
+    tool = store / "tool"
+    tool.write_text("#!/bin/sh\nprintf package-link\n")
+    tool.chmod(0o755)
+    bindir = workspace / "environment" / "bin"
+    bindir.mkdir(parents=True)
+    launcher = bindir / tool.name
+    launcher.hardlink_to(tool)
+    identity = launcher.stat()
+    request = native_request(
+        backend,
+        workspace,
+        scratch,
+        f"test ! -e {shlex.quote(str(tool))} || exit 8; "
+        "if (printf changed > environment/bin/tool) 2>/dev/null; then exit 9; fi; "
+        "exec environment/bin/tool",
+    )
+    account = hardlink_source_paths(("shared_dependencies",), "linux")
+    scoped = replace(
+        request.with_backend_options(("shared_dependencies",), account),
+        permission_revision=1,
+    )
+    refused = backend.run(scoped)
+    assert refused.outcome is SandboxOutcome.INVALID and not refused.possible_effects
+    assert "names outside the verified scope" in refused.detail
+
+    approved = scoped.with_backend_options(("shared_dependencies",), (*account, store))
+    result = backend.run(approved)
+    assert result.outcome is SandboxOutcome.COMPLETED and result.exit_code == 0, result
+    assert result.stdout == "package-link"
+    assert os.path.samestat(identity, tool.stat()) and tool.stat().st_nlink == 2
+    assert tool.read_text() == "#!/bin/sh\nprintf package-link\n"
+    require_drained(generation)
+
+
+@pytest.mark.parametrize("public_workspace_root", ["home"], indirect=True)
 def test_native_approved_account_links_keep_shared_files_read_only(
     installation,
     public,

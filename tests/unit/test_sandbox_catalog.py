@@ -48,6 +48,12 @@ def test_hardlink_sources_use_account_home_for_selected_native_options(tmp_path,
         tmp_path,
         Path("/tmp"),
     )
+    assert hardlink_source_paths(
+        ("shared_dependencies",),
+        "linux",
+        include_temporary=True,
+        include_filesystem=True,
+    ) == (tmp_path, Path("/tmp"), Path("/"))
     assert not hardlink_source_paths(("shared_dependencies",), "darwin")
     assert not hardlink_source_paths((), "linux")
 

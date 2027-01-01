@@ -25,11 +25,12 @@ from loop.permissions.protection import HardlinkInventory, IncompleteHardlinkAli
 from ..helpers import logical_private_name
 
 _TEST_NATIVE_SCRATCH = Path("/test-native-scratch")
+_TEST_NATIVE_ALIASES = Path("/test-native-aliases")
 
 
 @pytest.fixture
 def bound(monkeypatch, tmp_path):
-    """Bind real test paths and a separate simulated inner namespace destination."""
+    """Keep simulated inner mounts distinct from any enclosing Loop namespace."""
     workspace, scratch = tmp_path / "workspace", tmp_path / "scratch"
     workspace.mkdir()
     scratch.mkdir(mode=0o700)
@@ -39,6 +40,7 @@ def bound(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("loop.execution.sandbox.linux.paths.time.monotonic", lambda: 0)
     monkeypatch.setattr(linux_paths, "NATIVE_SCRATCH_PATH", _TEST_NATIVE_SCRATCH)
+    monkeypatch.setattr(linux_paths, "NATIVE_ALIAS_PATH", _TEST_NATIVE_ALIASES)
     monkeypatch.setattr(
         linux_paths,
         "is_protected_external_read",
@@ -485,7 +487,7 @@ def test_temporary_peers_require_an_approved_private_branch(
     monkeypatch.setattr(
         linux_paths,
         "hardlink_source_paths",
-        lambda *_, include_temporary=False: (
+        lambda *_, include_temporary=False, **_options: (
             (account, temporary) if include_temporary else (account,)
         ),
     )
@@ -541,6 +543,59 @@ def test_cache_is_unused_when_all_visible_links_are_accounted_for(
     assert (directory in private) is concealed
     assert (str(directory / "first") in immutable) is not concealed
     mountinfo.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["ordinary", "world_writable", "hard_denied", "access_acl"])
+def test_filesystem_metadata_only_verifies_eligible_external_peers(
+    bound,
+    tmp_path,
+    monkeypatch,
+    case,
+):
+    """Require closed and permitted external witnesses for the visible inode."""
+    create, workspace, scratch = bound
+    account, external = tmp_path / "account", tmp_path / "device"
+    external.mkdir(mode=0o755)
+    store = external / "package-store"
+    store.mkdir(mode=0o755)
+    if case == "world_writable":
+        external.chmod(0o777)
+    if case == "access_acl":
+        store.chmod(0o775)
+    peer = store / "shared.py"
+    peer.write_text("value = 1\n")
+    visible = workspace / "shared.py"
+    visible.hardlink_to(peer)
+    monkeypatch.setattr(
+        linux_paths,
+        "hardlink_source_paths",
+        lambda *_, include_filesystem=False, **_options: (
+            (account, external) if include_filesystem else (account,)
+        ),
+    )
+    monkeypatch.setattr(
+        linux_paths,
+        "read_mountinfo",
+        lambda: [["1", "0", "1:0", "/", "/", "rw", "-", "ext4", "disk", "rw"]],
+    )
+    monkeypatch.setattr(linux_paths, "temporary_hardlink_sources", lambda *_: (tmp_path / "temp",))
+    monkeypatch.setattr(os, "getxattr", Mock(return_value=b"acl"))
+    request = create(
+        permission_revision=1,
+        hard_denied_paths=(store,) if case == "hard_denied" else (),
+    ).with_backend_options((), (external,))
+
+    with pytest.raises(ValueError, match="names outside the verified scope"):
+        prepare_paths(request.with_backend_options((), ()), scratch)
+    if case == "ordinary":
+        assert prepare_paths(request, scratch).hardlinked == {str(visible): visible.stat()}
+    else:
+        expected = (
+            "world-writable" if case == "world_writable" else "names outside the verified scope"
+        )
+        with pytest.raises(ValueError, match=expected):
+            prepare_paths(request, scratch)
+    assert visible.stat().st_nlink == 2
 
 
 @pytest.mark.parametrize("case", ["current", "moved", "partial", "denied", "changed-ancestry"])

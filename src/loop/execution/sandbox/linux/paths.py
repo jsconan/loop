@@ -870,6 +870,8 @@ def _inspect_external_aliases(
     accounts = hardlink_source_paths(_SHARED_DEPENDENCIES, "linux")
     (temporary,) = temporary_hardlink_sources(_SHARED_DEPENDENCIES, "linux")
     temporary_name, temporary_prefix = str(temporary), f"{temporary}/"
+    scoped_sources = (*accounts, temporary)
+    scoped_source_names = frozenset(map(str, scoped_sources))
     protection = request.protected_paths
     protected_names = frozenset((*protection.instruction_names, *protection.files))
     protected_suffixes = tuple(f"/{name}" for name in protection.directories)
@@ -902,6 +904,10 @@ def _inspect_external_aliases(
             path.is_relative_to(account) for account in accounts
         )
 
+    def is_filesystem_source(path: Path) -> bool:
+        """Identify a metadata-only source beyond the existing account and temporary scopes."""
+        return all(not path.is_relative_to(root) for root in scoped_sources)
+
     def temporary_child(path: str) -> bool:
         """Distinguish direct children from names inside a qualified private branch."""
         return (
@@ -927,6 +933,10 @@ def _inspect_external_aliases(
             or any(control_entry(str(path)) for path in (source, *source.parents))
         ):
             raise ValueError("Linux hardlink source is not an owner-controlled account directory.")
+        if is_filesystem_source(source):
+            if details.st_mode & constants.OTHER_WRITE_MODE_BIT:
+                raise ValueError("Linux filesystem hardlink source is world-writable.")
+            return
         if is_temporary_source(source):
             if source == temporary:
                 require_temporary_hardlink_root(temporary, details)
@@ -950,20 +960,21 @@ def _inspect_external_aliases(
     for source in sources:
         require_controlled_source(source, source.lstat())
     mounts = _hardlink_mounts(roots, sources)
-    mounted = {Path(fields[4]) for fields in mounts} - set(sources)
-    mounted_paths = {str(path) for path in mounted}
+    mounted_paths = {fields[4] for fields in mounts} - set(map(str, sources))
     owner_only: list[str] = []
     temporary_walk = False
+    filesystem_walk = False
 
     def denied_peer(path: str, details: os.stat_result, source_root: bool) -> bool:
         """Apply policy and stop at native mount boundaries, including mounted files."""
-        nonlocal temporary_walk
+        nonlocal temporary_walk, filesystem_walk
         directory = stat.S_ISDIR(details.st_mode)
         # A fresh source walk must establish its own ancestor evidence.
         if source_root:
             source = Path(path)
             require_controlled_source(source, details)
             temporary_walk = is_temporary_source(source)
+            filesystem_walk = is_filesystem_source(source)
             owner_only.clear()
         if directory:
             # Leaves are checked while their admitted parent is still being enumerated.
@@ -975,6 +986,14 @@ def _inspect_external_aliases(
             Path(path),
         ):
             return True
+        if filesystem_walk:
+            # Broader sources witness existing names of an admitted inode. They are never
+            # mounted. Keep the separately qualified account and temporary walks independent.
+            if directory:
+                return path in scoped_source_names or bool(
+                    details.st_mode & constants.OTHER_WRITE_MODE_BIT,
+                )
+            return details.st_uid != uid or bool(details.st_mode & constants.OTHER_WRITE_MODE_BIT)
         if temporary_child(path) and not private_temporary_directory(details):
             return True
         if source_root and temporary_walk and path == temporary_name:
@@ -995,6 +1014,8 @@ def _inspect_external_aliases(
         """Check that the pinned group-write authority has no extended access list."""
         if temporary_child(path):
             return no_access_acl(descriptor)
+        if filesystem_walk:
+            return not details.st_mode & stat.S_IWGRP or no_access_acl(descriptor)
         return (
             (temporary_walk and path == temporary_name)
             or bool(owner_only)
@@ -1009,12 +1030,15 @@ def _inspect_external_aliases(
         relevant=relevant,
         directories=directories,
     )
-    if mounted:
+    if mounted_paths:
+        # Inventory gives canonical spellings. Compare component boundaries without
+        # constructing a Path for each name and mount pair in a large package store.
+        mount_prefixes = tuple(path.rstrip("/") + "/" for path in mounted_paths)
         for names, visible, complete, _ in inventory.groups():
             if (
                 complete
                 and visible < len(names)
-                and any(Path(name).is_relative_to(mount) for name in names for mount in mounted)
+                and any(name in mounted_paths or name.startswith(mount_prefixes) for name in names)
             ):
                 raise ValueError("Linux shared dependency has a mounted alias.")
     if _hardlink_mounts(roots, sources) != mounts:
@@ -1102,7 +1126,12 @@ def prepare_paths(
         request.permission_revision is None
         or not hardlink_sources_within_roots(
             request.hardlink_sources,
-            hardlink_source_paths(_SHARED_DEPENDENCIES, "linux", include_temporary=True),
+            hardlink_source_paths(
+                _SHARED_DEPENDENCIES,
+                "linux",
+                include_temporary=True,
+                include_filesystem=True,
+            ),
         )
     ):
         raise ValueError("Unapproved Linux hardlink source.")

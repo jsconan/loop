@@ -24,6 +24,7 @@ from .... import constants
 from ....constants import NATIVE_FILE_READ_CHUNK_BYTES, NATIVE_INSTALLATION_DIRECTORY
 from ....permissions.protection import IncompleteHardlinkAliases, open_alias_directory
 from ....sandbox_catalog import (
+    filesystem_hardlink_sources,
     hardlink_source_paths,
     hardlink_sources_within_roots,
     temporary_hardlink_sources,
@@ -147,6 +148,7 @@ class LinuxNativeBackend:
     _authority_seen: bool
     _alias_requirement: tuple[str, LinkWitness] | None
     _supports_temporary_hardlinks: bool
+    _supports_filesystem_hardlinks: bool
     supports_live_origin_review: bool
     capabilities = frozenset(
         {
@@ -165,6 +167,7 @@ class LinuxNativeBackend:
         self._authority_seen = False
         self.supports_live_origin_review = False
         self._supports_temporary_hardlinks = False
+        self._supports_filesystem_hardlinks = False
         self._alias_requirement = None
 
     def qualification_layout(self) -> QualificationProbeLayout:
@@ -462,6 +465,8 @@ class LinuxNativeBackend:
                 except OSError, ValueError:
                     continue
                 roots.append(path)
+        if self._supports_filesystem_hardlinks:
+            roots.extend(filesystem_hardlink_sources(("shared_dependencies",), "linux"))
         return {"shared_dependencies": tuple(roots)}
 
     @staticmethod
@@ -678,6 +683,7 @@ class LinuxNativeBackend:
             shared_dependencies,
             self.supports_live_origin_review,
             self._supports_temporary_hardlinks,
+            self._supports_filesystem_hardlinks,
         ) = installed_optional_support(self._record)
         if write_files:
             self.capabilities |= {SandboxCapability.WRITE_FILES}
@@ -778,6 +784,7 @@ class LinuxNativeBackend:
                             request.backend_options,
                             "linux",
                             include_temporary=self._supports_temporary_hardlinks,
+                            include_filesystem=self._supports_filesystem_hardlinks,
                         ),
                     )
                 ):

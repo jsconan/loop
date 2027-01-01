@@ -61,6 +61,7 @@ def hardlink_source_paths(
     platform: str | None = None,
     *,
     include_temporary: bool = False,
+    include_filesystem: bool = False,
 ) -> tuple[Path, ...]:
     """Return the backend-declared bounds for metadata lookup by selected options.
 
@@ -68,6 +69,7 @@ def hardlink_source_paths(
         options (tuple[str, ...]): Selected option keys.
         platform (str | None): Operating system identifier, defaulting to the current host.
         include_temporary (bool): Include declared metadata bounds for temporary storage.
+        include_filesystem (bool): Include declared metadata bounds outside the account.
 
     Returns:
         tuple[Path, ...]: Roots that may contain approved metadata sources.
@@ -90,9 +92,11 @@ def hardlink_source_paths(
             "The account home for the selected sandbox access is unavailable.",
         ) from error
     account = tuple(home / source for source in sources)
-    if include_temporary:
-        return (*account, *temporary_hardlink_sources(options, platform))
-    return account
+    return (
+        *account,
+        *(temporary_hardlink_sources(options, platform) if include_temporary else ()),
+        *(filesystem_hardlink_sources(options, platform) if include_filesystem else ()),
+    )
 
 
 def temporary_hardlink_sources(
@@ -113,6 +117,27 @@ def temporary_hardlink_sources(
         Path(declarations[name]["temporary_hardlink_source"])
         for name in options
         if "temporary_hardlink_source" in declarations.get(name, {})
+    )
+
+
+def filesystem_hardlink_sources(
+    options: tuple[str, ...],
+    platform: str | None = None,
+) -> tuple[Path, ...]:
+    """Return declared bounds for metadata needed beyond the account and temporary roots.
+
+    Args:
+        options (tuple[str, ...]): Selected option keys.
+        platform (str | None): Operating system identifier, defaulting to the current host.
+
+    Returns:
+        tuple[Path, ...]: Metadata-only search bounds subject to native and read policy checks.
+    """
+    declarations = sandbox_options(platform)
+    return tuple(
+        Path(declarations[name]["filesystem_hardlink_source"])
+        for name in options
+        if "filesystem_hardlink_source" in declarations.get(name, {})
     )
 
 

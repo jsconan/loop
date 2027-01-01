@@ -1261,7 +1261,11 @@ class PermissionManager:
     def _requested_sandbox_option_limit(self, request: SandboxRequest) -> str | None:
         """Check each requested host service against its bound workspace and current policy."""
         try:
-            source_paths = hardlink_source_paths(request.backend_options, include_temporary=True)
+            source_paths = hardlink_source_paths(
+                request.backend_options,
+                include_temporary=True,
+                include_filesystem=True,
+            )
         except ValueError as error:
             return str(error)
         if not hardlink_sources_within_roots(request.hardlink_sources, source_paths):
