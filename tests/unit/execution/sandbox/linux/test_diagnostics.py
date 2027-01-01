@@ -59,9 +59,10 @@ def observation(monkeypatch, tmp_path):
     monkeypatch.setattr(
         diagnostics,
         "threading",
-        SimpleNamespace(Thread=CapturedThread, Event=ImmediateEvent, Lock=threading.Lock),
+        SimpleNamespace(Thread=CapturedThread, Event=ImmediateEvent, Condition=threading.Condition),
     )
     monkeypatch.setattr(diagnostics.time, "monotonic", lambda: 10)
+    monkeypatch.setattr(diagnostics.time, "time_ns", lambda: 123_450_000_000)
     monkeypatch.setattr(
         diagnostics.shutil,
         "which",
@@ -130,7 +131,7 @@ def observation(monkeypatch, tmp_path):
     monkeypatch.setattr(diagnostics, "subprocess", fake_subprocess)
     suffix = hashlib.sha256(group_name.encode()).hexdigest()[:48]
     fields = (
-        'audit: type=1400 audit(123.45:6): apparmor="DENIED" operation="open" '
+        'audit: type=1400 audit(123.451:6): apparmor="DENIED" operation="open" '
         f'namespace="root//demo" profile="payload_{"b" * 64}_{suffix}" '
         'name="/outside/file" pid=123'
     )
@@ -156,24 +157,102 @@ def observation(monkeypatch, tmp_path):
     )
 
 
-def run_observer(observation, lines):
-    """Deliver synthetic events after associating the live receiver."""
+def run_observer(observation, lines, *, reader_first=False):
+    """Deliver synthetic events before or after associating the live receiver."""
     observation.process.stdout = io.BytesIO(lines)
+    observer = diagnostics.LinuxDenialObserver()
+    observer.start(observation.connection, "demo")
+    workers = CapturedThread.pending if reader_first else reversed(CapturedThread.pending)
+    for worker, arguments in workers:
+        worker(*arguments)
+    return observer.finish()
+
+
+@pytest.mark.parametrize("reader_first", [False, True])
+def test_reports_only_the_matching_kernel_observation(observation, reader_first):
+    """A live matching peer and kernel event produce a bounded unverified candidate."""
+    other = observation.event | {
+        "MESSAGE": observation.event["MESSAGE"].replace(
+            hashlib.sha256(observation.group_name.encode()).hexdigest()[:48],
+            "c" * 48,
+        ),
+    }
+    lines = b"".join(json.dumps(event).encode() + b"\n" for event in (other, observation.event))
+
+    result = run_observer(observation, lines, reader_first=reader_first)
+
+    assert result == ("apparmor-open /outside/file", "available")
+    arguments = observation.subprocess.Popen.call_args.args[0]
+    assert f"--lines={diagnostics._MAX_EVENTS}" in arguments
+    assert arguments[-4:] == ["_TRANSPORT=kernel", "+", "_TRANSPORT=audit", "_AUDIT_TYPE=1400"]
+    observation.process.kill.assert_called_once()
+    observation.process.wait.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, ("apparmor-open /outside/file", "available")),
+        ({"_TRANSPORT": "syslog"}, ("", "unknown")),
+        ({"_AUDIT_TYPE": "1107"}, ("", "unknown")),
+        ({"_SOURCE_REALTIME_TIMESTAMP": "123449000"}, ("", "unknown")),
+        ({"MESSAGE": "USER_AVC apparmor=DENIED"}, ("", "unknown")),
+    ],
+)
+def test_direct_audit_journal_requires_a_fresh_kernel_avc(observation, fields, expected):
+    """Keep independently delivered AVCs with the same receipt and attempt checks."""
+    event = observation.event | {
+        "_TRANSPORT": "audit",
+        "_AUDIT_TYPE": "1400",
+        "_SOURCE_REALTIME_TIMESTAMP": "123451000",
+        "MESSAGE": "AVC " + observation.event["MESSAGE"].split("): ", 1)[1],
+    }
+    event.update(fields)
+    event.pop("_SOURCE_MONOTONIC_TIMESTAMP")
+
+    assert run_observer(observation, json.dumps(event).encode() + b"\n") == expected
+
+
+def test_directory_denial_matches_the_path_reported_by_mkdir(observation):
+    """AppArmor appends a directory separator that mkdir's caller may omit."""
+    event = observation.event | {
+        "MESSAGE": observation.event["MESSAGE"]
+        .replace(
+            'operation="open"',
+            'operation="mkdir"',
+        )
+        .replace('name="/outside/file"', 'name="/outside/directory/"'),
+    }
+
+    assert run_observer(observation, json.dumps(event).encode() + b"\n") == (
+        "apparmor-mkdir /outside/directory",
+        "available",
+    )
+
+
+@pytest.mark.parametrize("arrives", [False, True])
+def test_failed_attempt_can_collect_delayed_kernel_records(observation, arrives):
+    """Wait briefly for a correlated denial before stopping observation of a failure."""
     observer = diagnostics.LinuxDenialObserver()
     observer.start(observation.connection, "demo")
     reader, identify = CapturedThread.pending
     identify[0](*identify[1])
-    reader[0](*reader[1])
-    return observer.finish()
 
+    def wait_for(predicate, *, timeout):
+        """Deliver the journal record during the bounded wait, if it arrives."""
+        assert timeout == 1.0
+        assert not predicate()
+        if arrives:
+            line = json.dumps(observation.event).encode() + b"\n"
+            observation.process.stdout = io.BytesIO(line)
+            reader[0](*reader[1])
+        return predicate()
 
-def test_reports_only_the_matching_kernel_observation(observation):
-    """A live matching peer and kernel event produce a bounded unverified candidate."""
-    result = run_observer(observation, json.dumps(observation.event).encode() + b"\n")
-
-    assert result == ("apparmor-open /outside/file", "available")
-    observation.process.kill.assert_called_once()
-    observation.process.wait.assert_called_once()
+    observer._condition.wait_for = Mock(side_effect=wait_for)
+    assert observer.finish(wait_for_denial=True) == (
+        ("apparmor-open /outside/file", "available") if arrives else ("", "unknown")
+    )
+    observer._condition.wait_for.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -182,8 +261,8 @@ def test_reports_only_the_matching_kernel_observation(observation):
         ("_TRANSPORT", "stdout"),
         ("_BOOT_ID", "b" * 32),
         ("__MONOTONIC_TIMESTAMP", "1"),
-        ("_SOURCE_MONOTONIC_TIMESTAMP", "1"),
         ("MESSAGE", "ordinary output"),
+        ("MESSAGE", "audit: type=1400 audit(123.451:6):"),
         ("MESSAGE", None),
     ],
 )
@@ -197,6 +276,23 @@ def test_rejects_untrusted_journal_metadata(observation, field, value):
 
 
 @pytest.mark.parametrize(
+    ("audit_time", "kernel_time", "expected"),
+    [
+        ("123.451", "9000000", ("apparmor-open /outside/file", "available")),
+        ("123.449", "11000000", ("", "unknown")),
+    ],
+)
+def test_kernel_event_age_uses_the_audit_clock(observation, audit_time, kernel_time, expected):
+    """Keep fresh denials and reject delayed stale denials across kernel clock offsets."""
+    event = observation.event | {
+        "_SOURCE_MONOTONIC_TIMESTAMP": kernel_time,
+        "MESSAGE": observation.event["MESSAGE"].replace("123.451:", f"{audit_time}:"),
+    }
+
+    assert run_observer(observation, json.dumps(event).encode() + b"\n") == expected
+
+
+@pytest.mark.parametrize(
     ("before", "after"),
     [
         ('apparmor="DENIED"', 'apparmor="ALLOWED"'),
@@ -205,7 +301,7 @@ def test_rejects_untrusted_journal_metadata(observation, field, value):
         ('profile="payload_', 'profile="other_'),
         ('name="/outside/file"', 'name="relative"'),
         ("pid=123", "pid=123 pid=456"),
-        ("audit(123.45:6):", "audit(invalid):"),
+        ("audit(123.451:6):", "audit(invalid):"),
     ],
 )
 def test_rejects_or_sanitizes_ambiguous_kernel_fields(observation, before, after):
@@ -237,6 +333,33 @@ def test_unrelated_and_oversized_events_do_not_cross_attempts(observation):
     )
     lines = b"x" * 65537 + b"\n" + json.dumps(event).encode() + b"\n"
     assert run_observer(observation, lines) == ("", "unknown")
+
+
+@pytest.mark.parametrize("duplicates", [False, True])
+def test_journal_noise_cannot_evict_a_bound_attempt_denial(observation, duplicates):
+    """Preserve distinct owned denials when the journal repeats or interleaves records."""
+    lines = [json.dumps(observation.event).encode() + b"\n"]
+    for index in range(40):
+        event = dict(observation.event)
+        if duplicates:
+            event["MESSAGE"] = event["MESSAGE"].replace("/outside/file", "/outside/other")
+        else:
+            event["MESSAGE"] = event["MESSAGE"].replace(
+                hashlib.sha256(observation.group_name.encode()).hexdigest()[:48],
+                f"{index:048x}",
+            )
+        lines.append(json.dumps(event).encode() + b"\n")
+
+    candidate, status = run_observer(observation, b"".join(lines))
+
+    assert status == "available"
+    if duplicates:
+        assert json.loads(candidate.removeprefix(diagnostics.DENIAL_RECORDS_PREFIX)) == [
+            "apparmor-open /outside/file",
+            "apparmor-open /outside/other",
+        ]
+    else:
+        assert candidate == "apparmor-open /outside/file"
 
 
 def test_failed_socket_association_never_surfaces_other_events(observation):
@@ -479,7 +602,7 @@ def test_discarding_oversized_multiline_input_preserves_later_records(observatio
 def test_deduplicates_and_bounds_multiple_candidates(observation):
     """Distinct current-attempt denials remain separate within the bounded result."""
     lines = []
-    for index in range(6):
+    for index in range(40):
         event = dict(observation.event)
         event["MESSAGE"] = event["MESSAGE"].replace(
             "/outside/file",
@@ -493,7 +616,7 @@ def test_deduplicates_and_bounds_multiple_candidates(observation):
     records = json.loads(candidate.removeprefix(diagnostics.DENIAL_RECORDS_PREFIX))
     assert len(records) <= 4
     assert len(records) == len(set(records))
-    assert records[-1].startswith("apparmor-open /outside/5")
+    assert records[-1].startswith("apparmor-open /outside/39")
     assert records[-1].endswith("…")
 
 

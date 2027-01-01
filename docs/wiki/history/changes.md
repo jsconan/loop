@@ -422,3 +422,15 @@ Current owners · [Native confinement](../isolation.md)
 The output guard walked the same temporary directory ancestors for each mutation. On macOS, one kernel lookup can confirm an exact parent path. The guard checks a followed leaf separately and resolves aliases through the usual canonicalization path.
 
 Current owners · [Development](../development.md)
+
+### Linux denial timestamps
+
+The Linux client compared the kernel log's source timestamp with the command's monotonic clock. Different clock offsets could hide a fresh denial or admit a stale record received after command start. The client now checks the kernel audit event and journal receipt against their respective clocks before associating the denial with the live receiver.
+
+Current owner · [Command execution and lifecycle](../jobs.md)
+
+### Linux audit journal delivery
+
+The kernel's rate-limited log can omit AppArmor denials that still reach the audit multicast stream. Loop reads both transports when the host journal provides them. Duplicate records and activity from other attempts no longer displace the bound attempt's distinct observations.
+
+Current owner · [Command execution and lifecycle](../jobs.md)

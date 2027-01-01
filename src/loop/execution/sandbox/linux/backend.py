@@ -48,6 +48,7 @@ from ..contracts import (
     SandboxOutcome,
     SandboxRequest,
 )
+from ..diagnostics import PERMISSION_FAILURE
 from .alias_hints import AliasDirectoryHints, LinkWitness, review_scope
 from .catalog import runtime_sources_match
 from .commands import LinuxSandboxCommands
@@ -860,7 +861,17 @@ class LinuxNativeBackend:
                 or result.observed_denial
             ):
                 raise ValueError("Linux receiver returned unsupported diagnostic provenance.")
-            observed, status = observer.finish()
+            observed, status = observer.finish(
+                wait_for_denial=(
+                    result.outcome is SandboxOutcome.COMPLETED
+                    and result.exit_code is not None
+                    and 0 < result.exit_code < 126
+                    and any(
+                        PERMISSION_FAILURE.search(stream)
+                        for stream in (result.stderr, result.stdout)
+                    )
+                ),
+            )
             if result.outcome is not SandboxOutcome.COMPLETED:
                 observed = ""
                 status = "unknown" if status == "available" else status

@@ -30,6 +30,7 @@ _UNIX_MESSAGE = struct.Struct("=BBBBIII")
 _ATTRIBUTE_HEADER = struct.Struct("=HH")
 _MAX_JOURNAL_LINE = 65536
 _MAX_EVENTS = 32
+_DENIAL_COLLECTION_SECONDS = 1.0
 _MAX_SERVICES = 256
 _MAX_PROCESSES = 128
 _MAX_CGROUP_PROCESS_BYTES = 4096
@@ -169,24 +170,41 @@ def _journal_record(
     generation: str,
     boot: str,
     started: int,
+    started_audit_ms: int,
 ) -> tuple[str, str] | None:
     """Accept only current-boot kernel AppArmor records with unique structured fields."""
     try:
         event = load_unique_json(line, duplicate_message="Ambiguous journal event.")
-        if not isinstance(event, dict) or event.get("_TRANSPORT") != "kernel":
+        if not isinstance(event, dict):
+            return None
+        transport = event.get("_TRANSPORT")
+        if transport not in ("audit", "kernel"):
             return None
         if event.get("_BOOT_ID") != boot or int(event["__MONOTONIC_TIMESTAMP"]) < started:
             return None
-        if int(event["_SOURCE_MONOTONIC_TIMESTAMP"]) < started:
-            return None
         message = event["MESSAGE"]
-        if not isinstance(message, str) or not message.startswith("audit: type=1400 audit("):
+        if not isinstance(message, str):
             return None
-        words = shlex.split(message)
-        if len(words) < 4 or re.fullmatch(r"audit\(\d+\.\d+:\d+\):", words[2]) is None:
-            return None
+        if transport == "audit":
+            # journald validates the kernel sender and moves the audit stamp into metadata.
+            if event.get("_AUDIT_TYPE") != "1400" or not message.startswith("AVC "):
+                return None
+            if int(event["_SOURCE_REALTIME_TIMESTAMP"]) < started_audit_ms * 1000:
+                return None
+            words = shlex.split(message.removeprefix("AVC "))
+        else:
+            if not message.startswith("audit: type=1400 audit("):
+                return None
+            words = shlex.split(message)
+            if len(words) < 4:
+                return None
+            # printk uses a different clock from CLOCK_MONOTONIC. Audit stamps use realtime.
+            stamp = re.fullmatch(r"audit\(([0-9]+)\.([0-9]{3}):[0-9]+\):", words[2])
+            if stamp is None or int(stamp[1]) * 1000 + int(stamp[2]) < started_audit_ms:
+                return None
+            words = words[3:]
         fields = {}
-        for word in words[3:]:
+        for word in words:
             key, separator, value = word.partition("=")
             if not separator or key in fields:
                 return None
@@ -205,6 +223,8 @@ def _journal_record(
             ord(char) < 32 or ord(char) == 127 for char in resource
         ):
             resource = "<resource unavailable>"
+        elif operation == "mkdir":
+            resource = resource.rstrip("/") or "/"
         record = f"apparmor-{operation} {resource}"
         if len(record) > _MAX_DIAGNOSTIC:
             record = record[: _MAX_DIAGNOSTIC - 1] + "…"
@@ -218,22 +238,24 @@ class LinuxDenialObserver:
 
     _process: subprocess.Popen[bytes] | None
     _stop: threading.Event
-    _lock: threading.Lock
-    _events: list[tuple[str, str]]
+    _condition: threading.Condition
+    _events: dict[tuple[str, str], None]
     _group: str | None
     _generation: str
     _boot: str
     _started: int
+    _started_audit_ms: int
 
     def __init__(self) -> None:
         self._process = None
         self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._events = []
+        self._condition = threading.Condition()
+        self._events = {}
         self._group = None
         self._generation = ""
         self._boot = ""
         self._started = 0
+        self._started_audit_ms = 0
 
     def start(self, connection: socket.socket, generation: str) -> None:
         """Start optional observation for one authenticated live admission connection.
@@ -244,6 +266,7 @@ class LinuxDenialObserver:
         """
         self._generation = generation
         self._started = int(time.monotonic() * 1_000_000)
+        self._started_audit_ms = time.time_ns() // 1_000_000
         try:
             threading.Thread(target=self._read, daemon=True).start()
             threading.Thread(target=self._identify, args=(connection,), daemon=True).start()
@@ -261,8 +284,12 @@ class LinuxDenialObserver:
                     return
                 group = _receiver_group(connection, self._generation, peer)
                 if group is not None:
-                    with self._lock:
+                    with self._condition:
                         self._group = hashlib.sha256(group.encode()).hexdigest()[:48]
+                        self._events = dict.fromkeys(
+                            event for event in self._events if event[0] == self._group
+                        )
+                        self._condition.notify_all()
                     return
                 self._stop.wait(_IDENTITY_RETRY_SECONDS)
         except OSError, ValueError, OverflowError, struct.error:
@@ -293,10 +320,13 @@ class LinuxDenialObserver:
                         "--no-pager",
                         "--quiet",
                         "--boot",
-                        "--dmesg",
                         "--follow",
-                        "--lines=0",
+                        f"--lines={_MAX_EVENTS}",
                         "--output=json",
+                        "_TRANSPORT=kernel",
+                        "+",
+                        "_TRANSPORT=audit",
+                        "_AUDIT_TYPE=1400",
                     ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -307,7 +337,7 @@ class LinuxDenialObserver:
                     close_fds=True,
                     start_new_session=True,
                 )
-            with self._lock:
+            with self._condition:
                 self._process = process
             if self._stop.is_set():
                 return
@@ -320,11 +350,22 @@ class LinuxDenialObserver:
                 if len(raw) > _MAX_JOURNAL_LINE or not raw.endswith(b"\n"):
                     oversized = not raw.endswith(b"\n")
                     continue
-                record = _journal_record(raw, self._generation, self._boot, self._started)
+                record = _journal_record(
+                    raw,
+                    self._generation,
+                    self._boot,
+                    self._started,
+                    self._started_audit_ms,
+                )
                 if record is not None:
-                    with self._lock:
-                        self._events.append(record)
-                        del self._events[:-_MAX_EVENTS]
+                    with self._condition:
+                        if self._group is not None and record[0] != self._group:
+                            continue
+                        self._events.pop(record, None)
+                        self._events[record] = None
+                        if len(self._events) > _MAX_EVENTS:
+                            del self._events[next(iter(self._events))]
+                        self._condition.notify_all()
         except OSError, ValueError, RuntimeError:
             pass
         finally:
@@ -338,12 +379,21 @@ class LinuxDenialObserver:
                     process.stdout.close()
                 process.wait()
 
-    def finish(self) -> tuple[str, str]:
+    def finish(self, *, wait_for_denial: bool = False) -> tuple[str, str]:
         """Stop observation and return bounded unverified candidates and collection status.
+
+        Args:
+            wait_for_denial (bool): Allow brief journal delivery after a completed failure.
 
         Returns:
             tuple[str, str]: Candidate and available or unknown status.
         """
+        if wait_for_denial:
+            with self._condition:
+                self._condition.wait_for(
+                    lambda: any(suffix == self._group for suffix, _ in self._events),
+                    timeout=_DENIAL_COLLECTION_SECONDS,
+                )
         self._stop.set()
         process = self._process
         if process is not None and process.poll() is None:
@@ -351,10 +401,9 @@ class LinuxDenialObserver:
                 process.kill()
             except OSError:
                 pass
-        with self._lock:
-            candidates = tuple(
-                dict.fromkeys(record for suffix, record in self._events if suffix == self._group),
-            )[-_MAX_CANDIDATES:]
+        with self._condition:
+            candidates = tuple(record for suffix, record in self._events if suffix == self._group)
+        candidates = tuple(dict.fromkeys(candidates))[-_MAX_CANDIDATES:]
         if len(candidates) > 1:
             candidate = DENIAL_RECORDS_PREFIX + json.dumps(
                 candidates,

@@ -1053,8 +1053,26 @@ def test_backend_encodes_live_review_only_for_a_qualified_receiver(backend, tmp_
         linux.exchange_installed_request.assert_not_called()
 
 
-@pytest.mark.parametrize("outcome", [SandboxOutcome.COMPLETED, SandboxOutcome.TIMED_OUT])
-def test_backend_adds_only_local_observations_to_completed_results(backend, outcome):
+@pytest.mark.parametrize(
+    ("outcome", "exit_code", "stdout", "stderr", "wait_for_denial"),
+    [
+        (SandboxOutcome.COMPLETED, 0, "Permission denied: /x", "", False),
+        (SandboxOutcome.COMPLETED, 7, "", "", False),
+        (SandboxOutcome.COMPLETED, 7, "", "Test assertion failed", False),
+        (SandboxOutcome.COMPLETED, 7, "", "Permission denied: /x", True),
+        (SandboxOutcome.COMPLETED, 7, "Read-only file system: /x", "", True),
+        (SandboxOutcome.COMPLETED, 126, "", "Permission denied: /x", False),
+        (SandboxOutcome.TIMED_OUT, None, "", "", False),
+    ],
+)
+def test_backend_adds_only_local_observations_to_completed_results(
+    backend,
+    outcome,
+    exit_code,
+    stdout,
+    stderr,
+    wait_for_denial,
+):
     """Receiver results remain authoritative while local evidence stays unattributed."""
     request = _command_request(
         scratch_root=None,
@@ -1066,7 +1084,9 @@ def test_backend_adds_only_local_observations_to_completed_results(backend, outc
     request.to_wire.return_value = b"request"
     result = CommandProcessResult(
         outcome,
-        exit_code=7 if outcome is SandboxOutcome.COMPLETED else None,
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
     )
     linux.exchange_installed_request.return_value = result.to_wire(request.attempt_id)
     linux.LinuxDenialObserver.return_value.finish.return_value = ("apparmor-open /x", "available")
@@ -1074,6 +1094,8 @@ def test_backend_adds_only_local_observations_to_completed_results(backend, outc
     actual = backend.run(request)
 
     assert actual.outcome == outcome
+    observer = linux.LinuxDenialObserver.return_value
+    assert observer.finish.call_args_list[0].kwargs == {"wait_for_denial": wait_for_denial}
     if outcome is SandboxOutcome.COMPLETED:
         assert actual.observed_denial == "apparmor-open /x"
         assert actual.diagnostic_source == "linux-kernel-journal"

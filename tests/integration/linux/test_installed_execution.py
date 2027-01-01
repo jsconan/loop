@@ -2274,6 +2274,30 @@ def test_public_command_continues_past_previous_default_deadline(public, noisy):
     require_drained(generation)
 
 
+def require_visible_journal_denial(journal: str, marker: str) -> None:
+    """Require the kernel to expose the owned canary in either journal transport."""
+    logs = subprocess.run(
+        [
+            journal,
+            "--no-pager",
+            "--quiet",
+            "--boot",
+            "--lines=2000",
+            "--output=json",
+            "_TRANSPORT=kernel",
+            "+",
+            "_TRANSPORT=audit",
+            "_AUDIT_TYPE=1400",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if not any(marker in json.loads(line).get("MESSAGE", "") for line in logs.stdout.splitlines()):
+        pytest.skip("The host did not expose this kernel denial to the ordinary user")
+
+
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_silent_kernel_denial_is_reported_without_replay(public, exit_code):
     """Keep uncertainty attached to one attempt, with success observations available on request."""
@@ -2302,15 +2326,7 @@ def test_silent_kernel_denial_is_reported_without_replay(public, exit_code):
             {"tool": "inspect_command_jobs", "arguments": {}},
         ],
     )
-    logs = subprocess.run(
-        [journal, "--no-pager", "--quiet", "--boot", "--dmesg", "--lines=2000", "--output=json"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if not any(marker in json.loads(line).get("MESSAGE", "") for line in logs.stdout.splitlines()):
-        pytest.skip("The host did not expose this kernel denial to the ordinary user")
+    require_visible_journal_denial(journal, marker)
     output = result["result"] if result["ok"] else result["problem"]["metadata"]
     assert result["ok"] is (exit_code == 0)
     assert output["exit_code"] == exit_code
@@ -2366,15 +2382,7 @@ def test_concurrent_kernel_denial_does_not_cross_attempts(installation, public, 
     journal = shutil.which("journalctl", path=os.defpath)
     if journal is None:
         pytest.skip("The host has no journal reader")
-    logs = subprocess.run(
-        [journal, "--no-pager", "--quiet", "--boot", "--dmesg", "--lines=2000", "--output=json"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if not any(marker in json.loads(line).get("MESSAGE", "") for line in logs.stdout.splitlines()):
-        pytest.skip("The host did not expose this kernel denial to the ordinary user")
+    require_visible_journal_denial(journal, marker)
     candidates, _ = backend.classify_denial_candidates(denied_result.observed_denial)
     other_candidates, _ = backend.classify_denial_candidates(other_result.observed_denial)
     if denied_result.diagnostic_status == "available":
