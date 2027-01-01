@@ -411,6 +411,12 @@ The host unit launcher could place disposable databases on a private RAM-backed 
 
 Current owners · [Native confinement](../isolation.md) · [Development](../development.md)
 
+### Host review in YOLO
+
+The harness used to suppress an eligible host offer when YOLO was active. It now presents the offer at the owning foreground call or poll. Each launch requires a fresh human decision bound to the reviewed command and directory.
+
+Current owners · [Command scope and host access](../scope.md) · [Command execution and lifecycle](../jobs.md) · [Settings and live changes](../configuration.md)
+
 ### Native cleanup after a missed acknowledgement
 
 A Linux client used to close its socket on a missed mediated heartbeat acknowledgement, discarding cleanup evidence the receiver could still supply. The client now stops renewal, sends the existing cancellation frame, and reads the original socket within the cleanup budget. The receiver still enforces its own lease deadline.
@@ -422,6 +428,12 @@ Current owners · [Native confinement](../isolation.md)
 The output guard walked the same temporary directory ancestors for each mutation. On macOS, one kernel lookup can confirm an exact parent path. The guard checks a followed leaf separately and resolves aliases through the usual canonicalization path.
 
 Current owners · [Development](../development.md)
+
+### Independent harness fallback switch
+
+Ordinary command failures used to suggest a separate host request when that tool was available. Loop now keeps the retry decision with the harness and returns sandbox evidence when a fallback cannot proceed. The trusted fallback switch starts on and can disable this path independently of the explicit host tool.
+
+Current owners · [Command scope and host access](../scope.md) · [Command execution and lifecycle](../jobs.md) · [Settings and live changes](../configuration.md)
 
 ### Linux denial timestamps
 

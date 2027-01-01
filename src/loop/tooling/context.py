@@ -187,14 +187,15 @@ class ToolContext:
             for work that outlives its originating async dispatch.
         egress_authority (CommandEgressAuthority | None): Thread-safe, limited policy authority
             for a mediated command that outlives its originating async dispatch.
-        host_recovery_detached (Callable[[], int | None] | None): Thread-safe hint eligibility
-            reader for jobs that outlive their initial event loop.
+        host_fallback_revision_detached (Callable[[], int | None] | None): Thread-safe reader of
+            trusted fallback authority for jobs that outlive their initial event loop.
         audit_host_detached (Callable[..., None] | None): Thread-safe host-boundary audit callback
             for work that outlives its originating async dispatch.
         command_admission (Callable[[], AbstractContextManager[None]] | None): Registry gate
             protecting the selected session through command reservation.
-        command_authorities (tuple[object, ...] | None): Original shared authorities when
-            owner-thread proxies are used, or None when invocation values are already original.
+        command_authorities (tuple[object, ...] | None): Original permission and instructions
+            managers in that order when the invocation uses owner-thread proxies. None uses the
+            managers on the invocation itself.
         command_paths (VirtualPath | None): Immutable command root snapshot, if captured.
         admit_skills_detached (Callable[..., bool] | None): Thread-safe skill admission on the
             original instructions manager for detached command workers.
@@ -229,7 +230,7 @@ class ToolContext:
     invalidate_detached: Callable[[], None] | None = None
     egress_authority: CommandEgressAuthority | None = None
     audit_host_detached: Callable[..., None] | None = None
-    host_recovery_detached: Callable[[], int | None] | None = None
+    host_fallback_revision_detached: Callable[[], int | None] | None = None
     command_admission: Callable[[], AbstractContextManager[None]] | None = None
     command_authorities: tuple[object, ...] | None = None
     command_paths: VirtualPath | None = None

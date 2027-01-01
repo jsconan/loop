@@ -480,6 +480,39 @@ def test_failed_scratch_cleanup_blocks_admission_and_can_be_retried(tmp_path, mo
     assert len(attempts) == 2
 
 
+def test_host_fallback_gate_is_independent_of_the_explicit_host_tool(tmp_path):
+    """Disabling the harness retry withdraws its revision and any automatic authority."""
+    manager = PermissionManager(
+        tmp_path,
+        yolo=True,
+        allow_direct_host_execution=True,
+    )
+    manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
+    operations = (
+        operation(
+            Action.PROCESS_EXECUTE,
+            tool="request_host_command",
+            target=ProcessTarget.shell(
+                "printf ok",
+                cwd=str(tmp_path),
+                boundary=ProcessBoundary.HOST,
+            ),
+        ),
+    )
+    assert manager.host_fallback_revision() == manager.evaluate_with_revision(())[1]
+
+    manager.set_direct_host_fallback(False)
+    denied, revision = manager.evaluate_with_revision(operations, host_fallback=True)
+    manager.set_direct_host_fallback(False)
+
+    assert manager.host_fallback_revision() is None
+    assert manager.evaluate_with_revision(())[1] == revision
+    assert denied.decision is Decision.DENY
+    assert denied.sources == ("boundary:host_fallback_disabled",)
+    assert manager.evaluate(operations).decision is Decision.ALLOW
+    manager.close()
+
+
 def test_yolo_publication_preserves_only_preexisting_authority(tmp_path):
     """Revoked or nested uncommitted authority stays suspended until publication settles."""
     manager = PermissionManager(tmp_path, yolo=True)
@@ -621,6 +654,7 @@ def test_invalid_managed_source_cannot_enable_yolo(tmp_path):
     (store.directory / "managed-policy.json").unlink()
     startup = PermissionManager(tmp_path, managed_policy_store=store, yolo=True)
     assert startup.yolo is False
+    assert startup.host_fallback_revision() is None
     with pytest.raises(PermissionNamespaceError, match="Administrator policy recovery required"):
         startup.require_policy_ready()
     manager = PermissionManager(tmp_path, managed_policy_store=store)

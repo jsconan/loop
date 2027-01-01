@@ -10,6 +10,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from .. import constants
@@ -19,6 +20,9 @@ from ..utils import BoundedTextContent, fit_tool_text_page
 from ..utils.content import _ContentSpool, decode_content_cursor, encode_content_cursor
 from ..utils.network import MAX_ORIGIN_REVIEWS
 from ..utils.process import render_terminal_text
+
+if TYPE_CHECKING:
+    from ..tooling import ToolContext
 
 _LOGGER = logging.getLogger(__name__)
 _OUTPUT_RESULT_KEYS = frozenset({"stdout", "stderr", "terminal_output", "output_handles"})
@@ -36,6 +40,7 @@ MAX_TERMINAL_SIZE = 500
 
 
 type OriginReviewer = Callable[[str, int, Callable[[], bool]], bool]
+type HostReviewer = Callable[[ToolContext, dict | Problem], dict | Problem]
 
 
 @dataclass
@@ -52,20 +57,21 @@ class CommandCancellation(threading.Event):
     Args:
         job (threading.Event): Job-owned cancellation signal.
         origin (threading.Event | None): Original run cancellation signal.
-        handed_off (threading.Event): Signal that ownership has transferred to the job.
+        handed_off (threading.Event | None): Signal ending the origin's ownership, or None
+            while a fresh foreground interaction retains cancellation authority.
         lock (threading.Lock): Synchronize signal reads with the ownership transfer.
     """
 
     _job: threading.Event
     _origin: threading.Event | None
-    _handed_off: threading.Event
+    _handed_off: threading.Event | None
     _lock: threading.Lock
 
     def __init__(
         self,
         job: threading.Event,
         origin: threading.Event | None,
-        handed_off: threading.Event,
+        handed_off: threading.Event | None,
         lock: threading.Lock,
     ) -> None:
         super().__init__()
@@ -85,7 +91,7 @@ class CommandCancellation(threading.Event):
                 super().is_set()
                 or self._job.is_set()
                 or (
-                    not self._handed_off.is_set()
+                    (self._handed_off is None or not self._handed_off.is_set())
                     and self._origin is not None
                     and self._origin.is_set()
                 )
@@ -152,6 +158,9 @@ class CommandJob:
     _handed_off: bool
     _handoff_complete: threading.Event
     _cancellation_lock: threading.Lock
+    _host_fallback: HostReviewer | None
+    _host_reviewing: bool
+    _host_result: dict | Problem | None
 
     def __init__(
         self,
@@ -193,6 +202,9 @@ class CommandJob:
         self._handed_off = False
         self._handoff_complete = threading.Event()
         self._cancellation_lock = threading.Lock()
+        self._host_fallback = None
+        self._host_reviewing = False
+        self._host_result = None
 
     def handoff(self, cancellation_event: threading.Event | None = None) -> None:
         """Release the originating run's cancellation authority at handoff.
@@ -217,6 +229,96 @@ class CommandJob:
         if error is not None and isinstance(result, Problem):
             log_problem(_LOGGER, result, error)
 
+    @property
+    def active(self) -> bool:
+        """Return whether a sandbox worker or foreground host continuation still owns the job."""
+        with self._condition:
+            return not self.finished.is_set() or self._host_reviewing
+
+    @property
+    def retained(self) -> bool:
+        """Keep a job addressable during active work and within the result retention window."""
+        with self._condition:
+            return (
+                self.completed_at is None
+                or self._host_reviewing
+                or time.monotonic() - self.completed_at < JOB_RETENTION_SECONDS
+            )
+
+    @property
+    def host_approval_pending(self) -> bool:
+        """Return whether the job is offering or servicing a foreground host review."""
+        with self._condition:
+            return self._host_fallback is not None or self._host_reviewing
+
+    @property
+    def host_result(self) -> dict | Problem | None:
+        """Read the completed host result under the condition that publishes it."""
+        with self._condition:
+            return self._host_result
+
+    def offer_host_fallback(self, review: HostReviewer) -> None:
+        """Retain a host offer without retaining the origin's interaction.
+
+        Args:
+            review (HostReviewer): Continuation requiring a fresh owner context and native result.
+        """
+        with self._condition:
+            if not self.cancellation_event.is_set():
+                self._host_fallback = review
+
+    def _claim_host_fallback(
+        self,
+        context: ToolContext,
+        *,
+        after_handoff: bool,
+    ) -> Callable[[], dict | Problem] | None:
+        """Claim the review under the jobs registry lock and return the work to run outside it.
+
+        Args:
+            context (ToolContext): Live context of the invocation servicing the review.
+            after_handoff (bool): Require transfer before the caller can claim the review.
+
+        Returns:
+            Callable[[], dict | Problem] | None: Single continuation, or None if unavailable.
+        """
+        with self._condition:
+            if (
+                not self.finished.is_set()
+                or self._handoff_complete.is_set() != after_handoff
+                or self.cancellation_event.is_set()
+                or context.cancellation_event is not None
+                and context.cancellation_event.is_set()
+                or (review := self._host_fallback) is None
+                or (previous := self._result) is None
+            ):
+                return None
+            self._host_fallback = None
+            self._host_reviewing = True
+
+        def finish_review() -> dict | Problem:
+            """Publish the host result and release the active slot even on failure."""
+            result = None
+            try:
+                result = review(context, previous)
+                return result
+            finally:
+                with self._condition:
+                    self._host_result = result
+                    self._host_reviewing = False
+                    self._condition.notify_all()
+
+        return finish_review
+
+    def wait_for_host_review(self, seconds: float) -> None:
+        """Wait for an already claimed host continuation to settle during service shutdown.
+
+        Args:
+            seconds (float): Remaining shared shutdown budget in seconds.
+        """
+        with self._condition:
+            self._condition.wait_for(lambda: not self._host_reviewing, seconds)
+
     def begin_interaction(self) -> bool:
         """Reserve the original interaction while an approval is being evaluated.
 
@@ -229,11 +331,17 @@ class CommandJob:
             return False
         return True
 
-    def cancellation_signal(self, origin: threading.Event | None) -> CommandCancellation:
-        """Combine the origin and job signals until ownership is handed off.
+    def cancellation_signal(
+        self,
+        origin: threading.Event | None,
+        *,
+        follow_handoff: bool = True,
+    ) -> CommandCancellation:
+        """Combine the job signal with the currently attached interaction's signal.
 
         Args:
-            origin (threading.Event | None): Original run's cancellation signal.
+            origin (threading.Event | None): Attached invocation's cancellation signal.
+            follow_handoff (bool): Retire the signal when the original native call hands off.
 
         Returns:
             CommandCancellation: Signal for the native supervisor.
@@ -241,7 +349,7 @@ class CommandJob:
         return CommandCancellation(
             self.cancellation_event,
             origin,
-            self._handoff_complete,
+            self._handoff_complete if follow_handoff else None,
             self._cancellation_lock,
         )
 
@@ -482,12 +590,15 @@ class CommandJob:
         self,
         stdout_cursor: str | None = None,
         stderr_cursor: str | None = None,
+        *,
+        max_wait_seconds: float = constants.MAX_COMMAND_WAIT_SECONDS,
     ) -> dict:
         """Return current job status with bounded pages from both streams.
 
         Args:
             stdout_cursor (str | None): Next stdout position, or None to start at byte zero.
             stderr_cursor (str | None): Next stderr position, or None to start at byte zero.
+            max_wait_seconds (float): Current wait cap for a suggested host review poll.
 
         Returns:
             dict: Current lifecycle status and cursor pages sized to fit the tool-result limit.
@@ -500,14 +611,19 @@ class CommandJob:
                 result = self.inspect()
                 result["stdout"] = self._output_page("stdout", stdout_cursor, max_bytes, tail_bytes)
                 result["stderr"] = self._output_page("stderr", stderr_cursor, max_bytes, tail_bytes)
-                if not self.finished.is_set():
+                pending = result.get("host_approval_pending")
+                if not self.finished.is_set() or pending:
                     result["next_tool_call"] = {
                         "name": "poll_command_job",
                         "arguments": {
                             "handle": self.handle,
-                            "wait_seconds": None,
-                            "stdout_cursor": result["stdout"]["next_cursor"],
-                            "stderr_cursor": result["stderr"]["next_cursor"],
+                            # The native attempt is settled, so a short positive wait can
+                            # claim the review even when the configured poll default is zero.
+                            "wait_seconds": min(1.0, max_wait_seconds)
+                            if pending and max_wait_seconds > 0
+                            else None,
+                            "stdout_cursor": result["stdout"].get("next_cursor"),
+                            "stderr_cursor": result["stderr"].get("next_cursor"),
                         },
                     }
                 encoded = json.dumps({"ok": True, "result": result}).encode("utf-8")
@@ -556,6 +672,7 @@ class CommandJob:
                     return
                 capture_error = self._capture_error
                 if capture_error is not None:
+                    self._host_fallback = None
                     result = Problem(
                         code="command_output.capture_failed",
                         title="Command output capture failed",
@@ -589,8 +706,9 @@ class CommandJob:
     def cancel(self) -> None:
         """Request cancellation without claiming that descendants have exited."""
         with self._condition:
-            if not self.finished.is_set():
+            if self.active or self._host_fallback is not None:
                 self.cancellation_event.set()
+                self._host_fallback = None
                 self._terminal_frames.clear()
                 self._terminal_pending_bytes = 0
                 self._condition.notify_all()
@@ -638,7 +756,7 @@ class CommandJob:
 
     def wait(
         self,
-        seconds: float,
+        seconds: float | None,
         cancellation_event: threading.Event | None,
         *,
         review_origin: OriginReviewer | None = None,
@@ -646,8 +764,9 @@ class CommandJob:
         """Wait for settlement or an originating run cancellation.
 
         Args:
-            seconds (float): Maximum time to wait.
-            cancellation_event (threading.Event | None): Signal interrupting the initial wait.
+            seconds (float | None): Maximum time to wait, or None to wait for settlement or
+                cancellation without a separate waiter deadline.
+            cancellation_event (threading.Event | None): Signal interrupting this wait.
             review_origin (OriginReviewer | None): Owner callback for pending destinations.
         """
         if review_origin is not None and self._origin_review_owner.acquire(blocking=False):
@@ -659,7 +778,7 @@ class CommandJob:
         if cancellation_event is None:
             self.finished.wait(seconds)
             return
-        deadline = time.monotonic() + seconds
+        deadline = math.inf if seconds is None else time.monotonic() + seconds
         while not self.finished.is_set() and not cancellation_event.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -711,12 +830,12 @@ class CommandJob:
 
     def _wait_with_origin_reviews(
         self,
-        seconds: float,
+        seconds: float | None,
         cancellation_event: threading.Event | None,
         review_origin: OriginReviewer,
     ) -> None:
         """Handle reviews for one active owner while the process remains confined."""
-        deadline = time.monotonic() + seconds
+        deadline = math.inf if seconds is None else time.monotonic() + seconds
         while True:
             with self._condition:
                 remaining = deadline - time.monotonic()
@@ -863,6 +982,7 @@ class CommandJob:
                 if self.admitted_at is not None
                 else None
             )
+            host_status = {"host_approval_pending": True} if self.host_approval_pending else {}
             return {
                 "handle": self.handle,
                 "terminal": self.terminal,
@@ -883,6 +1003,7 @@ class CommandJob:
                 or (result.code if isinstance(result, Problem) else None),
                 "result": self._result_summary(result),
                 "output_handles": self.output_handles(),
+                **host_status,
             }
 
     @staticmethod
@@ -989,7 +1110,11 @@ class CommandJob:
                     else remaining
                 )
                 self._condition.wait(interval)
-            result = self.status_with_output(cursors["stdout"], cursors["stderr"])
+            result = self.status_with_output(
+                cursors["stdout"],
+                cursors["stderr"],
+                max_wait_seconds=max_wait_seconds,
+            )
             if cursor_errors:
                 result["cursor_errors"] = cursor_errors
             return result
@@ -1056,10 +1181,10 @@ class CommandJobs:
         with self._lock:
             if self._closed:
                 return self._problem("Command execution service is closing.")
-            if sum(not job.finished.is_set() for job in self._jobs.values()) >= MAX_ACTIVE_JOBS:
+            if sum(job.active for job in self._jobs.values()) >= MAX_ACTIVE_JOBS:
                 return self._problem("The active command job limit has been reached.")
             completed = sorted(
-                (job for job in self._jobs.values() if job.finished.is_set()),
+                (job for job in self._jobs.values() if not job.active),
                 key=lambda job: job.completed_at or 0,
             )
             while len(self._jobs) >= MAX_RETAINED_JOBS and completed:
@@ -1097,14 +1222,38 @@ class CommandJobs:
                 or job.owner != owner
                 or job.user_only
                 and not user_command
-                or job.completed_at is not None
-                and time.monotonic() - job.completed_at >= JOB_RETENTION_SECONDS
+                or not job.retained
             ):
                 return self._problem(
                     "Command job handle is unknown, expired, or belongs to another session. "
                     "Call inspect_command_jobs to recover an exact handle for a retained job.",
                 )
             return job
+
+    def review_host_fallback(
+        self,
+        job: CommandJob,
+        context: ToolContext,
+        *,
+        after_handoff: bool,
+    ) -> dict | Problem | None:
+        """Claim one host review for an authenticated waiter within the active job limit.
+
+        Args:
+            job (CommandJob): Job whose session owner has already been checked by the caller.
+            context (ToolContext): Live context of the invocation servicing the review.
+            after_handoff (bool): Require transfer before the caller can claim the review.
+
+        Returns:
+            dict | Problem | None: Settled host result, or None while unavailable or pending.
+        """
+        with self._lock:
+            if self._closed or self._jobs.get(job.handle) is not job or not job.retained:
+                return None
+            if sum(owned.active for owned in self._jobs.values()) >= MAX_ACTIVE_JOBS:
+                return job.host_result
+            finish_review = job._claim_host_fallback(context, after_handoff=after_handoff)
+        return finish_review() if finish_review is not None else job.host_result
 
     def close_terminal(
         self,
@@ -1149,12 +1298,7 @@ class CommandJobs:
             return [
                 job.inspect(include_observations=True)
                 for job in self._jobs.values()
-                if job.owner == owner
-                and (user_command or not job.user_only)
-                and (
-                    job.completed_at is None
-                    or time.monotonic() - job.completed_at < JOB_RETENTION_SECONDS
-                )
+                if job.owner == owner and (user_command or not job.user_only) and job.retained
             ]
 
     def has_active(self) -> bool:
@@ -1164,7 +1308,7 @@ class CommandJobs:
             bool: Whether any reserved job has not completed.
         """
         with self._lock:
-            return any(not job.finished.is_set() for job in self._jobs.values())
+            return any(job.active for job in self._jobs.values())
 
     def close(self) -> bool:
         """Request every active job to stop and wait for bounded cleanup.
@@ -1176,13 +1320,13 @@ class CommandJobs:
             self._closed = True
             jobs = tuple(self._jobs.values())
         for job in jobs:
-            if not job.finished.is_set():
-                job.cancel()
+            job.cancel()
         deadline = time.monotonic() + JOB_CLOSE_SECONDS
         for job in jobs:
             if job.thread is not None:
                 job.thread.join(max(0, deadline - time.monotonic()))
-        return all(job.finished.is_set() for job in jobs)
+            job.wait_for_host_review(max(0, deadline - time.monotonic()))
+        return all(not job.active for job in jobs)
 
     @staticmethod
     def _problem(detail: str) -> Problem:

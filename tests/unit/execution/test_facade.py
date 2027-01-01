@@ -23,6 +23,7 @@ from loop.execution.sandbox import (
     CommandProcessResult,
     SandboxCapability,
     SandboxOutcome,
+    SandboxRequest,
     UnavailableSandboxBackend,
 )
 from loop.execution.sandbox.linux.backend import LinuxNativeBackend
@@ -53,6 +54,122 @@ def automatic_process_policy(root, *, allow_direct_host_execution=False):
     manager = PermissionManager(root, allow_direct_host_execution=allow_direct_host_execution)
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     return manager
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stderr",
+        "stdout",
+        "apparmor",
+        "unquoted",
+        "unavailable",
+        "denied",
+        "possible_effects",
+        "unclean",
+        "timeout",
+        "success",
+        "not_executable",
+        "unrecognized_source",
+        "no_classifier",
+        "ordinary_failure",
+        "startup",
+        "truncated",
+        "relative_target",
+        "noncanonical_target",
+        "protected_target",
+        "workspace_control",
+        "hard_denied_target",
+        "unrelated_target",
+        "path_prefix",
+        "quoted_space_suffix",
+        "quoted_unrelated_path",
+    ],
+)
+def test_host_fallback_requires_native_failure_evidence(tmp_path, case):
+    """Only specific native failures can offer the same command for separate host review."""
+    path = tmp_path / ("fixture" if case == "unquoted" else "test fixture")
+    target = str(path)
+    if case == "relative_target":
+        target = path.name
+    elif case == "noncanonical_target":
+        target = f"{tmp_path}/other/../{path.name}"
+    elif case == "protected_target":
+        target = str(tmp_path / ".ssh" / "canary")
+    elif case == "workspace_control":
+        target = str(tmp_path / "AGENTS.md")
+    elif case == "unrelated_target":
+        target = str(tmp_path / "other fixture")
+    elif case == "truncated":
+        target += "…"
+
+    class ObservedBackend:
+        """Supply attempt-bound classifier output for the evidence check."""
+
+        def classify_denial_candidates(self, observed):
+            """Record whether the denial also occurred during the startup probe."""
+            return ((observed, case == "startup"),), "observed"
+
+    request = SandboxRequest.create(
+        source="printf ok",
+        cwd=tmp_path,
+        workspace=tmp_path,
+        read_roots=(tmp_path,),
+        write_roots=(tmp_path,),
+        network=False,
+        environment={},
+        policy_version="macos-v1",
+        deadline=100.0,
+        workspace_id="workspace-1",
+        protected_instruction_names=("AGENTS.md",),
+        hard_denied_paths=(path,) if case == "hard_denied_target" else (),
+    )
+    backend = Mock() if case == "no_classifier" else ObservedBackend()
+    line = f"PermissionError: [Errno 1] Operation not permitted: '{path}'"
+    if case in {"relative_target", "noncanonical_target", "protected_target", "workspace_control"}:
+        line = f"Permission denied: '{target}'"
+    elif case == "path_prefix":
+        line = f"Permission denied: '{path}-neighbor'"
+    elif case == "quoted_space_suffix":
+        line = f"Permission denied: '{path} neighbor'"
+    elif case == "quoted_unrelated_path":
+        line = f"Permission denied: '{tmp_path}/other {path}: neighbor'"
+    elif case == "unquoted":
+        line = f"cat: {path}: Permission denied"
+    operation = "open" if case == "apparmor" else "file-write-create"
+    observed = (
+        f"apparmor-{operation} {target}"
+        if case == "apparmor"
+        else f"Sandbox: example(42) deny(1) {operation} {target}"
+    )
+    result = CommandProcessResult(
+        SandboxOutcome.COMPLETED,
+        exit_code={"success": 0, "not_executable": 126}.get(case, 2),
+        stdout=line if case == "stdout" else "",
+        stderr="" if case == "stdout" else ("failed" if case == "ordinary_failure" else line),
+        observed_denial=observed,
+        diagnostic_status="available",
+        diagnostic_source="unknown" if case == "unrecognized_source" else "macos-kernel-log",
+        cleanup_verified=False if case == "unclean" else None,
+    )
+    if case in {"unavailable", "denied", "timeout", "possible_effects"}:
+        result = CommandProcessResult(
+            {
+                "denied": SandboxOutcome.DENIED,
+                "timeout": SandboxOutcome.TIMED_OUT,
+            }.get(case, SandboxOutcome.UNAVAILABLE),
+            possible_effects=case == "possible_effects",
+        )
+    evidence = execution_facade._host_fallback_reason(backend, request, result)
+
+    if case in {"stderr", "stdout", "apparmor", "unquoted"}:
+        assert evidence == (
+            f"The output reports a permission error at {json.dumps(str(path))} ({operation})."
+        )
+    elif case in {"unavailable", "denied"}:
+        assert evidence == result.failure_context
+    else:
+        assert evidence is None
 
 
 @pytest.mark.parametrize(
@@ -1142,8 +1259,8 @@ def test_execution_requires_a_permission_authority(tmp_path):
     backend.run.assert_not_called()
 
 
-def test_unsupported_native_backend_offers_host_retry_without_launching_it(tmp_path):
-    """An unavailable native backend reports a separate offer but starts no host child."""
+def test_unavailable_native_backend_does_not_direct_the_agent_to_host_execution(tmp_path):
+    """Without a live reviewer, preserve the native failure even when explicit host access is on."""
     host = Mock()
     service = CommandExecutionService(UnavailableSandboxBackend("Unqualified host."), host)
     operation = Operation(
@@ -1166,7 +1283,7 @@ def test_unsupported_native_backend_offers_host_retry_without_launching_it(tmp_p
 
     assert result.code == "sandbox.unavailable"
     assert result.detail == "Unqualified host."
-    assert "host_offer" in result.metadata
+    assert "host_offer" not in result.metadata
     diagnostics = result.metadata["sandbox_diagnostics"]
     assert diagnostics["requested_operation"] == "process_execute"
     assert diagnostics["requested_cwd"] == "$WORKSPACE_ROOT"
@@ -1174,7 +1291,7 @@ def test_unsupported_native_backend_offers_host_retry_without_launching_it(tmp_p
     assert diagnostics["failure_source"] == "capability_check"
     assert diagnostics["cause_confidence"] == "unknown"
     assert diagnostics["sandbox_approval_supported"] is False
-    assert diagnostics["next_request"] == "request_host_command"
+    assert diagnostics.get("next_request") is None
     host.run_host_command.assert_not_called()
 
 
@@ -2527,11 +2644,13 @@ def test_host_retry_preserves_diagnostic_from_boundary_failure(tmp_path):
 
     result = CommandExecutionService(backend, host).run_command(context, "pwd")
 
-    assert result.code == "sandbox.unavailable"
-    assert result.metadata["sandbox_diagnostic"] == "file-read-data /outside"
-    assert result.metadata["sandbox_diagnostics"]["next_request"] == "request_host_command"
-    host.run_host_command.assert_not_called()
-    interaction.prompt.assert_not_called()
+    assert result["boundary"] == "host"
+    sandbox = result["sandbox_attempt"]
+    assert sandbox["outcome"] == "unavailable"
+    assert sandbox["diagnostics"]["observed_denial"] == "file-read-data /outside"
+    assert sandbox["diagnostics"]["next_request"] is None
+    host.run_host_command.assert_called_once()
+    interaction.prompt.assert_called_once()
 
 
 def test_sandbox_diagnostic_metadata_redacts_external_paths(tmp_path, monkeypatch):
@@ -6887,8 +7006,12 @@ def test_host_fallback_rechecks_used_skill_at_authorization(tmp_path, monkeypatc
             source,
         )
         assert backend.run.call_count == 1
-        assert result.code == "sandbox.unavailable"
-        host.run_host_command.assert_not_called()
+        if revoked:
+            assert result.code == "tool.denied"
+            host.run_host_command.assert_not_called()
+        else:
+            assert result["boundary"] == "host"
+            host.run_host_command.assert_called_once()
     finally:
         service.close()
         permissions.close()
@@ -7040,7 +7163,8 @@ def test_command_job_poll_wait_is_independent_of_initial_wait_and_uses_shared_ca
     """Polling uses its own default while both wait operations share the configured cap."""
     service = CommandExecutionService(Mock(), Mock())
     context = ToolContext(None, "poll_command_job", permission_manager=PermissionManager(tmp_path))
-    job = Mock(spec=CommandJob, origin_review_tool=None)
+    job = Mock(spec=CommandJob, origin_review_tool=None, host_result=None)
+    job.poll.return_value = {"status": "running"}
     service._jobs.get = Mock(return_value=job)
 
     context.settings.command_default_poll_wait_seconds = 20
@@ -7095,7 +7219,7 @@ def test_command_job_poll_forwards_per_stream_cursors(tmp_path):
     """Each stream resumes from the cursor returned by its prior poll page."""
     service = CommandExecutionService(Mock(), Mock())
     context = ToolContext(None, "poll_command_job", permission_manager=PermissionManager(tmp_path))
-    job = Mock(spec=CommandJob, origin_review_tool=None)
+    job = Mock(spec=CommandJob, origin_review_tool=None, host_result=None)
     service._jobs.get = Mock(return_value=job)
     service.poll_command_job(
         context,
@@ -7374,6 +7498,8 @@ def test_command_handles_live_origin_requests_without_replaying_the_process(
     sessions, permissions = command_session
     scoped = mode == "expired-after"
     interaction = Mock(spec=["prompt", "info", "warning"] + (["prompt_while"] if scoped else []))
+    if mode == "refuse":
+        interaction.supports_fresh_host_approval = True
     backend = Mock(supports_live_origin_review=True)
     origin = "https://packages.example"
     stopping = Event()
@@ -7630,16 +7756,84 @@ def test_origin_stop_during_initial_wait_cancels_the_owned_command(
     assert job.cancellation_event.is_set()
 
 
-def test_sandbox_failure_after_handoff_does_not_request_host_approval(
+@pytest.mark.parametrize("case", ["foreground", "background", "cancel_wait", "fallback_disabled"])
+def test_agent_owns_wait_after_command_handoff(
     monkeypatch,
     command_session,
     command_operation,
+    case,
 ):
-    """An eligible failure after handoff remains a separate host offer, without a prompt."""
+    """Wait for the same job after handoff while leaving its cancellation authority intact."""
+    sessions, permissions = command_session
+    stopped = Event()
+    if case == "fallback_disabled":
+        permissions.set_direct_host_fallback(False)
+    service = CommandExecutionService(Mock(), Mock())
+    context = ToolContext(
+        Mock(supports_fresh_host_approval=True),
+        "run_command",
+        operations=(command_operation,),
+        call_id="foreground-command",
+        permission_manager=permissions,
+        session_manager=sessions,
+        cancellation_event=stopped,
+    )
+    job = CommandJob(service._job_owner(context), 3600)
+    job.admitted()
+    monkeypatch.setattr(service._jobs, "start", lambda *_args, **_kwargs: job)
+    result = {"exit_code": 0}
+    waits = []
+
+    def wait(seconds, _cancellation):
+        waits.append(seconds)
+        if seconds is None:
+            assert job.cancellation_signal(stopped).is_set() is False
+            if case == "cancel_wait":
+                stopped.set()
+                assert job.cancellation_signal(stopped).is_set() is False
+            else:
+                job.complete(result)
+
+    monkeypatch.setattr(job, "wait", wait)
+    outcome = service.run_command(context, ":", wait_seconds=0 if case == "background" else 1)
+
+    if case == "foreground":
+        assert outcome == result
+    else:
+        assert outcome["handle"] == job.handle
+        assert not outcome["cancel_requested"]
+    expected_waits = {
+        "foreground": [1, None],
+        "background": [0],
+        "cancel_wait": [1, None],
+        "fallback_disabled": [1],
+    }
+    assert waits == expected_waits[case]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "approve",
+        "immediately_settled",
+        "other_authority",
+        "unavailable_storage",
+        "changed_storage",
+        "changed_after_execution",
+    ],
+)
+def test_detached_host_review_rechecks_ownership(
+    monkeypatch,
+    command_session,
+    command_operation,
+    case,
+):
+    """Keep polls on the same job, and recheck all owner boundaries before releasing effects."""
     sessions, permissions = command_session
     permissions.set_direct_host_execution(True)
     backend, host = Mock(), Mock()
     backend.run.return_value = CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="no sandbox")
+    host.run_host_command.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     interaction = Mock(supports_fresh_host_approval=True)
     interaction.prompt.return_value = "approve"
     service = CommandExecutionService(backend, host)
@@ -7661,6 +7855,8 @@ def test_sandbox_failure_after_handoff_does_not_request_host_approval(
 
         def start(self):
             """Keep the command under explicit test control."""
+            if case == "immediately_settled":
+                self.target()
 
         def join(self, timeout):
             """A deferred worker has no native thread to join."""
@@ -7672,19 +7868,62 @@ def test_sandbox_failure_after_handoff_does_not_request_host_approval(
         """Publish the admitted handle before the worker reports its boundary failure."""
         job = start(*args, **kwargs)
         job.admitted()
+        monkeypatch.setattr(job, "wait", lambda *_args, **_kwargs: None)
         return job
 
     monkeypatch.setattr(service._jobs, "start", reserve)
-    first = service.run_command(context, ":", wait_seconds=0)
-    workers[0].target()
+    initial_wait = 0 if case == "immediately_settled" else 1
+    first = service.run_command(context, ":", wait_seconds=initial_wait)
+    if case != "immediately_settled":
+        workers[0].target()
     status = service.poll_command_job(context, first["handle"], wait_seconds=0)
 
     assert status["result"]["code"] == "sandbox.unavailable"
-    assert "host_offer" in status["result"]["metadata"]
+    assert status["host_approval_pending"]
     assert all(
         "without the OS sandbox" not in call.args[0] for call in interaction.prompt.call_args_list
     )
     host.run_host_command.assert_not_called()
+    interaction.prompt.reset_mock()
+
+    disclosure = service._job_disclosure_denial
+    denial = execution_facade.Problem(
+        code="command_job.unavailable",
+        title="Owner changed",
+        detail="Scratch identity changed",
+    )
+    if case == "other_authority":
+        context = replace(context, command_authorities=(object(), None))
+    elif case == "unavailable_storage":
+        context = replace(context, command_admission=Mock(side_effect=OSError()))
+    elif case == "changed_storage":
+        monkeypatch.setattr(
+            service,
+            "_job_disclosure_denial",
+            Mock(side_effect=[None, denial, denial]),
+        )
+    elif case == "changed_after_execution":
+        monkeypatch.setattr(
+            service,
+            "_job_disclosure_denial",
+            Mock(side_effect=[None, None, denial]),
+        )
+    final = service.poll_command_job(context, first["handle"], wait_seconds=1)
+    monkeypatch.setattr(service, "_job_disclosure_denial", disclosure)
+    if case in {"approve", "immediately_settled"}:
+        assert final["boundary"] == "host"
+        assert final["handle"] == first["handle"]
+        interaction.prompt.assert_called_once()
+        host.run_host_command.assert_called_once()
+    elif case == "changed_after_execution":
+        assert final is denial
+        host.run_host_command.assert_called_once()
+    else:
+        assert final.code == (
+            "tool.denied" if case == "other_authority" else "command_job.unavailable"
+        )
+        interaction.prompt.assert_not_called()
+        host.run_host_command.assert_not_called()
 
 
 def test_origin_stop_at_host_admission_prevents_the_host_launch(
@@ -7738,9 +7977,9 @@ def test_origin_stop_at_host_admission_prevents_the_host_launch(
     monkeypatch.setattr(command_jobs.threading, "Thread", Worker)
     result = service.run_command(context, ":")
 
-    assert result.code == "sandbox.unavailable"
-    assert not stopped.is_set()
-    interaction.prompt.assert_not_called()
+    assert result.code == "tool.denied"
+    assert stopped.is_set()
+    interaction.prompt.assert_called_once()
     host.run_host_command.assert_not_called()
     backend.run.assert_called_once()
 

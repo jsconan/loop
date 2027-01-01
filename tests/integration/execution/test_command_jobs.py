@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from loop.execution import CommandExecutionService
+from loop.execution.jobs import MAX_ACTIVE_JOBS, CommandJob
 from loop.execution.sandbox import CommandProcessResult, SandboxCapability, SandboxOutcome
 from loop.instructions import InstructionsManager, RuntimeEnvironment
+from loop.interaction import Interaction
 from loop.models import ToolCall
 from loop.permissions import (
     Action,
@@ -21,7 +23,7 @@ from loop.permissions import (
     ProcessTarget,
 )
 from loop.session import SessionManager
-from loop.tooling import ToolContext, ToolRegistry
+from loop.tooling import ToolContext, ToolRegistry, ToolRuntimeSettings
 from loop.tools.system import poll_command_job, read_command_output, run_command
 
 pytestmark = pytest.mark.integration
@@ -224,7 +226,7 @@ def test_async_command_survives_owner_loop_closure(tmp_path, monkeypatch, mode):
         final, output = asyncio.run(finish(first["result"]["handle"]))
         if mode == "host_offer":
             assert final["result"]["code"] == "sandbox.unavailable"
-            assert "host_offer" in final["result"]["metadata"]
+            assert final["host_approval_pending"]
             assert output["content"] == ""
             invalidate.assert_not_called()
             interaction.prompt_async.assert_not_awaited()
@@ -307,58 +309,237 @@ def test_command_yields_once_and_can_be_cancelled_without_replay(tmp_path):
         permissions.close()
 
 
-def test_host_approval_is_not_requested_after_handoff(tmp_path):
-    """A no-effects sandbox failure after handoff cannot open a stale host prompt."""
+@pytest.mark.parametrize(
+    ("yolo", "answer"),
+    [
+        (False, "approve"),
+        (False, "deny"),
+        (True, "approve"),
+        (True, "deny"),
+        (True, "yolo"),
+        (True, "disable_fallback"),
+        (False, "capacity"),
+    ],
+)
+def test_detached_host_fallback_uses_fresh_owner_interaction(
+    tmp_path,
+    yolo,
+    answer,
+):
+    """Require fresh consent from the live owner, including during YOLO."""
     release_sandbox = Event()
-    interaction = Mock(supports_fresh_host_approval=True)
-    interaction.prompt.return_value = "approve"
+    release_slots = Event()
     backend = Mock()
 
-    def fail_after_handoff(*_args, **_kwargs):
-        """Report an eligible host offer only after the original caller has returned."""
+    def run_backend(request, **_kwargs):
+        """Return a detached denial or occupy a native slot until explicitly released."""
+        if request.source == "printf occupied":
+            assert release_slots.wait(timeout=5)
+            return CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
         if not release_sandbox.wait(timeout=5):
             raise TimeoutError("Synthetic sandbox attempt was not released.")
         return CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="no sandbox")
 
-    backend.run.side_effect = fail_after_handoff
+    backend.run.side_effect = run_backend
     host = Mock()
-    sessions = SessionManager()
-    permissions = PermissionManager(tmp_path)
-    permissions.bind_temporary_directory(sessions.temporary_directory)
-    permissions.set_direct_host_execution(True)
-    service = CommandExecutionService(backend, host)
-    operation = Operation(
-        tool_id="run_command",
-        action=Action.PROCESS_EXECUTE,
-        target=ProcessTarget(
-            argv=("/bin/sh", "-c", ":"),
-            cwd=str(tmp_path),
-            boundary=ProcessBoundary.SANDBOXED,
-        ),
+    host.run_host_command.return_value = CommandProcessResult(
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+        stdout="host completed",
     )
-    context = ToolContext(
-        interaction,
-        "run_command",
-        operations=(operation,),
+    sessions = SessionManager()
+    permissions = PermissionManager(tmp_path, yolo=yolo)
+    permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
+    permissions.bind_temporary_directory(sessions.temporary_directory)
+    service = CommandExecutionService(backend, host)
+    original = Mock(supports_fresh_host_approval=True, prompt_async=AsyncMock())
+    reviewer = Mock(spec=Interaction, supports_fresh_host_approval=True)
+
+    async def decide(question, *, choices, **_kwargs):
+        """Check consent is fresh and the host process has yet to start."""
+        assert question == "Run this exact command without the OS sandbox?"
+        assert set(choices) == {"approve", "deny", "details"}
+        host.run_host_command.assert_not_called()
+        return "approve" if answer == "capacity" else answer
+
+    reviewer.prompt_async = AsyncMock(side_effect=decide)
+    registry = ToolRegistry(
+        [run_command, poll_command_job],
         permission_manager=permissions,
         session_manager=sessions,
+        execution_service=service,
+        settings=ToolRuntimeSettings(command_default_poll_wait_seconds=0),
     )
-    try:
-        first = service.run_command(context, ":", wait_seconds=0)
-        assert first["status"] == "running"
-        release_sandbox.set()
-        final = service.poll_command_job(context, first["handle"], wait_seconds=5)
-        assert final["status"] == "complete"
-        assert final["result"]["code"] == "sandbox.unavailable"
-        assert "host_offer" in final["result"]["metadata"]
-        assert all(
-            "without the OS sandbox" not in call.args[0]
-            for call in interaction.prompt.call_args_list
+
+    async def launch():
+        """Return the detached handle and the loop that held its first interaction."""
+        result = await registry.call_async(
+            "run_command",
+            json.dumps({"command": ":", "cwd": str(tmp_path), "wait_seconds": 0.01}),
+            interaction=original,
         )
+        return json.loads(result)["result"], asyncio.get_running_loop()
+
+    async def poll(handle, interaction=None, *, arguments=None):
+        """Poll the existing job using a new interaction owner."""
+        result = await registry.call_async(
+            "poll_command_job",
+            json.dumps(
+                arguments if arguments is not None else {"handle": handle, "wait_seconds": 5},
+            ),
+            interaction=interaction,
+        )
+        return json.loads(result)
+
+    async def fill_capacity():
+        """Occupy all native command slots with disposable fixture attempts."""
+        handles = []
+        for _ in range(MAX_ACTIVE_JOBS):
+            result = json.loads(
+                await registry.call_async(
+                    "run_command",
+                    json.dumps(
+                        {"command": "printf occupied", "cwd": str(tmp_path), "wait_seconds": 0},
+                    ),
+                ),
+            )
+            assert result["ok"], result
+            handles.append(result["result"]["handle"])
+        return handles
+
+    try:
+        first, owner_loop = asyncio.run(launch())
+        assert first["status"] == "running"
+        assert owner_loop.is_closed()
+        if answer == "disable_fallback":
+            permissions.set_direct_host_fallback(False)
+        release_sandbox.set()
+        headless = asyncio.run(poll(first["handle"]))
+        assert headless["result"]["result"]["code"] == "sandbox.unavailable"
         host.run_host_command.assert_not_called()
+        original.prompt_async.assert_not_awaited()
+
+        if answer == "capacity":
+            handles = asyncio.run(fill_capacity())
+            pending = asyncio.run(poll(first["handle"], reviewer))
+            reviewer.prompt_async.assert_not_awaited()
+            host.run_host_command.assert_not_called()
+            assert pending["result"]["host_approval_pending"]
+            release_slots.set()
+            for handle in handles:
+                assert asyncio.run(poll(handle))["result"]["status"] == "complete"
+
+        if answer == "disable_fallback":
+            final = asyncio.run(poll(first["handle"], reviewer))
+        else:
+            continuation = headless["result"]["next_tool_call"]
+            assert continuation["name"] == "poll_command_job"
+            final = asyncio.run(
+                poll(first["handle"], reviewer, arguments=continuation["arguments"]),
+            )
+        assert asyncio.run(poll(first["handle"], reviewer)) == final
+        if answer == "disable_fallback":
+            assert final["result"]["result"]["code"] == "sandbox.unavailable"
+            assert not final["result"].get("host_approval_pending")
+            reviewer.prompt_async.assert_not_awaited()
+            host.run_host_command.assert_not_called()
+        else:
+            reviewer.prompt_async.assert_awaited_once()
+        if answer in {"approve", "capacity"}:
+            assert final["ok"], final
+            assert final["result"]["boundary"] == "host"
+            assert final["result"]["exit_code"] == 0
+            assert final["result"]["stdout"]["content"] == "host completed"
+            host.run_host_command.assert_called_once()
+            request = host.run_host_command.call_args.args[0]
+            assert request.source == ":"
+            assert request.cwd == tmp_path
+        elif answer != "disable_fallback":
+            assert final["problem"]["code"] == "tool.denied"
+            host.run_host_command.assert_not_called()
+        assert backend.run.call_count == 1 + (MAX_ACTIVE_JOBS if answer == "capacity" else 0)
     finally:
         release_sandbox.set()
-        service.close()
+        release_slots.set()
+        registry.close()
+        permissions.close()
+
+
+@pytest.mark.parametrize(
+    ("yolo", "answer"),
+    [
+        (False, "approve"),
+        (True, "deny"),
+    ],
+)
+def test_agent_command_reviews_host_fallback_after_handoff(
+    tmp_path,
+    monkeypatch,
+    yolo,
+    answer,
+):
+    """Keep host review in the original agent tool call after the native job hands off."""
+    handed_off = Event()
+    handoff = CommandJob.handoff
+
+    def observe_handoff(job, cancellation_event=None):
+        handoff(job, cancellation_event)
+        handed_off.set()
+
+    monkeypatch.setattr(CommandJob, "handoff", observe_handoff)
+    backend = Mock()
+
+    def denied_after_handoff(*_args, **_kwargs):
+        assert handed_off.wait(5)
+        return CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="sandbox unavailable")
+
+    backend.run.side_effect = denied_after_handoff
+    host = Mock()
+    host.run_host_command.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+    sessions = SessionManager()
+    permissions = PermissionManager(tmp_path, yolo=yolo)
+    permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
+    permissions.bind_temporary_directory(sessions.temporary_directory)
+    reviewer = Mock(spec=Interaction, supports_fresh_host_approval=True)
+
+    async def decide_async(question, **_kwargs):
+        assert handed_off.is_set()
+        assert question == "Run this exact command without the OS sandbox?"
+        host.run_host_command.assert_not_called()
+        return answer
+
+    reviewer.prompt_async = AsyncMock(side_effect=decide_async)
+    registry = ToolRegistry(
+        [run_command],
+        permission_manager=permissions,
+        session_manager=sessions,
+        execution_service=CommandExecutionService(backend, host),
+    )
+    try:
+        final = json.loads(
+            asyncio.run(
+                registry.call_async(
+                    "run_command",
+                    json.dumps({"command": ":", "cwd": str(tmp_path), "wait_seconds": 0.01}),
+                    interaction=reviewer,
+                    call_id="foreground-agent-command",
+                ),
+            ),
+        )
+        reviewer.prompt_async.assert_awaited_once()
+        if answer == "deny":
+            assert final["problem"]["code"] == "tool.denied"
+            host.run_host_command.assert_not_called()
+        else:
+            assert final["result"]["boundary"] == "host"
+            assert final["result"]["exit_code"] == 0
+            assert final["result"]["sandbox_attempt"]["outcome"] == "unavailable"
+            host.run_host_command.assert_called_once()
+            request = host.run_host_command.call_args.args[0]
+            assert (request.source, request.cwd) == (":", tmp_path)
+        backend.run.assert_called_once()
+    finally:
+        registry.close()
         permissions.close()
 
 

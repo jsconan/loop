@@ -168,21 +168,28 @@ def _run_command_definition(
         "Each call starts a new process. Use this tool when the current request needs a new "
         "execution. Use recorded output for questions about an earlier execution. "
         "Check the project's documented command and configuration before substituting options. "
+        "Use this tool for ordinary commands. Run documented project checks directly. "
+        "A final command such as tail or echo can replace a failed check's exit status "
+        "with zero and hide the failure from host fallback. "
+        "For an eligible sandbox failure, Loop can ask the user once to run the same command "
+        "on the host during a foreground wait, including after the job hands off. Honor a "
+        "refusal and stop that operation. Use "
+        "request_host_command only when a separate host run is appropriate and the tool is "
+        "available. Before suggesting another run, inspect any reported effects. "
         "The workspace is already readable. For a read-only checkout or scratch-only check, "
         'set `"write_roots": []`. Use JSON null for other unused scopes and executable_grant. '
         'Use `"write_roots": null` to request workspace writes under the workspace policy. '
         "Use the program's supported output settings to put "
         f'generated files under "${OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE}". '
-        'Use "$TMPDIR" for temporary files. Run documented prepared commands directly. '
+        'Use "$TMPDIR" for temporary files. '
         "A lockfile alone does not stop downloads. If discovery hits a protected path, use "
         "the program's own path exclusions. "
         "Git hooks use the same sandbox. Include any checkout files or directories they need "
         "to write in the command's write scope and keep the hooks enabled. "
         "For a missing Git identity, use an owner-configured repository identity or supply "
         "both author and committer fields for that invocation with the user's authorization. "
-        f"Set wait_seconds to {settings.command_max_wait_seconds:g} when you need the completed "
-        "result. Use the default for short probes and 0 when you intend to poll the job later. "
-        "Run the command directly when you only need to limit displayed output. "
+        "Use the default wait for a request to run tests or report a completed command result. "
+        "Set wait_seconds to 0 for intentional background work that returns a job handle. "
         "Loop returns a bounded preview and retains command output. "
         "When the preview leaves a needed fact unresolved, use the offered search_retained_output "
         "arguments. Review the search result before consulting another source. "
@@ -272,8 +279,8 @@ def _command_worker_context(context: ToolContext, worker_context: ToolContext) -
             else None
         ),
         audit_host_detached=(permissions.record_host_boundary if permissions is not None else None),
-        host_recovery_detached=(
-            permissions.host_recovery_revision if permissions is not None else None
+        host_fallback_revision_detached=(
+            permissions.host_fallback_revision if permissions is not None else None
         ),
         command_admission=context.command_admission,
         command_authorities=(permissions, instructions),
@@ -478,14 +485,14 @@ def run_command(
         float | None,
         Field(
             description=(
-                "Wait for up to {maximum_seconds:g} seconds ({maximum_setting}) during the "
-                "initial call. The default is {default_seconds:g} seconds ({default_setting}); "
-                "use JSON null (unquoted) for the default or 0 for an immediate response after "
+                "Wait for up to {maximum_seconds:g} seconds ({maximum_setting}) before job "
+                "handoff. The default is {default_seconds:g} seconds ({default_setting}). "
+                "Use JSON null (unquoted) for the default or 0 for an immediate response after "
                 "approval. The whole command has a runtime limit of {runtime_limit_seconds:g} "
-                "seconds ({runtime_limit_setting}). If the command remains active, use the "
-                "returned next_tool_call arguments with poll_command_job to continue waiting "
-                "for the same process. Use read_command_output only when more output pages "
-                "are needed."
+                "seconds ({runtime_limit_setting}). With host fallback enabled, an ordinary "
+                "foreground agent command can keep waiting after handoff. If a job handle is "
+                "returned, use its next_tool_call arguments with poll_command_job to continue "
+                "waiting for the same process."
             ),
             ge=0,
             allow_inf_nan=False,
@@ -574,6 +581,7 @@ def inspect_command_jobs(context: ToolContext) -> dict | Problem:
 @tool(
     requires_execution_service=True,
     definition_transform=_poll_command_job_definition,
+    worker_context_transform=_command_worker_context,
 )
 def poll_command_job(
     context: ToolContext,
@@ -597,7 +605,10 @@ def poll_command_job(
                 "during this wait does not return early. The result includes one available "
                 "page from each output stream and any retained tail preview that fits when "
                 "a completed stream extends beyond its page. Use null cursors and read "
-                "the exit code and available output, including the tail."
+                "the exit code and available output, including the tail. When "
+                "host_approval_pending is true, use the suggested poll with a positive wait so "
+                "Loop can present the review. Use the host result if approved. Honor a refusal "
+                "and stop that operation."
             ),
             ge=0,
             allow_inf_nan=False,

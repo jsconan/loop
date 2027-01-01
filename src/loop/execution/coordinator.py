@@ -30,6 +30,7 @@ from ..permissions import (
     ProcessBoundary,
     ProcessTarget,
 )
+from ..sandbox_catalog import SANDBOX_OPTIONS
 from ..telemetry import telemetry_audit
 from ..utils import (
     ProcessCaptureStatus,
@@ -41,6 +42,19 @@ from ..utils import (
 )
 from ..utils.process import is_finite_deadline
 from .sandbox import CommandProcessResult, SandboxBackend, SandboxOutcome, SandboxRequest
+from .sandbox.constants import (
+    HOME_ENVIRONMENT_VARIABLE,
+    LANG_ENVIRONMENT_VARIABLE,
+    MINIMAL_SYSTEM_PATH,
+    OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE,
+    PATH_ENVIRONMENT_VARIABLE,
+    SYSTEM_LOCALE,
+    TEMP_ENVIRONMENT_VARIABLE,
+    TMP_ENVIRONMENT_VARIABLE,
+    TMPDIR_ENVIRONMENT_VARIABLE,
+    WORKSPACE_ROOT_ENVIRONMENT_VARIABLE,
+    XDG_CACHE_HOME_ENVIRONMENT_VARIABLE,
+)
 
 
 class CommandActivityEvent(StrEnum):
@@ -238,6 +252,28 @@ class HostCommandRequest:
     environment: tuple[tuple[str, str], ...]
     deadline: float
 
+    @staticmethod
+    def shell_environment(workspace: Path, scratch: Path, path: str | None) -> dict[str, str]:
+        """Build the minimal environment shared by reviewed host commands.
+
+        Args:
+            workspace (Path): Bound project directory.
+            scratch (Path): Bound private temporary directory.
+            path (str | None): The current host PATH, or None for the system default.
+
+        Returns:
+            dict[str, str]: Explicit environment for the host child.
+        """
+        return {
+            PATH_ENVIRONMENT_VARIABLE: MINIMAL_SYSTEM_PATH if path is None else path,
+            LANG_ENVIRONMENT_VARIABLE: SYSTEM_LOCALE,
+            WORKSPACE_ROOT_ENVIRONMENT_VARIABLE: str(workspace),
+            TMPDIR_ENVIRONMENT_VARIABLE: str(scratch),
+            TMP_ENVIRONMENT_VARIABLE: str(scratch),
+            TEMP_ENVIRONMENT_VARIABLE: str(scratch),
+            XDG_CACHE_HOME_ENVIRONMENT_VARIABLE: str(scratch / "cache"),
+        }
+
     @classmethod
     def from_sandbox(cls, request: SandboxRequest) -> HostCommandRequest:
         """Create a separate host request from freshly checked retry context.
@@ -271,6 +307,8 @@ class HostCommandOffer:
         tool_id (str): Original execution tool identity used for policy checks. Defaults to
             ``run_command`` for callers constructing an offer directly.
         policy_revision (int | None): Authority at offer creation; absent offers cannot launch.
+        harness_review (bool): Use the owning foreground call's fallback approval path
+            independently of direct tool eligibility.
     """
 
     token: str
@@ -279,6 +317,7 @@ class HostCommandOffer:
     warning: str
     tool_id: str = "run_command"
     policy_revision: int | None = None
+    harness_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -287,7 +326,7 @@ class CommandAttempt:
 
     Args:
         result (CommandProcessResult | None): Sandboxed attempt, or None when permission was denied.
-        offer (HostCommandOffer | None): Host retry offer after a no-effects boundary failure.
+        offer (HostCommandOffer | None): Single-use offer after an eligible sandbox failure.
     """
 
     result: CommandProcessResult | None
@@ -308,6 +347,8 @@ class CommandExecutionCoordinator:
             reader, or None to use the permission manager.
         host_audit (Callable[..., None] | None): Thread-safe host audit callback, or None to use
             the permission manager.
+        host_fallback_revision (Callable[[], int | None] | None): Thread-safe reader of the
+            trusted harness fallback revision. Defaults to the permission manager's reader.
         start_activity (Callable[[], ActivityCompletion | None] | None): Optional thread-safe
             terminal activity factory for admitted command execution.
     """
@@ -320,6 +361,7 @@ class CommandExecutionCoordinator:
     _offers: dict[str, HostCommandOffer]
     _host_audit: Callable[..., None]
     _host_recovery_revision: Callable[[], int | None]
+    _host_fallback_revision: Callable[[], int | None]
     _start_activity: Callable[[], ActivityCompletion | None] | None
 
     def __init__(
@@ -332,6 +374,7 @@ class CommandExecutionCoordinator:
         auto_approval: bool = False,
         host_audit: Callable[..., None] | None = None,
         host_recovery_revision: Callable[[], int | None] | None = None,
+        host_fallback_revision: Callable[[], int | None] | None = None,
         start_activity: Callable[[], ActivityCompletion | None] | None = None,
     ) -> None:
         self._backend = backend
@@ -342,6 +385,7 @@ class CommandExecutionCoordinator:
         self._offers = {}
         self._host_audit = host_audit or permissions.record_host_boundary
         self._host_recovery_revision = host_recovery_revision or permissions.host_recovery_revision
+        self._host_fallback_revision = host_fallback_revision or permissions.host_fallback_revision
         self._start_activity = start_activity
 
     def _execute_with_activity(
@@ -416,8 +460,9 @@ class CommandExecutionCoordinator:
         sandbox_admission: (
             Callable[..., AbstractContextManager[SandboxRequest | None]] | None
         ) = None,
+        host_fallback: Callable[[SandboxRequest, CommandProcessResult], str | None] | None = None,
     ) -> CommandAttempt:
-        """Run an authorized request or offer retry for a no-effects boundary failure.
+        """Run the sandbox attempt and bind any eligible host review to its approval.
 
         Args:
             request (SandboxRequest): Exact approved command, policy, and path identities.
@@ -445,6 +490,9 @@ class CommandExecutionCoordinator:
             sandbox_admission (Callable[..., AbstractContextManager[SandboxRequest | None]] |
                 None): Thread-safe native admission retained across owner-loop handoff, or None
                 to use the manager. Accepts request, revision and cancellation event.
+            host_fallback (Callable[[SandboxRequest, CommandProcessResult], str | None] | None):
+                Trusted fallback evidence selector using the admitted native request, or None for
+                the legacy offer path.
 
         Returns:
             CommandAttempt: Sandboxed result and optional unexecuted host offer.
@@ -464,6 +512,8 @@ class CommandExecutionCoordinator:
         reason_argument = {"reason": reason} if reason is not None else {}
         approved_revision: list[int] = []
         duration_seconds = None
+        admitted_request = None
+        admit = sandbox_admission or self._permissions.sandbox_attempt
         runtime_roots = getattr(self._backend, "system_read_roots", ())
         authorized = self._permissions.authorize_sandboxed_command(
             request,
@@ -500,6 +550,18 @@ class CommandExecutionCoordinator:
             result = CommandProcessResult(SandboxOutcome.CANCELLED)
         elif prelaunch_failure is not None:
             result = prelaunch_failure
+            if (
+                host_fallback is not None
+                and not result.possible_effects
+                and len(approved_revision) == 1
+            ):
+                # Even without a native launch, a host retry needs the current hard path policy.
+                with admit(
+                    request,
+                    approved_revision[0],
+                    cancellation_event or threading.Event(),
+                ) as bound:
+                    admitted_request = bound
         elif len(approved_revision) != 1:
             result = CommandProcessResult(
                 SandboxOutcome.INVALID,
@@ -526,8 +588,8 @@ class CommandExecutionCoordinator:
                 if terminal_input is not None:
                     output_argument["terminal_input"] = terminal_input
                 cancellation = cancellation_event or threading.Event()
-                admit = sandbox_admission or self._permissions.sandbox_attempt
                 with admit(request, approved_revision[0], cancellation) as bound:
+                    admitted_request = bound
                     if bound is None:
                         result = CommandProcessResult(
                             SandboxOutcome.STALE,
@@ -579,14 +641,34 @@ class CommandExecutionCoordinator:
             exit_code=result.exit_code,
             duration_seconds=duration_seconds,
         )
-        if (
+        harness_reason = (
+            host_fallback(admitted_request, result)
+            if host_fallback is not None
+            and admitted_request is not None
+            and request.scratch_root is not None
+            and request.source == request.execution_source
+            and not (request.terminal or request.egress_origins or request.ingress_port is not None)
+            and all(
+                SANDBOX_OPTIONS.get(name, {}).get("metadata_only")
+                for name in request.backend_options
+            )
+            else None
+        )
+        if harness_reason is None and (
             result.outcome not in {SandboxOutcome.UNAVAILABLE, SandboxOutcome.DENIED}
             or result.possible_effects
             or request.egress_origins
             or request.ingress_port is not None
         ):
             return CommandAttempt(result, None)
-        recovery_revision = self._host_recovery_revision()
+        fallback_revision = self._host_fallback_revision()
+        if fallback_revision is None or (
+            harness_reason is not None and fallback_revision != approved_revision[0]
+        ):
+            return CommandAttempt(result, None)
+        recovery_revision = (
+            fallback_revision if harness_reason is not None else self._host_recovery_revision()
+        )
         if recovery_revision is None:
             return CommandAttempt(result, None)
         warning = PermissionManager.host_retry_prompt(
@@ -594,17 +676,26 @@ class CommandExecutionCoordinator:
             result.outcome.value,
             result.exit_code,
             result.possible_effects,
-            result.failure_context,
+            harness_reason if harness_reason is not None else result.failure_context,
         )
-        if request.execution_source != request.source:
+        if harness_reason is not None:
+            if result.outcome is SandboxOutcome.COMPLETED:
+                warning += f"\n{harness_reason}"
+            warning += (
+                f"\nWorking directory: {json.dumps(str(request.cwd))}"
+                "\nThis one-time host run uses the host PATH and "
+                "keeps any enclosing OS restrictions."
+            )
+        elif request.execution_source != request.source:
             warning += f"\nExecuted command: {json.dumps(request.execution_source)}"
         offer = HostCommandOffer(
             str(uuid4()),
-            request,
+            admitted_request if harness_reason is not None else request,
             result,
             warning,
             tool_id,
             recovery_revision,
+            harness_review=harness_reason is not None,
         )
         self._offers[offer.token] = offer
         telemetry_audit(
@@ -614,8 +705,14 @@ class CommandExecutionCoordinator:
             command_hash=sha256_digest(request.source),
             offer_id=offer.token,
             failure=result.outcome.value,
+            harness_review=offer.harness_review,
         )
-        self._record_host_boundary("host_command.offered", offer, outcome=result.outcome.value)
+        self._record_host_boundary(
+            "host_command.offered",
+            offer,
+            outcome=result.outcome.value,
+            source="sandbox_fallback" if offer.harness_review else None,
+        )
         return CommandAttempt(result, offer)
 
     def request_host_command(
@@ -678,6 +775,28 @@ class CommandExecutionCoordinator:
             output_observer=output_observer,
         )
 
+    def handoff_host_offer(
+        self,
+        offer: HostCommandOffer,
+    ) -> Callable[[CommandExecutionCoordinator], None]:
+        """Create a single-use handoff that retains the issued offer and no user interaction.
+
+        Args:
+            offer (HostCommandOffer): Harness-owned offer to move between tool invocations.
+
+        Returns:
+            Callable[[CommandExecutionCoordinator], None]: Transfer to the current reviewer.
+        """
+        issued_offers = self._offers
+
+        def transfer(reviewer: CommandExecutionCoordinator) -> None:
+            """Move only the offer issued for this attempt."""
+            issued = issued_offers.pop(offer.token, None)
+            if issued == offer and offer.harness_review:
+                reviewer._offers[offer.token] = issued
+
+        return transfer
+
     def retry_host_command(
         self,
         offer: HostCommandOffer,
@@ -713,7 +832,12 @@ class CommandExecutionCoordinator:
         ambient_path = os.environ.get("PATH")
         if (
             issued != offer
-            or offer.policy_revision != self._permissions.evaluate_with_revision(())[1]
+            or offer.policy_revision
+            != (
+                self._permissions.evaluate_with_revision(())[1]
+                if offer.failure is None
+                else self._host_fallback_revision()
+            )
             or self._host_identity(current_request) != self._host_identity(offer.request)
             or not offer.request.paths_are_current()
             or not current_request.paths_are_current()
@@ -729,9 +853,14 @@ class CommandExecutionCoordinator:
         if cancellation_event is not None and cancellation_event.is_set():
             self._record_host_boundary("host_command.cancelled", offer)
             return None
+        host_tools = (
+            dict.fromkeys((offer.tool_id, "request_host_command"))
+            if offer.harness_review
+            else (offer.tool_id,)
+        )
         host_operations = tuple(
             Operation(
-                tool_id=offer.tool_id,
+                tool_id=tool_id,
                 action=Action.PROCESS_EXECUTE,
                 target=ProcessTarget.shell(
                     source,
@@ -739,10 +868,19 @@ class CommandExecutionCoordinator:
                     boundary=ProcessBoundary.HOST,
                 ),
             )
+            for tool_id in host_tools
             for source in dict.fromkeys((current_request.source, current_request.execution_source))
         )
-        host_policy, policy_revision = self._permissions.evaluate_with_revision(host_operations)
-        if offer.failure is not None and self._permissions.yolo:
+        evaluate = (
+            partial(self._permissions.evaluate_with_revision, host_fallback=True)
+            if offer.harness_review
+            else self._permissions.evaluate_with_revision
+        )
+        host_policy, policy_revision = evaluate(host_operations)
+        if policy_revision != offer.policy_revision:
+            self._record_host_boundary("host_command.stale", offer)
+            return None
+        if offer.failure is not None and not offer.harness_review and self._permissions.yolo:
             telemetry_audit(
                 "host_command.denied",
                 workspace_id=offer.request.workspace_id,
@@ -766,9 +904,10 @@ class CommandExecutionCoordinator:
             )
             self._record_host_boundary("host_command.denied", offer, source="policy")
             return None
-        fresh_approval = host_policy.decision is Decision.ASK and any(
+        policy_requests_fresh_approval = host_policy.decision is Decision.ASK and any(
             source.startswith(("rule:", "managed:human:")) for source in host_policy.sources
         )
+        fresh_approval = offer.harness_review or policy_requests_fresh_approval
         reusable = (
             offer.failure is not None
             and offer.failure.outcome in {SandboxOutcome.UNAVAILABLE, SandboxOutcome.DENIED}
@@ -839,6 +978,9 @@ class CommandExecutionCoordinator:
                     ),
                     choices=choices,
                     index=index,
+                    expired=cancellation_event.is_set
+                    if offer.harness_review and cancellation_event is not None
+                    else None,
                     offer_message=True,
                 )
                 if answer != "details":
@@ -854,7 +996,11 @@ class CommandExecutionCoordinator:
         if cancellation_event is not None and cancellation_event.is_set():
             self._record_host_boundary("host_command.cancelled", offer)
             return None
-        allowed_answers = {"approve", "session", "rule"} if reusable else {"approve", "trusted"}
+        allowed_answers = {"approve"}
+        if reusable:
+            allowed_answers.update({"session", "rule"})
+        if trusted is not None:
+            allowed_answers.add("trusted")
         if self._permissions.yolo and offer.failure is None and not fresh_approval:
             allowed_answers.add("yolo")
         if grantable:
@@ -891,7 +1037,7 @@ class CommandExecutionCoordinator:
                 == trusted
             )
         )
-        current_policy, current_revision = self._permissions.evaluate_with_revision(host_operations)
+        current_policy, current_revision = evaluate(host_operations)
         if (
             not authority_current
             or os.environ.get("PATH") != ambient_path
@@ -943,7 +1089,7 @@ class CommandExecutionCoordinator:
                 self._record_host_boundary("host_command.stale", offer)
                 return None
             trusted, policy_revision = installation
-        final_policy, final_revision = self._permissions.evaluate_with_revision(host_operations)
+        final_policy, final_revision = evaluate(host_operations)
         if (
             final_policy.decision is Decision.DENY
             or final_revision != policy_revision
@@ -968,18 +1114,19 @@ class CommandExecutionCoordinator:
             )
             self._record_host_boundary("host_command.stale", offer)
             return None
+        approval_source = answer if answer in {"rule", "trusted", "yolo"} else "interactive"
         telemetry_audit(
             "host_command.approved",
             workspace_id=offer.request.workspace_id,
             attempt_id=offer.request.attempt_id,
             offer_id=offer.token,
-            source=answer if answer in {"rule", "trusted", "yolo"} else "interactive",
+            source=approval_source,
             rule_id=(trusted or rule).id if trusted is not None or rule is not None else None,
         )
         self._record_host_boundary(
             "host_command.approved",
             offer,
-            source=answer if answer in {"rule", "trusted", "yolo"} else "interactive",
+            source=approval_source,
             rule_id=(trusted or rule).id if trusted is not None or rule is not None else None,
         )
         try:
@@ -989,14 +1136,44 @@ class CommandExecutionCoordinator:
             if cancellation_event is not None and cancellation_event.is_set():
                 self._record_host_boundary("host_command.cancelled", offer)
                 return None
-            admission_policy, admission_revision = self._permissions.evaluate_with_revision(
-                host_operations,
+            if offer.harness_review:
+                # The offer validator required a bound scratch root and unmodified shell source.
+                scratch = current_request.scratch_root
+                host_output = replace(current_request, attempt_id=str(uuid4()))
+                try:
+                    _prepare_command_output(host_output)
+                except OSError, RuntimeError, ValueError:
+                    self._record_host_boundary(
+                        "host_command.execution_failed",
+                        offer,
+                        source="output_preparation",
+                    )
+                    return CommandProcessResult(
+                        SandboxOutcome.INVALID,
+                        detail="Private host command output directory could not be prepared.",
+                    )
+                environment = HostCommandRequest.shell_environment(
+                    current_request.workspace,
+                    scratch,
+                    ambient_path,
+                )
+                environment[HOME_ENVIRONMENT_VARIABLE] = str(scratch)
+                environment[OUTPUT_DIRECTORY_ENVIRONMENT_VARIABLE] = str(
+                    host_output.output_directory(scratch),
+                )
+                host_request = replace(host_request, environment=tuple(environment.items()))
+            legacy_retry_current = (
+                offer.failure is None
+                or offer.harness_review
+                or self._host_fallback_revision() == final_revision
             )
+            admission_policy, admission_revision = evaluate(host_operations)
             if (
                 admission_policy.decision is Decision.DENY
                 or admission_revision != final_revision
                 or os.environ.get("PATH") != ambient_path
                 or not current_request.paths_are_current()
+                or not legacy_retry_current
             ):
                 self._record_host_boundary("host_command.stale", offer)
                 return None

@@ -28,7 +28,7 @@ During a run you can inspect public values and [change selected settings](../wik
 
 ### Reset a setting
 
-A session reset applies defaults. A workspace reset removes overrides and inherits values. A user reset saves defaults. Choosing a scope in the reset menu confirms it. If you type the scope in the command, Loop asks for confirmation separately. Be careful with `/config reset` without a field, which affects the entire selected scope. YOLO and direct host settings default to session for both set and reset. For example, `/config reset app.yolo` turns it off immediately without a question. Use `scope=session` for a confirmation. A saved user value can still return on reload or workspace change.
+A session reset applies defaults. A workspace reset removes overrides and inherits values. A user reset saves defaults. Choosing a scope in the reset menu confirms it. If you type the scope in the command, Loop asks for confirmation separately. Be careful with `/config reset` without a field, which affects the entire selected scope. Trusted execution settings default to session for both set and reset. For example, `/config reset app.yolo` turns it off immediately without a question. Use `scope=session` for a confirmation. A saved user value can still return on reload or workspace change.
 
 ### Supply an API key
 
@@ -63,7 +63,9 @@ Find the approval ID in the relevant list. Replace `<scope>` with `session`, `wo
 
 - Ask for a read-only checkout when running checks. Inspect the requested writes. An ordinary shell command can request the whole checkout. Private scratch remains writable. A command may need explicit output paths for caches. If a running job returns a handle, poll that job before starting another. [Command scopes](../wiki/scope.md#ordinary-command-writes)
 - If your project already has an executable `scripts/check`, review the script, then save it with `/verify save checks './scripts/check'`. Confirm its name with `/verify list`. When you’re ready to execute it, use `/verify run checks`. Saving a check grants no approval. Look for `Project files are read-only.` in the review and check any added write access. [Saved checks](../wiki/jobs.md#saved-verification-tasks)
-- Direct host execution is off by default. It runs with your account’s unrestricted authority and requires separate eligibility and exact authorization. YOLO skips eligible prompts and can permit unintended effects. Only trusted user or session settings can enable these options. [Automation limits](../wiki/configuration.md#command-and-execution-settings)
+- Ask Loop to run the integration tests from a terminal with the required host facilities. Loop tries the sandbox first. If it finds an eligible sandbox failure, it asks whether to run the same command on the host, including in YOLO. Keep waiting on the same job if Loop hands off a long command. The approval can appear while Loop polls that job. Review the command, working directory and reason before choosing **Y** to allow it once. It runs with your account’s authority and inherits restrictions from the terminal that launched Loop. [Host fallback](../wiki/scope.md#harness-owned-host-fallback)
+
+To disable the harness fallback for this session, enter `/config set app.allow_direct_host_fallback false`. A qualifying retry runs with your account’s host authority and may repeat the sandbox attempt’s effects. [Trusted configuration](../wiki/configuration.md#command-and-execution-settings)
 
 ## Protect private material
 

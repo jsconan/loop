@@ -12,7 +12,14 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Self
 
 from ..backend import OpenAIBackend
-from ..configuration import ApplicationSettings, ConfigurationCommands, ConfigurationManager
+from ..configuration import (
+    CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH,
+    CONFIG_COMPACT_CHOICES_PATH,
+    CONFIG_YOLO_PATH,
+    ApplicationSettings,
+    ConfigurationCommands,
+    ConfigurationManager,
+)
 from ..conversation import ConversationCommands, ConversationRecoveryCommands, SessionController
 from ..conversation.interaction import ApprovalInteraction
 from ..errors import Problem, log_problem
@@ -354,6 +361,7 @@ class ApplicationRuntime:
                 accepted_preset_failures=accepted_preset_failures,
                 yolo=settings.app.yolo,
                 allow_direct_host_execution=settings.app.allow_direct_host_execution,
+                allow_direct_host_fallback=settings.app.allow_direct_host_fallback,
             )
             cls._track_close(permission_manager, cleanup_callbacks)
             permission_manager.require_policy_ready()
@@ -376,9 +384,9 @@ class ApplicationRuntime:
             if settings.app.yolo and permission_manager.yolo:
                 active_interaction.warning(
                     "YOLO mode is active (source: "
-                    f"{configuration.source_for('app.yolo')}). Eligible requests will run "
+                    f"{configuration.source_for(CONFIG_YOLO_PATH)}). Eligible requests will run "
                     "without confirmation. Explicit host commands require the separate trusted "
-                    "app.allow_direct_host_execution setting and run unrestricted when enabled.",
+                    f"{CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH} setting and run unrestricted when enabled.",
                 )
             elif settings.app.yolo:
                 active_interaction.warning(
@@ -750,7 +758,7 @@ class ApplicationRuntime:
                 return "saved; restart required"
             self._session_controller.input_mode = settings.conversation.input_mode
             return "applied now"
-        if path == "app.compact_choices" and self._console is not None:
+        if path == CONFIG_COMPACT_CHOICES_PATH and self._console is not None:
             self._console.compact_choices = settings.app.compact_choices
             return "applied now"
         return None

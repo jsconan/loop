@@ -646,6 +646,7 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
                 "debug": True,
                 "yolo": True,
                 "allow_direct_host_execution": True,
+                "allow_direct_host_fallback": False,
                 "stream": False,
                 "max_agent_turns": 7,
                 "prompt_on_recoverable_error": False,
@@ -688,6 +689,9 @@ def test_loop_applies_live_settings_through_owning_components(tmp_path):
         "tools.command_job_runtime_limit_seconds",
     ):
         assert loop.apply_runtime_settings(path, settings) == "applied now"
+    assert loop.permission_manager.direct_host_execution_enabled
+    assert loop.apply_runtime_settings("app.allow_direct_host_fallback", settings) == "applied now"
+    assert loop.permission_manager.host_fallback_revision() is None
     assert loop.permission_manager.direct_host_execution_enabled
     assert loop.apply_runtime_settings("telemetry.batch_size", settings) == (
         "saved; restart required"

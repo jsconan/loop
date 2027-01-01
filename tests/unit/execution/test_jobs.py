@@ -599,6 +599,53 @@ def test_approval_interaction_cannot_start_after_handoff():
     assert not job.begin_interaction()
 
 
+@pytest.mark.parametrize("settlement", ["complete", "handoff", "cancel", "stopped_waiter"])
+def test_host_fallback_is_consumed_once_by_the_attached_waiter(workers, settlement):
+    """Only the currently attached, uncancelled waiter can claim a settled review."""
+    registry = jobs.CommandJobs()
+    job = registry.start("session", lambda _job: {}, runtime_limit_seconds=3600.0)
+    review = Mock(return_value={"boundary": "host"})
+    context = Mock(cancellation_event=Event())
+    job.offer_host_fallback(review)
+    assert registry.review_host_fallback(job, context, after_handoff=False) is None
+
+    if settlement == "handoff":
+        job.handoff()
+    elif settlement == "cancel":
+        job.cancel()
+        job.offer_host_fallback(review)
+    elif settlement == "stopped_waiter":
+        context.cancellation_event.set()
+    failure = {"exit_code": 2}
+    job.complete(failure)
+
+    handed_off = settlement == "handoff"
+    assert registry.review_host_fallback(job, context, after_handoff=not handed_off) is None
+    status = registry.review_host_fallback(job, context, after_handoff=handed_off)
+    if settlement in {"complete", "handoff"}:
+        assert status == review.return_value
+        assert registry.review_host_fallback(job, context, after_handoff=handed_off) is status
+        review.assert_called_once_with(context, failure)
+    else:
+        assert status is None
+        review.assert_not_called()
+
+
+@pytest.mark.parametrize(("cap", "suggested_wait"), [(0, None), (0.25, 0.25), (45, 1)])
+def test_pending_host_approval_offers_a_poll_within_the_wait_cap(cap, suggested_wait):
+    """Keep inspection passive and provide a usable continuation when positive waits are allowed."""
+    job = jobs.CommandJob("owner", 3600.0)
+    review = Mock()
+    job.offer_host_fallback(review)
+    job.complete({"exit_code": 1})
+
+    status = job.poll(0, max_wait_seconds=cap)
+
+    assert status["host_approval_pending"]
+    assert status["next_tool_call"]["arguments"]["wait_seconds"] == suggested_wait
+    review.assert_not_called()
+
+
 def test_job_delivers_unexpected_error_to_the_initial_caller_once(monkeypatch):
     """A settled failure reaches its initial caller and is not logged again on handoff."""
     logged = Mock()
@@ -977,6 +1024,60 @@ def test_command_jobs_expire_without_resolving_old_handles(workers, monkeypatch)
     assert isinstance(replacement, jobs.CommandJob)
     assert replacement.handle != job.handle
     assert len(workers) == 2
+
+
+def test_claimed_host_review_is_visible_across_native_result_expiry(workers, monkeypatch):
+    """Keep the handle and active slot until a claimed host review has settled."""
+    clock = [0.0]
+    monkeypatch.setattr(jobs.time, "monotonic", lambda: clock[0])
+    registry = jobs.CommandJobs()
+    job = registry.start("owner", lambda _job: {}, runtime_limit_seconds=3600.0)
+    context = Mock(cancellation_event=None)
+    output = {"boundary": "host"}
+
+    def finish_review(_context, _previous):
+        """Inspect the still-owned review after the native result would expire."""
+        clock[0] = jobs.JOB_RETENTION_SECONDS
+        assert registry.has_active()
+        assert registry.get("owner", job.handle) is job
+        assert registry.inspect("owner")[0]["host_approval_pending"]
+        return output
+
+    job.offer_host_fallback(finish_review)
+    job.complete({"exit_code": 1})
+
+    assert registry.review_host_fallback(job, context, after_handoff=False) is output
+    assert not registry.has_active()
+    assert isinstance(registry.get("owner", job.handle), Problem)
+    assert registry.inspect("owner") == []
+
+
+@pytest.mark.parametrize("boundary", ["expired", "evicted", "closed", "capacity"])
+def test_host_review_respects_registry_admission(workers, monkeypatch, boundary):
+    """Do not start a review for unavailable jobs or while every active slot is occupied."""
+    clock = [0.0]
+    monkeypatch.setattr(jobs.time, "monotonic", lambda: clock[0])
+    registry = jobs.CommandJobs()
+    job = registry.start("owner", lambda _job: {}, runtime_limit_seconds=3600.0)
+    context = Mock(cancellation_event=None)
+    review = Mock(return_value={"boundary": "host"})
+    job.offer_host_fallback(review)
+    job.complete({"exit_code": 1})
+
+    if boundary == "expired":
+        clock[0] = jobs.JOB_RETENTION_SECONDS
+    elif boundary == "evicted":
+        for _ in range(jobs.MAX_RETAINED_JOBS):
+            other = registry.start("owner", lambda _job: {}, runtime_limit_seconds=3600.0)
+            other.complete({})
+    elif boundary == "closed":
+        assert registry.close()
+    else:
+        for _ in range(jobs.MAX_ACTIVE_JOBS):
+            registry.start("owner", lambda _job: {}, runtime_limit_seconds=3600.0)
+
+    assert registry.review_host_fallback(job, context, after_handoff=False) is None
+    review.assert_not_called()
 
 
 def test_process_restart_invalidates_old_job_handles(workers):

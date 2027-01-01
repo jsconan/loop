@@ -33,6 +33,7 @@ from ..utils.path import has_extended_access_acl
 from .models import (
     TRUSTED_EXECUTION_FIELDS,
     ApplicationSettings,
+    AppSettings,
     BackendSettings,
     ConfigurationEntry,
 )
@@ -130,12 +131,20 @@ class ConfigurationResetError(OSError):
     """Report a failed reset with the archived file's recovery location."""
 
 
+_TRUSTED_APP_FIELDS = tuple(path.removeprefix("app.") for path in sorted(TRUSTED_EXECUTION_FIELDS))
+# Restoring a built-in value does not activate permission beyond the defaults.
+_TRUSTED_EXECUTION_OPT_INS = frozenset(
+    path
+    for path in TRUSTED_EXECUTION_FIELDS
+    if not AppSettings.model_fields[path.removeprefix("app.")].default
+)
 _CONFIGURATION_ERROR_POLICY = {
     "trusted_types": (ConfigurationParseError, ConfigurationSectionError),
     "trusted_messages": frozenset(
         {
             "Workspace configuration cannot control app.yolo.",
-            "Persistent app.yolo must be a TOML boolean.",
+            "Workspace configuration cannot control trusted execution settings.",
+            *(f"Persistent {path} must be a TOML boolean." for path in TRUSTED_EXECUTION_FIELDS),
             "Configuration cannot contain both [loop] and [app].",
         },
     ),
@@ -846,7 +855,7 @@ class ConfigurationManager:
             if scope != "user":
                 raise ValueError(f"{dotted_path} can only be saved for the user or this session.")
             value = self._normalize_trusted_boolean(value, dotted_path)
-            if value:
+            if value and dotted_path in _TRUSTED_EXECUTION_OPT_INS:
                 self._require_trusted_execution_destination()
         section, name = self._split_path(dotted_path)
         defaults = ApplicationSettings.model_fields
@@ -878,7 +887,7 @@ class ConfigurationManager:
             ApplicationSettings: Validated effective configuration after the edit.
 
         Raises:
-            ValueError: If YOLO is given a value other than true or false.
+            ValueError: A trusted execution setting was given a value other than true or false.
         """
         section, field = self._split_path(dotted_path)
         dotted_path = f"{section}.{field}"
@@ -1142,15 +1151,15 @@ class ConfigurationManager:
         if raw is None:
             return self._default_document()
         document = self._parse_document(self.path, raw)
-        table = document.get("app")
+        table = document.unwrap().get("app")
         if isinstance(table, Mapping):
-            for field in ("yolo", "allow_direct_host_execution"):
-                value = document.unwrap()["app"].get(field, False)
+            for field in _TRUSTED_APP_FIELDS:
+                value = table.get(field, False)
                 if not isinstance(value, bool):
                     raise ValueError(  # noqa: TRY004 - configuration recovery handles ValueError.
                         f"Persistent app.{field} must be a TOML boolean.",
                     )
-                if value:
+                if value and f"app.{field}" in _TRUSTED_EXECUTION_OPT_INS:
                     self._verify_trusted_execution_source(raw)
         return document
 
@@ -1406,10 +1415,10 @@ class ConfigurationManager:
         sources = self._configured_sources(values, "user")
         workspace_values = workspace_document.unwrap()
         self._validate_loaded_fields(workspace_values, str(self._workspace_path))
-        if isinstance(workspace_values.get("app"), Mapping) and {
-            "yolo",
-            "allow_direct_host_execution",
-        }.intersection(workspace_values["app"]):
+        workspace_app = workspace_values.get("app")
+        if isinstance(workspace_app, Mapping) and any(
+            field in workspace_app for field in _TRUSTED_APP_FIELDS
+        ):
             raise ValueError("Workspace configuration cannot control trusted execution settings.")
         for section, table in workspace_values.items():
             if section == "config_version":

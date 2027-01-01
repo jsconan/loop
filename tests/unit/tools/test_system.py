@@ -1551,6 +1551,26 @@ def test_run_command_explains_tool_temporary_directory_settings(registry):
     assert "before any authorized retry" in description
 
 
+def test_command_tools_explain_when_to_request_host_access(registry):
+    """Guide the model to preserve check failures for harness-owned host review."""
+    definitions = {item.name: item for item in registry.definitions()}
+
+    instructions = definitions["run_command"].instructions
+    assert "Use this tool for ordinary commands. Run documented project checks directly." in (
+        instructions
+    )
+    assert "final command such as tail or echo can replace a failed check's exit status" in (
+        instructions
+    )
+    assert "on the host during a foreground wait, including after the job hands off" in instructions
+    assert "Honor a refusal and stop that operation" in instructions
+    assert "request_host_command" not in definitions
+    assert (
+        "use the suggested poll with a positive wait"
+        in (definitions["poll_command_job"].parameters["properties"]["wait_seconds"]["description"])
+    )
+
+
 def test_run_command_distinguishes_scratch_from_a_checkout_directory(registry):
     """Describe the default policy and how to select a read-only checkout."""
     definition = next(item for item in registry.definitions() if item.name == "run_command")
@@ -1774,8 +1794,9 @@ def test_command_wait_schema_tracks_configured_durations(registry):
         in initial["description"]
     )
     assert "up to 45 seconds (tools.command_max_wait_seconds)" in initial["description"]
-    assert "Set wait_seconds to 45 when you need the completed result" in (
-        definitions["run_command"].instructions
+    assert (
+        "Use the default wait for a request to run tests or report a completed command result"
+        in (definitions["run_command"].instructions)
     )
     assert (
         "runtime limit of 300 seconds (tools.command_job_runtime_limit_seconds)"
@@ -3074,7 +3095,7 @@ def test_boundary_failure_keeps_observed_diagnostic(monkeypatch, registry):
 
 
 def test_run_command_reports_typed_sandbox_failure(monkeypatch, registry):
-    """A backend launch failure is returned without host execution."""
+    """An ambiguous backend failure preserves the original diagnostic."""
     monkeypatch.setattr(
         registry._execution_service,
         "_backend",
@@ -3083,6 +3104,7 @@ def test_run_command_reports_typed_sandbox_failure(monkeypatch, registry):
                 return_value=CommandProcessResult(
                     SandboxOutcome.UNAVAILABLE,
                     detail="profile rejected",
+                    possible_effects=True,
                 ),
             ),
         ),
@@ -3101,14 +3123,13 @@ def test_public_startup_capability_failure_requires_separate_host_approval(
     host_answer,
     approved,
 ):
-    """An unavailable native backend offers recovery but never starts host before approval."""
+    """An unavailable native backend requires consent within the original foreground call."""
     backend = UnavailableSandboxBackend("Operational sandbox probe failed.")
     backend.run = MagicMock(wraps=backend.run)
     host = CountingHostCommandExecutor()
     interaction = RecordingHostOfferInteraction(host, host_answer)
     permissions = PermissionManager(tmp_path)
     permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
-    permissions.set_direct_host_execution(True)
     registry = ToolRegistry(
         BUILTIN_TOOLS,
         permission_manager=permissions,
@@ -3122,31 +3143,23 @@ def test_public_startup_capability_failure_requires_separate_host_approval(
         interaction=interaction,
     )
 
-    assert problem["code"] == "sandbox.unavailable"
-    assert "host_offer" in problem["metadata"]
-    assert not interaction.host_prompts
-    assert not host.requests
-    result, problem = call_host(
-        registry,
-        "printf startup-recovery",
-        cwd=str(tmp_path),
-        interaction=interaction,
-    )
+    assert "request_host_command" not in {tool.name for tool in registry.definitions()}
     assert backend.run.call_count == 0
     assert interaction.host_prompts == ["Run this exact command without the OS sandbox?"]
     assert interaction.launches_before_host_prompt == [0]
     assert len(interaction.information) == 1
-    assert "Agent-supplied reason:" in interaction.information[0]
+    assert "The sandbox was unavailable." in interaction.information[0]
     assert str(tmp_path) in interaction.information[0]
     if approved:
         assert problem is None
         assert result["boundary"] == "host"
         assert result["stdout"]["content"] == "startup-recovery"
+        assert result["sandbox_attempt"]["outcome"] == "unavailable"
         assert len(host.requests) == 1
         assert host.requests[0].source == "printf startup-recovery"
     else:
         assert result is None
-        assert problem["code"] == "host_command.denied"
+        assert problem["code"] == "tool.denied"
         assert host.requests == []
 
 
@@ -3178,7 +3191,7 @@ def test_run_command_does_not_retry_after_possible_effects(monkeypatch, registry
 
     assert problem["code"] == f"sandbox.{outcome.value}"
     assert problem["metadata"]["sandbox_diagnostics"]["possible_effects"] is True
-    assert "request_host_command" in problem["metadata"]["recovery_hint"]
+    assert "request_host_command" not in problem["metadata"]["recovery_hint"]
     assert "may repeat effects" in problem["metadata"]["recovery_hint"]
     assert "host_offer" not in problem["metadata"]
     host.run_host_command.assert_not_called()
@@ -3449,7 +3462,8 @@ def test_linux_integrity_failure_never_uses_host_offer_or_session_rule(
     assert len(permissions.trusted_host_command_rules()) == 1
     assert interaction.host_prompts == 1
     _, refused = call(registry, "printf ordinary", cwd=str(tmp_path), interaction=interaction)
-    assert refused["code"] == "sandbox.unavailable"
+    assert refused["code"] == "tool.denied"
+    assert interaction.host_prompts == 2
     assert host.run_host_command.call_count == 1
     host.run_host_command.reset_mock()
     exchanged.reset_mock()
@@ -3474,7 +3488,7 @@ def test_linux_integrity_failure_never_uses_host_offer_or_session_rule(
     assert problem["code"] == ("sandbox.invalid" if initial_selection else "sandbox.stale")
     assert "host_offer" not in problem.get("metadata", {})
     assert "Private installed" not in problem["detail"]
-    assert interaction.host_prompts == 1
+    assert interaction.host_prompts == 2
     host.run_host_command.assert_not_called()
     exchanged.assert_not_called()
 

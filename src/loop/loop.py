@@ -21,7 +21,13 @@ from .completion import (
     CompletionValue,
     MarkerCompletionAdapter,
 )
-from .configuration import ApplicationSettings, ContextSettings
+from .configuration import (
+    CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH,
+    CONFIG_ALLOW_DIRECT_HOST_FALLBACK_PATH,
+    CONFIG_YOLO_PATH,
+    ApplicationSettings,
+    ContextSettings,
+)
 from .control import RunControl
 from .conversation.interaction import ApprovalInteraction
 from .conversation.models import AdmittedConversationInput
@@ -507,11 +513,15 @@ class Loop:
             return self.configuration_status(path) or "applied now"
         if path == "app.debug":
             self._agent_runner.debug = settings.app.debug
-        elif path == "app.allow_direct_host_execution":
+        elif path == CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH:
             self.permission_manager.set_direct_host_execution(
                 settings.app.allow_direct_host_execution,
             )
-        elif path == "app.yolo":
+        elif path == CONFIG_ALLOW_DIRECT_HOST_FALLBACK_PATH:
+            self.permission_manager.set_direct_host_fallback(
+                settings.app.allow_direct_host_fallback,
+            )
+        elif path == CONFIG_YOLO_PATH:
             self.permission_manager.set_yolo(settings.app.yolo)
         elif path == "app.stream":
             self._agent_runner.stream = settings.app.stream

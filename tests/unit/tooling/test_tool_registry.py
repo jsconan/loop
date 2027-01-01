@@ -5401,10 +5401,11 @@ def test_command_virtual_workspace_read_roots_do_not_expand_authority(tmp_path, 
     interaction.prompt.assert_not_called()
 
 
-def test_denied_command_virtualizes_offer_and_preserves_cached_output(tmp_path, monkeypatch):
+def test_denied_command_virtualizes_diagnostics_and_preserves_cached_output(tmp_path, monkeypatch):
     """A public denial virtualizes diagnostics while preserving command output."""
     instructions = InstructionsManager(runtime_environment=RuntimeEnvironment(tmp_path, None))
     interaction = _approving_interaction()
+    interaction.supports_fresh_host_approval = False
     permissions = PermissionManager(tmp_path)
     permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
     permissions.set_direct_host_execution(True)
@@ -5442,7 +5443,9 @@ def test_denied_command_virtualizes_offer_and_preserves_cached_output(tmp_path, 
 
     problem = json.loads(output)["problem"]
     assert problem["code"] == "sandbox.denied", problem
-    assert "$WORKSPACE_ROOT/.ssh/fake" in problem["metadata"]["host_offer"]
+    assert "$WORKSPACE_ROOT/.ssh/fake" in problem["detail"]
+    assert "host_offer" not in problem["metadata"]
+    assert problem["metadata"]["sandbox_diagnostics"].get("next_request") is None
     interaction.info.assert_not_called()
     handle = problem["metadata"]["stdout"]["handle"]
     path, _ = cached_path(handle)
@@ -5535,6 +5538,7 @@ def test_command_sandbox_failure_preserves_workspace_paths(tmp_path, monkeypatch
     backend.run.return_value = CommandProcessResult(
         SandboxOutcome.UNAVAILABLE,
         detail=f"failed to inspect {tmp_path}/source.py",
+        possible_effects=True,
     )
     monkeypatch.setattr(registry._execution_service, "_backend", backend)
 
@@ -5651,7 +5655,6 @@ def test_command_host_retry_preserves_source(tmp_path, monkeypatch):
     interaction.prompt.return_value = "approve"
     permissions = PermissionManager(tmp_path)
     permissions.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW)
-    permissions.set_direct_host_execution(True)
     registry = ToolRegistry(
         [run_command, request_host_command],
         interaction=_approving_interaction(),
@@ -5691,9 +5694,13 @@ def test_command_host_retry_preserves_source(tmp_path, monkeypatch):
         instructions_manager=instructions,
     )
 
-    assert json.loads(output)["problem"]["code"] == "sandbox.unavailable"
-    host.run_host_command.assert_not_called()
-    interaction.prompt.assert_not_called()
+    result = result_value(output)
+    assert result["boundary"] == "host"
+    assert result["sandbox_attempt"]["outcome"] == "unavailable"
+    assert result["stdout"]["content"] == "cat $WORKSPACE_ROOT"
+    host.run_host_command.assert_called_once()
+    assert interaction.prompt.call_args.args[0] == "Run this exact command without the OS sandbox?"
+    permissions.set_direct_host_execution(True)
     output = registry.call(
         "request_host_command",
         json.dumps({"command": "cat $WORKSPACE_ROOT", "reason": "Profile unavailable"}),

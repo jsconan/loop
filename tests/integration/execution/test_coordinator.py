@@ -31,9 +31,15 @@ from loop.execution.coordinator import (
     HostCommandRequest,
     LocalHostCommandExecutor,
 )
-from loop.execution.sandbox import CommandProcessResult, SandboxOutcome, SandboxRequest
+from loop.execution.sandbox import (
+    CommandProcessResult,
+    SandboxCapability,
+    SandboxOutcome,
+    SandboxRequest,
+)
 from loop.interaction import ConsoleInteraction
 from loop.permissions import PermissionRule, PolicyScope
+from loop.session import SessionManager
 from loop.tooling import ToolRuntimeSettings
 from loop.tooling.tool_registry import ToolExecutionPortal, ToolOwnerServiceProxy
 from loop.workspace import Workspace, WorkspaceRepository
@@ -135,11 +141,194 @@ def test_possibly_effective_sandbox_failure_needs_explicit_host_request(tmp_path
     assert any("may repeat" in call.args[0] for call in interaction.info.call_args_list)
 
 
+@pytest.mark.parametrize(
+    "answer",
+    ["approve", "deny", "fallback_disabled", "yolo_fallback_disabled"],
+)
+def test_sandboxed_tool_requests_fresh_host_fallback_with_direct_tool_hidden(tmp_path, answer):
+    """Only an enabled harness fallback can review or launch the command on the host."""
+    marker = tmp_path / "fallback-marker"
+    manager = PermissionManager(tmp_path)
+    if answer == "yolo_fallback_disabled":
+        manager.set_yolo(True)
+    if answer in {"fallback_disabled", "yolo_fallback_disabled"}:
+        manager.set_direct_host_fallback(False)
+    manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
+    backend = Mock()
+    backend.run.return_value = CommandProcessResult(
+        SandboxOutcome.UNAVAILABLE,
+        detail="Native command could not start.",
+    )
+    interaction = Mock(spec=Interaction)
+    interaction.supports_fresh_host_approval = True
+
+    async def decide(question, **_kwargs):
+        """Check that the host mutation is still pending when the user reviews it."""
+        assert not marker.exists()
+        return answer if "without the OS sandbox" in question else "approve"
+
+    interaction.prompt_async = AsyncMock(side_effect=decide)
+    interaction.confirm_async = AsyncMock()
+    registry = ToolRegistry(
+        BUILTIN_TOOLS,
+        permission_manager=manager,
+        execution_service=CommandExecutionService(backend, LocalHostCommandExecutor()),
+    )
+    payload = json.dumps(
+        {"command": "printf host > fallback-marker", "cwd": str(tmp_path), "write_roots": []},
+    )
+
+    try:
+        rejected_host_request = json.loads(
+            asyncio.run(
+                registry.call_async(
+                    "request_host_command",
+                    json.dumps(
+                        {
+                            "command": "printf host > fallback-marker",
+                            "cwd": str(tmp_path),
+                            "reason": "Attempt to call the hidden host tool",
+                        },
+                    ),
+                    interaction=interaction,
+                ),
+            ),
+        )
+        assert rejected_host_request["problem"]["code"] == "tool.denied"
+        assert not marker.exists()
+        interaction.prompt_async.assert_not_awaited()
+        result = json.loads(
+            asyncio.run(registry.call_async("run_command", payload, interaction=interaction)),
+        )
+
+        assert "request_host_command" not in {tool.name for tool in registry.definitions()}
+        reviewed = [
+            call
+            for call in interaction.prompt_async.await_args_list
+            if "without the OS sandbox" in call.args[0]
+        ]
+        backend.run.assert_called_once()
+        if answer in {"fallback_disabled", "yolo_fallback_disabled"}:
+            assert reviewed == []
+            assert result["problem"]["code"] == "sandbox.unavailable"
+            assert "host_offer" not in result["problem"]["metadata"]
+            assert not marker.exists()
+        elif answer == "approve":
+            assert len(reviewed) == 1
+            assert result["ok"], result
+            assert result["result"]["boundary"] == "host"
+            assert result["result"]["sandbox_attempt"]["outcome"] == "unavailable"
+            assert marker.read_text() == "host"
+        else:
+            assert len(reviewed) == 1
+            assert result["problem"]["code"] == "tool.denied"
+            assert not marker.exists()
+    finally:
+        registry.close()
+        manager.close()
+
+
+@pytest.mark.parametrize(
+    "scope",
+    ["application_storage", "private_environment", "local_ipc", "mediated_allow", "mediated_deny"],
+)
+def test_sandboxed_tool_keeps_protected_targets_and_native_services_in_scope(tmp_path, scope):
+    """An eligible-looking native report cannot override hard protection or request scope."""
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    protected = tmp_path / "protected-fixture"
+    protected.mkdir()
+    target = {
+        "application_storage": protected / "fixture",
+        "private_environment": workspace / ".env.test",
+    }.get(scope, tmp_path / "ordinary-fixture")
+    mediated = scope.startswith("mediated_")
+    allow_origin = scope == "mediated_allow"
+    native_observation = f"apparmor-open {target}"
+
+    class ObservedBackend(Mock):
+        """Supply the native result at the authenticated backend boundary."""
+
+        capabilities = frozenset({SandboxCapability.LOCAL_IPC})
+        requestable_capabilities = capabilities
+        supports_live_origin_review = mediated
+
+        def capability_failure(self):
+            """Report a ready native backend."""
+
+        def classify_denial_candidates(self, observed):
+            """Return the complete report as an attempt-specific denial."""
+            return ((observed, False),), "observed"
+
+        def run(self, request, **kwargs):
+            """Model a permission failure without opening the fixture."""
+            assert request.denies_path(protected / "fixture")
+            if mediated:
+                assert (
+                    kwargs["review_origin"](
+                        "https://packages.example",
+                        kwargs["approved_revision"],
+                        threading.Event(),
+                    )
+                    is allow_origin
+                )
+            return CommandProcessResult(
+                SandboxOutcome.COMPLETED,
+                exit_code=1,
+                stderr=f"Permission denied: '{target}'",
+                observed_denial=native_observation,
+                diagnostic_status="available",
+                diagnostic_source="linux-kernel-journal",
+            )
+
+    sessions = SessionManager()
+    manager = PermissionManager(workspace, protected_host_roots=(protected,))
+    manager.bind_temporary_directory(sessions.temporary_directory)
+    manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
+    manager.set_default(
+        Action.NETWORK_REQUEST,
+        Decision.ALLOW if allow_origin else Decision.DENY,
+        scope=PolicyScope.SESSION,
+    )
+    manager.set_yolo(True)
+    interaction = Mock(spec=Interaction)
+    interaction.supports_fresh_host_approval = True
+    interaction.prompt_async = AsyncMock(return_value="approve")
+    executor = Mock()
+    executor.run_host_command.return_value = CommandProcessResult(
+        SandboxOutcome.COMPLETED,
+        exit_code=0,
+    )
+    registry = ToolRegistry(
+        BUILTIN_TOOLS,
+        permission_manager=manager,
+        session_manager=sessions,
+        execution_service=CommandExecutionService(ObservedBackend(), executor),
+    )
+    payload = json.dumps(
+        {"command": ":", "cwd": str(workspace), "local_ipc": scope == "local_ipc"},
+    )
+
+    try:
+        result = json.loads(
+            asyncio.run(registry.call_async("run_command", payload, interaction=interaction)),
+        )
+
+        executor.run_host_command.assert_not_called()
+        assert result["problem"]["code"] == "process.nonzero_exit", result
+        assert "host_offer" not in result["problem"]["metadata"]
+        interaction.prompt_async.assert_not_awaited()
+    finally:
+        registry.close()
+        manager.close()
+
+
 @pytest.mark.parametrize("answer", ["approve", "deny"])
-def test_explicit_host_tool_prompts_before_real_host_command(tmp_path, answer):
+@pytest.mark.parametrize("fallback_enabled", [False, True])
+def test_explicit_host_tool_prompts_before_real_host_command(tmp_path, answer, fallback_enabled):
     """The public host tool starts one real child only after an explicit fresh decision."""
     marker = tmp_path / "marker"
-    manager = PermissionManager(tmp_path)
+    manager = PermissionManager(tmp_path, allow_direct_host_fallback=fallback_enabled)
     manager.set_direct_host_execution(True)
     manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
     interaction = Mock(spec=Interaction)

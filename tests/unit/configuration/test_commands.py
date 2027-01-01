@@ -808,7 +808,7 @@ def test_yolo_reload_warns_before_enabling_without_an_extra_confirmation(tmp_pat
         manager.call("config", "reload")
     assert events[0][0] == "warning"
     assert "private data" in events[0][1]
-    assert "directly on the host" in events[0][1]
+    assert "Explicit host commands require app.allow_direct_host_execution" in events[0][1]
     assert events[1] == ("apply", "app.yolo")
     interaction.prompt.assert_not_called()
     interaction.confirm.assert_not_called()

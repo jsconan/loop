@@ -208,7 +208,7 @@ Existing similar-command approvals compare the first two literal space-separated
 
 `request_host_command` is visible only while trusted `app.allow_direct_host_execution` permits it and tool-wide host policy allows a request. Dispatch and final launch recheck eligibility and policy. The exact command and cwd, agent-supplied reason, unrestricted authority and possible repeated effects are shown before consent. Choose deny, allow once, or explicitly remember the exact command for the session, workspace or user. YOLO supplies one eligible approval without persisting it. Generic process allows and sandbox approvals never provide host consent.
 
-Use a separate host request when the task explicitly calls for a host run. Direct and agent requests receive the same host policy check before review. A user can enable eligibility for the current session from [settings and access](../user/settings.md#run-a-project-check).
+Use a separate host request when the task explicitly calls for a host run. Direct and agent requests receive the same host policy check before review. A user can enable eligibility for the current session from [settings and access](../user/settings.md#run-a-project-check). Ordinary command requests can use the harness-owned fallback.
 
 Current host grants bind version 2, exact source, canonical workspace-relative cwd, the reviewed PATH and the host tool identity. Session grants also bind scratch path, device and inode. Session and workspace grants also bind the workspace and working directory identities. User grants intentionally span workspaces at the same relative cwd. An explicit host `ask` requires one-time approval even under YOLO or when a remembered grant exists. Matching source does not freeze mutable scripts or dependencies.
 
@@ -225,10 +225,20 @@ Require a canonical existing cwd under the active root. When checking a supplied
 
 Older grants that lack the required identity remain inspectable and revocable until renewed. Use `/permissions host trusted` and `/permissions host untrust [session|workspace|user] <id>` for durable grants. `/permissions host list` and `/permissions host remove <id>` inspect and revoke session retry records. Disabling the trusted gate leaves every grant dormant.
 
-A separately authorized host process has the user's unrestricted filesystem and network authority, subject to independent operating-system restrictions. Sandbox and direct-file hard denials do not cover that run. No native failure, timeout, or nonzero exit automatically requests consent or replays the command on the host. Inspect possible effects before issuing a separate host request.
+A separately authorized host process has the user's unrestricted filesystem and network authority, subject to independent operating-system restrictions. Sandbox and direct-file hard denials apply within their respective boundaries. Inspect possible effects before authorizing a repeat execution.
 
 The trusted command `/permissions host trust [session|workspace|user] '<command>'` installs an exact grant for the workspace root. It requires an interaction supporting fresh human host input, defaults to session scope and asks for confirmation unless YOLO confirms the user’s instruction. Revocation without a scope also defaults to session. The grant remains subject to the gate and current policy.
 
 Host results carry `boundary: host` and an unrestricted-authority notice. Fixed trusted `/sandbox` management remains a separate human operation.
 
 Unlike a sandbox job, the host call runs to its outcome under the configured command runtime limit and cancellation signal. It provides no wait or poll handle. The result identifies the host boundary, authority notice, exit code, possible effects and per-stream capture. Retain output independently when possible. A capture failure is not proof of no effects. Invalidate affected instruction state after completion or possible effects.
+
+### Harness-owned host fallback
+
+When an ordinary `run_command` encounters an eligible sandbox failure, the harness alone decides whether to offer a retry of the same shell source in the same working directory. A foreground agent call can keep waiting after native job handoff and service the review before returning its result to the model. A background job can use a later positive wait from its owning session. `app.allow_direct_host_fallback` defaults to true and controls this path. `app.allow_direct_host_execution` controls the separate `request_host_command` tool.
+
+Require fresh human approval, including in YOLO and with a remembered grant.
+
+Require a native unavailable or denied outcome with no possible effects, or a completed failure with a permission error naming the same path as a complete, attempt-bound native denial. Exclude startup matches, built-in private names and paths protected by the attempt's admitted policy. The review shows the source, working directory, reported evidence, unrestricted authority, and possible repeated effects. Missing evidence, failed cleanup, timeouts and job cancellation prevent fallback. Headless reads and zero-wait polls can inspect the job without claiming its review. Saved verification, interactive terminals, additional native services including attempt-local IPC, mediated access and rewritten shell source retain their sandbox scope. Mediated access includes an attempt that requested a live origin decision. Metadata used solely to verify hardlinks can accompany an otherwise eligible sandbox attempt.
+
+Consume the offer once under the current foreground interaction. The same session scratch and authority owners must still be bound. Recheck the fallback gate, user and administrator host policy, the sandbox approval's policy revision, the command's bound paths, current host PATH, selected skills and cancellation before execution. Use private scratch and retain separate output from each attempt. Host execution inherits restrictions from the process that launched Loop.

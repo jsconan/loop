@@ -6,7 +6,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
@@ -40,7 +40,7 @@ from loop.utils import interaction_run
 from loop.workspace import Workspace, WorkspaceRepository
 
 
-def managed_store(tmp_path, *, rules=(), forbid_host=False):
+def managed_store(tmp_path, *, rules=(), forbid_host=False, require_sandbox=False):
     """Create an owned administrator policy fixture for coordinator admission."""
     directory = tmp_path / "system" / "loop"
     directory.mkdir(parents=True)
@@ -58,6 +58,7 @@ def managed_store(tmp_path, *, rules=(), forbid_host=False):
                 "revision": 1,
                 "rules": list(rules),
                 "forbid_host": forbid_host,
+                "require_sandbox": require_sandbox,
             },
         ),
     )
@@ -89,6 +90,233 @@ def test_managed_host_prohibition_blocks_explicit_request(tmp_path, yolo):
     )
     host.run_host_command.assert_not_called()
     interaction.prompt.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "approve",
+        "yolo",
+        "handoff",
+        "completed",
+        "default_host_path",
+        "output_storage",
+        "deny_sandbox_tool",
+        "deny_direct_tool",
+        "forbid_host",
+        "yolo_forbid_host",
+        "require_sandbox",
+        "late_policy",
+        "late_fallback_disable",
+        "late_path",
+        "late_cwd",
+    ],
+)
+def test_harness_host_fallback_binds_one_fresh_approval(tmp_path, monkeypatch, change):
+    """A consumed fallback needs live exact authority even when direct host tools are hidden."""
+    workspace = tmp_path / "work"
+    cwd = workspace / "checkout"
+    cwd.mkdir(parents=True)
+    store = managed_store(
+        tmp_path,
+        forbid_host=change in {"forbid_host", "yolo_forbid_host"},
+        require_sandbox=change == "require_sandbox",
+    )
+    manager = PermissionManager(
+        workspace,
+        managed_policy_store=store,
+        yolo=change in {"yolo", "yolo_forbid_host"},
+    )
+    manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
+    if change == "default_host_path":
+        monkeypatch.delenv("PATH", raising=False)
+    else:
+        monkeypatch.setenv("PATH", "/test-host/bin:/usr/bin:/bin")
+    monkeypatch.setenv("TEST_HOST_CREDENTIAL", "owned-canary")
+    source = "printf ok"
+    bound = request(
+        workspace,
+        source=source,
+        cwd=cwd,
+        read_roots=(),
+        write_roots=(),
+        scratch_root=manager.temporary_directory,
+        environment={
+            "PATH": "/sandbox/bin:/usr/bin",
+            "TMPDIR": str(manager.temporary_directory),
+            "TEST_SANDBOX_ONLY": "owned-canary",
+        },
+    )
+    if change in {"deny_sandbox_tool", "deny_direct_tool"}:
+        tool = "run_command" if change == "deny_sandbox_tool" else "request_host_command"
+        manager.add_rule(
+            PermissionRule(
+                tool=tool,
+                tool_exact=True,
+                action=Action.PROCESS_EXECUTE,
+                decision=Decision.DENY,
+                target=ProcessTarget.shell(source, cwd=str(cwd), boundary=ProcessBoundary.HOST),
+            ),
+            scope=PolicyScope.SESSION,
+        )
+    backend, host = Mock(), Mock()
+    if change == "completed":
+        backend.run.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=2)
+    else:
+        backend.run.return_value = CommandProcessResult(SandboxOutcome.UNAVAILABLE)
+    host.run_host_command.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
+    interaction = Mock(spec=Interaction, supports_fresh_host_approval=True)
+    interaction.prompt.return_value = "approve"
+    service = CommandExecutionCoordinator(backend, host, manager, interaction)
+    attempt = service.run_sandboxed(
+        bound,
+        "run_command",
+        host_fallback=lambda _request, _result: "Corroborated native failure.",
+    )
+    assert attempt.offer is not None
+    backend.run.assert_called_once()
+    interaction.prompt.reset_mock()
+
+    def approve(question, **kwargs):
+        """Mutate one approved authority while the review is pending."""
+        assert question == "Run this exact command without the OS sandbox?"
+        displayed = interaction.info.call_args.args[0]
+        assert f"Command: {json.dumps(source)}" in displayed
+        assert f"Working directory: {json.dumps(str(cwd))}" in displayed
+        assert set(kwargs["choices"]) == {"deny", "approve", "details"}
+        host.run_host_command.assert_not_called()
+        if change == "completed":
+            assert "Corroborated native failure." in displayed
+            assert "Retrying may repeat those effects." in displayed
+        elif change == "late_policy":
+            manager.set_direct_host_execution(True)
+        elif change == "late_fallback_disable":
+            manager.set_direct_host_fallback(False)
+        elif change == "late_path":
+            monkeypatch.setenv("PATH", "/different/bin")
+        elif change == "late_cwd":
+            cwd.rename(cwd.with_name("old-checkout"))
+            cwd.mkdir()
+        return "approve"
+
+    interaction.prompt.side_effect = approve
+    if change == "handoff":
+        transfer = service.handoff_host_offer(attempt.offer)
+        service = CommandExecutionCoordinator(backend, host, manager, interaction)
+        transfer(service)
+        transfer(service)
+    if change == "output_storage":
+
+        def fail_output(_request):
+            """Fail only host output preparation, after the sandbox already settled."""
+            raise OSError("owned disk-full fixture")
+
+        monkeypatch.setattr("loop.execution.coordinator._prepare_command_output", fail_output)
+    result = service.retry_host_command(attempt.offer, attempt.offer.request)
+    if change in {"approve", "yolo", "handoff", "completed", "default_host_path"}:
+        assert result.exit_code == 0
+        interaction.prompt.assert_called_once()
+        host.run_host_command.assert_called_once()
+        host_request = host.run_host_command.call_args.args[0]
+        assert (host_request.source, host_request.cwd) == (source, cwd)
+        environment = dict(host_request.environment)
+        assert environment["PATH"] == os.environ.get("PATH", "/usr/bin:/bin")
+        assert environment["HOME"] == str(manager.temporary_directory)
+        assert Path(environment["LOOP_OUTPUT_DIR"]).is_dir()
+        assert environment["LOOP_OUTPUT_DIR"] != str(bound.output_directory(bound.scratch_root))
+        assert "TEST_HOST_CREDENTIAL" not in environment
+        assert "TEST_SANDBOX_ONLY" not in environment
+    elif change == "output_storage":
+        assert result.outcome is SandboxOutcome.INVALID
+        assert "Private host command output directory" in result.detail
+        interaction.prompt.assert_called_once()
+        host.run_host_command.assert_not_called()
+    else:
+        assert result is None
+        assert interaction.prompt.call_count == int(change.startswith("late_"))
+        host.run_host_command.assert_not_called()
+    assert service.retry_host_command(attempt.offer, attempt.offer.request) is None
+    manager.close()
+
+
+@pytest.mark.parametrize("change", ["disable_fallback", "revise_policy"])
+def test_native_failure_cannot_create_an_offer_with_stale_fallback_authority(tmp_path, change):
+    """Recheck the gate and original authorization when the sandbox result arrives."""
+    manager = PermissionManager(tmp_path)
+    manager.set_default(Action.PROCESS_EXECUTE, Decision.ALLOW, scope=PolicyScope.SESSION)
+    bound = trusted_request(tmp_path, manager, "printf ok", read_roots=(), write_roots=())
+    failure = CommandProcessResult(SandboxOutcome.UNAVAILABLE, detail="sandbox unavailable")
+    backend, host = Mock(), Mock()
+    interaction = Mock(spec=Interaction, supports_fresh_host_approval=True)
+    service = CommandExecutionCoordinator(backend, host, manager, interaction)
+
+    def finish(*_args, **_kwargs):
+        """Publish a trusted setting change before returning the sandbox result."""
+        if change == "disable_fallback":
+            manager.set_direct_host_fallback(False)
+        else:
+            manager.set_direct_host_execution(True)
+        return failure
+
+    backend.run.side_effect = finish
+
+    attempt = service.run_sandboxed(
+        bound,
+        "run_command",
+        host_fallback=lambda _request, _result: "Corroborated native failure.",
+    )
+
+    assert attempt.result == failure
+    assert attempt.offer is None
+    interaction.prompt.assert_not_called()
+    host.run_host_command.assert_not_called()
+    manager.close()
+
+
+@pytest.mark.parametrize("case", ["unavailable", "possible_effects", "revoked", "no_revision"])
+def test_prelaunch_host_fallback_requires_the_same_hard_path_policy(tmp_path, monkeypatch, case):
+    """A preflight failure can offer a host retry only with current admission authority."""
+    protected = tmp_path / "private-fixture"
+    protected.mkdir()
+    manager = PermissionManager(tmp_path, yolo=True, protected_host_roots=(protected,))
+    bound = trusted_request(tmp_path, manager, ":", read_roots=(), write_roots=())
+    failure = CommandProcessResult(
+        SandboxOutcome.UNAVAILABLE,
+        possible_effects=case == "possible_effects",
+    )
+    if case == "no_revision":
+        monkeypatch.setattr(manager, "authorize_sandboxed_command", Mock(return_value=True))
+    backend, executor = Mock(), Mock()
+    evidence = Mock(return_value=failure.failure_context)
+    coordinator = CommandExecutionCoordinator(backend, executor, manager, None)
+
+    @contextmanager
+    def recheck(*args):
+        """Model a policy withdrawal at the start of native admission."""
+        if case == "revoked":
+            manager.set_direct_host_fallback(False)
+        with manager.sandbox_attempt(*args) as admitted:
+            yield admitted
+
+    attempt = coordinator.run_sandboxed(
+        bound,
+        "run_command",
+        prelaunch_failure=failure,
+        sandbox_admission=recheck,
+        host_fallback=evidence,
+    )
+
+    assert attempt.result is failure
+    backend.run.assert_not_called()
+    executor.run_host_command.assert_not_called()
+    if case == "unavailable":
+        assert attempt.offer.harness_review
+        assert attempt.offer.request.denies_path(protected / "fixture")
+        evidence.assert_called_once_with(attempt.offer.request, failure)
+    else:
+        assert attempt.offer is None
+        evidence.assert_not_called()
+    manager.close()
 
 
 def test_managed_human_rule_disables_host_grant_reuse_and_new_grants(tmp_path):

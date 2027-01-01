@@ -620,7 +620,11 @@ def test_workspace_reset_keeps_trusted_session_opt_outs(tmp_path):
     )
     manager.initialize()
     manager.load({})
-    paths = ("app.yolo", "app.allow_direct_host_execution")
+    paths = (
+        "app.yolo",
+        "app.allow_direct_host_execution",
+        "app.allow_direct_host_fallback",
+    )
     for path in paths:
         manager.set(path, True, scope="user")
         manager.set_session(path, False)
@@ -632,6 +636,7 @@ def test_workspace_reset_keeps_trusted_session_opt_outs(tmp_path):
     assert manager.scoped_values("session") == dict.fromkeys(paths, False)
     assert not manager.effective.app.yolo
     assert not manager.effective.app.allow_direct_host_execution
+    assert not manager.effective.app.allow_direct_host_fallback
 
 
 def test_single_path_manager_rejects_workspace_writes(tmp_path):
@@ -2004,6 +2009,31 @@ def test_host_gate_is_trusted_session_or_private_user_configuration(tmp_path):
     path.chmod(0o644)
     with pytest.raises(ValueError, match="owner-controlled"):
         ConfigurationManager(path).load({})
+
+
+def test_harness_fallback_gate_defaults_to_enabled_and_uses_trusted_scopes(tmp_path):
+    """Only trusted layers can override harness fallback eligibility."""
+    path = "app.allow_direct_host_fallback"
+    user = tmp_path / "user" / "config.toml"
+    workspace = tmp_path / "project" / ".loop" / "config.toml"
+    workspace.parent.mkdir(parents=True)
+    manager = ConfigurationManager(user, workspace_path=workspace)
+    manager.initialize()
+
+    assert manager.load({"APP_ALLOW_DIRECT_HOST_FALLBACK": "false"}).app.allow_direct_host_fallback
+    manager.set(path, False, scope="user")
+    workspace.write_text("[app]\nallow_direct_host_fallback = true\n")
+    with pytest.raises(ValueError, match="Workspace configuration"):
+        manager.reload({})
+    assert not manager.effective.app.allow_direct_host_fallback
+
+    workspace.unlink()
+    assert not manager.reload(
+        {"APP__ALLOW_DIRECT_HOST_FALLBACK": "true"},
+    ).app.allow_direct_host_fallback
+    assert manager.set_session(path, True).app.allow_direct_host_fallback
+    assert not manager.unset_session(path).app.allow_direct_host_fallback
+    assert manager.reset(path, scope="user").app.allow_direct_host_fallback
 
 
 def test_invalid_edit_from_recovery_leaves_defaults_and_saved_bytes_unchanged(tmp_path):

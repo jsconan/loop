@@ -37,7 +37,18 @@ from ..models import (
 from ..utils import validate_timezone
 
 CONFIGURATION_VERSION = 1
-TRUSTED_EXECUTION_FIELDS = frozenset({"app.yolo", "app.allow_direct_host_execution"})
+CONFIG_COMPACT_CHOICES_PATH = "app.compact_choices"
+CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH = "app.allow_direct_host_execution"
+CONFIG_ALLOW_DIRECT_HOST_FALLBACK_PATH = "app.allow_direct_host_fallback"
+CONFIG_YOLO_PATH = "app.yolo"
+
+TRUSTED_EXECUTION_FIELDS = frozenset(
+    {
+        CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH,
+        CONFIG_ALLOW_DIRECT_HOST_FALLBACK_PATH,
+        CONFIG_YOLO_PATH,
+    },
+)
 
 
 def _validate_compaction_reserve(value: object) -> object:
@@ -147,6 +158,11 @@ class AppSettings(BaseModel):
     allow_direct_host_execution: bool = Field(
         default=False,
         description="Allow separately approved unrestricted host commands; disabled by default.",
+        json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
+    )
+    allow_direct_host_fallback: bool = Field(
+        default=True,
+        description="Allow approved harness-owned host retries after eligible sandbox failures.",
         json_schema_extra={"required_capabilities": [CommandCapability.CONTEXT_UPDATE.value]},
     )
     yolo: bool = Field(

@@ -29,12 +29,17 @@ from ..model_selection import (
 )
 from ..models import CommandCapability
 from .manager import ConfigurationManager, configuration_error_detail
-from .models import TRUSTED_EXECUTION_FIELDS, ApplicationSettings
+from .models import (
+    CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH,
+    CONFIG_COMPACT_CHOICES_PATH,
+    CONFIG_YOLO_PATH,
+    TRUSTED_EXECUTION_FIELDS,
+    ApplicationSettings,
+)
 
 if TYPE_CHECKING:
     from ..model_selection import ModelSelection
 
-_COMPACT_CHOICES_PATH = "app.compact_choices"
 _CONFIG_LOCK_POLL_SECONDS = 0.01
 _LOGGER = logging.getLogger(__name__)
 _DIRECT_EXECUTION_WARNING = (
@@ -42,10 +47,10 @@ _DIRECT_EXECUTION_WARNING = (
     "run without a prompt; sandbox resource denials do not apply."
 )
 _YOLO_ACTIVATION_WARNING = (
-    "Enabling YOLO: eligible requests will proceed without confirmation. "
-    "The agent can request private data, change or delete files, "
-    "use networks, and run commands directly on the host. "
-    "Host execution can alter or bypass the sandbox. "
+    "YOLO is being enabled. Eligible requests will proceed without confirmation. "
+    "The agent can request private data, change or delete files, and use networks. "
+    f"Explicit host commands require {CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH}. "
+    "Harness host fallback always requires fresh approval. "
     "Hard policy denies and unavailable enforcement still apply."
 )
 
@@ -706,9 +711,12 @@ class ConfigurationCommands:
         self._observe_settings(previous)
         paths = self._changed_paths(previous, current)
         paths = tuple(dict.fromkeys((*paths, *sorted(self._unapplied_paths))))
-        if "app.yolo" in paths and current.app.yolo:
+        if CONFIG_YOLO_PATH in paths and current.app.yolo:
             context.interaction.warning(_YOLO_ACTIVATION_WARNING)
-        if "app.allow_direct_host_execution" in paths and current.app.allow_direct_host_execution:
+        if (
+            CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH in paths
+            and current.app.allow_direct_host_execution
+        ):
             context.interaction.warning(_DIRECT_EXECUTION_WARNING)
         return await self._apply_paths_async(context, paths, current)
 
@@ -734,7 +742,7 @@ class ConfigurationCommands:
         self._unapplied_paths.update(paths)
         statuses: dict[str, str] = {}
         for path in paths:
-            if path == _COMPACT_CHOICES_PATH or (
+            if path == CONFIG_COMPACT_CHOICES_PATH or (
                 path in TRUSTED_EXECUTION_FIELDS
                 and not getattr(settings.app, path.removeprefix("app."))
             ):
@@ -873,7 +881,7 @@ class ConfigurationCommands:
                 return
         requested = self._configuration.effective.app.yolo
         active = requested
-        if scoped is None and (path is None or path == "app.yolo"):
+        if scoped is None and path in (None, CONFIG_YOLO_PATH):
             active = self._yolo_active() if self._yolo_active is not None else requested
         displayed_entries = []
         for entry in entries:
@@ -881,7 +889,7 @@ class ConfigurationCommands:
                 displayed_entries.append(replace(entry, value="Not set", source="—"))
                 continue
             value = entry.value if scoped is None else scoped[entry.path]
-            if scoped is None and entry.path == "app.yolo":
+            if scoped is None and entry.path == CONFIG_YOLO_PATH:
                 if requested and not active:
                     value = "No (blocked by administrator policy)"
                 else:
@@ -915,15 +923,17 @@ class ConfigurationCommands:
         allow_secret: bool = False,
     ) -> None:
         """Validate, store, and apply one setting."""
-        if path == "app.allow_direct_host_execution" and value.strip().lower() == "true":
+        if path == CONFIG_ALLOW_DIRECT_HOST_EXECUTION_PATH and value.strip().lower() == "true":
             context.interaction.warning(_DIRECT_EXECUTION_WARNING)
         if self._is_secret(path) and not allow_secret:
             raise CommandArgumentError(
                 "Use the secret operation to update secret configuration fields.",
             )
-        if path == "app.yolo":
+        if path == CONFIG_YOLO_PATH:
             if scope == "workspace":
-                raise CommandArgumentError("app.yolo supports session and user scopes only.")
+                raise CommandArgumentError(
+                    f"{CONFIG_YOLO_PATH} supports session and user scopes only.",
+                )
             if value.strip().lower() == "true":
                 if self._validate_yolo is not None:
                     try:
@@ -933,7 +943,7 @@ class ConfigurationCommands:
                 context.interaction.warning(_YOLO_ACTIVATION_WARNING)
         try:
             parsed = self._configuration.parse_set_value(path, value)
-            if path == "app.yolo" and value.strip().lower() == "true":
+            if path == CONFIG_YOLO_PATH and value.strip().lower() == "true":
                 was_active = (
                     self._yolo_active()
                     if self._yolo_active is not None
@@ -965,7 +975,7 @@ class ConfigurationCommands:
         except ValueError as error:
             raise CommandArgumentError(str(error)) from error
         context.interaction.info(f"Updated {path} for {scope}: {status}")
-        if path == "app.yolo":
+        if path == CONFIG_YOLO_PATH:
             self._show(context, path, None)
             if not self._configuration.effective.app.yolo and CommandCapability.RUN_ACTIVE in (
                 context.capabilities or frozenset()
@@ -1003,29 +1013,29 @@ class ConfigurationCommands:
             update={"app": previous.app.model_copy(update={"yolo": True})},
         )
         try:
-            status = await self._apply_setting_async(context, "app.yolo", candidate)
+            status = await self._apply_setting_async(context, CONFIG_YOLO_PATH, candidate)
             if scope == "session":
                 if self._validate_yolo is not None:
                     await context.run_blocking_async(self._validate_yolo)
-                self._configuration.set_session("app.yolo", True)
+                self._configuration.set_session(CONFIG_YOLO_PATH, True)
             else:
                 await context.run_blocking_async(
                     self._configuration.set,
-                    "app.yolo",
+                    CONFIG_YOLO_PATH,
                     True,
                     scope="user",
                     before_save=self._validate_yolo,
                     apply_to_session=True,
                 )
             self._observe_settings(self._configuration.effective)
-            self._unapplied_paths.discard("app.yolo")
+            self._unapplied_paths.discard(CONFIG_YOLO_PATH)
             return status
         except BaseException as error:
             try:
                 if rollback is not None:
                     rollback()
                 else:
-                    await self._apply_setting_async(context, "app.yolo", previous_runtime)
+                    await self._apply_setting_async(context, CONFIG_YOLO_PATH, previous_runtime)
             except BaseException as rollback_error:  # noqa: BLE001 - retain the original failure.
                 error.add_note(f"Runtime rollback failed: {rollback_error}")
             raise

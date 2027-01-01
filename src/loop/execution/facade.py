@@ -14,7 +14,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import pairwise
@@ -36,7 +36,11 @@ from ..permissions import (
     ProcessTarget,
     match_git_mutation,
 )
-from ..permissions.protection import is_protected_external_read, write_file_state
+from ..permissions.protection import (
+    is_private_component,
+    is_protected_external_read,
+    write_file_state,
+)
 from ..sandbox_catalog import SANDBOX_OPTIONS
 from ..session.models import SessionExecutionConflictError
 from ..telemetry import telemetry_trace_event
@@ -57,6 +61,7 @@ from ..utils.process import render_terminal_text
 from .coordinator import (
     CommandExecutionCoordinator,
     HostCommandExecutor,
+    HostCommandRequest,
     LocalHostCommandExecutor,
     command_deadline,
 )
@@ -103,6 +108,7 @@ from .sandbox.constants import (
     XDG_CACHE_HOME_ENVIRONMENT_VARIABLE,
 )
 from .sandbox.contracts import resolve_selected_executable as _selected_executable
+from .sandbox.diagnostics import PERMISSION_FAILURE
 
 if TYPE_CHECKING:
     from ..permissions import AuthorizationResult
@@ -115,6 +121,13 @@ _CLOSING_EXCERPT_BYTES = 256
 def _command_paths(context: ToolContext) -> VirtualPath:
     """Use captured command roots when available, otherwise read the current roots."""
     return context.command_paths or context.instructions_manager.virtual_paths
+
+
+def _command_authority_objects(context: ToolContext) -> tuple[object, ...]:
+    """Use actual authority identities when a dispatcher supplied owner-thread proxies."""
+    if context.command_authorities is not None:
+        return context.command_authorities
+    return context.permission_manager, context.instructions_manager
 
 
 def _nonzero_exit_problem(tool_name: str, output: dict, *, user_command: bool) -> Problem:
@@ -281,6 +294,7 @@ def _review_command_origin(
 def _bound_origin_reviewer(
     context: ToolContext,
     job: CommandJob,
+    origin_requested: threading.Event,
 ) -> Generator[Callable[[str, int, threading.Event], bool] | None]:
     """Record native policy decisions after the transport has relinquished its lease."""
     if job.origin_review_tool is None:
@@ -297,6 +311,7 @@ def _bound_origin_reviewer(
 
     def review(origin: str, revision: int, stopping: threading.Event) -> bool:
         """Resolve standing policy without persistence or user input on the broker thread."""
+        origin_requested.set()
         if stopping.is_set():
             return False
         result = settle(
@@ -353,9 +368,9 @@ _MAX_RETURNED_DENIAL_CANDIDATES = 4
 _WRITE_DENIAL_OPERATIONS = frozenset(
     {"file-write-create", "file-write-data", "file-write-unlink", "unlink"},
 )
-_PERMISSION_FAILURE = re.compile(
-    r"\b(?:permission denied|operation not permitted|read-only file system)\b",
-    re.IGNORECASE,
+# Match whole quoted paths or absolute tokens bounded by common diagnostic separators.
+_PERMISSION_PATH_REFERENCE = re.compile(
+    r"""'[^']*'|"[^"]*"|‘[^’]*’|(?<![^\s(:])/[^\s:'"‘’()]+(?=$|:(?:\s|$)|\))""",
 )
 _SERIAL_FALLBACK = re.compile(
     r"\b(?:fall(?:ing)? back to serial|(?:operate|run|execute|continue)\w* in serial mode)\b",
@@ -493,6 +508,61 @@ def _denial_operation_target(observation: str) -> tuple[str | None, str | None]:
     if match is None:
         return None, None
     return match.group(1), match.group(2)
+
+
+def _host_fallback_reason(
+    backend: SandboxBackend,
+    request: SandboxRequest,
+    result: CommandProcessResult,
+) -> str | None:
+    """Corroborate a permission failure with a non-startup native denial of the same path."""
+    if result.cleanup_verified is False:
+        return None
+    if result.outcome in {SandboxOutcome.DENIED, SandboxOutcome.UNAVAILABLE}:
+        return result.failure_context if not result.possible_effects else None
+    if (
+        result.outcome is not SandboxOutcome.COMPLETED
+        or not 0 < result.exit_code < 126
+        or result.diagnostic_source == "unknown"
+    ):
+        return None
+    classify = _backend_method(backend, "classify_denial_candidates")
+    if classify is None:
+        return None
+    failure_lines = tuple(
+        line
+        for stream in (result.stderr, result.stdout)
+        for line in stream.splitlines()
+        if PERMISSION_FAILURE.search(line)
+    )
+    if not failure_lines:
+        return None
+    records, _ = classify(result.observed_denial)
+    for record, startup_match in records:
+        if startup_match or record.endswith("…"):
+            continue
+        operation, target = _denial_operation_target(record)
+        if not target or not target.startswith("/"):
+            continue
+        path = Path(target)
+        if (
+            ".." in path.parts
+            or any(is_private_component(part) for part in path.parts)
+            or request.denies_path(path)
+            or (
+                path.is_relative_to(request.workspace)
+                and request.protected_paths.protects_write_file(path.relative_to(request.workspace))
+            )
+        ):
+            continue
+        spellings = {target, f"'{target}'", f'"{target}"', f"‘{target}’"}
+        if any(
+            reference.group() in spellings
+            for line in failure_lines
+            for reference in _PERMISSION_PATH_REFERENCE.finditer(line)
+        ):
+            return f"The output reports a permission error at {json.dumps(target)} ({operation})."
+    return None
 
 
 def _interrupted_effect_notice(boundary: str) -> str:
@@ -1617,7 +1687,57 @@ class CommandExecutionService:
                 detail=str(error),
                 operation=context.tool_name,
             )
-        return self._job_disclosure_denial(context, owner, "Command job unavailable") or result
+        if denial := self._job_disclosure_denial(context, owner, "Command job unavailable"):
+            return denial
+        host = (
+            self._review_job_host_fallback(context, job, after_handoff=True)
+            if wait_seconds > 0 and "cursor_errors" not in result
+            else job.host_result
+        )
+        if host is None:
+            return result
+        if denial := self._job_disclosure_denial(context, owner, "Command job unavailable"):
+            return denial
+        if isinstance(host, dict):
+            return {**host, "handle": handle, "terminal": False, "status": "complete"}
+        return host
+
+    def _review_job_host_fallback(
+        self,
+        context: ToolContext,
+        job: CommandJob,
+        *,
+        after_handoff: bool,
+    ) -> dict | Problem | None:
+        """Pin current authorities before the foreground call services a pending host review."""
+        permissions = context.permission_manager
+        if (
+            not job.host_approval_pending
+            or permissions is None
+            or getattr(context.interaction, "supports_fresh_host_approval", False) is not True
+        ):
+            return job.host_result
+        manager = context.session_manager
+        authorities = _command_authority_objects(context)
+        with ExitStack() as storage:
+            try:
+                with context.command_admission() if context.command_admission else nullcontext():
+                    storage.enter_context(
+                        manager.interaction_execution()
+                        if manager is not None
+                        else (context.standalone_execution or permissions.standalone_execution)(),
+                    )
+                    storage.callback(command_authorities.reserve((self, *authorities)).release)
+            except OSError, ValueError, SessionExecutionConflictError:
+                return Problem(
+                    code="command_job.unavailable",
+                    title="Command job unavailable",
+                    detail="Session scratch ownership is unavailable.",
+                    operation=context.tool_name,
+                )
+            if denial := self._job_disclosure_denial(context, job.owner, "Command job unavailable"):
+                return denial
+            return self._jobs.review_host_fallback(job, context, after_handoff=after_handoff)
 
     def read_command_output(
         self,
@@ -1900,7 +2020,7 @@ class CommandExecutionService:
                 "directory, use an approved compatible runtime."
             )
         reported_fallback = result.outcome is SandboxOutcome.COMPLETED and any(
-            _SERIAL_FALLBACK.search(line) and _PERMISSION_FAILURE.search(line)
+            _SERIAL_FALLBACK.search(line) and PERMISSION_FAILURE.search(line)
             for output in output_streams
             if _SERIAL_FALLBACK.search(output)
             for line in output.splitlines()
@@ -1955,6 +2075,7 @@ class CommandExecutionService:
         prelaunch_failure: CommandProcessResult | None = None,
         reason: str | None = None,
         admission_cancellation_event: threading.Event | None = None,
+        review_host_fallback: bool = False,
     ) -> dict | Problem:
         """Execute one bound request and render its output and diagnostics."""
         coordinator = CommandExecutionCoordinator(
@@ -1963,7 +2084,8 @@ class CommandExecutionService:
             context.permission_manager,
             context.interaction,
             **({"host_audit": context.audit_host_detached} if context.audit_host_detached else {}),
-            host_recovery_revision=context.host_recovery_detached,
+            host_recovery_revision=lambda: None,
+            host_fallback_revision=context.host_fallback_revision_detached,
             start_activity=context.start_activity,
         )
         reason_argument = {"reason": reason} if reason is not None else {}
@@ -1987,9 +2109,17 @@ class CommandExecutionService:
             job.admitted()
             return None
 
+        origin_requested = threading.Event()
+
+        def fallback_reason(admitted: SandboxRequest, result: CommandProcessResult) -> str | None:
+            """Preserve the network scope once the sandbox uses live origin review."""
+            if origin_requested.is_set():
+                return None
+            return _host_fallback_reason(self._backend, admitted, result)
+
         try:
             output_sizes = job.output_sizes()
-            with _bound_origin_reviewer(context, job) as review_origin:
+            with _bound_origin_reviewer(context, job, origin_requested) as review_origin:
                 attempt = coordinator.run_sandboxed(
                     request,
                     context.tool_name,
@@ -2001,6 +2131,7 @@ class CommandExecutionService:
                     prepared_access=prepared_access,
                     sandbox_admission=context.sandbox_attempt_detached,
                     output_observer=job.publish,
+                    host_fallback=fallback_reason if review_host_fallback else None,
                     **({"terminal_input": job.next_terminal_frame} if job.terminal else {}),
                     **(
                         {"egress_authority": context.egress_authority}
@@ -2039,6 +2170,78 @@ class CommandExecutionService:
                 operation=context.tool_name,
             )
         result = attempt.result
+        offer = attempt.offer
+        if offer is not None and offer.harness_review:
+            host_offer = offer
+            transfer_offer = coordinator.handoff_host_offer(offer)
+            approved_authorities = _command_authority_objects(context)
+
+            def review_host(live: ToolContext, previous: dict | Problem) -> dict | Problem:
+                """Resolve the same offer through the foreground waiter's live authority."""
+                sandbox_result = previous.metadata if isinstance(previous, Problem) else previous
+                if any(
+                    current is not approved
+                    for current, approved in zip(
+                        _command_authority_objects(live),
+                        approved_authorities,
+                        strict=True,
+                    )
+                ):
+                    return Problem(
+                        code="tool.denied",
+                        title="Host retry did not run",
+                        detail="The command's session authority changed. Stop this operation.",
+                        operation=host_offer.tool_id,
+                        metadata=sandbox_result,
+                    )
+                reviewer = CommandExecutionCoordinator(
+                    self._backend,
+                    self._host_executor,
+                    live.permission_manager,
+                    live.interaction,
+                    start_activity=live.start_activity,
+                )
+                transfer_offer(reviewer)
+                cancellation = job.cancellation_signal(
+                    live.cancellation_event,
+                    follow_handoff=False,
+                )
+                host = self._capture_host_result(
+                    replace(live, tool_name=host_offer.tool_id, user_command=job.user_only),
+                    partial(
+                        reviewer.retry_host_command,
+                        host_offer,
+                        host_offer.request,
+                        execution_timeout=job.runtime_limit_seconds,
+                        cancellation_event=cancellation,
+                        on_authorized=(
+                            partial(admit_skills, skill_snapshot, lambda: None)
+                            if admit_skills is not None
+                            else None
+                        ),
+                    ),
+                    owner=job.owner,
+                    redact=redact,
+                )
+                if host is None:
+                    return Problem(
+                        code="tool.denied",
+                        title="Host retry did not run",
+                        detail="The host retry was not authorized. Stop this operation.",
+                        operation=host_offer.tool_id,
+                        metadata=sandbox_result,
+                    )
+                metadata = host.metadata if isinstance(host, Problem) else host
+                metadata["sandbox_attempt"] = {
+                    "outcome": attempt.result.outcome.value,
+                    "exit_code": attempt.result.exit_code,
+                    "possible_effects": possible_effects,
+                    "diagnostics": sandbox_result["sandbox_diagnostics"],
+                    "output_handles": job.output_handles(),
+                }
+                return host
+
+            job.offer_host_fallback(review_host)
         boundary = "sandbox"
         if request.terminal:
             result = replace(
@@ -2202,8 +2405,8 @@ class CommandExecutionService:
                 )
                 or not recovery
                 and (
-                    _PERMISSION_FAILURE.search(result.stderr)
-                    or _PERMISSION_FAILURE.search(result.stdout)
+                    PERMISSION_FAILURE.search(result.stderr)
+                    or PERMISSION_FAILURE.search(result.stdout)
                 )
             )
         ):
@@ -2265,7 +2468,7 @@ class CommandExecutionService:
                 ),
                 cause_confidence="unknown",
                 sandbox_approval_supported=False if prelaunch_failure else None,
-                next_request=("request_host_command" if attempt.offer else None),
+                next_request=None,
             )
         if denial_candidates:
             note = (
@@ -2293,18 +2496,6 @@ class CommandExecutionService:
             "output_path": redact(str(request.output_directory(scratch))),
             "lifetime": "this session",
         }
-        if (
-            result.possible_effects
-            and result.outcome in {SandboxOutcome.UNAVAILABLE, SandboxOutcome.DENIED}
-            and (
-                context.host_recovery_detached or context.permission_manager.host_recovery_revision
-            )()
-            is not None
-        ):
-            output["recovery_hint"] += (
-                " If host access is needed, request_host_command is a separate "
-                "request subject to authorization."
-            )
         if result.outcome is SandboxOutcome.COMPLETED and result.exit_code in (126, 127):
             output["executable_hint"] = (
                 "This exit status does not prove a tool is absent from the host. "
@@ -2318,13 +2509,6 @@ class CommandExecutionService:
         if observed_denial:
             observed = redact(observed_denial)
             output["sandbox_diagnostic"] = observed
-        if attempt.offer is not None:
-            failure = redact(result.detail)
-            output["host_offer"] = (
-                f"Sandbox failure: {failure}\nCommand: "
-                f"{json.dumps(redact(request.source))}\n"
-                "Any unrestricted host retry requires separate authorization."
-            )
         if result.outcome is SandboxOutcome.COMPLETED:
             if result.exit_code != 0:
                 return _nonzero_exit_problem(
@@ -2401,18 +2585,11 @@ class CommandExecutionService:
                 VirtualPath.TEMPORARY,
                 context.permission_manager.temporary_directory,
             )
-            environment = {
-                PATH_ENVIRONMENT_VARIABLE: os.environ.get(
-                    PATH_ENVIRONMENT_VARIABLE,
-                    MINIMAL_SYSTEM_PATH,
-                ),
-                LANG_ENVIRONMENT_VARIABLE: SYSTEM_LOCALE,
-                WORKSPACE_ROOT_ENVIRONMENT_VARIABLE: str(workspace),
-                TMPDIR_ENVIRONMENT_VARIABLE: str(scratch),
-                TMP_ENVIRONMENT_VARIABLE: str(scratch),
-                TEMP_ENVIRONMENT_VARIABLE: str(scratch),
-                XDG_CACHE_HOME_ENVIRONMENT_VARIABLE: str(scratch / "cache"),
-            }
+            environment = HostCommandRequest.shell_environment(
+                workspace,
+                scratch,
+                os.environ.get(PATH_ENVIRONMENT_VARIABLE),
+            )
             request = SandboxRequest.create(
                 source=command,
                 cwd=command_cwd,
@@ -2441,6 +2618,38 @@ class CommandExecutionService:
             context.interaction,
             start_activity=context.start_activity,
         )
+        result = self._capture_host_result(
+            context,
+            partial(
+                coordinator.request_host_command,
+                request,
+                context.tool_name,
+                reason,
+                execution_timeout=context.settings.command_job_runtime_limit_seconds,
+                cancellation_event=context.cancellation_event,
+            ),
+            owner=owner,
+            redact=paths.redact,
+        )
+        if result is None:
+            return Problem(
+                code="host_command.denied",
+                title="Host command denied",
+                detail="The host request was denied or its reviewed context changed.",
+                operation=context.tool_name,
+            )
+        return result
+
+    @staticmethod
+    def _capture_host_result(
+        context: ToolContext,
+        run: Callable[..., CommandProcessResult | None],
+        *,
+        owner: str,
+        redact: Callable[[str], str],
+    ) -> dict | Problem | None:
+        """Retain one host attempt's independent streams and render its final result."""
+        invalidate = context.invalidate_detached or context.invalidate_instructions
         output_spools: dict[str, _ContentSpool] = {}
         observed = {"stdout": False, "stderr": False}
         output_lock = threading.Lock()
@@ -2468,29 +2677,17 @@ class CommandExecutionService:
                 observed[stream] |= bool(content)
 
         try:
-            result = coordinator.request_host_command(
-                request,
-                context.tool_name,
-                reason,
-                execution_timeout=context.settings.command_job_runtime_limit_seconds,
-                cancellation_event=context.cancellation_event,
-                output_observer=observe_output,
-            )
+            result = run(output_observer=observe_output)
         except BaseException as exc:
             try:
-                context.invalidate_instructions()
+                invalidate()
             except BaseException as invalidation_error:
                 raise exc from invalidation_error
             raise
         if result is None:
-            return Problem(
-                code="host_command.denied",
-                title="Host command denied",
-                detail="The host request was denied or its reviewed context changed.",
-                operation=context.tool_name,
-            )
+            return None
         if result.outcome is SandboxOutcome.COMPLETED or result.possible_effects:
-            context.invalidate_instructions()
+            invalidate()
         try:
             for stream in ("stdout", "stderr"):
                 content = getattr(result, stream)
@@ -2568,7 +2765,7 @@ class CommandExecutionService:
         return Problem(
             code=f"host_command.{result.outcome.value}",
             title="Host command did not complete",
-            detail=paths.redact(result.detail or result.outcome.value),
+            detail=redact(result.detail or result.outcome.value),
             operation=context.tool_name,
             metadata=output,
         )
@@ -2799,6 +2996,11 @@ class CommandExecutionService:
                 )
             manager = context.session_manager
             permissions = context.permission_manager
+            review_host_fallback = (
+                not (interactive or local_ipc or context.sandbox_output_only)
+                and context.sandbox_admission_check is None
+                and getattr(context.interaction, "supports_fresh_host_approval", False) is True
+            )
             live_origin_reviews = (
                 wait_seconds > 0
                 and manager is not None
@@ -2810,6 +3012,7 @@ class CommandExecutionService:
             reserved: CommandJob | Problem | None = None
             authority_lease = None
             retrieving_result = False
+            handed_off = False
             try:
                 standalone = (
                     context.standalone_execution or permissions.standalone_execution
@@ -2822,11 +3025,7 @@ class CommandExecutionService:
                     else standalone() as lease
                 ):
                     session_id = manager.session.id if manager is not None else None
-                    authorities = (
-                        context.command_authorities
-                        if context.command_authorities is not None
-                        else (permissions, context.instructions_manager)
-                    )
+                    authorities = _command_authority_objects(context)
                     authority_lease = command_authorities.reserve((self, *authorities))
                     if context.instructions_manager is not None:
                         context = replace(context, command_paths=_command_paths(context))
@@ -2867,6 +3066,7 @@ class CommandExecutionService:
                                 reason,
                                 egress_origins,
                                 interactive=interactive,
+                                wait_seconds=wait_seconds if review_host_fallback else None,
                                 local_ipc=local_ipc,
                                 backend_options=backend_options,
                                 ingress_port=ingress_port,
@@ -2893,21 +3093,22 @@ class CommandExecutionService:
                     if isinstance(reserved, Problem):
                         return reserved
                     reserved.ready.wait()
+                    origin_review = (
+                        {
+                            "review_origin": partial(
+                                _review_command_origin,
+                                context,
+                                context.tool_name,
+                            ),
+                        }
+                        if live_origin_reviews
+                        else {}
+                    )
                     if not interactive:
                         reserved.wait(
                             min(wait_seconds, threading.TIMEOUT_MAX),
                             context.cancellation_event,
-                            **(
-                                {
-                                    "review_origin": partial(
-                                        _review_command_origin,
-                                        context,
-                                        context.tool_name,
-                                    ),
-                                }
-                                if live_origin_reviews
-                                else {}
-                            ),
+                            **origin_review,
                         )
                     if (
                         context.cancellation_event is not None
@@ -2916,22 +3117,53 @@ class CommandExecutionService:
                         reserved.cancel()
                     retrieving_result = True
                     result = reserved.result() if not interactive else None
+                    if result is not None and reserved.host_approval_pending:
+                        if wait_seconds > 0:
+                            result = (
+                                self._review_job_host_fallback(
+                                    context,
+                                    reserved,
+                                    after_handoff=False,
+                                )
+                                or result
+                            )
+                        else:
+                            result = None
                     retrieving_result = False
                     reserved.handoff(context.cancellation_event)
-                    if result is not None:
+                    handed_off = True
+                    if (
+                        result is None
+                        and review_host_fallback
+                        and wait_seconds > 0
+                        and manager is not None
+                        and context.call_id is not None
+                        and not context.user_command
+                        and permissions.host_fallback_revision() is not None
+                    ):
+                        # The native job now owns cancellation. Keep only the live foreground
+                        # wait so it can review a qualifying result before the next model turn.
+                        reserved.wait(None, context.cancellation_event, **origin_review)
+                        result = (
+                            self._review_job_host_fallback(context, reserved, after_handoff=True)
+                            or reserved.result()
+                        )
+                    if result is not None and not reserved.host_approval_pending:
                         reserved.release_unreferenced_output(result)
                         return result
                     response = {
-                        **reserved.status_with_output(),
-                        "continuation": "While the job is running, copy next_tool_call.arguments "
-                        "to check for completion and continue output. Read the exit code and "
+                        **reserved.status_with_output(
+                            max_wait_seconds=runtime_settings.command_max_wait_seconds,
+                        ),
+                        "continuation": "Copy next_tool_call.arguments to continue the existing "
+                        "job and read its output. Read the exit code and "
                         "retained output tail. For "
                         "sequential pages, use the stream's next_tool_call. If a handle is "
                         "rejected, inspect_command_jobs can find the job without rerunning it.",
                     }
                     return response
             except OSError, ValueError, SessionExecutionConflictError:
-                if isinstance(reserved, CommandJob):
+                if isinstance(reserved, CommandJob) and not handed_off:
                     reserved.cancel()
                     reserved.handoff()
                 if retrieving_result:
@@ -2943,7 +3175,7 @@ class CommandExecutionService:
                     operation=context.tool_name,
                 )
             except BaseException:
-                if isinstance(reserved, CommandJob):
+                if isinstance(reserved, CommandJob) and not handed_off:
                     reserved.cancel()
                     reserved.handoff()
                 raise
@@ -4086,4 +4318,5 @@ class CommandExecutionService:
                 prepared_access=prepared_access,
                 skill_snapshot=skill_snapshot,
                 admission_cancellation_event=admission_cancellation_event,
+                review_host_fallback=wait_seconds is not None,
             )

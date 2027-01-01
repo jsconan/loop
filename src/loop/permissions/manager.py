@@ -338,6 +338,7 @@ class PermissionManager:
             namespace when a catalog is supplied.
         interaction (Interaction | None): User interaction used for approval prompts.
         allow_direct_host_execution (bool): Trusted host eligibility, disabled by default.
+        allow_direct_host_fallback (bool): Trusted harness retry eligibility, enabled by default.
         yolo (bool): Trusted no-prompt mode active at construction, including policy loading.
         recorder (PermissionRecorder | None): Default sink for authorization observations.
         configuration (PermissionConfiguration | None): Explicit policy instead of the local file;
@@ -407,6 +408,7 @@ class PermissionManager:
     _egress_updating: bool
     _policy_update_depth: int
     _allow_direct_host_execution: bool
+    _allow_direct_host_fallback: bool
     _yolo: bool
     _yolo_generation: int
     _yolo_suspensions: list[int | None]
@@ -436,6 +438,7 @@ class PermissionManager:
         interaction: Interaction | None = None,
         yolo: bool = False,
         allow_direct_host_execution: bool = False,
+        allow_direct_host_fallback: bool = True,
         recorder: PermissionRecorder | None = None,
         configuration: PermissionConfiguration | None = None,
         presets: Iterable[PermissionPreset] | None = None,
@@ -460,6 +463,7 @@ class PermissionManager:
         self._policy_revision = 0
         self._egress_extension = None
         self._allow_direct_host_execution = allow_direct_host_execution
+        self._allow_direct_host_fallback = allow_direct_host_fallback
         self._yolo = yolo
         self._yolo_generation = 0
         self._yolo_suspensions = []
@@ -789,6 +793,39 @@ class PermissionManager:
                 self._allow_direct_host_execution = enabled
                 self._policy_revision += 1
         telemetry_audit("permission.host_gate_changed", enabled=enabled)
+
+    def host_fallback_revision(self) -> int | None:
+        """Read trusted harness fallback eligibility and its current policy revision.
+
+        Check policy availability before the coordinator evaluates the exact host operations.
+
+        Returns:
+            int | None: Revision when the harness gate and policy source are available.
+        """
+        with self._policy_lock:
+            if not self._allow_direct_host_fallback:
+                return None
+            decision, revision = self.evaluate_with_revision(())
+            return revision if decision.decision is not Decision.DENY else None
+
+    def set_direct_host_fallback(self, enabled: bool) -> None:
+        """Apply the trusted harness gate and invalidate outstanding host retry offers.
+
+        Args:
+            enabled (bool): Whether the user allows harness-owned host fallback.
+
+        Raises:
+            OSError: An active policy transition could not be verified.
+        """
+        with self._policy_lock:
+            if self._allow_direct_host_fallback == enabled:
+                return
+            # Withdraw immediately and publish new authority only after the transition settles.
+            self._allow_direct_host_fallback = False
+            with self.policy_update():
+                self._policy_revision += 1
+            self._allow_direct_host_fallback = enabled
+        telemetry_audit("permission.host_fallback_gate_changed", enabled=enabled)
 
     @property
     def yolo(self) -> bool:
@@ -5649,17 +5686,29 @@ class PermissionManager:
         with self._policy_lock:
             return self._evaluate_policy(operations)
 
-    def evaluate_with_revision(self, operations: Operations) -> tuple[PolicyDecision, int]:
+    def evaluate_with_revision(
+        self,
+        operations: Operations,
+        *,
+        host_fallback: bool = False,
+    ) -> tuple[PolicyDecision, int]:
         """Evaluate operations and capture the policy revision in one transaction.
 
         Args:
             operations (Operations): Complete normalized effects to evaluate.
+            host_fallback (bool): Evaluate a harness-owned fallback independently of direct
+                tool eligibility. The command coordinator applies the separate approval gate.
 
         Returns:
             tuple[PolicyDecision, int]: The policy decision and its revision.
         """
         with self._policy_lock:
-            return self.evaluate(operations), self._policy_revision
+            decision = (
+                self._evaluate_policy(operations, host_fallback=True)
+                if host_fallback
+                else self.evaluate(operations)
+            )
+            return decision, self._policy_revision
 
     async def evaluate_async(self, operations: Operations) -> PolicyDecision:
         """Evaluate one operation plan without blocking on a concurrent policy update.
@@ -5682,11 +5731,15 @@ class PermissionManager:
     async def evaluate_with_revision_async(
         self,
         operations: Operations,
+        *,
+        host_fallback: bool = False,
     ) -> tuple[PolicyDecision, int | None]:
         """Evaluate operations and capture a revision without blocking policy updates.
 
         Args:
             operations (Operations): Complete normalized effects to evaluate.
+            host_fallback (bool): Evaluate a harness-owned fallback independently of direct
+                tool eligibility. The command coordinator applies the separate approval gate.
 
         Returns:
             tuple[PolicyDecision, int | None]: Decision and revision, or a stale denial and None.
@@ -5698,7 +5751,11 @@ class PermissionManager:
             await self._acquire_policy_lock_async()
             try:
                 revision = self._policy_revision
-                result = await self._evaluate_policy_async(operations)
+                result = (
+                    await self._evaluate_policy_async(operations, host_fallback=True)
+                    if host_fallback
+                    else await self._evaluate_policy_async(operations)
+                )
                 if revision == self._policy_revision:
                     return result, revision
             finally:
@@ -5719,6 +5776,7 @@ class PermissionManager:
         operations: Operations,
         *,
         sandbox: bool = False,
+        host_fallback: bool = False,
     ) -> PolicyDecision:
         """Evaluate one policy pass with filesystem boundaries off the owner loop."""
         managed_present = (
@@ -5747,7 +5805,11 @@ class PermissionManager:
             if sandbox and isinstance(operation.target, FileTarget):
                 decisions.append(self._sandbox_file_policy(operation))
                 continue
-            boundary = await self._boundary_decision_async(operation)
+            boundary = (
+                self._boundary_decision(operation, host_fallback=True)
+                if host_fallback and isinstance(operation.target, ProcessTarget)
+                else await self._boundary_decision_async(operation)
+            )
             decisions.append(
                 boundary if boundary is not None else self._evaluate_operation_policy(operation),
             )
@@ -5765,11 +5827,19 @@ class PermissionManager:
             raise cancellation
         return denial
 
-    def _evaluate_policy(self, operations: Operations) -> PolicyDecision:
+    def _evaluate_policy(
+        self,
+        operations: Operations,
+        *,
+        host_fallback: bool = False,
+    ) -> PolicyDecision:
         """Evaluate a policy snapshot while the caller owns the policy lock."""
         if namespace := self._namespace_recovery_decision():
             return namespace
-        decisions = tuple(self._evaluate_operation(operation) for operation in operations)
+        decisions = tuple(
+            self._evaluate_operation(operation, host_fallback=host_fallback)
+            for operation in operations
+        )
         return self._compose_policy_decisions(operations, decisions)
 
     def _namespace_recovery_decision(self) -> PolicyDecision | None:
@@ -8311,8 +8381,13 @@ class PermissionManager:
                 )
         return presets
 
-    def _evaluate_operation(self, operation: Operation) -> PolicyDecision:
-        boundary = self._boundary_decision(operation)
+    def _evaluate_operation(
+        self,
+        operation: Operation,
+        *,
+        host_fallback: bool = False,
+    ) -> PolicyDecision:
+        boundary = self._boundary_decision(operation, host_fallback=host_fallback)
         if boundary is not None:
             return boundary
         return self._evaluate_operation_policy(operation)
@@ -8436,7 +8511,12 @@ class PermissionManager:
             sources=(f"default:{scope.value}:{operation.action.value}",),
         )
 
-    def _boundary_decision(self, operation: Operation) -> PolicyDecision | None:
+    def _boundary_decision(
+        self,
+        operation: Operation,
+        *,
+        host_fallback: bool = False,
+    ) -> PolicyDecision | None:
         target = operation.target
         if (
             isinstance(target, ProcessTarget)
@@ -8513,11 +8593,26 @@ class PermissionManager:
         elif (
             isinstance(target, ProcessTarget)
             and target.boundary is ProcessBoundary.HOST
+            and host_fallback
+            and not self._allow_direct_host_fallback
+        ):
+            return PolicyDecision(
+                decision=Decision.DENY,
+                reason="Trusted app.allow_direct_host_fallback is disabled.",
+                sources=("boundary:host_fallback_disabled",),
+            )
+        elif (
+            isinstance(target, ProcessTarget)
+            and target.boundary is ProcessBoundary.HOST
+            and not host_fallback
             and not self._allow_direct_host_execution
         ):
             return PolicyDecision(
                 decision=Decision.DENY,
-                reason="Trusted app.allow_direct_host_execution is disabled.",
+                reason=(
+                    "Trusted app.allow_direct_host_execution is disabled. A trusted user can "
+                    "enable host requests for this session and review the exact command."
+                ),
                 sources=("boundary:host_execution_disabled",),
             )
         return None
