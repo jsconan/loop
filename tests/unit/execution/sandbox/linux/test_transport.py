@@ -568,15 +568,103 @@ def test_mediated_transport_never_accepts_a_partial_control_ack(transport, parti
     lease.close.assert_called_once()
 
 
-def test_mediated_transport_rejects_expired_health_ack(transport):
-    """A timed-out read cannot hide a missing mediator heartbeat acknowledgement."""
+@pytest.mark.parametrize("streaming", [False, True])
+def test_mediated_transport_waits_for_typed_cleanup_after_missing_health_ack(transport, streaming):
+    """Cancel once after a missing heartbeat and accept only the receiver's cleanup result."""
+    from loop.execution.sandbox.contracts import CommandProcessResult, SandboxOutcome
+
     config, files, connection, *_ = transport
-    connection.recv.side_effect = [b"E", TimeoutError()]
+    attempt = "1248c892-42dc-4b68-a3fb-30d2a70a93a7"
+    expected = CommandProcessResult(SandboxOutcome.CANCELLED, cleanup_verified=True)
+    activity = (
+        [b"O1\0\0\0\x01x", b"O2\0\0\0\x01y"]
+        if streaming
+        else [
+            TimeoutError(),
+            TimeoutError(),
+        ]
+    )
+    connection.recv.side_effect = [
+        b"E",
+        *activity,
+        b"h" + (7).to_bytes(8, "big"),
+        expected.to_wire(attempt, include_cleanup_proof=True),
+        b"",
+    ]
     lease = Mock()
-    lease.healthy.return_value = False
-    with pytest.raises(OSError, match="health acknowledgement timed out"):
-        linux_transport.exchange_request(config, files, b"request", 20, egress_lease=lease)
-    lease.close.assert_called_once()
+    lease.healthy.side_effect = [True, False]
+    output = Mock() if streaming else None
+
+    received = linux_transport.exchange_request(
+        config,
+        files,
+        b"request",
+        20,
+        egress_lease=lease,
+        output_observer=output,
+    )
+
+    result = CommandProcessResult.from_wire(received, attempt)
+    assert result.outcome is SandboxOutcome.CANCELLED
+    assert result.cleanup_verified is True
+    lease.cancel.assert_called_once_with(connection)
+    lease.close.assert_called_once_with()
+    connection.sendall.assert_called_once()
+    connection.shutdown.assert_not_called()
+
+
+@pytest.mark.parametrize(("deadline", "finish"), [(20.0, 17.1), (12.0, 17.0)])
+def test_mediated_transport_bounds_cleanup_wait_after_missing_health_ack(
+    transport,
+    monkeypatch,
+    deadline,
+    finish,
+):
+    """A silent receiver cannot keep the client beyond the ordinary or earlier cleanup bound."""
+    config, files, connection, *_ = transport
+    lease = Mock()
+    now = [10.0]
+    lease.healthy.side_effect = lambda: now[0] < 12.1
+    monkeypatch.setattr(linux_transport.time, "monotonic", lambda: now[0])
+
+    def receive(_size):
+        """Reach the first missing acknowledgement, then the earliest delivery deadline."""
+        if connection.recv.call_count == 1:
+            return b"E"
+        now[0] = 12.1 if connection.recv.call_count == 2 else finish
+        raise TimeoutError
+
+    connection.recv.side_effect = receive
+
+    with pytest.raises(TimeoutError, match="transport deadline expired"):
+        linux_transport.exchange_request(config, files, b"request", deadline, egress_lease=lease)
+    lease.cancel.assert_called_once_with(connection)
+    lease.close.assert_called_once_with()
+    assert connection.recv.call_count == 3
+
+
+def test_mediated_transport_cancelled_before_readiness_only_awaits_result(transport):
+    """Queued readiness frames cannot activate mediation or terminal input after cancellation."""
+    config, files, connection, *_ = transport
+    cancellation = Event()
+    cancellation.set()
+    connection.recv.side_effect = [b'ET{"result":"cancelled"}', b""]
+    lease, terminal_input = Mock(), Mock()
+
+    received = linux_transport.exchange_request(
+        config,
+        files,
+        b"request",
+        20,
+        cancellation_event=cancellation,
+        egress_lease=lease,
+        terminal_input=terminal_input,
+    )
+
+    assert received == b'{"result":"cancelled"}'
+    lease.cancel.assert_called_once_with(connection)
+    lease.ready.assert_not_called()
+    terminal_input.assert_not_called()
 
 
 @pytest.fixture
@@ -662,6 +750,33 @@ def test_egress_lease_rejects_unsolicited_and_noncanonical_queries(mediated_leas
         live.request_origin(0, "https://packages.example")
     with pytest.raises(ValueError, match="origin review query"):
         live.request_origin(1, "https://PACKAGES.example")
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_egress_lease_cancellation_stops_authority_before_draining(mediated_lease, ready):
+    """Cancel on the same connection and refuse new origin decisions during cleanup."""
+    _, authority, connection, _, _ = mediated_lease
+    review = Mock()
+    lease = linux_transport.EgressLease(authority, 7, review_origin=review)
+    if ready:
+        lease.ready(connection)
+
+    lease.cancel(connection)
+    lease.request_origin(1, "https://packages.example")
+
+    if ready:
+        assert [bytes(call.args[0]) for call in connection.send.call_args_list] == [
+            b"H" + (7).to_bytes(8, "big"),
+            NATIVE_CANCEL_FRAME,
+        ]
+        connection.sendall.assert_not_called()
+    else:
+        connection.sendall.assert_called_once_with(NATIVE_CANCEL_FRAME)
+        connection.send.assert_not_called()
+    assert linux_transport.threading.Thread.call_count == int(ready)
+    review.assert_not_called()
+    connection.shutdown.assert_not_called()
+    lease.close()
 
 
 def test_egress_lease_binds_acknowledges_and_revokes_exact_revision(mediated_lease):

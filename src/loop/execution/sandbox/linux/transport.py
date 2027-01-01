@@ -170,6 +170,8 @@ class EgressLease:
         ):
             raise ValueError("Invalid native origin review query.")
         self._reviewed[ticket] = origin
+        if self._stopped.is_set():
+            return
 
         def reply() -> None:
             """Return the owner decision only while the matching lease is live."""
@@ -298,9 +300,25 @@ class EgressLease:
         """Reject a mediator whose heartbeat acknowledgements missed two seconds.
 
         Returns:
-            bool: Whether this route is live, acknowledged, and not being revoked.
+            bool: Whether the last acknowledgement is within the health interval.
         """
         return time.monotonic() - self._last_ack < _EGRESS_CONTROL_SECONDS
+
+    def cancel(self, connection: socket.socket) -> None:
+        """Stop renewing authority and request cancellation on the original socket.
+
+        Args:
+            connection (socket.socket): Original authenticated receiver socket, including
+                before the receiver has started the lease.
+
+        Raises:
+            OSError: The cancellation frame could not be sent.
+        """
+        self._stopped.set()
+        if self._connection is None:
+            connection.sendall(NATIVE_CANCEL_FRAME)
+        else:
+            self._send(NATIVE_CANCEL_FRAME)
 
     def close(self) -> None:
         """Stop heartbeats and release only this attempt's manager binding."""
@@ -348,9 +366,10 @@ class EgressLease:
                     elif time.monotonic() - self._last_policy_check >= _EGRESS_CONTROL_SECONDS:
                         self._fail()
                         return
-                if self._stopped.is_set():
-                    return
-                self._send(b"H" + self.revision.to_bytes(8, "big"))
+                with self._lock:
+                    if self._stopped.is_set():
+                        return
+                    self._write_frame(b"H" + self.revision.to_bytes(8, "big"))
             except OSError, ValueError:
                 self._fail()
                 return
@@ -435,7 +454,10 @@ def exchange_request(
     version-one admission frame and collect the bounded response until the peer closes. If the
     peer resets after starting its terminal record, retain the received bytes for the caller's
     complete envelope and attempt identity checks. Cancellable clients check before each response
-    read and keep the write side open for one supervisor control byte and the cleanup result.
+    read and keep the socket open for one supervisor control byte and the cleanup result.
+    A missed mediated heartbeat acknowledgement stops renewal and requests cancellation.
+    Read the result on the same socket within the earlier of the original delivery deadline
+    and the fixed cleanup interval after that failure.
     Revalidate installed and socket authority before returning. Do not retry: EOF, cancellation,
     a deadline or transport error does not establish whether command effects occurred.
 
@@ -524,20 +546,35 @@ def exchange_request(
         try:
             while True:
                 remaining = _remaining(delivery_deadline)
+                if not response and not cancel_sent:
+                    lease_expired = (
+                        egress_lease is not None and ready and not egress_lease.healthy()
+                    )
+                    if lease_expired:
+                        delivery_deadline = min(
+                            delivery_deadline,
+                            time.monotonic() + NATIVE_RESULT_DELIVERY_SECONDS,
+                        )
+                        remaining = _remaining(delivery_deadline)
+                    if lease_expired or (
+                        cancellation_event is not None and cancellation_event.is_set()
+                    ):
+                        connection.settimeout(min(remaining, _CONTROL_POLL_SECONDS))
+                        try:
+                            if egress_lease is not None:
+                                egress_lease.cancel(connection)
+                            else:
+                                connection.sendall(NATIVE_CANCEL_FRAME)
+                        except BrokenPipeError, ConnectionResetError:
+                            # The receiver can finish before it reads cancellation. Drain its result.
+                            pass
+                        cancel_sent = True
                 if (
-                    cancellation_event is not None
-                    and cancellation_event.is_set()
+                    terminal_ready
+                    and terminal_input is not None
                     and not response
                     and not cancel_sent
                 ):
-                    connection.settimeout(min(remaining, _CONTROL_POLL_SECONDS))
-                    try:
-                        connection.sendall(NATIVE_CANCEL_FRAME)
-                    except BrokenPipeError, ConnectionResetError:
-                        # The receiver can finish before it reads cancellation. Drain its result.
-                        pass
-                    cancel_sent = True
-                if terminal_ready and terminal_input is not None and not response:
                     frame = terminal_input()
                     if frame is not None:
                         connection.settimeout(min(remaining, 1.0))
@@ -563,8 +600,6 @@ def exchange_request(
                     # authenticates the complete envelope and rejects any truncated record.
                     break
                 except TimeoutError:
-                    if egress_lease is not None and ready and not egress_lease.healthy():
-                        raise OSError("Mediated egress health acknowledgement timed out.") from None
                     if (
                         cancellation_event is None
                         and egress_lease is None
@@ -604,7 +639,8 @@ def exchange_request(
                             del controls[: 6 + size]
                         elif marker == ord("E") and not ready and egress_lease is not None:
                             del controls[:1]
-                            egress_lease.ready(connection)
+                            if not cancel_sent:
+                                egress_lease.ready(connection)
                             ready = True
                         elif (
                             marker == ord("T") and not terminal_ready and terminal_input is not None

@@ -411,6 +411,12 @@ The host unit launcher could place disposable databases on a private RAM-backed 
 
 Current owners · [Native confinement](../isolation.md) · [Development](../development.md)
 
+### Native cleanup after a missed acknowledgement
+
+A Linux client used to close its socket on a missed mediated heartbeat acknowledgement, discarding cleanup evidence the receiver could still supply. The client now stops renewal, sends the existing cancellation frame, and reads the original socket within the cleanup budget. The receiver still enforces its own lease deadline.
+
+Current owners · [Native confinement](../isolation.md)
+
 ### macOS test output path checks
 
 The output guard walked the same temporary directory ancestors for each mutation. On macOS, one kernel lookup can confirm an exact parent path. The guard checks a followed leaf separately and resolves aliases through the usual canonicalization path.
