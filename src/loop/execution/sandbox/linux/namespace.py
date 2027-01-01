@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ....permissions.protection import is_protected_external_read
+from .constants import NATIVE_RUNTIME_PATH
 from .host import protected_path, runtime_read_files, runtime_read_roots
 from .paths import MountBudget, mount_arguments
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 _SYSTEM_ALTERNATIVES = Path("/etc/alternatives")
 _MAX_SYSTEM_ALIAS_HOPS = 40
 _SHARED_MEMORY_CAPACITY = 8 * 1024 * 1024
+_RUNTIME_DIRECTORY_CAPACITY = 64 * 1024 * 1024
 
 
 def _normalize_alias_target(link: Path, value: Path) -> Path:
@@ -349,6 +351,12 @@ def namespace_arguments(
             "0700",
             "--tmpfs",
             "/dev/shm",
+            "--size",
+            str(_RUNTIME_DIRECTORY_CAPACITY),
+            "--perms",
+            "0700",
+            "--tmpfs",
+            str(NATIVE_RUNTIME_PATH),
             "--chdir",
             str(request.cwd),
             "--seccomp",

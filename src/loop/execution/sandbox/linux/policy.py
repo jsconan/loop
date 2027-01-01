@@ -30,6 +30,7 @@ from .constants import (
     NATIVE_OUTPUT_PATH,
     NATIVE_PROJECTED_LINKS_PATH,
     NATIVE_PUBLICATION_PATH,
+    NATIVE_RUNTIME_PATH,
     NATIVE_SCRATCH_PATH,
     NATIVE_TRACKING_PATH,
     OUTPUT_LOCK_FILENAME,
@@ -193,6 +194,8 @@ def payload_policy(
         "  allow rw /dev/{,**},",
         # glibc publishes each semaphore from a staging name inside the private tmpfs.
         '  link subset "/dev/shm/sem.*" -> "/dev/shm/sem.*",',
+        # This fresh mount has no persistent or host-side aliases.
+        f'  allow rwlkmix "{_tree(NATIVE_RUNTIME_PATH)}",',
         *(f'  allow r "{_literal(str(path))}",' for path in RUNTIME_READ_FILES),
         # TLS clients enumerate this synthetic directory when checking for hashed anchors.
         f'  allow r "{_literal(str(SYSTEM_CA_DIRECTORY))}/",',

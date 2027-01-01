@@ -35,6 +35,8 @@ def test_native_directory_permits_owned_output_and_refuses_unowned_sibling(nativ
         (("tests/unit", "-n", "1"), {}, True, "system-temporary"),
         (("tests/unit", "-n", "1"), {}, True, "short-parent-acl"),
         (("tests/unit", "-n", "1"), {}, True, "custom-temporary"),
+        (("tests/unit", "-n", "1"), {}, True, "loop-runtime"),
+        (("tests/unit", "-n", "1"), {}, True, "loop-custom-temporary"),
     ],
 )
 def test_launcher_uses_private_environment_and_report(
@@ -59,8 +61,17 @@ def test_launcher_uses_private_environment_and_report(
         runtime.chmod(0o755)
     configured = str(tmp_path) if scratch == "configured" else None
     account_default = scratch in {"system-temporary", "short-parent-acl"}
-    inherited_temporary = account_default or scratch in {"temporary", "custom-temporary"}
+    inherited_temporary = account_default or scratch in {
+        "temporary",
+        "custom-temporary",
+        "loop-runtime",
+        "loop-custom-temporary",
+    }
     temporary_parent = Path(os.environ["TMPDIR"]).resolve()
+    output_directory = temporary_parent / "attempt-output"
+    if scratch == "loop-custom-temporary":
+        temporary_parent = temporary_parent / "explicit"
+        temporary_parent.mkdir(mode=0o700)
     expected_parent = temporary_parent if inherited_temporary else runtime
     launcher_arguments = [str(launcher)]
     if account_default and sys.platform == "darwin":
@@ -105,6 +116,8 @@ def test_launcher_uses_private_environment_and_report(
             str(account_root),
             acl_probe,
         ]
+    if sys.platform == "linux" and scratch == "loop-runtime":
+        expected_parent = runtime
     uses_expected_parent = inherited_temporary or (
         sys.platform == "linux"
         and scratch == "runtime"
@@ -120,9 +133,11 @@ def test_launcher_uses_private_environment_and_report(
         "    assert 'OPENAI_API_KEY' not in os.environ\n"
         "    assert 'LOOP_CONFIG_HOME' not in os.environ\n"
         "    assert 'XDG_RUNTIME_DIR' not in os.environ\n"
-        f"    assert os.environ.get('LOOP_TEST_SCRATCH_ROOT') == {configured!r}\n"
         "    report = Path(os.environ['COVERAGE_FILE'])\n"
-        "    assert Path.home() == report.parent / 'home'\n"
+        "    case_root = os.environ.get('LOOP_TEST_SCRATCH_ROOT')\n"
+        f"    assert case_root == "
+        + ("str(report.parent)\n" if arguments[0] == "tests/unit" else f"{configured!r}\n")
+        + "    assert Path.home() == report.parent / 'home'\n"
         f"    parent_matches = report.parent.parent == Path({str(expected_parent)!r})\n"
         f"    assert parent_matches is {uses_expected_parent!r}\n"
         "    report.write_text('fixture report')\n",
@@ -141,6 +156,11 @@ def test_launcher_uses_private_environment_and_report(
         environment["TMPDIR"] = str(temporary_parent)
         environment.pop("TEMP", None)
         environment.pop("TMP", None)
+        if scratch in {"loop-runtime", "loop-custom-temporary"}:
+            environment.update(
+                {name: str(temporary_parent) for name in ("HOME", "TEMP", "TMP", "TMPDIR")},
+            )
+            environment["LOOP_OUTPUT_DIR"] = str(output_directory)
     else:
         for name in ("TMPDIR", "TEMP", "TMP"):
             environment.pop(name, None)

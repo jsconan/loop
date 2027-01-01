@@ -77,6 +77,7 @@ _NATIVE_CASES = {
         f"{_INSTALLED}::test_installed_receiver_matches_checkout",
         f"{_INSTALLED}::test_installed_receiver_runs_the_selected_python",
         f"{_INSTALLED}::test_public_make_runs_unrelated_system_tools_in_one_call",
+        f"{_INSTALLED}::test_public_runtime_directory_is_private_and_retired_with_the_attempt",
         f"{_INSTALLED}::test_native_private_temporary_hardlink_peers_remain_read_only",
         f"{_INSTALLED}::test_public_command_default_wait_continues_same_process",
     ),
@@ -87,12 +88,15 @@ def temporary_test_directory(
     prefix: str,
     *,
     prefer_runtime: bool = True,
+    use_sandbox_runtime: bool = False,
 ) -> tempfile.TemporaryDirectory[str]:
     """Allocate disposable test scratch with an optional private Linux runtime parent.
 
     Args:
         prefix (str): Prefix for the fresh directory name.
         prefer_runtime (bool): Try the private runtime directory when no temporary path is set.
+        use_sandbox_runtime (bool): Prefer a qualified runtime directory over Loop's default
+            durable temporary directory for disposable unit tests.
 
     Returns:
         tempfile.TemporaryDirectory[str]: An owned directory that the caller cleans up.
@@ -102,7 +106,10 @@ def temporary_test_directory(
         prefer_runtime
         and sys.platform == "linux"
         and runtime
-        and not any(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP"))
+        and (
+            use_sandbox_runtime
+            or not any(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP"))
+        )
     ):
         parent = Path(runtime)
         try:
@@ -240,16 +247,32 @@ def _main(arguments: list[str]) -> int:
     inputs = {name: os.environ[name] for name in _RUNNER_INPUTS if name in os.environ}
     host_fixtures = any(name.startswith(("LOOP_NATIVE_", "LOOP_MACOS_EGRESS_")) for name in inputs)
     prefer_runtime = not (native or host_fixtures or "LOOP_TEST_SCRATCH_ROOT" in inputs)
+    unit = arguments[:1] == ["tests/unit"]
+    sandbox_temporary = os.environ.get("TMPDIR")
+    output_directory = os.environ.get("LOOP_OUTPUT_DIR")
+    use_sandbox_runtime = bool(
+        unit
+        and sandbox_temporary
+        and output_directory
+        and Path(output_directory).parent == Path(sandbox_temporary)
+        and all(os.environ.get(name) == sandbox_temporary for name in ("HOME", "TEMP", "TMP"))
+    )
     scratch = (
         _short_macos_test_directory()
-        if sys.platform == "darwin" and prefer_runtime and arguments[:1] == ["tests/unit"]
+        if sys.platform == "darwin" and prefer_runtime and unit
         else None
     )
     if scratch is None:
-        scratch = temporary_test_directory("loop-checks-", prefer_runtime=prefer_runtime)
+        scratch = temporary_test_directory(
+            "loop-checks-",
+            prefer_runtime=prefer_runtime,
+            use_sandbox_runtime=use_sandbox_runtime,
+        )
     with scratch as directory:
         root = Path(directory).resolve(strict=True)
         environment = _environment(root, inputs)
+        if unit and prefer_runtime:
+            environment["LOOP_TEST_SCRATCH_ROOT"] = str(root)
         report = root / "native.xml"
         selected = arguments
         if native:

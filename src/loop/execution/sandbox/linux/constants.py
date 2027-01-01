@@ -28,6 +28,7 @@ NATIVE_RESERVATIONS_DIRECTORY_NAME = "reservations"
 # The namespace path must also be valid as the parent of a bound command alias.
 NATIVE_SCRATCH_PATH = Path("/") / f"{app_constants.APP_NAME}-private-scratch"
 NATIVE_ALIAS_PATH = Path("/") / f".{app_constants.APP_NAME}-private-paths"
+NATIVE_RUNTIME_PATH = NATIVE_ALIAS_PATH / ".runtime"
 NATIVE_TRACKING_PATH = NATIVE_ALIAS_PATH / ".tracking"
 NATIVE_OUTPUT_PATH = NATIVE_ALIAS_PATH / ".output-data"
 NATIVE_PUBLICATION_PATH = NATIVE_ALIAS_PATH / ".published-output"
@@ -37,7 +38,7 @@ NATIVE_CONVENTIONAL_TMP_PATH = Path("/tmp")
 SESSION_CONVENTIONAL_TMP_NAME = f"{app_constants.APP_NAME}-conventional-tmp"
 NATIVE_POLICY_VERSION = "linux-native-v1"
 # Change when retained receiver semantics require a checked installation refresh.
-NATIVE_RECEIVER_REVISION = "network-runtime-deadline-v1"
+NATIVE_RECEIVER_REVISION = "private-runtime-directory-v1"
 # This runtime revision uses a shell-safe private scratch namespace path.
 NATIVE_PAYLOAD_MARKER_PREFIX = "LOOP_PAYLOAD_"
 NATIVE_REQUEST_MAGIC = b"LOOP\x01"

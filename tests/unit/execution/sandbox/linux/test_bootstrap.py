@@ -14,7 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from loop.execution.sandbox.linux import bootstrap as linux_bootstrap
-from loop.execution.sandbox.linux.constants import NATIVE_SCRATCH_PATH
+from loop.execution.sandbox.linux.constants import NATIVE_RUNTIME_PATH, NATIVE_SCRATCH_PATH
 
 
 @pytest.fixture
@@ -1356,7 +1356,7 @@ def test_execute_payload_requires_activation_and_original_deadline(monkeypatch, 
                 "LOOP_PAYLOAD_" + request.attempt_id,
                 "printf safe",
             ],
-            {"PATH": "/usr/bin:/bin"},
+            {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": str(NATIVE_RUNTIME_PATH)},
         )
     else:
         file_mask.assert_not_called()
@@ -1459,6 +1459,7 @@ def test_payload_environment_maps_generated_paths_to_namespace_scratch():
                 "TMPDIR": "/tmp/loop-scratch-one",
                 "HOME": "/tmp/loop-scratch-one",
                 "XDG_CACHE_HOME": "/tmp/loop-scratch-one/cache",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
                 "COVERAGE_FILE": "/tmp/loop-scratch-one/.coverage",
             },
         ),
@@ -1471,6 +1472,7 @@ def test_payload_environment_maps_generated_paths_to_namespace_scratch():
         "TMPDIR": str(NATIVE_SCRATCH_PATH),
         "HOME": str(NATIVE_SCRATCH_PATH),
         "XDG_CACHE_HOME": str(NATIVE_SCRATCH_PATH / "cache"),
+        "XDG_RUNTIME_DIR": str(NATIVE_RUNTIME_PATH),
         "COVERAGE_FILE": str(NATIVE_SCRATCH_PATH / ".coverage"),
     }
 
@@ -1486,6 +1488,7 @@ def test_payload_environment_maps_direct_request_tmpdir():
     assert linux_bootstrap._payload_environment(request) == {
         "PATH": "/usr/bin:/bin",
         "TMPDIR": str(NATIVE_SCRATCH_PATH),
+        "XDG_RUNTIME_DIR": str(NATIVE_RUNTIME_PATH),
     }
 
 

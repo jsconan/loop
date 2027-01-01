@@ -5647,6 +5647,31 @@ def test_public_make_runs_unrelated_system_tools_in_one_call(public, absolute_aw
     require_drained(generation)
 
 
+def test_public_runtime_directory_is_private_and_retired_with_the_attempt(public):
+    """Provide one bounded volatile filesystem and keep persistent session scratch separate."""
+    _, _workspace, generation = public
+    write = (
+        'set -eu; test "$XDG_RUNTIME_DIR" != "$TMPDIR"; '
+        'stat -c %a "$XDG_RUNTIME_DIR"; stat -f -c "%T %S %b" "$XDG_RUNTIME_DIR"; '
+        'printf runtime > "$XDG_RUNTIME_DIR/canary"; printf scratch > "$TMPDIR/canary"'
+    )
+    read = (
+        'set -eu; test ! -e "$XDG_RUNTIME_DIR/canary"; cat "$TMPDIR/canary"; '
+        'test ! -e "$WORKSPACE_ROOT/canary"'
+    )
+    first, second = invoke_many(public, [(write, {}), (read, {})])
+    assert first["ok"], first
+    mode, filesystem = first["result"]["stdout"]["content"].splitlines()
+    kind, block_size, blocks = filesystem.split()
+    assert mode == "700"
+    assert kind == "tmpfs"
+    assert int(block_size) * int(blocks) == 64 * 1024 * 1024
+
+    assert second["ok"], json.dumps(second, indent=2)
+    assert second["result"]["stdout"]["content"] == "scratch"
+    require_drained(generation)
+
+
 def test_public_lookup_binds_indirect_system_alternative(public_registry):
     """A selected system alias needs only its bound reference inside an opaque wrapper."""
     alternate = Path("/usr/bin/awk")

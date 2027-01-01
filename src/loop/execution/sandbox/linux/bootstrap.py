@@ -27,6 +27,7 @@ from .constants import (
     INGRESS_PORT_ENVIRONMENT_VARIABLE,
     NATIVE_PAYLOAD_MARKER_PREFIX,
     NATIVE_PROFILE_GROUP_HASH_CHARS,
+    NATIVE_RUNTIME_PATH,
     NATIVE_SCRATCH_PATH,
     NATIVE_TRACKING_PATH,
     PROC_STATUS_PATH,
@@ -58,8 +59,9 @@ _LOCK_RETRY_SECONDS = 0.01
 
 
 def _payload_environment(request: SandboxRequest) -> dict[str, str]:
-    """Map generated host scratch paths to the request-private namespace spelling."""
+    """Map generated paths and expose the attempt's private volatile runtime directory."""
     environment = request.shell_environment()
+    environment["XDG_RUNTIME_DIR"] = str(NATIVE_RUNTIME_PATH)
     scratch_value = environment.get(TMPDIR_ENVIRONMENT_VARIABLE)
     if scratch_value is None:
         if request.generated_environment:

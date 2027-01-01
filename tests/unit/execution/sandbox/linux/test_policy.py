@@ -9,6 +9,7 @@ import pytest
 from loop.execution.sandbox.contracts import SandboxRequest
 from loop.execution.sandbox.linux import paths as linux_paths
 from loop.execution.sandbox.linux import policy as linux_policy
+from loop.execution.sandbox.linux.constants import NATIVE_RUNTIME_PATH
 from loop.execution.sandbox.linux.host import MAX_SOURCE_BYTES, RUNTIME_READ_FILES
 from loop.execution.sandbox.linux.outputs import OutputRole
 from loop.execution.sandbox.linux.policy import (
@@ -186,8 +187,11 @@ def test_payload_policy_read_only_changes_only_authorized_workspace_writes(bound
     readonly = render(create(write_roots=()), scratch)
     writable_rules = [line for line in writable.splitlines() if "allow rwlkmix" in line]
     readonly_rules = [line for line in readonly.splitlines() if "allow rwlkmix" in line]
-    assert len(writable_rules) == 4
-    assert len(readonly_rules) == 2
+    runtime_rule = f'  allow rwlkmix "{_literal(str(NATIVE_RUNTIME_PATH))}/{{,**}}",'
+    assert runtime_rule in writable_rules
+    assert runtime_rule in readonly_rules
+    assert len(writable_rules) == 5
+    assert len(readonly_rules) == 3
     assert sum('/{,**/}*",' in line for line in writable_rules) == 2
     assert sum('/{,**/}*",' in line for line in readonly_rules) == 1
     assert writable.count("allow rmix") == readonly.count("allow rmix")
@@ -222,7 +226,7 @@ def test_payload_policy_grants_exact_file_without_parent_or_link_permissions(bou
     policy = render(create(write_roots=(), write_files=(target,)), scratch)
     allow_lines = [line for line in policy.splitlines() if "allow rwk" in line]
     assert allow_lines == [f'  allow rwk "{_literal(str(target))}",']
-    assert len([line for line in policy.splitlines() if "allow rwlkmix" in line]) == 2
+    assert len([line for line in policy.splitlines() if "allow rwlkmix" in line]) == 3
     assert 'deny "' + _literal(str(workspace)) + "/{,**/}" + _literal("AGENTS.md") in policy
 
 
@@ -334,7 +338,7 @@ def test_payload_policy_preserves_manual_reads_and_writes_separately(bound):
     external.mkdir()
     policy = render(create(read_roots=(external,)), scratch)
     assert policy.count("allow rmix") == 6
-    assert policy.count("allow rwlkmix") == 4
+    assert policy.count("allow rwlkmix") == 5
 
 
 def test_payload_policy_allows_only_the_bound_external_executable_file(bound):
@@ -413,7 +417,7 @@ def test_payload_policy_preserves_bound_aliases_without_writable_parent_grants(b
         scratch,
     )
     assert policy.count("allow rmix") == 7
-    assert policy.count("allow rwlkmix") == 4
+    assert policy.count("allow rwlkmix") == 5
     metadata_rules = {line.strip() for line in policy.splitlines() if 'allow r "' in line}
     assert metadata_rules == {
         *(f'allow r "{_literal(str(path))}",' for path in RUNTIME_READ_FILES),

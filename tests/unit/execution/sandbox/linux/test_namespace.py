@@ -8,6 +8,7 @@ import pytest
 
 from loop.execution.sandbox.linux import namespace as linux_namespace
 from loop.execution.sandbox.linux import seccomp as linux_seccomp
+from loop.execution.sandbox.linux.constants import NATIVE_RUNTIME_PATH
 
 
 def _namespace_arguments(request, scratch, *, empty_mask, settle_preparation=None):
@@ -81,6 +82,12 @@ def test_namespace_fixed_boundary_and_original_grants(preparation, network):
             "0700",
             "--tmpfs",
             "/dev/shm",
+            "--size",
+            "67108864",
+            "--perms",
+            "0700",
+            "--tmpfs",
+            str(NATIVE_RUNTIME_PATH),
             "--chdir",
             "/work/sub",
             "--seccomp",

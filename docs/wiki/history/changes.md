@@ -403,3 +403,10 @@ Current owners · [Usage and exports](../reports.md) · [Installation and recove
 The macOS account temporary path repeated long ancestor walks for disposable files. Full unit runs gained a shorter private root for the system default. The launcher checks the short parent for extended access lists before creating scratch. Explicit path selections and per-case guards kept their authority. Linux generation inventory validation began collecting each expected parent once before verifying the same live tree.
 
 Current owners · [Development](../development.md) · [Native confinement](../isolation.md)
+
+
+### Volatile Linux command runtime
+
+The host unit launcher could place disposable databases on a private RAM-backed runtime directory. The Linux sandbox kept them on persistent session scratch, where SQLite commits waited on disk. A bounded private tmpfs supplies an attempt-local runtime directory. Full unit runs also avoid repeating the per-worker scratch ancestry beneath the launcher root.
+
+Current owners · [Native confinement](../isolation.md) · [Development](../development.md)
