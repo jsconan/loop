@@ -51,6 +51,8 @@ Loop creates missing settings on first use. To inspect settings before the first
 4. Once idle, enter `/session` and note the saved session ID. Enter `/new`, then `/resume` followed by a space and that ID. Tab helps find it. The messages return. Past approvals in the transcript grant no access, but [temporary rules](settings.md#review-an-operation) can still apply.
 5. Use `/exit` to leave. To return later, run `loop` in the same directory and use `/sessions` to find your conversation. A temporary directory can be cleaned up by your system.
 
+When Loop compacts the conversation automatically or you run `/compact`, the completion line shows the estimated context size and how long the rebuild took. [Models and context commands](commands.md#models-and-context)
+
 ## Work in a project
 
 Start `loop` in the directory where you want to work. A Git working tree shares a workspace. Outside Git, the launch directory selects the workspace. Check `/app dirs` to see the active paths.

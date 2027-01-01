@@ -4,7 +4,8 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import ANY, AsyncMock, Mock
+from types import SimpleNamespace
+from unittest.mock import ANY, AsyncMock, Mock, call
 
 import pytest
 
@@ -18,6 +19,7 @@ from loop.backend import (
     estimate_context,
 )
 from loop.compaction import ContextCompaction
+from loop.compaction import compaction as compaction_module
 from loop.configuration import ApplicationSettings, AppSettings, ContextSettings
 from loop.errors import ProblemException
 from loop.instructions import InstructionsManager
@@ -1171,14 +1173,16 @@ def test_compaction_retires_the_completed_active_round_when_measured_replay_is_t
 
 
 def test_skips_no_context_and_empty_middle_needs_no_summary(tmp_path):
-    """Explicit rebuild can install instructions for an entirely retained window."""
+    """Warn about empty context and time a rebuild with no summary request."""
     feature, owner, backend, interaction, *_, context = _feature(tmp_path)
     assert feature.compact() is False
     interaction.warning.assert_called_once_with("There is no new session context to compact.")
+    interaction.info.assert_not_called()
     owner.add_user_message("Only the active request")
     assert feature.compact_if_needed() is False
     assert feature.compact() is True
     backend.compact.assert_not_called()
+    assert interaction.info.call_args.args[0].endswith("tokens in 0.00s.")
     checkpoint = owner.session.compactions[-1]
     assert checkpoint.context == ()
     assert checkpoint.coverage.tail == (0,)
@@ -1192,7 +1196,7 @@ def test_skips_no_context_and_empty_middle_needs_no_summary(tmp_path):
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("outcome", ["unsupported", "empty"])
 def test_empty_or_unsupported_middle_result_keeps_previous_window(tmp_path, asynchronous, outcome):
-    """An unusable nonempty summary attempt leaves the source history and window eligible."""
+    """An unusable summary leaves the window eligible and produces no completion report."""
     feature, owner, backend, interaction, *_ = _feature(
         tmp_path,
         session=Session(messages=_history(), tokens=31_000),
@@ -1210,12 +1214,76 @@ def test_empty_or_unsupported_middle_result_keeps_previous_window(tmp_path, asyn
     assert owner.session.window is None
     assert not owner.session.compactions
     assert owner.tokens == 31_000
+    interaction.info.assert_called_once_with("Compacting session context...")
     problem = interaction.warning.call_args.args[0]
     assert (
         "does not support context compaction"
         if outcome == "unsupported"
         else "did not produce compacted context"
     ) in problem
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("automatic", [False, True], ids=["manual", "automatic"])
+def test_reports_compaction_duration_through_checkpoint_commit(
+    tmp_path,
+    monkeypatch,
+    asynchronous,
+    automatic,
+):
+    """Report one elapsed duration including refitting and saving the replacement window."""
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(compaction_module, "perf_counter", lambda: clock.now)
+    activity = Mock()
+    monkeypatch.setattr(compaction_module, "telemetry_activity", activity)
+    store = MemorySessionStore()
+    feature, owner, backend, interaction, *_ = _feature(
+        tmp_path,
+        session=Session(messages=_history(), tokens=31_000),
+        session_store=store,
+    )
+    save = store.save
+
+    def summarize(*args, **kwargs):
+        """Complete a summary after a controlled interval."""
+        clock.now += 30.0
+        return _result()
+
+    def save_checkpoint(session, **options):
+        """Advance the clock when the checkpoint save has completed."""
+        session_id = save(session, **options)
+        if session.compactions:
+            clock.now += 2.5
+        return session_id
+
+    monkeypatch.setattr(store, "save", save_checkpoint)
+    if asynchronous:
+        backend.compact_async.side_effect = summarize
+        backend.count_generation_async = AsyncMock(side_effect=[40_000, 1_200])
+        compact = feature.compact_if_needed_async if automatic else feature.compact_async
+        completed = asyncio.run(compact())
+    else:
+        backend.compact.side_effect = summarize
+        backend.count_generation = Mock(side_effect=[40_000, 1_200])
+        compact = feature.compact_if_needed if automatic else feature.compact
+        completed = compact()
+
+    assert completed
+    assert len(store.load(owner.session.id).compactions) == 1
+    assert interaction.info.call_args_list == [
+        call("Compacting session context..."),
+        call("Compacted session context to an estimated 1.2k tokens in 1min 2.5s."),
+    ]
+    assert activity.call_args_list == [
+        call("compaction.started", component="compaction", model="default-model"),
+        call(
+            "compaction.completed",
+            component="compaction",
+            input_tokens_before=31_000,
+            input_tokens_after=1_200,
+            duration_seconds=62.5,
+        ),
+    ]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -1770,7 +1838,7 @@ def test_compaction_keeps_its_session_selected_until_completion(tmp_path, asynch
 
 
 def test_sync_compaction_keeps_the_window_when_checkpoint_publication_conflicts(tmp_path):
-    """Keep the original window when the session writer rejects a rebuilt checkpoint."""
+    """Keep the original window and withhold success if the writer rejects a checkpoint."""
     feature, owner, backend, interaction, *_, context = _feature(
         tmp_path,
         session=Session(messages=_history()),
@@ -1786,6 +1854,7 @@ def test_sync_compaction_keeps_the_window_when_checkpoint_publication_conflicts(
 
     assert owner.session.window == window
     assert not owner.session.compactions
+    interaction.info.assert_called_once_with("Compacting session context...")
     interaction.warning.assert_called_once_with(
         "The session, model settings, or instruction sources changed during compaction.",
     )
@@ -1827,15 +1896,16 @@ def test_async_cancellation_keeps_checkpoint_and_effective_window(tmp_path):
 
 @pytest.mark.parametrize("outcome", ["queued", "persisted", "restore_fails"])
 def test_async_cancellation_at_sqlite_checkpoint_replacement(tmp_path, monkeypatch, outcome):
-    """Keep the restored window and storage metadata aligned after cancellation."""
+    """Keep cancellation free of success output and restore consistent checkpoint state."""
     store = SQLiteSessionStore(tmp_path / "sessions.db", workspace_id="fixture")
-    feature, owner, backend, *_, context = _feature(
+    feature, owner, backend, interaction, *_, context = _feature(
         tmp_path,
         session=Session(messages=_history(), workspace_id="fixture"),
         session_store=store,
     )
     backend.compact.return_value = backend.compact_async.return_value = _result()
     assert feature.compact()
+    interaction.info.reset_mock()
     owner.add_message(Message(role="assistant", content="Finish the previous turn"))
     owner.add_user_message("Continue from the saved context")
     saved = store.load(owner.session.id)
@@ -1889,6 +1959,7 @@ def test_async_cancellation_at_sqlite_checkpoint_replacement(tmp_path, monkeypat
         await owner.add_user_message_async("The writer can continue after cancellation")
 
     asyncio.run(cancel_at_write())
+    interaction.info.assert_called_once_with("Compacting session context...")
     restored = store.load(saved.id)
     assert restored.compactions == owner.session.compactions
     assert restored.window == owner.session.window

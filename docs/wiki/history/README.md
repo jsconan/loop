@@ -4,7 +4,7 @@
 
 ## Chronology
 
-[July](changes.md#july-2026) · [August](changes.md#august-2026) · [September](changes.md#september-2026) · [October](changes.md#october-2026) · [November](changes.md#november-2026) · [December](changes.md#december-2026)
+[July](changes.md#july-2026) · [August](changes.md#august-2026) · [September](changes.md#september-2026) · [October](changes.md#october-2026) · [November](changes.md#november-2026) · [December](changes.md#december-2026) · [January](changes.md#january-2027)
 
 Periods group related decisions and implementation changes. They do not assert release dates. A proposal can explain a tradeoff without ever having shipped. Entries name the successor when a choice changed.
 
@@ -28,7 +28,7 @@ Periods group related decisions and implementation changes. They do not assert r
 
 - **[Agent turns and response events](../generation.md)** — [From a greeting to a conversation](changes.md#from-a-greeting-to-a-conversation), [Independent conversation services](changes.md#independent-conversation-services), [Instructions on demand](changes.md#instructions-on-demand), [Portable model behavior](changes.md#portable-model-behavior), [Bounded work and durable summaries](changes.md#bounded-work-and-durable-summaries), [Operational visibility](changes.md#operational-visibility), [Slow generation and model limits](changes.md#slow-generation-and-model-limits), [Responsive control and ownership](changes.md#responsive-control-and-ownership), [Following guidance across files](changes.md#following-guidance-across-files)
 - **[Model access and wire protocols](../providers.md)** — [From a greeting to a conversation](changes.md#from-a-greeting-to-a-conversation), [Portable model behavior](changes.md#portable-model-behavior), [Disclosure and schema literals](changes.md#disclosure-and-schema-literals), [Slow generation and model limits](changes.md#slow-generation-and-model-limits), [One backend and measured capacity](changes.md#one-backend-and-measured-capacity), [Operational maintenance](changes.md#operational-maintenance), [Small context window advisory](changes.md#small-context-window-advisory)
-- **[Context admission and compaction](../context.md)** — [Bounded work and durable summaries](changes.md#bounded-work-and-durable-summaries), [Prefix stability and context](changes.md#prefix-stability-and-context), [Read and write evidence](changes.md#read-and-write-evidence), [One backend and measured capacity](changes.md#one-backend-and-measured-capacity), [Fit before sending](changes.md#fit-before-sending)
+- **[Context admission and compaction](../context.md)** — [Bounded work and durable summaries](changes.md#bounded-work-and-durable-summaries), [Prefix stability and context](changes.md#prefix-stability-and-context), [Read and write evidence](changes.md#read-and-write-evidence), [One backend and measured capacity](changes.md#one-backend-and-measured-capacity), [Fit before sending](changes.md#fit-before-sending), [Compaction completion timing](changes.md#compaction-completion-timing)
 - **[Disclosure and diagnostics](../privacy.md)** — [Operational visibility](changes.md#operational-visibility), [Disclosure and schema literals](changes.md#disclosure-and-schema-literals), [Direct command output and model access](changes.md#direct-command-output-and-model-access), [Evidence based assessment](changes.md#evidence-based-assessment), [Interaction at the point of action](changes.md#interaction-at-the-point-of-action), [Silent secret entry](changes.md#silent-secret-entry)
 
 ### Tools and effects

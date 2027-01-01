@@ -2,7 +2,7 @@
 
 **Non-normative history.** This records changes and discarded alternatives. For behavior and engineering instructions use the [current wiki](../README.md).
 
-[Feature index](README.md) · [July](changes.md#july-2026) · [August](changes.md#august-2026) · [September](changes.md#september-2026) · [October](changes.md#october-2026) · [November](changes.md#november-2026) · [December](changes.md#december-2026)
+[Feature index](README.md) · [July](changes.md#july-2026) · [August](changes.md#august-2026) · [September](changes.md#september-2026) · [October](changes.md#october-2026) · [November](changes.md#november-2026) · [December](changes.md#december-2026) · [January](changes.md#january-2027)
 
 ## July 2026
 
@@ -473,3 +473,11 @@ The host journal can miss AppArmor denials when the audit socket is inactive and
 The dispatcher revokes audit-read authority before it starts any children. The subscriber stays open after local queue loss so later denials can still be collected. An unavailable mailbox or a compatible receiver replacement leaves ordinary execution available and journal evidence is still checked independently.
 
 Current owners · [Native confinement](../isolation.md#linux-attempt-audit) · [Command execution and lifecycle](../jobs.md)
+
+## January 2027
+
+### Compaction completion timing
+
+Loop reported rebuilt context size for each completed checkpoint and compaction time as a stage within an agent run. Timing each rebuild where it commits gives manual and automatic compaction the same elapsed-time report. The completion activity also carries the measured duration.
+
+Current owner · [Context admission and compaction](../context.md)

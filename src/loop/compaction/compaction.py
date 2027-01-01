@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING, TypeGuard, cast
 
 from .. import constants
@@ -43,7 +44,7 @@ from ..session import (
     SessionManager,
 )
 from ..telemetry import RunStage, measure_stage, telemetry_activity, telemetry_error
-from ..utils import PathHolder, PathReference, format_tokens, new_uuid, utc_now
+from ..utils import PathHolder, PathReference, format_duration, format_tokens, new_uuid, utc_now
 from .planning import (
     CompactionLimitError,
     PortableBatch,
@@ -528,6 +529,7 @@ class ContextCompaction:
 
     def _compact(self, *, retry: bool, slice_oversized: bool) -> bool:
         """Build a checkpoint under the current session's execution lease."""
+        started_at = perf_counter()
         window = self._context.capture()
         try:
             attempts = self._attempts(window, retry=retry, slice_oversized=slice_oversized)
@@ -608,7 +610,7 @@ class ContextCompaction:
         except ModelWindowConflictError:
             return self._stale()
         self._context.apply_window(attempt.window)
-        self._report_completion(checkpoint)
+        self._report_completion(checkpoint, started_at)
         return True
 
     async def compact_async(self, *, retry: bool = False, slice_oversized: bool = False) -> bool:
@@ -633,6 +635,7 @@ class ContextCompaction:
 
     async def _compact_async(self, *, retry: bool, slice_oversized: bool) -> bool:
         """Build a checkpoint asynchronously under the session's execution lease."""
+        started_at = perf_counter()
         window = await self._context.capture_async()
         try:
             attempts = self._attempts(window, retry=retry, slice_oversized=slice_oversized)
@@ -719,7 +722,7 @@ class ContextCompaction:
         except ModelWindowConflictError:
             return self._stale()
         self._context.apply_window(attempt.window)
-        self._report_completion(checkpoint)
+        self._report_completion(checkpoint, started_at)
         return True
 
     def _attempts(
@@ -1575,16 +1578,21 @@ class ContextCompaction:
             input_tokens_after=prefix_tokens,
         )
 
-    def _report_completion(self, checkpoint: Compaction) -> None:
-        """Report generation-context size separately from backend inference usage."""
+    def _report_completion(self, checkpoint: Compaction, started_at: float) -> None:
+        """Report the rebuilt context size and elapsed time after applying the checkpoint."""
+        duration_seconds = perf_counter() - started_at
         telemetry_activity(
             "compaction.completed",
             component="compaction",
             input_tokens_before=checkpoint.input_tokens_before,
             input_tokens_after=checkpoint.input_tokens_after,
+            duration_seconds=duration_seconds,
         )
         estimate = format_tokens(checkpoint.input_tokens_after)
-        self._interaction.info(f"Compacted session context to an estimated {estimate} tokens.")
+        elapsed = format_duration(duration_seconds)
+        self._interaction.info(
+            f"Compacted session context to an estimated {estimate} tokens in {elapsed}.",
+        )
 
     def _empty_result(self) -> bool:
         """Report an empty result without replacing the previous checkpoint."""
