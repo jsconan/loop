@@ -1,9 +1,12 @@
 """Isolate both suites from user configuration and clean all disposable test data."""
 
+import ctypes
 import errno
 import fcntl
 import os
 import shutil
+import stat
+import struct
 import sys
 import tempfile
 from collections.abc import Callable
@@ -32,9 +35,56 @@ _NATIVE_OUTPUT_ROOTS: list[str] = []
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 _REALPATH = os.path.realpath
 _ABSPATH = os.path.abspath
+_LSTAT = os.lstat
 _READLINK = os.readlink
 _FCNTL = fcntl.fcntl
 _OPEN = os.open
+
+# Darwin attrlist and its returned length and attrreference for ATTR_CMN_FULLPATH.
+_FULLPATH_REQUEST = struct.pack("=HH5I", 5, 0, 0x08000000, 0, 0, 0, 0)
+_FULLPATH_HEADER = struct.Struct("=IiI")
+_GETATTRLIST = getattr(ctypes.CDLL(None), "getattrlist", None) if sys.platform == "darwin" else None
+if _GETATTRLIST is not None:
+    _GETATTRLIST.argtypes = (
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_ulong,
+    )
+    _GETATTRLIST.restype = ctypes.c_int
+
+
+def _darwin_exact_path(path):
+    """Check that the kernel resolves an existing path to its exact spelling."""
+    encoded = os.fsencode(path)
+    buffer = ctypes.create_string_buffer(4096)
+    if _GETATTRLIST(encoded, _FULLPATH_REQUEST, buffer, len(buffer), 0):
+        return False
+    size, offset, length = _FULLPATH_HEADER.unpack_from(buffer)
+    start = offset + 4  # attrreference offsets are relative to the reference.
+    return (
+        _FULLPATH_HEADER.size <= start < start + length <= size <= len(buffer)
+        and buffer[start : start + length] == encoded + b"\0"
+    )
+
+
+def _canonical_output(absolute, *, follow):
+    """Resolve mutation paths, using a fresh Darwin lookup for an unaliased parent."""
+    if _GETATTRLIST is not None and _darwin_exact_path(os.path.dirname(absolute)):
+        if not follow:
+            return absolute
+        try:
+            if not stat.S_ISLNK(_LSTAT(absolute).st_mode):
+                return absolute
+        except FileNotFoundError:
+            return absolute
+        except OSError:
+            pass
+    if follow:
+        return _REALPATH(absolute)
+    parent, leaf = os.path.split(absolute)
+    return os.path.join(_REALPATH(parent), leaf)
 
 
 def _check_output(path, *, follow=True, directory=None, exact_file=None):
@@ -51,11 +101,7 @@ def _check_output(path, *, follow=True, directory=None, exact_file=None):
     absolute = _ABSPATH(path)
     if follow and absolute == _ABSPATH(os.devnull):
         return
-    canonical = (
-        _REALPATH(absolute)
-        if follow
-        else os.path.join(_REALPATH(os.path.dirname(absolute)), os.path.basename(absolute))
-    )
+    canonical = _canonical_output(absolute, follow=follow)
     if canonical == exact_file:
         return
     roots = (_OUTPUT_ROOT, *_NATIVE_OUTPUT_ROOTS)

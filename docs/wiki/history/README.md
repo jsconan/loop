@@ -53,4 +53,4 @@ Periods group related decisions and implementation changes. They do not assert r
 
 ### Development
 
-- **[Development](../development.md)** — [Engineering conventions](changes.md#engineering-conventions), [Testing the actual boundary](changes.md#testing-the-actual-boundary), [Runtime and development boundaries](changes.md#runtime-and-development-boundaries), [Less work in isolated unit runs](changes.md#less-work-in-isolated-unit-runs), [Volatile Linux command runtime](changes.md#volatile-linux-command-runtime)
+- **[Development](../development.md)** — [Engineering conventions](changes.md#engineering-conventions), [Testing the actual boundary](changes.md#testing-the-actual-boundary), [Runtime and development boundaries](changes.md#runtime-and-development-boundaries), [Less work in isolated unit runs](changes.md#less-work-in-isolated-unit-runs), [Volatile Linux command runtime](changes.md#volatile-linux-command-runtime), [macOS test output path checks](changes.md#macos-test-output-path-checks)

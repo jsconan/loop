@@ -24,6 +24,35 @@ def test_native_directory_permits_owned_output_and_refuses_unowned_sibling(nativ
     assert not unowned.exists()
 
 
+def test_output_guard_checks_symlinks_and_descriptor_relative_writes(native_directory):
+    """Keep write targets within the owned roots while permitting owned symlinks."""
+    directory = native_directory(Path("/tmp"))
+    outside = directory.parent / ("loop-unowned-test-" + uuid4().hex)
+    ancestor = directory / "ancestor"
+    ancestor.symlink_to(Path("/"), target_is_directory=True)
+    dangling = directory / "dangling"
+    dangling.symlink_to(outside / "file")
+    owned = directory / "owned"
+    alias = directory / "alias"
+    alias.symlink_to(owned)
+
+    alias.write_text("owned-output")
+    assert owned.read_text() == "owned-output"
+    with pytest.raises(AssertionError, match="Test output escapes disposable scratch"):
+        dangling.write_text("must-not-be-created")
+    with pytest.raises(AssertionError, match="Test output escapes disposable scratch"):
+        (ancestor / "bin").mkdir()
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(AssertionError, match="Test output escapes disposable scratch"):
+            os.open("ancestor/bin", os.O_WRONLY | os.O_CREAT | os.O_EXCL, dir_fd=descriptor)
+    finally:
+        os.close(descriptor)
+    ancestor.unlink()
+    assert not ancestor.is_symlink()
+    assert not outside.exists()
+
+
 @pytest.mark.parametrize(
     ("arguments", "native_opt_in", "worker", "scratch"),
     [

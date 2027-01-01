@@ -410,3 +410,9 @@ Current owners · [Development](../development.md) · [Native confinement](../is
 The host unit launcher could place disposable databases on a private RAM-backed runtime directory. The Linux sandbox kept them on persistent session scratch, where SQLite commits waited on disk. A bounded private tmpfs supplies an attempt-local runtime directory. Full unit runs also avoid repeating the per-worker scratch ancestry beneath the launcher root.
 
 Current owners · [Native confinement](../isolation.md) · [Development](../development.md)
+
+### macOS test output path checks
+
+The output guard walked the same temporary directory ancestors for each mutation. On macOS, one kernel lookup can confirm an exact parent path. The guard checks a followed leaf separately and resolves aliases through the usual canonicalization path.
+
+Current owners · [Development](../development.md)
