@@ -590,6 +590,35 @@ def test_workspace_command_source_does_not_guess_special_cd_operands(project, de
     )
 
 
+@pytest.mark.parametrize("basename", ["checkout", "checkout path", "checkout[1]"])
+@pytest.mark.parametrize(
+    "destination", ["$WORKSPACE_ROOT", "${WORKSPACE_ROOT}", '"$WORKSPACE_ROOT"']
+)
+def test_workspace_cd_respects_expansion_before_make_discovery(
+    project,
+    monkeypatch,
+    basename,
+    destination,
+):
+    """Use the verified make recipe only when the workspace expansion is a single literal path."""
+    workspace = project / basename
+    workspace.mkdir()
+    (workspace / "Makefile").write_text(".PHONY: test\ntest:\n\tfixture-tool\n")
+    monkeypatch.setattr(runtime_discovery, "_select_system_make", _select_make)
+
+    discovered = discover_makefile_commands(
+        f"cd {destination} && make test",
+        workspace,
+        workspace,
+        "/usr/bin",
+        may_read=_allow_read,
+    )
+    if basename == "checkout" or destination.startswith('"'):
+        assert discovered.recipes == ("fixture-tool",)
+    else:
+        assert discovered is None
+
+
 @pytest.mark.parametrize(
     ("source", "makefile"),
     [

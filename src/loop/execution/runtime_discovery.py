@@ -380,7 +380,10 @@ def workspace_command_source(source: str, workspace: Path, cwd: Path) -> str:
         destination, separator = tokens[index : index + 2]
         if separator.value not in {";", "&&", "\n"} or not separator.operator:
             return source
-        if destination.raw in {'"$WORKSPACE_ROOT"', '"${WORKSPACE_ROOT}"'}:
+        if destination.raw in {'"$WORKSPACE_ROOT"', '"${WORKSPACE_ROOT}"'} or (
+            destination.raw in {"$WORKSPACE_ROOT", "${WORKSPACE_ROOT}"}
+            and not any(character.isspace() or character in "*?[" for character in str(workspace))
+        ):
             target = workspace
         elif (
             not destination.operator
