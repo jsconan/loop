@@ -370,10 +370,6 @@ def select_sandbox_backend() -> SandboxBackend:
     else:
         if enforced:
             return backend
-        reason = (
-            "Nested sandbox prevented native sandbox initialization."
-            if "sandbox_apply" in result.detail
-            else f"Native sandbox capability probe failed ({result.outcome.value})."
-        )
+        reason = f"Native sandbox capability probe failed ({result.outcome.value})."
     backend.close()
     return UnavailableSandboxBackend(backend.qualification_failure(result, reason))

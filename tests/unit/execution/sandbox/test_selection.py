@@ -332,7 +332,23 @@ def test_linux_selection_refuses_untrusted_existing_probe_root(monkeypatch, tmp_
         (SandboxOutcome.INVALID, None, False, False, ""),
         (SandboxOutcome.STALE, None, False, False, ""),
         (SandboxOutcome.UNSUPPORTED, None, False, False, ""),
-        (SandboxOutcome.UNAVAILABLE, None, False, False, "sandbox_apply: Operation not permitted"),
+        (
+            SandboxOutcome.UNAVAILABLE,
+            None,
+            False,
+            False,
+            (
+                "Seatbelt launch check failed (exit 71): sandbox-exec: "
+                "sandbox_apply: Operation not permitted"
+            ),
+        ),
+        (
+            SandboxOutcome.UNAVAILABLE,
+            None,
+            False,
+            False,
+            "Seatbelt launch check failed (exit 71): sandbox-exec: sandbox_apply: invalid profile",
+        ),
     ],
 )
 def test_darwin_selection_requires_enforced_native_write_boundary(
@@ -393,8 +409,11 @@ def test_darwin_selection_requires_enforced_native_write_boundary(
         }:
             assert failure.outcome is outcome
             assert "capability probe failed" in failure.detail
+        elif detail.endswith("Operation not permitted"):
+            assert "Launch Loop from a host terminal that permits Seatbelt" in failure
+            assert "Host commands inherit the launcher's restrictions" in failure
         else:
-            assert ("Nested sandbox" if detail else "capability probe failed") in failure
+            assert "capability probe failed" in failure
 
 
 def test_darwin_selection_keeps_private_temporary_ancestry_out_of_probe_workspace(

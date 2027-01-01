@@ -2314,14 +2314,14 @@ class MacOSSeatbeltBackend:
         result: CommandProcessResult | None,
         reason: str,
     ) -> str | CommandProcessResult:
-        """Preserve invalid native policy failures as typed selection results.
+        """Preserve typed failures and explain an OS refusal to initialize Seatbelt.
 
         Args:
             result (CommandProcessResult | None): Native probe result, if execution began.
             reason (str): Sanitized probe failure explanation.
 
         Returns:
-            str | CommandProcessResult: Typed invalid result or ordinary unavailability reason.
+            str | CommandProcessResult: Typed refusal or a sanitized unavailability reason.
         """
         if result is not None and result.outcome in {
             SandboxOutcome.INVALID,
@@ -2329,6 +2329,15 @@ class MacOSSeatbeltBackend:
             SandboxOutcome.UNSUPPORTED,
         }:
             return CommandProcessResult(result.outcome, detail=reason)
+        if (
+            result is not None
+            and result.outcome is SandboxOutcome.UNAVAILABLE
+            and result.detail.endswith("sandbox-exec: sandbox_apply: Operation not permitted")
+        ):
+            return (
+                "macOS refused to initialize Seatbelt. Launch Loop from a host terminal that "
+                "permits Seatbelt. Host commands inherit the launcher's restrictions."
+            )
         return reason
 
     def capability_failure(self) -> None:
