@@ -1639,7 +1639,7 @@ class ToolRegistry:
         instructions_manager: InstructionsManager | None = None,
         verification_scope: VerificationScope | None = None,
     ) -> ToolExecutionResult:
-        """Dispatch a planned user-command tool call without permission evaluation.
+        """Dispatch a planned user command and apply the separate host policy when required.
 
         Args:
             name (str): Registered tool name.
@@ -1695,6 +1695,15 @@ class ToolRegistry:
         )
         if planning_error is not None:
             return ToolExecutionResult(planning_error)
+        if tool.requires_fresh_host_approval:
+            denial = self._authorize_host(
+                tool,
+                plan.operations,
+                interaction,
+                self._permission_manager,
+            )
+            if denial is not None:
+                return ToolExecutionResult(denial)
         context = self._context_for(
             tool,
             interaction=interaction,

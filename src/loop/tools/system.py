@@ -299,7 +299,8 @@ def request_host_command(
     reason: Annotated[
         str,
         Field(
-            description="Why sandboxed capabilities cannot satisfy this request.",
+            description="Name the host facility the command needs and why sandboxed access "
+            "is insufficient. The command keeps any enclosing OS restrictions.",
             min_length=1,
             max_length=2000,
         ),
@@ -310,7 +311,7 @@ def request_host_command(
         Field(description=f"Working directory inside {VirtualPath.WORKSPACE}/..."),
     ] = ".",
 ) -> dict | Problem:
-    """Request an explicit host command; output may expose physical paths."""
+    """Run an exact command on the host after separate authorization. Output may expose paths."""
     if context.execution_service is None:
         return Problem(
             code="host_command.unavailable",

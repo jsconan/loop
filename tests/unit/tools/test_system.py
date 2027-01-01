@@ -387,8 +387,9 @@ def test_explicit_host_tool_respects_selected_approval_lifetime(tmp_path, choice
     backend.run.assert_not_called()
 
 
-def test_explicit_host_tool_uses_one_prompt_for_process_ask(tmp_path):
-    """The host prompt alone decides an explicit request under generic process ask."""
+@pytest.mark.parametrize("direct", [False, True])
+def test_explicit_host_tool_uses_one_prompt_for_process_ask(tmp_path, direct):
+    """Both entry points review the exact host request once under generic process ask."""
     host = MagicMock()
     host.run_host_command.return_value = CommandProcessResult(SandboxOutcome.COMPLETED, exit_code=0)
     permissions = PermissionManager(tmp_path)
@@ -403,8 +404,17 @@ def test_explicit_host_tool_uses_one_prompt_for_process_ask(tmp_path):
     interaction.prompt.return_value = "approve"
     payload = json.dumps({"command": "printf host", "cwd": str(tmp_path), "reason": "Needed"})
 
-    result = json.loads(registry.call("request_host_command", payload, interaction=interaction))
+    output = (
+        registry.command(
+            "request_host_command",
+            ("command=printf host", f"cwd={tmp_path}", "reason=Needed"),
+            interaction=interaction,
+        ).output
+        if direct
+        else registry.call("request_host_command", payload, interaction=interaction)
+    )
 
+    result = json.loads(output)
     assert result["ok"]
     interaction.prompt.assert_called_once()
     assert "without the OS sandbox" in interaction.prompt.call_args.args[0]
@@ -587,10 +597,10 @@ def test_explicit_host_gate_denial_is_durably_audited(tmp_path, asynchronous):
     permissions.close()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("entry", ["agent", "async_agent", "direct"])
 @pytest.mark.parametrize("denial", ["workspace", "session", "rule"])
-def test_explicit_host_tool_explains_the_effective_denial(tmp_path, asynchronous, denial):
-    """A gate-only denial offers session eligibility without overriding a policy deny."""
+def test_explicit_host_tool_explains_the_effective_denial(tmp_path, entry, denial):
+    """Agent and direct host calls identify the effective denial before asking for approval."""
     permissions = PermissionManager(tmp_path)
     if denial != "workspace":
         permissions.set_direct_host_execution(True)
@@ -617,23 +627,28 @@ def test_explicit_host_tool_explains_the_effective_denial(tmp_path, asynchronous
     interaction.prompt_async = AsyncMock(return_value="deny")
     payload = json.dumps({"command": "printf host", "cwd": str(tmp_path), "reason": "Need host"})
 
-    output = (
-        asyncio.run(registry.call_async("request_host_command", payload, interaction=interaction))
-        if asynchronous
-        else registry.call("request_host_command", payload, interaction=interaction)
-    )
+    if entry == "direct":
+        output = registry.command(
+            "request_host_command",
+            ("command=printf host", f"cwd={tmp_path}", "reason=Need host"),
+            interaction=interaction,
+        ).output
+    elif entry == "async_agent":
+        output = asyncio.run(
+            registry.call_async("request_host_command", payload, interaction=interaction),
+        )
+    else:
+        output = registry.call("request_host_command", payload, interaction=interaction)
 
     result = json.loads(output)
     assert result["problem"]["code"] == "tool.denied"
     detail = result["problem"]["detail"]
     if denial == "rule":
-        assert "/permissions limit set" not in detail
-        interaction.prompt.assert_not_called()
-        interaction.prompt_async.assert_not_awaited()
+        assert "Matched explicit deny policy rule" in detail
     else:
         assert "app.allow_direct_host_execution is disabled" in detail
-        interaction.prompt_async.assert_not_awaited()
-        interaction.prompt.assert_not_called()
+    interaction.prompt.assert_not_called()
+    interaction.prompt_async.assert_not_awaited()
     host.run_host_command.assert_not_called()
 
 
